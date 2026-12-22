@@ -24,6 +24,19 @@ cp examples/courtyard.json house.json
 ./hemaform building house.json obj > house.obj
 ```
 
+## Review a change
+
+`ask` sends your prompt and a compact description of the building to DeepSeek Flash. It needs `/usr/bin/curl` and `DEEPSEEK_API_KEY` in the environment. Never put the key in a command argument or project file. Each invocation allows up to eight model calls. The model can inspect elements and preview batches of up to 64 changes. It cannot save files.
+
+```sh
+./hemaform ask house.json "Make door 302 one metre wide" > review.json
+./studio house.json 3d review.json
+```
+
+For a local preview without a key, use `./hemaform propose house.json '{"changes":[{"id":302,"field":"width","value":1000}]}' > review.json`. Use a separate output file: shell redirection truncates it before launch. Studio rejects reviews if the source file has changed. Choose Save to commit the preview or Discard to return to the original.
+
+Press 1, 2 or 3 for the model, plan or section. F fits the view, R toggles the roof and I toggles the inspector. Click a dimension to enter millimetres. Ctrl+Z undoes, Ctrl+Shift+Z redoes and Ctrl+S saves.
+
 ## Build Studio on Linux x86-64
 
 Blood 0.0.19 rejects the Linux UI host's inline assembly in external packages. Build the pinned SDK as local workspace members in a temporary directory. Install Clang, Vulkan, Wayland, XKB, XCB, FreeType, HarfBuzz and Fontconfig development files first.
