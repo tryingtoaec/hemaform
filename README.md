@@ -2,6 +2,6 @@
 
 A programmable modeling engine for physical design.
 
-![A two-storey house in Studio with a window selected](assets/studio.png)
+![Umbral House and its rooftop pergola in Studio](assets/studio.png)
 
 ![Measuring the ground floor between two wall corners](assets/plan.png)
