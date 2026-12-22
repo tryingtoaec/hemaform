@@ -1,18 +1,22 @@
 namespace trace
 
-priv fn shader_source() -> str {
+priv fn shader_source(shaped: bool) -> str {
     "
+const SHAPED: bool = $shaped;
 struct Params { eye: vec4f, forward: vec4f, right: vec4f, sun: vec4f, width: u32, height: u32, first: u32, samples: u32, clay: u32, selected: u32, nodes: u32, fast: u32 }
 struct Part { lo: vec3f, surface: u32, hi: vec3f, host: u32 }
 struct Node { lx: array<vec4f, 2>, ly: array<vec4f, 2>, lz: array<vec4f, 2>, hx: array<vec4f, 2>, hy: array<vec4f, 2>, hz: array<vec4f, 2>, link: array<vec4u, 2> }
 struct Hit { found: bool, distance: f32, normal: vec3f, surface: u32, host: u32 }
 struct Draw { sun_u: f32, sun_v: f32, sky_u: f32, sky_v: f32 }
+struct Tilt { count: u32, planes: array<vec4f, 10> }
+struct Cut { distance: f32, face: u32 }
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> parts: array<Part>;
 @group(0) @binding(2) var<storage, read> nodes: array<Node>;
 @group(0) @binding(3) var<storage, read_write> accum: array<vec4f>;
 @group(0) @binding(4) var<storage, read_write> pixels: array<u32>;
+@group(0) @binding(5) var<storage, read> tilts: array<Tilt>;
 
 var<private> pending: array<u32, 64>;
 var<private> pending_near: array<f32, 64>;
@@ -158,11 +162,37 @@ fn grass(u: f32, v: f32) -> vec3f {
     let turf = mix(green, vec3f(0.195, 0.190, 0.066), dry * 0.55);
     return turf * (1.0 + (clump - 0.5) * 0.20 + (tuft - 0.5) * 0.28 + (blade - 0.5) * 0.46);
 }
+fn tiles(u: f32, v: f32) -> vec3f {
+    let sv = v / 320.0;
+    let row = floor(sv);
+    let su = u / 220.0 + row * 0.5;
+    let column = floor(su);
+    let id = finish_hash(i32(column), i32(row), 91u);
+    let across = su - column;
+    let up = sv - row;
+    let roll = across * (1.0 - across) * 4.0;
+    let lap = smoothstep(0.78, 1.0, up);
+    let lip = 1.0 - smoothstep(4.0, 16.0, up * 320.0);
+    let joint = 1.0 - smoothstep(2.0, 6.0, min(across, 1.0 - across) * 220.0);
+    let mottle = noise(u / 90.0, v / 120.0, 92u) - 0.5;
+    let grain = noise(u / 8.0, v / 8.0, 93u) - 0.5;
+    let weather = noise(u / 1900.0, v / 1400.0, 94u) - 0.5;
+    let tone = (1.0 + (id - 0.5) * 0.34 + mottle * 0.20 + grain * 0.09 + weather * 0.16) * (0.72 + roll * 0.34) * (1.0 - lap * 0.48) * (1.0 + lip * 0.22) * (1.0 - joint * 0.34);
+    return vec3f(0.33, 0.112, 0.056) * tone;
+}
 fn albedo(surface: u32, p: vec3f, n: vec3f) -> vec3f {
     let a = abs(n);
-    let flat_face = a.z >= a.x && a.z >= a.y;
-    let u = select(p.x, p.y, !flat_face && a.x >= a.y);
-    let v = select(p.z, p.y, flat_face);
+    var flat_face = a.z >= a.x && a.z >= a.y;
+    var u = select(p.x, p.y, !flat_face && a.x >= a.y);
+    var v = select(p.z, p.y, flat_face);
+    if SHAPED && a.x < 0.99999 && a.y < 0.99999 && a.z < 0.99999 {
+        let scale = 1.0 / sqrt(n.x * n.x + n.y * n.y);
+        let tx = -n.y * scale;
+        let ty = n.x * scale;
+        u = p.x * tx + p.y * ty;
+        v = p.y * (n.z * tx) - p.x * (n.z * ty) + p.z * (n.x * ty - n.y * tx);
+        flat_face = a.z >= 0.5;
+    }
     switch surface {
         case 0u: { return plaster(u, v); }
         case 1u: { return travertine(u, v); }
@@ -172,6 +202,7 @@ fn albedo(surface: u32, p: vec3f, n: vec3f) -> vec3f {
         case 5u: { return concrete(u, v); }
         case 6u: { return grass(u, v); }
         case 7u: { return vec3f(0.025, 0.105, 0.12); }
+        case 9u: { if SHAPED { return tiles(u, v); } return vec3f(0.0); }
         default: { return vec3f(1.0, 0.86, 0.66); }
     }
 }
@@ -199,6 +230,32 @@ fn box_normal(part: Part, origin: vec3f, direction: vec3f, inverse: vec3f, dista
     return vec3f(0.0, 0.0, flip * sign_of(direction.z));
 }
 
+fn cut(index: u32, origin: vec3f, direction: vec3f) -> Cut {
+    let missed = Cut(-1.0, 0u);
+    var near = -3.0e38;
+    var far = 3.0e38;
+    var enter = 0u;
+    var leave = 0u;
+    let count = tilts[index].count;
+    for (var i = 0u; i < count; i += 1u) {
+        let plane = tilts[index].planes[i];
+        let speed = dot(plane.xyz, direction);
+        let gap = plane.w - dot(plane.xyz, origin);
+        if speed < 0.0 {
+            let t = gap / speed;
+            if t > near { near = t; enter = i; }
+        } else if speed > 0.0 {
+            let t = gap / speed;
+            if t < far { far = t; leave = i; }
+        } else if gap < 0.0 {
+            return missed;
+        }
+    }
+    if near > far { return missed; }
+    if near >= 0.05 { return Cut(near, enter); }
+    return Cut(far, leave);
+}
+
 fn ray_hit(origin: vec3f, direction: vec3f, limit: f32, skip_glass: bool) -> Hit {
     var result = Hit(false, limit, vec3f(0.0), 0u, 0u);
     if params.nodes == 0u { return result; }
@@ -207,6 +264,7 @@ fn ray_hit(origin: vec3f, direction: vec3f, limit: f32, skip_glass: bool) -> Hit
     var current = 0u;
     var best = limit;
     var found = 0u;
+    var face = 0u;
     var hit = false;
     loop {
         let at = current & 2147483647u;
@@ -251,6 +309,9 @@ fn ray_hit(origin: vec3f, direction: vec3f, limit: f32, skip_glass: bool) -> Hit
             }
             if skip_glass { bits &= nodes[at].link[0].y; }
             let first = nodes[at].link[0].x;
+            var tilted = 0u;
+            if SHAPED { tilted = nodes[at].link[0].z; }
+            bits &= ~tilted;
             while bits != 0u {
                 let lane = countTrailingZeros(bits);
                 let distance = t[lane >> 2u][lane & 3u];
@@ -261,6 +322,26 @@ fn ray_hit(origin: vec3f, direction: vec3f, limit: f32, skip_glass: bool) -> Hit
                 }
                 bits &= bits - 1u;
             }
+            if SHAPED && tilted != 0u {
+                var loose = 0u;
+                for (var half = 0u; half < 2u; half += 1u) {
+                    loose |= lanes((near[half] <= far[half]) & (far[half] >= vec4f(0.05)) & (near[half] <= vec4f(best))) << (half * 4u);
+                }
+                loose &= tilted;
+                if skip_glass { loose &= nodes[at].link[0].y; }
+                while loose != 0u {
+                    let slot = first + countTrailingZeros(loose);
+                    let part = parts[slot];
+                    let c = cut((part.surface >> 8u) - 1u, origin - part.lo, direction);
+                    if c.distance >= 0.05 && (c.distance < best || (hit && c.distance == best && part.host < parts[found].host)) {
+                        best = c.distance;
+                        found = slot;
+                        face = c.face;
+                        hit = true;
+                    }
+                    loose &= loose - 1u;
+                }
+            }
         }
         while depth > 0u && pending_near[depth - 1u] > best { depth -= 1u; }
         if depth == 0u { break; }
@@ -269,7 +350,10 @@ fn ray_hit(origin: vec3f, direction: vec3f, limit: f32, skip_glass: bool) -> Hit
     }
     if !hit { return result; }
     let part = parts[found];
-    return Hit(true, best, box_normal(part, origin, direction, inverse, best), part.surface, part.host);
+    let tilt = part.surface >> 8u;
+    var normal: vec3f;
+    if !SHAPED || tilt == 0u { normal = box_normal(part, origin, direction, inverse, best); } else { normal = tilts[tilt - 1u].planes[face].xyz; }
+    return Hit(true, best, normal, part.surface & 255u, part.host);
 }
 
 fn ray_shadow(origin: vec3f, direction: vec3f, limit: f32) -> bool {
@@ -292,7 +376,18 @@ fn ray_shadow(origin: vec3f, direction: vec3f, limit: f32) -> bool {
             if leaf {
                 let t = select(far, near, near >= vec4f(0.05));
                 let bits = lanes((near <= far) & (t >= vec4f(0.05)) & (t < vec4f(limit))) << (half * 4u);
-                if (bits & nodes[at].link[0].y) != 0u { return true; }
+                var tilted = 0u;
+                if SHAPED { tilted = nodes[at].link[0].z; }
+                if (bits & nodes[at].link[0].y & ~tilted) != 0u { return true; }
+                if SHAPED && tilted != 0u {
+                    var loose = (lanes((near <= far) & (far >= vec4f(0.05)) & (near < vec4f(limit))) << (half * 4u)) & nodes[at].link[0].y & tilted;
+                    while loose != 0u {
+                        let part = parts[nodes[at].link[0].x + countTrailingZeros(loose)];
+                        let c = cut((part.surface >> 8u) - 1u, origin - part.lo, direction);
+                        if c.distance >= 0.05 && c.distance < limit { return true; }
+                        loose &= loose - 1u;
+                    }
+                }
             } else {
                 var bits = lanes((near <= far) & (far >= vec4f(0.05)) & (near < vec4f(limit)));
                 while bits != 0u {

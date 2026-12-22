@@ -15,6 +15,7 @@ pub struct Camera {
     selected: u64 = 0,
     cut: i64,
     roofs: bool = true,
+    frame: Option<[i64; 4]> = .None,
 }
 
 @derive(Copy, Eq)
@@ -24,7 +25,7 @@ pub enum Tool { Navigate, Pan, Measure, Wall, Door, Window, Slab, Roof, Column, 
 pub enum Dock { Inspect, Chat, Settings }
 
 @derive(Copy)
-pub struct Nav { zoom: f32 = 1.0, pan_x: f32 = 0.0, pan_y: f32 = 0.0 }
+pub struct Nav { zoom: f32 = 1.0, pan_x: f32 = 0.0, pan_y: f32 = 0.0, frame: Option<[i64; 4]> = .None }
 
 pub enum Msg {
     ModeChange { mode: Mode },
@@ -69,6 +70,11 @@ pub enum Msg {
     Duplicate,
     AddLevel,
     SetFinish { id: u64, finish: str },
+    Ortho,
+    RoofKind { kind: str },
+    Reshape { id: u64, kind: str },
+    SlabShape { polygon: bool },
+    ClosePolygon,
 }
 
 pub enum Element {
@@ -78,6 +84,9 @@ pub enum Element {
     Stair { stair: hemaform.Stair },
     Member { member: hemaform.Member },
     Level { level: hemaform.Level },
+    Angled { wall: hemaform.AngledWall },
+    Pitched { roof: hemaform.PitchedRoof },
+    Outline { plate: hemaform.OutlinePlate },
 }
 
 @derive(Copy)
@@ -89,6 +98,7 @@ pub enum Edit {
     Create { element: Element, index: u64, hosted: Vec<Slot> },
     Delete { element: Element, index: u64, hosted: Vec<Slot> },
     Finish { id: u64, before: str, after: str },
+    Kind { id: u64, before: str, after: str, gable: [i64; 2] },
 }
 
 pub struct Studio {
@@ -96,7 +106,14 @@ pub struct Studio {
     saved: str,
     building: hemaform.Building,
     blocks: Vec<hemaform.Block>,
+    solids: Vec<hemaform.Solid>,
     cam: Camera,
+    ortho: bool = true,
+    chain: Option<MeasurePoint> = .None,
+    roof_kind: str = "flat",
+    polygon: bool = false,
+    trail: Vec<MeasurePoint> = [],
+    grab_base: Vec<i64> = [],
     split: bool = false,
     right: bool = false,
     other: Mode = .Orbit,
@@ -137,9 +154,9 @@ pub struct Studio {
     dock: Dock = .Inspect,
 }
 
-priv fn start_camera(b: hemaform.Building, blocks: [hemaform.Block]) -> Camera {
+priv fn start_camera(b: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid]) -> Camera {
     let level = b.levels[0].id
-    let selected = if b.openings.len() > 0 { b.openings[0].id } else { blocks[0].host }
+    let selected = if b.openings.len() > 0 { b.openings[0].id } else if blocks.len() > 0 { blocks[0].host } else { solids[0].host }
     let width: i64 = 0
     let cut: i64 = 0
     for block in blocks {
@@ -148,15 +165,30 @@ priv fn start_camera(b: hemaform.Building, blocks: [hemaform.Block]) -> Camera {
             cut = block.y + block.dy / 2
         }
     }
+    if blocks.len() == 0 {
+        let deepest: f64 = 0.0
+        for solid in solids {
+            let r = solid.bounds()
+            if r.hy - r.ly > deepest {
+                deepest = r.hy - r.ly
+                cut = ((r.ly + r.hy) * 0.5).round().to_i64()
+            }
+        }
+    }
     Camera { level, cut, selected }
+}
+
+priv fn modeled(b: hemaform.Building) -> (Vec<hemaform.Block>, Vec<hemaform.Solid>) fails { hemaform.BuildingError } {
+    let (blocks, solids) = b.geometry()?
+    if blocks.len() == 0 && solids.len() == 0 { fail .Dimensions }
+    (move blocks, move solids)
 }
 
 priv fn load_model(path: str, move saved: str) -> Studio fails { std.json.Bad, hemaform.BuildingError } {
     let building = std.json.decode<hemaform.Building>(saved)?
-    let blocks = building.blocks()?
-    if blocks.len() == 0 { fail .Dimensions }
-    let cam = start_camera(building, blocks.view_of())
-    Studio { path: path.clone(), saved: move saved, building: move building, blocks: move blocks, cam, history: [] }
+    let (blocks, solids) = modeled(building)?
+    let cam = start_camera(building, blocks.view_of(), solids.view_of())
+    Studio { path: path.clone(), saved: move saved, building: move building, blocks: move blocks, solids: move solids, cam, history: [] }
 }
 
 priv fn save_model(mut s: Studio) -> () needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, hemaform.BuildingError, std.Overflow } {
@@ -184,9 +216,10 @@ priv fn preview_review(mut s: Studio, review: hemaform.Review) -> () fails { hem
     if review.base != hemaform.review_key(s.saved) { fail .Conflict }
     if s.dirty { fail .Conflict }
     let (next, previous) = hemaform.proposal_values(s.building, review.proposal)?
-    let blocks = next.blocks()?
+    let (blocks, solids) = modeled(next)?
     s.building = move next
     s.blocks = move blocks
+    s.solids = move solids
     s.cam.selected = review.proposal.changes[0].id
     record(mut s, .Batch { changes: review.proposal.changes.clone(), previous: move previous })
     s.notice = "Review · ${review.proposal.changes.len()} changes"
@@ -199,11 +232,32 @@ priv fn apply_value(mut s: Studio, id: u64, field: str, value: i64) -> i64 fails
     defer {
         if !accepted { s.building.set(id, field, old) ?? { assert false; old } }
     }
-    let blocks = s.building.blocks()?
-    if blocks.len() == 0 { fail .Dimensions }
-    s.blocks = move blocks
+    refresh(mut s)?
     accepted = true
     old
+}
+
+priv fn set_changes(mut b: hemaform.Building, changes: [hemaform.Change], mut previous: Vec<i64>) -> () fails { hemaform.BuildingError } {
+    for change in changes { previous.push(b.set(change.id, change.field, change.value)?) }
+}
+
+priv fn apply_changes(mut s: Studio, changes: [hemaform.Change], mut previous: Vec<i64>) -> bool fails { hemaform.BuildingError } {
+    let accepted = false
+    defer {
+        if !accepted {
+            for i in 0..previous.len() {
+                s.building.set(changes[i].id, changes[i].field, previous[i]) ?? { assert false; 0 }
+            }
+        }
+    }
+    set_changes(mut s.building, changes, mut previous)?
+    let changed = false
+    for i in 0..changes.len() {
+        if changes[i].value != previous[i] { changed = true }
+    }
+    if changed { refresh(mut s)? }
+    accepted = true
+    changed
 }
 
 priv fn record(mut s: Studio, move edit: Edit) {
@@ -216,6 +270,13 @@ priv fn record(mut s: Studio, move edit: Edit) {
 }
 
 priv fn adjust(mut s: Studio, id: u64, field: str, value: i64) -> () fails { hemaform.BuildingError } {
+    if joint_changes(s.building, id, field, value) is .Some(changes) {
+        let previous: Vec<i64> = []
+        if !apply_changes(mut s, changes.view_of(), mut previous)? { return }
+        record(mut s, .Batch { changes: changes.clone(), previous: move previous })
+        s.notice = "Preview"
+        return
+    }
     let before = apply_value(mut s, id, field, value)?
     if before == value { return }
     record(mut s, .Set { id, field: field.clone(), before, after: value })
@@ -227,7 +288,15 @@ priv fn can_redo(s: Studio) -> bool { s.cursor < s.history.len() }
 priv fn travel(mut s: Studio, forward: bool) -> () fails { hemaform.BuildingError } {
     if (forward && !can_redo(s)) || (!forward && s.cursor == 0) { return }
     let index = if forward { s.cursor } else { s.cursor - 1 }
+    if s.chain.take() is .Some(_) {
+        s.anchor = .None
+        s.hover = .None
+    }
     match move s.history[index].clone() {
+        .Kind { id, before, after, gable } => {
+            set_roof_kind(mut s, id, if forward { after } else { before }, if forward { gable[1] } else { gable[0] })?
+            s.cam.selected = id
+        },
         .Finish { id, before, after } => {
             assign_finish(mut s.building, id, if forward { after } else { before })
             s.cam.selected = id
@@ -238,9 +307,10 @@ priv fn travel(mut s: Studio, forward: bool) -> () fails { hemaform.BuildingErro
                 for i in 0..previous.len() { proposal.changes[i].value = previous[i] }
             }
             let next = hemaform.evaluate_proposal(s.building, proposal)?
-            let blocks = next.blocks()?
+            let (blocks, solids) = modeled(next)?
             s.building = move next
             s.blocks = move blocks
+            s.solids = move solids
             s.cam.selected = proposal.changes[0].id
         },
         .Set { id, field, before, after } => {

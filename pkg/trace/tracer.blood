@@ -18,15 +18,17 @@ priv const USAGE_STORAGE: u64 = 128
 @derive(Copy)
 priv struct Slot { handle: u64, size: u64 }
 
+@derive(Copy)
+priv struct Program { shader: u64 = 0, pipeline: u64 = 0, layout: u64 = 0, bind: u64 = 0 }
+
 pub struct Tracer {
     priv instance: u64,
     priv adapter: u64,
     priv device: u64,
     priv queue: u64,
-    priv shader: u64,
-    priv pipeline: u64,
-    priv layout: u64,
-    priv bind: u64,
+    priv plain: Program,
+    priv shaped: Program,
+    priv full: bool,
     priv scratch: u64,
     priv params: Slot,
     priv boxes: Slot,
@@ -34,13 +36,14 @@ pub struct Tracer {
     priv accum: Slot,
     priv out: Slot,
     priv readback: Slot,
+    priv tilts: Slot,
     priv node_count: u32,
     priv frame: u64,
 }
 
 priv fn blank() -> Tracer {
     let none = Slot { handle: 0, size: 0 }
-    Tracer { instance: 0, adapter: 0, device: 0, queue: 0, shader: 0, pipeline: 0, layout: 0, bind: 0, scratch: 0, params: none, boxes: none, nodes: none, accum: none, out: none, readback: none, node_count: 0, frame: 0 }
+    Tracer { instance: 0, adapter: 0, device: 0, queue: 0, plain: Program {}, shaped: Program {}, full: false, scratch: 0, params: none, boxes: none, nodes: none, accum: none, out: none, readback: none, tilts: none, node_count: 0, frame: 0 }
 }
 
 priv fn no_text() -> StringView { StringView { data: 0, length: 0 } }
@@ -77,22 +80,34 @@ priv fn connect(mut t: Tracer) needs { Gpu } fails { TraceError } {
     if t.queue == 0 { fail .Device }
 }
 
+priv fn program(t: Tracer) -> Program {
+    if t.full { t.shaped } else { t.plain }
+}
+
+priv fn keep_program(mut t: Tracer, held: Program) {
+    if t.full { t.shaped = held } else { t.plain = held }
+}
+
 priv fn compile(mut t: Tracer) needs { Gpu, std.mem.Arena } fails { TraceError } {
     let source = t.scratch + WHOLE_SPEC
-    let code = text_of(shader_source()) catch { std.Malformed {} => fail .Pipeline }
+    let code = text_of(shader_source(t.full)) catch { std.Malformed {} => fail .Pipeline }
     Gpu.keep_source(source, [WgslSource { next: 0, kind: 2, code }], 32)
-    t.shader = Gpu.create_shader(t.device, [ShaderSpec { next: source, label: no_text() }])
-    if t.shader == 0 || failed(t) { fail .Pipeline }
+    let held = program(t)
+    defer { keep_program(mut t, held) }
+    held.shader = Gpu.create_shader(t.device, [ShaderSpec { next: source, label: no_text() }])
+    if held.shader == 0 || failed(t) { fail .Pipeline }
     let entry = text_of("main") catch { std.Malformed {} => fail .Pipeline }
-    t.pipeline = Gpu.create_pipeline(t.device, [PipelineSpec { next: 0, label: no_text(), layout: 0, stage_next: 0, module: t.shader, entry, constant_count: 0, constants: 0 }])
-    if t.pipeline == 0 || failed(t) { fail .Pipeline }
-    t.layout = Gpu.layout_of(t.pipeline, 0)
-    if t.layout == 0 || failed(t) { fail .Pipeline }
+    held.pipeline = Gpu.create_pipeline(t.device, [PipelineSpec { next: 0, label: no_text(), layout: 0, stage_next: 0, module: held.shader, entry, constant_count: 0, constants: 0 }])
+    if held.pipeline == 0 || failed(t) { fail .Pipeline }
+    held.layout = Gpu.layout_of(held.pipeline, 0)
+    if held.layout == 0 || failed(t) { fail .Pipeline }
 }
 
 priv fn drop_bind(mut t: Tracer) needs { Gpu } {
-    if t.bind != 0 { Gpu.release_bind(t.bind) }
-    t.bind = 0
+    if t.plain.bind != 0 { Gpu.release_bind(t.plain.bind) }
+    if t.shaped.bind != 0 { Gpu.release_bind(t.shaped.bind) }
+    t.plain.bind = 0
+    t.shaped.bind = 0
 }
 
 priv fn reserve(mut t: Tracer, mut slot: Slot, size: u64, usage: u64) -> bool needs { Gpu } fails { TraceError } {
@@ -107,27 +122,33 @@ priv fn reserve(mut t: Tracer, mut slot: Slot, size: u64, usage: u64) -> bool ne
     true
 }
 
-priv fn upload(mut t: Tracer, move boxes: Vec<u8>, move nodes: Vec<u8>) needs { Gpu } fails { TraceError } {
+priv fn upload(mut t: Tracer, move boxes: Vec<u8>, move nodes: Vec<u8>, move tilts: Vec<u8>) needs { Gpu } fails { TraceError } {
     let held = t.boxes
     if reserve(mut t, mut held, std.num.max(boxes.len(), 32u64), USAGE_STORAGE | USAGE_COPY_DST)? { drop_bind(mut t) }
     t.boxes = held
     let tree = t.nodes
     if reserve(mut t, mut tree, std.num.max(nodes.len(), 224u64), USAGE_STORAGE | USAGE_COPY_DST)? { drop_bind(mut t) }
     t.nodes = tree
+    let prisms = t.tilts
+    if reserve(mut t, mut prisms, std.num.max(tilts.len(), 176u64), USAGE_STORAGE | USAGE_COPY_DST)? { drop_bind(mut t) }
+    t.tilts = prisms
     if boxes.len() > 0 { Gpu.write_buffer(t.queue, t.boxes.handle, 0, boxes.view_of()) }
     if nodes.len() > 0 { Gpu.write_buffer(t.queue, t.nodes.handle, 0, nodes.view_of()) }
+    if tilts.len() > 0 { Gpu.write_buffer(t.queue, t.tilts.handle, 0, tilts.view_of()) }
     if failed(t) { fail .Gpu }
 }
 
 priv fn bind(mut t: Tracer) needs { Gpu } fails { TraceError } {
-    if t.bind != 0 { return }
+    let held = program(t)
+    if held.bind != 0 { return }
     let entries = t.scratch + 128
-    let slots = [t.params, t.boxes, t.nodes, t.accum, t.out]
-    for i in 0..5 {
+    let slots = [t.params, t.boxes, t.nodes, t.accum, t.out, t.tilts]
+    for i in 0..6 {
         Gpu.keep_entry(entries + i * 56, [BindEntry { next: 0, binding: i.to_u32(), buffer: slots[i].handle, offset: 0, size: slots[i].size, sampler: 0, texture: 0 }], 56)
     }
-    t.bind = Gpu.create_bind(t.device, [BindSpec { next: 0, label: no_text(), layout: t.layout, count: 5, entries }])
-    if t.bind == 0 || failed(t) { fail .Gpu }
+    held.bind = Gpu.create_bind(t.device, [BindSpec { next: 0, label: no_text(), layout: held.layout, count: 6, entries }])
+    keep_program(mut t, held)
+    if held.bind == 0 || failed(t) { fail .Gpu }
 }
 
 priv fn frame_buffers(mut t: Tracer, pixels: u64) needs { Gpu } fails { TraceError } {
@@ -150,8 +171,9 @@ priv fn run(mut t: Tracer, width: u64, height: u64) -> Vec<u8> needs { Gpu } fai
     let encoder = Gpu.create_encoder(t.device, 0)
     if encoder == 0 { fail .Gpu }
     let pass = Gpu.begin_pass(encoder, 0)
-    Gpu.set_pipeline(pass, t.pipeline)
-    Gpu.set_bind(pass, 0, t.bind, 0, 0)
+    let held = program(t)
+    Gpu.set_pipeline(pass, held.pipeline)
+    Gpu.set_bind(pass, 0, held.bind, 0, 0)
     Gpu.dispatch(pass, ((width + 7) / 8).to_u32(), ((height + 7) / 8).to_u32(), 1)
     Gpu.end_pass(pass)
     Gpu.release_pass(pass)
@@ -173,12 +195,14 @@ priv fn run(mut t: Tracer, width: u64, height: u64) -> Vec<u8> needs { Gpu } fai
 
 priv fn release(mut t: Tracer) needs { Gpu } {
     drop_bind(mut t)
-    for slot in [t.params, t.boxes, t.nodes, t.accum, t.out, t.readback] {
+    for slot in [t.params, t.boxes, t.nodes, t.accum, t.out, t.readback, t.tilts] {
         if slot.handle != 0 { Gpu.release_buffer(slot.handle) }
     }
-    if t.layout != 0 { Gpu.release_layout(t.layout) }
-    if t.pipeline != 0 { Gpu.release_pipeline(t.pipeline) }
-    if t.shader != 0 { Gpu.release_shader(t.shader) }
+    for held in [t.plain, t.shaped] {
+        if held.layout != 0 { Gpu.release_layout(held.layout) }
+        if held.pipeline != 0 { Gpu.release_pipeline(held.pipeline) }
+        if held.shader != 0 { Gpu.release_shader(held.shader) }
+    }
     if t.queue != 0 { Gpu.release_queue(t.queue) }
     if t.device != 0 { Gpu.release_device(t.device) }
     if t.adapter != 0 { Gpu.release_adapter(t.adapter) }
@@ -190,7 +214,6 @@ pub fn Tracer.open() -> Tracer needs { Gpu } fails { TraceError } {
     provide { std.mem.Arena } {
         let t = blank()
         connect(mut t) catch { error => { release(mut t); fail error } }
-        compile(mut t) catch { error => { release(mut t); fail error } }
         t
     }
 }
@@ -198,10 +221,15 @@ pub fn Tracer.open() -> Tracer needs { Gpu } fails { TraceError } {
 pub fn Tracer.load(mut t: Tracer, tree: hemaform.RayIndex) needs { Gpu } fails { TraceError } {
     let boxes: Vec<u8> = []
     let nodes: Vec<u8> = []
-    tree.encode(mut boxes, mut nodes) catch { std.Malformed {} => fail .Scene }
+    let tilts: Vec<u8> = []
+    tree.encode(mut boxes, mut nodes, mut tilts) catch { std.Malformed {} => fail .Scene }
     t.node_count = (nodes.len() / 224).to_u32()
     t.frame = 0
-    upload(mut t, move boxes, move nodes)?
+    t.full = tree.shaped()
+    if program(t).pipeline == 0 {
+        provide { std.mem.Arena } { compile(mut t)? }
+    }
+    upload(mut t, move boxes, move nodes, move tilts)?
 }
 
 pub fn Tracer.draw(mut t: Tracer, scene: hemaform.RenderScene, width: u64, height: u64, first_sample: u64, samples: u64, clay: bool, selected: u64) -> Vec<u8> needs { Gpu } fails { TraceError } {
@@ -227,6 +255,7 @@ pub fn Tracer.draw(mut t: Tracer, scene: hemaform.RenderScene, width: u64, heigh
     for word in [width.to_u32(), height.to_u32(), first_sample.to_u32(), samples.to_u32(), flat, picked, t.node_count, fast] {
         params.push_u32_le(word)
     }
+    if program(t).pipeline == 0 { fail .Scene }
     frame_buffers(mut t, width * height)?
     bind(mut t)?
     Gpu.write_buffer(t.queue, t.params.handle, 0, params.view_of())

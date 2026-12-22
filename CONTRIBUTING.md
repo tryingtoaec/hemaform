@@ -61,7 +61,7 @@ The file contains storeys, typed walls and slabs, quantities and hosted openings
 ./hemaform building house.json schedule > openings.csv
 ```
 
-Import reads axis-aligned extrusions and lists everything it could not convert on stderr. Add `--round` to move faces that fall between millimetres by up to 0.5 mm.
+Import reads straight walls at any angle, polygon slabs, gable, hip and shed roofs and axis-aligned members. It lists everything it could not convert on stderr. Add `--round` to move faces that fall between millimetres by up to 0.5 mm.
 
 ## Connect an agent
 
@@ -94,7 +94,7 @@ Press 1 for 3D, 2 for plan, 3 for section or 4 for split. Split shows two views:
 
 Drag the 3D view to orbit and change eye height. Scroll to zoom. Escape returns to selection. F fits, Home resets the camera, R toggles the roof and I toggles the inspector. Ctrl+K searches every command.
 
-Select an element and drag its grips in any view to move or resize it. The construction tools draw in Plan: W wall, D door, N window, S slab, O roof, C column, B beam and T stair. P pans and M measures. Ctrl+D duplicates, Delete removes, Ctrl+Z undoes, Ctrl+Shift+Z redoes and Ctrl+S saves.
+Select an element and drag its grips in any view to move or resize it. The construction tools draw in Plan: W wall, D door, N window, S slab, O roof, C column, B beam and T stair. F8 frees walls from the axes: each click continues the chain and clicking the first point closes the room. Roof offers flat, gable, hip and shed; Slab offers a rectangle or a polygon that Enter closes. P pans and M measures. Ctrl+D duplicates, Delete removes, Ctrl+Z undoes, Ctrl+Shift+Z redoes and Ctrl+S saves.
 
 Click a dimension in Inspect to type it, or pick a material. Settings controls wall thickness, snap spacing, nudge distance and roof visibility. Studio reloads the file when another program changes it, unless you have unsaved edits.
 

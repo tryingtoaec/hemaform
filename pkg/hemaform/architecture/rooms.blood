@@ -1,5 +1,7 @@
 namespace hemaform
 
+pub struct RoomRegion { outline: Vec<Vec<P2>>, area: i64, perimeter: i64, label: P2 }
+
 @derive(Copy)
 priv struct RoomFootprint { left: i64, south: i64, right: i64, north: i64 }
 
@@ -8,6 +10,20 @@ priv struct RoomSlice { south: i64, north: i64, room: u64 }
 
 @derive(Copy)
 priv struct RoomTotal { parent: u64, area: i64, perimeter: i64 }
+
+@derive(Copy)
+priv struct RoomPoint { x: i64, y: i64, at: P2 }
+
+@derive(Copy)
+priv struct RoomSegment { a: RoomPoint, b: RoomPoint }
+
+@derive(Copy)
+priv struct RoomHalf { from: u64, to: u64, winding: i64 }
+
+@derive(Copy)
+priv struct RoomCycle { start: u64, turn: f64, area: f64, length: f64, face: u64 }
+
+priv const ROOM_SNAP: i64 = 2
 
 priv fn room_root(mut totals: Vec<RoomTotal>, start: u64) -> u64 {
     let room = start
@@ -103,38 +119,505 @@ priv fn room_totals(footprints: [RoomFootprint]) -> Vec<RoomTotal> {
     totals
 }
 
+priv fn room_footprints(b: Building, level: u64) -> Vec<RoomFootprint> fails { BuildingError } {
+    let footprints: Vec<RoomFootprint> = []
+    for wall in b.walls {
+        if wall.level != level { continue }
+        if footprints.len() == 4096 { fail .Dimensions }
+        footprints.push(RoomFootprint {
+            left: wall.x,
+            south: wall.y,
+            right: wall.x + if wall.vertical { wall.thickness } else { wall.span },
+            north: wall.y + if wall.vertical { wall.span } else { wall.thickness },
+        })
+    }
+    footprints
+}
+
+priv fn room_has_angled(b: Building, level: u64) -> bool {
+    if b.angled is .Some(walls) {
+        for w in walls {
+            if w.level == level { return true }
+        }
+    }
+    false
+}
+
+priv fn room_butt(move base: Vec<P2>, f: RoomFootprint, end: P2, other: P2) -> Vec<P2> {
+    let left = f.left.to_f64()
+    let south = f.south.to_f64()
+    let right = f.right.to_f64()
+    let north = f.north.to_f64()
+    if end.x < left || end.x > right || end.y < south || end.y > north { return base }
+    let sides: [[f64; 3]; 4] = [[-1.0, 0.0, left], [1.0, 0.0, -right], [0.0, -1.0, south], [0.0, 1.0, -north]]
+    for side in sides {
+        let inner = side[0] * end.x + side[1] * end.y + side[2]
+        let outer = side[0] * other.x + side[1] * other.y + side[2]
+        if outer <= 0.0 { continue }
+        let t = inner / (inner - outer)
+        let x = end.x + (other.x - end.x) * t
+        let y = end.y + (other.y - end.y) * t
+        if x > left - 0.001 && x < right + 0.001 && y > south - 0.001 && y < north + 0.001 {
+            return clip_base(base.view_of(), side[0], side[1], side[2])
+        }
+    }
+    base
+}
+
+priv fn room_strip(walls: [AngledWall], index: u64, bands: Map<u64, Level>, footprints: [RoomFootprint]) -> Vec<P2> fails { BuildingError } {
+    let w = walls[index]
+    let axis = wall_axis(w)
+    let first = wall_joints(walls, index, true, bands)?
+    let last = wall_joints(walls, index, false, bands)?
+    let reach = axis.half * 9.0
+    let from = if first.is_empty() { 0.0 } else { -reach }
+    let to = axis.length + if last.is_empty() { 0.0 } else { reach }
+    let base = wall_strip(axis, from, to, first.view_of(), last.view_of())
+    let start = P2 { x: w.x.to_f64(), y: w.y.to_f64() }
+    let end = P2 { x: w.x2.to_f64(), y: w.y2.to_f64() }
+    for f in footprints {
+        base = room_butt(move base, f, start, end)
+        base = room_butt(move base, f, end, start)
+    }
+    base
+}
+
+priv fn room_snap(p: P2) -> RoomPoint {
+    RoomPoint { x: (p.x * 1000.0).round().to_i64(), y: (p.y * 1000.0).round().to_i64(), at: p }
+}
+
+priv fn room_edges(mut segments: Vec<RoomSegment>, base: [P2]) {
+    for i in 0..base.len() {
+        let a = room_snap(base[i])
+        let b = room_snap(base[(i + 1) % base.len()])
+        if a.x != b.x || a.y != b.y { segments.push(RoomSegment { a, b }) }
+    }
+}
+
+priv fn room_segments(b: Building, level: u64, footprints: [RoomFootprint]) -> Vec<RoomSegment> fails { BuildingError } {
+    let segments: Vec<RoomSegment> = []
+    for f in footprints {
+        let x = f.left.to_f64()
+        let y = f.south.to_f64()
+        let east = f.right.to_f64()
+        let north = f.north.to_f64()
+        room_edges(mut segments, [P2 { x, y }, P2 { x: east, y }, P2 { x: east, y: north }, P2 { x, y: north }])
+    }
+    if b.angled is .Some(walls) {
+        let bands: Map<u64, Level> = Map.new()
+        for l in b.levels { bands.insert(l.id, l) }
+        let count = footprints.len()
+        for i in 0..walls.len() {
+            if walls[i].level != level { continue }
+            if count == 4096 { fail .Dimensions }
+            count = count + 1
+            let base = room_strip(walls.view_of(), i, bands, footprints)?
+            if base.len() >= 3 { room_edges(mut segments, base.view_of()) }
+        }
+    }
+    segments
+}
+
+priv fn room_turn(a: RoomPoint, b: RoomPoint, c: RoomPoint) -> i64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+priv fn room_area(o: P2, a: P2, b: P2) -> f64 { (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x) }
+
+priv fn room_opposite(a: i64, b: i64) -> bool { (a > 0 && b < 0) || (a < 0 && b > 0) }
+
+priv fn room_crossings(mut segments: Vec<RoomSegment>, mut points: Vec<RoomPoint>) {
+    segments.sort_by { s, t => std.num.min(s.a.x, s.b.x).cmp(std.num.min(t.a.x, t.b.x)) }
+    for i in 0..segments.len() {
+        let s = segments[i]
+        let east = std.num.max(s.a.x, s.b.x)
+        let low = std.num.min(s.a.y, s.b.y)
+        let high = std.num.max(s.a.y, s.b.y)
+        for j in i + 1..segments.len() {
+            let t = segments[j]
+            if std.num.min(t.a.x, t.b.x) > east { break }
+            if std.num.min(t.a.y, t.b.y) > high || std.num.max(t.a.y, t.b.y) < low { continue }
+            let c = room_turn(t.a, t.b, s.a)
+            let d = room_turn(t.a, t.b, s.b)
+            if !room_opposite(c, d) || !room_opposite(room_turn(s.a, s.b, t.a), room_turn(s.a, s.b, t.b)) { continue }
+            let near = room_area(t.a.at, t.b.at, s.a.at)
+            let far = room_area(t.a.at, t.b.at, s.b.at)
+            let along = if near == far { 0.5 } else { (near / (near - far)).clamp(0.0, 1.0) }
+            points.push(room_snap(P2 { x: s.a.at.x + (s.b.at.x - s.a.at.x) * along, y: s.a.at.y + (s.b.at.y - s.a.at.y) * along }))
+        }
+    }
+}
+
+priv fn room_first(vertices: [RoomPoint], x: i64) -> u64 {
+    let low: u64 = 0
+    let high = vertices.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if vertices[middle].x < x { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+priv fn room_find(vertices: [RoomPoint], p: RoomPoint) -> Option<u64> {
+    for i in room_first(vertices, p.x - ROOM_SNAP)..vertices.len() {
+        let v = vertices[i]
+        if v.x > p.x + ROOM_SNAP { break }
+        if v.y >= p.y - ROOM_SNAP && v.y <= p.y + ROOM_SNAP { return .Some(i) }
+    }
+    .None
+}
+
+priv fn room_vertices(mut points: Vec<RoomPoint>) -> Vec<RoomPoint> {
+    points.sort_by { p, q => p.x.cmp(q.x).then(p.y.cmp(q.y)) }
+    let vertices: Vec<RoomPoint> = []
+    for p in points {
+        if room_find(vertices.view_of(), p) is .None { vertices.push(p) }
+    }
+    vertices
+}
+
+priv fn room_split(vertices: [RoomPoint], segments: [RoomSegment]) -> Vec<RoomSegment> {
+    let out: Vec<RoomSegment> = Vec.with_capacity(segments.len())
+    let inner: Vec<(i64, u64)> = []
+    for s in segments {
+        let from = room_find(vertices, s.a) ?? 0
+        let to = room_find(vertices, s.b) ?? 0
+        if from == to { continue }
+        let a = vertices[from]
+        let b = vertices[to]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let square = dx * dx + dy * dy
+        let reach = ROOM_SNAP.to_f64() * square.to_f64().sqrt()
+        let low = std.num.min(a.y, b.y) - ROOM_SNAP
+        let high = std.num.max(a.y, b.y) + ROOM_SNAP
+        let east = std.num.max(a.x, b.x) + ROOM_SNAP
+        inner.clear()
+        for i in room_first(vertices, std.num.min(a.x, b.x) - ROOM_SNAP)..vertices.len() {
+            let v = vertices[i]
+            if v.x > east { break }
+            if i == from || i == to || v.y < low || v.y > high { continue }
+            let along = (v.x - a.x) * dx + (v.y - a.y) * dy
+            if along <= 0 || along >= square || room_turn(a, b, v).to_f64().abs() > reach { continue }
+            inner.push((along, i))
+        }
+        inner.sort_by { p, q => p.0.cmp(q.0) }
+        let last = a
+        for hit in inner {
+            out.push(RoomSegment { a: last, b: vertices[hit.1] })
+            last = vertices[hit.1]
+        }
+        out.push(RoomSegment { a: last, b })
+    }
+    out
+}
+
+priv fn room_planar(move segments: Vec<RoomSegment>) -> Vec<RoomSegment> {
+    for round in 0..4u64 {
+        let points: Vec<RoomPoint> = []
+        room_crossings(mut segments, mut points)
+        if round > 0 && points.is_empty() { break }
+        for s in segments {
+            points.push(s.a)
+            points.push(s.b)
+        }
+        let vertices = room_vertices(mut points)
+        segments = room_split(vertices.view_of(), segments.view_of())
+    }
+    segments
+}
+
+priv fn room_halves(vertices: [RoomPoint], segments: [RoomSegment]) -> Vec<RoomHalf> {
+    let edges: Vec<RoomHalf> = Vec.with_capacity(segments.len())
+    for s in segments {
+        let from = room_find(vertices, s.a) ?? 0
+        let to = room_find(vertices, s.b) ?? 0
+        if from < to { edges.push(RoomHalf { from, to, winding: 1 }) } else { edges.push(RoomHalf { from: to, to: from, winding: -1 }) }
+    }
+    edges.sort_by { p, q => p.from.cmp(q.from).then(p.to.cmp(q.to)) }
+    let halves: Vec<RoomHalf> = []
+    let i: u64 = 0
+    while i < edges.len() {
+        let edge = edges[i]
+        i = i + 1
+        while i < edges.len() && edges[i].from == edge.from && edges[i].to == edge.to {
+            edge.winding = edge.winding + edges[i].winding
+            i = i + 1
+        }
+        halves.push(edge)
+        halves.push(RoomHalf { from: edge.to, to: edge.from, winding: -edge.winding })
+    }
+    halves
+}
+
+priv fn room_lower(from: RoomPoint, to: RoomPoint) -> bool { to.y < from.y || (to.y == from.y && to.x < from.x) }
+
+priv fn room_angle(vertices: [RoomPoint], p: RoomHalf, q: RoomHalf) -> Ordering {
+    let o = vertices[p.from]
+    let a = vertices[p.to]
+    let b = vertices[q.to]
+    let zero: i64 = 0
+    room_lower(o, a).cmp(room_lower(o, b)).then(zero.cmp(room_turn(o, a, b)))
+}
+
+priv fn room_next(vertices: [RoomPoint], halves: [RoomHalf]) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..halves.len()]
+    order.sort_by { i, j => halves[i].from.cmp(halves[j].from).then(room_angle(vertices, halves[i], halves[j])) }
+    let next: Vec<u64> = [0u64 for i in 0..halves.len()]
+    let start: u64 = 0
+    while start < order.len() {
+        let end = start + 1
+        while end < order.len() && halves[order[end]].from == halves[order[start]].from { end = end + 1 }
+        for slot in start..end {
+            let h = order[slot]
+            let twin = if h % 2 == 0 { h + 1 } else { h - 1 }
+            next[twin] = order[if slot == start { end - 1 } else { slot - 1 }]
+        }
+        start = end
+    }
+    next
+}
+
+priv fn room_contains(vertices: [RoomPoint], halves: [RoomHalf], next: [u64], start: u64, p: RoomPoint) -> bool {
+    let inside = false
+    let h = start
+    loop {
+        let a = vertices[halves[h].from]
+        let b = vertices[halves[h].to]
+        if (a.y <= p.y) != (b.y <= p.y) && (room_turn(a, b, p) > 0) == (b.y > a.y) { inside = !inside }
+        h = next[h]
+        if h == start { break }
+    }
+    inside
+}
+
+priv fn room_ring(vertices: [RoomPoint], halves: [RoomHalf], next: [u64], start: u64) -> Vec<P2> {
+    let ring: Vec<P2> = []
+    let h = start
+    loop {
+        let a = vertices[halves[h].from]
+        let b = vertices[halves[h].to]
+        let c = vertices[halves[next[h]].to]
+        let dx = (c.x - a.x).to_f64()
+        let dy = (c.y - a.y).to_f64()
+        if room_turn(a, b, c).to_f64().abs() > ROOM_SNAP.to_f64() * (dx * dx + dy * dy).sqrt() || (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y) <= 0 {
+            ring.push(b.at)
+        }
+        h = next[h]
+        if h == start { break }
+    }
+    ring
+}
+
+priv fn room_clearance(outline: [Vec<P2>], p: P2) -> f64 {
+    let least: f64 = 1.0e30
+    for ring in outline {
+        for i in 0..ring.len() {
+            let a = ring[i]
+            let b = ring[(i + 1) % ring.len()]
+            let dx = b.x - a.x
+            let dy = b.y - a.y
+            let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0)
+            let ex = a.x + dx * t - p.x
+            let ey = a.y + dy * t - p.y
+            least = least.min(ex * ex + ey * ey)
+        }
+    }
+    least
+}
+
+priv fn room_label(outline: [Vec<P2>]) -> P2 {
+    let low = outline[0][0].y
+    let high = low
+    for p in outline[0] {
+        low = low.min(p.y)
+        high = high.max(p.y)
+    }
+    let best = outline[0][0]
+    let most: f64 = 0.0
+    let crossings: Vec<f64> = []
+    for step in 1..32u64 {
+        let y = low + (high - low) * step.to_f64() / 32.0
+        crossings.clear()
+        for ring in outline {
+            for i in 0..ring.len() {
+                let a = ring[i]
+                let b = ring[(i + 1) % ring.len()]
+                if (a.y <= y) != (b.y <= y) { crossings.push(a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y)) }
+            }
+        }
+        crossings.sort()
+        for i in 0..crossings.len() / 2 {
+            let p = P2 { x: (crossings[i * 2] + crossings[i * 2 + 1]) * 0.5, y }
+            let clearance = room_clearance(outline, p)
+            if clearance > most {
+                most = clearance
+                best = p
+            }
+        }
+    }
+    best
+}
+
+priv fn room_corner(ring: [P2]) -> P2 {
+    let corner = ring[0]
+    for p in ring {
+        if p.x < corner.x || (p.x == corner.x && p.y < corner.y) { corner = p }
+    }
+    corner
+}
+
+priv fn room_arrangement(move segments: Vec<RoomSegment>) -> Vec<RoomRegion> {
+    let planar = room_planar(move segments)
+    let points: Vec<RoomPoint> = Vec.with_capacity(planar.len() * 2)
+    for s in planar {
+        points.push(s.a)
+        points.push(s.b)
+    }
+    let vertices = room_vertices(mut points)
+    let halves = room_halves(vertices.view_of(), planar.view_of())
+    let next = room_next(vertices.view_of(), halves.view_of())
+
+    let components: Vec<RoomTotal> = [RoomTotal { parent: i, area: 0, perimeter: 0 } for i in 0..vertices.len()]
+    for h in halves { let _ = room_join(mut components, h.from, h.to) }
+
+    let unset: u64 = halves.len()
+    let cycle_of: Vec<u64> = [unset for i in 0..halves.len()]
+    let cycles: Vec<RoomCycle> = []
+    for start in 0..halves.len() {
+        if cycle_of[start] != unset { continue }
+        let origin = vertices[halves[start].from]
+        let turn: f64 = 0.0
+        let area: f64 = 0.0
+        let length: f64 = 0.0
+        let h = start
+        while cycle_of[h] == unset {
+            cycle_of[h] = cycles.len()
+            let a = vertices[halves[h].from]
+            let b = vertices[halves[h].to]
+            turn += room_turn(origin, a, b).to_f64()
+            area += room_area(origin.at, a.at, b.at) * 0.5
+            let dx = b.at.x - a.at.x
+            let dy = b.at.y - a.at.y
+            length += (dx * dx + dy * dy).sqrt()
+            h = next[h]
+        }
+        cycles.push(RoomCycle { start, turn, area, length, face: cycles.len() })
+    }
+
+    let unbounded = cycles.len()
+    for c in 0..cycles.len() {
+        if cycles[c].turn > 0.0 { continue }
+        let from = halves[cycles[c].start].from
+        let component = room_root(mut components, from)
+        let face = unbounded
+        let smallest: f64 = 1.0e300
+        for d in 0..cycles.len() {
+            let outer = cycles[d]
+            if outer.turn <= 0.0 || outer.turn >= smallest || room_root(mut components, halves[outer.start].from) == component { continue }
+            if !room_contains(vertices.view_of(), halves.view_of(), next.view_of(), outer.start, vertices[from]) { continue }
+            smallest = outer.turn
+            face = d
+        }
+        cycles[c].face = face
+    }
+
+    let members: Vec<Vec<u64>> = []
+    for f in 0..=unbounded { members.push([]) }
+    for c in 0..cycles.len() { members[cycles[c].face].push(c) }
+
+    let winding: Vec<Option<i64>> = []
+    for f in 0..=unbounded { winding.push(.None) }
+    winding[unbounded] = .Some(0)
+    let queue: Vec<u64> = [unbounded]
+    while queue.len() > 0 {
+        let face = queue[queue.len() - 1]
+        queue.truncate(queue.len() - 1)
+        let here = winding[face] ?? 0
+        for c in members[face] {
+            let h = cycles[c].start
+            loop {
+                let twin = if h % 2 == 0 { h + 1 } else { h - 1 }
+                let beyond = cycles[cycle_of[twin]].face
+                if winding[beyond] is .None {
+                    winding[beyond] = .Some(here - halves[h].winding)
+                    queue.push(beyond)
+                }
+                h = next[h]
+                if h == cycles[c].start { break }
+            }
+        }
+    }
+
+    let regions: Vec<RoomRegion> = []
+    for f in 0..unbounded {
+        if cycles[f].turn <= 0.0 || !(winding[f] is .Some(w) && w == 0) { continue }
+        let area: f64 = 0.0
+        let length: f64 = 0.0
+        for c in members[f] {
+            area += cycles[c].area
+            length += cycles[c].length
+        }
+        let square = area.round().to_i64()
+        if square <= 0 { continue }
+        let outline: Vec<Vec<P2>> = [room_ring(vertices.view_of(), halves.view_of(), next.view_of(), cycles[f].start)]
+        for c in members[f] {
+            if c != f { outline.push(room_ring(vertices.view_of(), halves.view_of(), next.view_of(), cycles[c].start)) }
+        }
+        let label = room_label(outline.view_of())
+        regions.push(RoomRegion { outline: move outline, area: square, perimeter: length.round().to_i64(), label })
+    }
+    regions.sort_by { p, q =>
+        let a = room_snap(room_corner(p.outline[0].view_of()))
+        let b = room_snap(room_corner(q.outline[0].view_of()))
+        a.x.cmp(b.x).then(a.y.cmp(b.y))
+    }
+    regions
+}
+
+priv fn room_level_regions(b: Building, level: u64) -> Vec<RoomRegion> fails { BuildingError } {
+    let footprints = room_footprints(b, level)?
+    let segments = room_segments(b, level, footprints.view_of())?
+    room_arrangement(move segments)
+}
+
+pub fn room_regions(b: Building, level: u64) -> Vec<RoomRegion> {
+    room_level_regions(b, level) catch { _ => [] }
+}
+
+priv fn room_row(mut csv: str, revision: u64, level: u64, room: u64, area: i64, perimeter: i64) {
+    std.text.push_u64(mut csv, revision)
+    csv.push(",")
+    std.text.push_u64(mut csv, level)
+    csv.push(",")
+    std.text.push_u64(mut csv, room)
+    csv.push(",")
+    std.text.push_i64(mut csv, area)
+    csv.push(",")
+    std.text.push_i64(mut csv, perimeter)
+    csv.push("\n")
+}
+
 pub fn rooms_csv(b: Building) -> str fails { BuildingError } {
     let levels: Vec<u64> = [level.id for level in b.levels]
     levels.sort_by { a, c => a.cmp(c) }
     let csv: str = "revision,level,room,area_mm2,perimeter_mm\n"
     for level in levels {
-        let footprints: Vec<RoomFootprint> = []
-        for wall in b.walls {
-            if wall.level != level { continue }
-            if footprints.len() == 4096 { fail .Dimensions }
-            footprints.push(RoomFootprint {
-                left: wall.x,
-                south: wall.y,
-                right: wall.x + if wall.vertical { wall.thickness } else { wall.span },
-                north: wall.y + if wall.vertical { wall.span } else { wall.thickness },
-            })
+        let room: u64 = 0
+        if room_has_angled(b, level) {
+            for found in room_level_regions(b, level)? {
+                room = room + 1
+                room_row(mut csv, b.revision, level, room, found.area, found.perimeter)
+            }
+            continue
         }
+        let footprints = room_footprints(b, level)?
         footprints.sort_by { a, c => a.south.cmp(c.south) }
         let totals = room_totals(footprints.view_of())
-        let room: u64 = 0
         for i in 1..totals.len() {
             if totals[i].parent != i { continue }
             room = room + 1
-            std.text.push_u64(mut csv, b.revision)
-            csv.push(",")
-            std.text.push_u64(mut csv, level)
-            csv.push(",")
-            std.text.push_u64(mut csv, room)
-            csv.push(",")
-            std.text.push_i64(mut csv, totals[i].area)
-            csv.push(",")
-            std.text.push_i64(mut csv, totals[i].perimeter)
-            csv.push("\n")
+            room_row(mut csv, b.revision, level, room, totals[i].area, totals[i].perimeter)
         }
     }
     csv

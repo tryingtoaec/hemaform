@@ -15,6 +15,50 @@ priv fn level_number(mut svg: str, prefix: str, value: i64) {
     std.text.push_i64(mut svg, value)
 }
 
+priv const PLAN_FIXED: i64 = 1000000
+priv const PLAN_FINE: i64 = 1000000000
+
+priv fn level_fixed(mut s: str, value: f64, unit: i64) {
+    let scaled = (value * unit.to_f64()).round().to_i64()
+    if scaled < 0 { s.push("-") }
+    let size = if scaled < 0 { -scaled } else { scaled }
+    std.text.push_i64(mut s, size / unit)
+    let rest = size % unit
+    if rest == 0 { return }
+    s.push(".")
+    let digit = unit / 10
+    while rest > 0 {
+        std.text.push_i64(mut s, rest / digit)
+        rest = rest % digit
+        digit = digit / 10
+    }
+}
+
+priv fn level_order(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn level_real(mut s: str, value: f64) { level_fixed(mut s, value, PLAN_FIXED) }
+
+priv fn level_factor(mut s: str, value: f64) {
+    level_fixed(mut s, value, PLAN_FINE)
+    s.push(" ")
+}
+
+priv fn level_point(mut svg: str, command: str, p: P2) {
+    svg.push(command)
+    level_real(mut svg, p.x)
+    svg.push(" ")
+    level_real(mut svg, -p.y)
+}
+
+priv fn level_polygon(mut svg: str, ring: [P2], reverse: bool) {
+    for i in 0..ring.len() {
+        level_point(mut svg, if i == 0 { "M" } else { "L" }, ring[if reverse { ring.len() - 1 - i } else { i }])
+    }
+    svg.push("z")
+}
+
 priv fn level_rect(mut svg: str, x: i64, y: i64, dx: i64, dy: i64) {
     level_number(mut svg, "M", x)
     level_number(mut svg, " ", -y - dy)
@@ -79,7 +123,7 @@ priv fn level_opening(mut svg: str, wall: Partition, opening: Aperture, built: L
         return
     }
     let t = wall.thickness
-    svg.push(if opening.sill == 0 { "<g class=\"door\" transform=\"matrix(" } else { "<g class=\"window\" transform=\"matrix(" })
+    level_symbol(mut svg, opening)
     let reverse = opening.sill == 0 && wall.reverse_swing(built.right, built.north)
     if wall.vertical {
         if reverse { level_number(mut svg, "0 -1 -1 0 ", wall.x) }
@@ -89,6 +133,14 @@ priv fn level_opening(mut svg: str, wall: Partition, opening: Aperture, built: L
         level_number(mut svg, if reverse { "1 0 0 1 " } else { "1 0 0 -1 " }, wall.x + opening.offset)
         level_number(mut svg, " ", if reverse { -wall.y } else { -wall.y - t })
     }
+    level_leaf(mut svg, opening, t)
+}
+
+priv fn level_symbol(mut svg: str, opening: Aperture) {
+    svg.push(if opening.sill == 0 { "<g class=\"door\" transform=\"matrix(" } else { "<g class=\"window\" transform=\"matrix(" })
+}
+
+priv fn level_leaf(mut svg: str, opening: Aperture, t: i64) {
     if opening.sill == 0 {
         level_number(mut svg, ")\"><path d=\"M0 0V", opening.width)
         level_number(mut svg, "A", opening.width)
@@ -197,7 +249,184 @@ pub fn Building.plan_detail(b: Building, level: Level) -> PlanDetail {
     PlanDetail { stairs, members }
 }
 
-priv fn level_bounds(b: Building, level_id: u64, detail: PlanDetail, mut walls: Map<u64, Partition>) -> (LevelExtent, LevelExtent) {
+@derive(Copy)
+priv struct PlanOpening { axis: WallAxis, opening: Aperture, thickness: i64 }
+
+@derive(Copy)
+priv struct PlanSegment { from: P2, to: P2 }
+
+priv struct PlanShapes {
+    angled: LevelExtent,
+    ends: LevelExtent,
+    cuts: Vec<Vec<P2>>,
+    full: Vec<Vec<P2>>,
+    openings: Vec<PlanOpening>,
+    slabs: Vec<Vec<P2>>,
+    covers: Vec<Vec<P2>>,
+    wells: Vec<Vec<P2>>,
+    eaves: Vec<Vec<P2>>,
+    ridges: Vec<PlanSegment>,
+}
+
+priv fn cover_points(mut extent: LevelExtent, points: [P2]) {
+    for p in points {
+        cover_extent(mut extent, (p.x + 0.000001).floor().to_i64(), (p.y + 0.000001).floor().to_i64(), 0, 0)
+        cover_extent(mut extent, (p.x - 0.000001).ceil().to_i64(), (p.y - 0.000001).ceil().to_i64(), 0, 0)
+    }
+}
+
+priv fn rect_ring(x: i64, y: i64, dx: i64, dy: i64) -> Vec<P2> {
+    let west = x.to_f64()
+    let south = y.to_f64()
+    let east = (x + dx).to_f64()
+    let north = (y + dy).to_f64()
+    [P2 { x: west, y: south }, P2 { x: east, y: south }, P2 { x: east, y: north }, P2 { x: west, y: north }]
+}
+
+priv fn level_void(mut wells: Vec<Vec<P2>>, ring: [P2], well: Block, level: Level, thickness: i64) {
+    if well.z >= level.elevation || well.z + well.dz <= level.elevation - thickness { return }
+    let hole = clip_base(ring, 1.0, 0.0, -well.x.to_f64())
+    hole = clip_base(hole.view_of(), -1.0, 0.0, (well.x + well.dx).to_f64())
+    hole = clip_base(hole.view_of(), 0.0, 1.0, -well.y.to_f64())
+    hole = clip_base(hole.view_of(), 0.0, -1.0, (well.y + well.dy).to_f64())
+    if hole.len() >= 3 && base_area(hole.view_of()).abs() > 1.0 { wells.push(move hole) }
+}
+
+priv fn level_wells(mut wells: Vec<Vec<P2>>, b: Building, blocks: [Block], level: Level, slabs: [Vec<P2>]) {
+    let .Some(stairs) = b.stairs else { return }
+    for stair in stairs {
+        let steps: Vec<Block> = []
+        for k in blocks { if k.host == stair.id { steps.push(k) } }
+        if steps.is_empty() { continue }
+        let well = building_bounds(steps.view_of())
+        for plate in b.plates {
+            if plate.level != level.id || plate.roof { continue }
+            level_void(mut wells, rect_ring(plate.x, plate.y, plate.width, plate.depth).view_of(), well, level, plate.thickness)
+        }
+        let .Some(outlines) = b.outlines else { continue }
+        let index: u64 = 0
+        for plate in outlines {
+            if plate.level != level.id || plate.roof { continue }
+            level_void(mut wells, slabs[index].view_of(), well, level, plate.thickness)
+            index += 1
+        }
+    }
+}
+
+priv fn level_roof(mut eaves: Vec<Vec<P2>>, mut ridges: Vec<PlanSegment>, r: PitchedRoof) {
+    let turn = r.angle.to_f64() * std.f64.PI / 18000.0
+    let f = RoofFrame { x: r.x.to_f64(), y: r.y.to_f64(), c: turn.cos(), s: turn.sin(), swap: r.along_y }
+    let along = (if r.along_y { r.depth } else { r.width }).to_f64()
+    let across = (if r.along_y { r.width } else { r.depth }).to_f64()
+    let half = across * 0.5
+    let west = roof_point(f, 0.0, 0.0)
+    let east = roof_point(f, along, 0.0)
+    let far_east = roof_point(f, along, across)
+    let far_west = roof_point(f, 0.0, across)
+    eaves.push([west, east, far_east, far_west])
+    if r.kind == "gable" {
+        ridges.push(PlanSegment { from: roof_point(f, 0.0, half), to: roof_point(f, along, half) })
+    } else if r.kind == "hip" {
+        let start = roof_point(f, half, half)
+        let end = roof_point(f, along - half, half)
+        if along - across > 0.000001 { ridges.push(PlanSegment { from: start, to: end }) }
+        ridges.push(PlanSegment { from: west, to: start })
+        ridges.push(PlanSegment { from: far_west, to: start })
+        ridges.push(PlanSegment { from: east, to: end })
+        ridges.push(PlanSegment { from: far_east, to: end })
+    }
+}
+
+priv fn level_shapes(b: Building, blocks: [Block], level: Level) -> PlanShapes fails { BuildingError } {
+    let shapes = PlanShapes { angled: empty_extent(), ends: empty_extent(), cuts: [], full: [], openings: [], slabs: [], covers: [], wells: [], eaves: [], ridges: [] }
+    if b.outlines is .Some(plates) {
+        for plate in plates {
+            if plate.level != level.id { continue }
+            let ring: Vec<P2> = [P2 { x: p.x.to_f64(), y: p.y.to_f64() } for p in plate.points]
+            if plate.roof { shapes.covers.push(move ring) } else { shapes.slabs.push(move ring) }
+        }
+    }
+    level_wells(mut shapes.wells, b, blocks, level, shapes.slabs.view_of())
+    if b.pitched is .Some(roofs) {
+        for r in roofs {
+            if r.level == level.id { level_roof(mut shapes.eaves, mut shapes.ridges, r) }
+        }
+    }
+    let .Some(walls) = b.angled else { return shapes }
+    let here: Map<u64, bool> = Map.new()
+    for w in walls {
+        if w.level != level.id { continue }
+        here.insert(w.id, true)
+        cover_extent(mut shapes.ends, w.x, w.y, 0, 0)
+        cover_extent(mut shapes.ends, w.x2, w.y2, 0, 0)
+        let axis = wall_axis(w)
+        for a in b.openings {
+            if a.host == w.id { shapes.openings.push(PlanOpening { axis, opening: a, thickness: w.thickness }) }
+        }
+    }
+    if here.len() == 0 { return shapes }
+    let floor = level.elevation.to_f64()
+    let ceiling = (level.elevation + level.height).to_f64()
+    for s in b.solids(blocks)? {
+        if !here.contains(s.host) { continue }
+        cover_points(mut shapes.angled, s.base.view_of())
+        if s.low.c != floor { continue }
+        if s.high.c == ceiling { shapes.full.push(s.base.clone()) }
+        shapes.cuts.push(s.base.clone())
+    }
+    shapes
+}
+
+priv fn level_swing(a: WallAxis, center: P2) -> f64 {
+    let nx = -a.u.y
+    let ny = a.u.x
+    let middle = axis_point(a, a.length * 0.5, 0.0)
+    let lean = (center.x - middle.x) * nx + (center.y - middle.y) * ny
+    if lean < -1.0 { -1.0 } else { 1.0 }
+}
+
+priv fn level_center(built: LevelExtent, ends: LevelExtent) -> P2 {
+    let e = built
+    if ends.left <= ends.right { cover_extent(mut e, ends.left, ends.south, ends.right - ends.left, ends.north - ends.south) }
+    P2 { x: (e.left + e.right).to_f64() * 0.5, y: (e.south + e.north).to_f64() * 0.5 }
+}
+
+priv fn level_leaf_line(a: WallAxis, leaf: SlidingLeaf) -> PlanSegment {
+    PlanSegment {
+        from: axis_point(a, leaf.x.to_f64(), leaf.y.to_f64() - a.half),
+        to: axis_point(a, leaf.to_x.to_f64(), leaf.to_y.to_f64() - a.half),
+    }
+}
+
+priv fn level_angled_leaves(o: PlanOpening) -> [PlanSegment; 2] {
+    let local = Partition { id: 0, level: 0, x: 0, y: 0, vertical: false, span: 0, thickness: o.thickness }
+    let (first, second) = sliding_leaves(local, o.opening)
+    [level_leaf_line(o.axis, first), level_leaf_line(o.axis, second)]
+}
+
+priv fn level_angled_opening(mut svg: str, o: PlanOpening, center: P2) {
+    if o.opening.sliding() {
+        svg.push("<g class=\"door\"><path d=\"")
+        for line in level_angled_leaves(o) {
+            level_point(mut svg, "M", line.from)
+            level_point(mut svg, "L", line.to)
+        }
+        svg.push("\"/></g>")
+        return
+    }
+    let a = o.axis
+    let side = level_swing(a, center)
+    let hinge = axis_point(a, o.opening.offset.to_f64(), side * a.half)
+    level_symbol(mut svg, o.opening)
+    level_factor(mut svg, a.u.x)
+    level_factor(mut svg, -a.u.y)
+    level_factor(mut svg, -side * a.u.y)
+    level_factor(mut svg, -side * a.u.x)
+    level_point(mut svg, "", hinge)
+    level_leaf(mut svg, o.opening, o.thickness)
+}
+
+priv fn level_bounds(b: Building, level_id: u64, detail: PlanDetail, shapes: PlanShapes, mut walls: Map<u64, Partition>) -> (LevelExtent, LevelExtent, LevelExtent) {
     let built = empty_extent()
     for wall in b.walls {
         if wall.level != level_id { continue }
@@ -208,7 +437,12 @@ priv fn level_bounds(b: Building, level_id: u64, detail: PlanDetail, mut walls: 
             cover_extent(mut built, wall.x, wall.y, wall.span, wall.thickness)
         }
     }
-    let drawn = built
+    let measured = built
+    if shapes.angled.left <= shapes.angled.right {
+        let a = shapes.angled
+        cover_extent(mut measured, a.left, a.south, a.right - a.left, a.north - a.south)
+    }
+    let drawn = measured
     for plate in b.plates {
         if plate.level == level_id { cover_extent(mut drawn, plate.x, plate.y, plate.width, plate.depth) }
     }
@@ -217,8 +451,11 @@ priv fn level_bounds(b: Building, level_id: u64, detail: PlanDetail, mut walls: 
         cover_extent(mut drawn, line.to_x, line.to_y, 0, 0)
     }
     for m in detail.members { cover_extent(mut drawn, m.x, m.y, m.dx, m.dy) }
-    if walls.len() == 0 { built = drawn }
-    (built, drawn)
+    for ring in shapes.slabs { cover_points(mut drawn, ring.view_of()) }
+    for ring in shapes.covers { cover_points(mut drawn, ring.view_of()) }
+    for ring in shapes.eaves { cover_points(mut drawn, ring.view_of()) }
+    if measured.left > measured.right { measured = drawn }
+    (built, measured, drawn)
 }
 
 pub fn level_svg(b: Building, blocks: [Block], level_id: u64) -> str fails { BuildingError } {
@@ -227,8 +464,9 @@ pub fn level_svg(b: Building, blocks: [Block], level_id: u64) -> str fails { Bui
     } else { fail .MissingLevel }
     let elevation = level.elevation
     let detail = b.plan_detail(level)
+    let shapes = level_shapes(b, blocks, level)?
     let walls: Map<u64, Partition> = Map.new()
-    let (built, drawn) = level_bounds(b, level_id, detail, mut walls)
+    let (built, measured, drawn) = level_bounds(b, level_id, detail, shapes, mut walls)
     if drawn.left > drawn.right { fail .Dimensions }
 
     let size = std.num.max(std.num.max(drawn.right - drawn.left, drawn.north - drawn.south) / 40, 1)
@@ -253,11 +491,35 @@ pub fn level_svg(b: Building, blocks: [Block], level_id: u64) -> str fails { Bui
     level_number(mut svg, "\"/><g fill=\"#eee\" stroke=\"#999\" stroke-width=\"", stroke)
     svg.push("\">")
     level_plates(mut svg, b, level_id, false)
+    for ring in shapes.slabs {
+        svg.push("<path class=\"plate\" d=\"")
+        level_polygon(mut svg, ring.view_of(), false)
+        svg.push("\"/>")
+    }
+    for ring in shapes.wells {
+        svg.push("<path class=\"void\" fill=\"#fff\" d=\"")
+        level_polygon(mut svg, ring.view_of(), false)
+        svg.push("\"/>")
+    }
     level_number(mut svg, "</g><g fill=\"none\" stroke=\"#666\" stroke-width=\"", stroke)
     level_number(mut svg, "\" stroke-dasharray=\"", size)
     level_number(mut svg, " ", std.num.max(size / 2, 1))
     svg.push("\">")
     level_plates(mut svg, b, level_id, true)
+    for ring in shapes.covers {
+        svg.push("<path class=\"roof\" d=\"")
+        level_polygon(mut svg, ring.view_of(), false)
+        svg.push("\"/>")
+    }
+    if !shapes.eaves.is_empty() {
+        svg.push("<path class=\"roof\" d=\"")
+        for ring in shapes.eaves { level_polygon(mut svg, ring.view_of(), false) }
+        for line in shapes.ridges {
+            level_point(mut svg, "M", line.from)
+            level_point(mut svg, "L", line.to)
+        }
+        svg.push("\"/>")
+    }
 
     svg.push("</g><path class=\"walls\" fill=\"#222\" d=\"")
     for block in blocks {
@@ -265,12 +527,15 @@ pub fn level_svg(b: Building, blocks: [Block], level_id: u64) -> str fails { Bui
             level_rect(mut svg, block.x, block.y, block.dx, block.dy)
         }
     }
+    for ring in shapes.cuts { level_polygon(mut svg, ring.view_of(), true) }
 
     level_number(mut svg, "\"/><g fill=\"none\" stroke=\"#222\" stroke-width=\"", stroke)
     svg.push("\">")
     for opening in b.openings {
         if walls.get_view(opening.host) is .Some(wall) { level_opening(mut svg, wall, opening, built) }
     }
+    let middle = level_center(built, shapes.ends)
+    for o in shapes.openings { level_angled_opening(mut svg, o, middle) }
 
     if !detail.members.is_empty() {
         svg.push("</g><g class=\"members\" fill=\"#222\" stroke=\"none\"><path d=\"")
@@ -291,33 +556,33 @@ pub fn level_svg(b: Building, blocks: [Block], level_id: u64) -> str fails { Bui
 
     level_number(mut svg, "</g><g class=\"labels\" fill=\"#222\" font-family=\"sans-serif\" text-anchor=\"middle\" dominant-baseline=\"central\" font-size=\"", size)
     svg.push("\">")
-    let center = built.left + (built.right - built.left) / 2
+    let center = measured.left + (measured.right - measured.left) / 2
     let title: str = "Level "
     std.text.push_u64(mut title, level_id)
     level_number(mut title, ", elevation ", elevation)
     title.push(" mm")
     level_text(mut svg, drawn.left + (drawn.right - drawn.left) / 2, -drawn.north - size * 2, "", title)
-    level_text(mut svg, center, -drawn.south + size * 3, "", level_length(built.right - built.left))
-    level_text(mut svg, drawn.left - size * 3, -built.south - (built.north - built.south) / 2, " rotate(-90)", level_length(built.north - built.south))
+    level_text(mut svg, center, -drawn.south + size * 3, "", level_length(measured.right - measured.left))
+    level_text(mut svg, drawn.left - size * 3, -measured.south - (measured.north - measured.south) / 2, " rotate(-90)", level_length(measured.north - measured.south))
 
     level_number(mut svg, "</g><path class=\"dimensions\" fill=\"none\" stroke=\"#222\" stroke-width=\"", stroke)
-    level_number(mut svg, "\" d=\"M", built.left)
+    level_number(mut svg, "\" d=\"M", measured.left)
     level_number(mut svg, " ", -drawn.south + size * 2)
-    level_number(mut svg, "H", built.right)
-    level_number(mut svg, "M", built.left)
+    level_number(mut svg, "H", measured.right)
+    level_number(mut svg, "M", measured.left)
     level_number(mut svg, " ", -drawn.south + size)
     level_number(mut svg, "v", size * 2)
-    level_number(mut svg, "M", built.right)
+    level_number(mut svg, "M", measured.right)
     level_number(mut svg, " ", -drawn.south + size)
     level_number(mut svg, "v", size * 2)
     level_number(mut svg, "M", drawn.left - size * 2)
-    level_number(mut svg, " ", -built.north)
-    level_number(mut svg, "V", -built.south)
+    level_number(mut svg, " ", -measured.north)
+    level_number(mut svg, "V", -measured.south)
     level_number(mut svg, "M", drawn.left - size)
-    level_number(mut svg, " ", -built.north)
+    level_number(mut svg, " ", -measured.north)
     level_number(mut svg, "h", -size * 2)
     level_number(mut svg, "M", drawn.left - size)
-    level_number(mut svg, " ", -built.south)
+    level_number(mut svg, " ", -measured.south)
     level_number(mut svg, "h", -size * 2)
     svg.push("\"/></svg>")
     svg

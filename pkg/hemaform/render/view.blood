@@ -37,6 +37,7 @@ priv fn render_finish(name: str) -> Finish fails { std.Malformed } {
         "grass" => .Grass,
         "water" => .Water,
         "light" => .Light,
+        "tile" => .Tile,
         _ => fail std.Malformed { at: 0 },
     }
 }
@@ -76,14 +77,22 @@ pub fn view_camera(scene: RenderScene, width: u64) -> [f32; 13] fails { std.Malf
     [l.eye.x, l.eye.y, l.eye.z, l.forward.x, l.forward.y, l.forward.z, l.right.x, l.right.y, l.right.z, l.sun.x, l.sun.y, l.sun.z, l.scale]
 }
 
-pub fn RayIndex.encode(tree: RayIndex, mut boxes: Vec<u8>, mut nodes: Vec<u8>) fails { std.Malformed } {
+pub fn RayIndex.shaped(tree: RayIndex) -> bool {
+    if !tree.tilts.is_empty() { return true }
+    for part in tree.boxes {
+        if part.surface == .Tile { return true }
+    }
+    false
+}
+
+pub fn RayIndex.encode(tree: RayIndex, mut boxes: Vec<u8>, mut nodes: Vec<u8>, mut tilts: Vec<u8>) fails { std.Malformed } {
     for part in tree.boxes {
         if part.host > 4294967295 { fail std.Malformed { at: 0 } }
         let surface: u32 = match part.surface {
             .Plaster => 0, .Stone => 1, .Wood => 2, .Metal => 3, .Glass => 4,
-            .Concrete => 5, .Grass => 6, .Water => 7, .Light => 8,
+            .Concrete => 5, .Grass => 6, .Water => 7, .Light => 8, .Tile => 9,
         }
-        for word in [part.lo.x.to_bits(), part.lo.y.to_bits(), part.lo.z.to_bits(), surface, part.hi.x.to_bits(), part.hi.y.to_bits(), part.hi.z.to_bits(), part.host.to_u32()] {
+        for word in [part.lo.x.to_bits(), part.lo.y.to_bits(), part.lo.z.to_bits(), surface | (part.tilt << 8u32), part.hi.x.to_bits(), part.hi.y.to_bits(), part.hi.z.to_bits(), part.host.to_u32()] {
             boxes.push_u32_le(word)
         }
     }
@@ -92,6 +101,12 @@ pub fn RayIndex.encode(tree: RayIndex, mut boxes: Vec<u8>, mut nodes: Vec<u8>) f
             for value in std.simd.f32x8.to_array(lanes) { nodes.push_u32_le(value.to_bits()) }
         }
         for word in node.link { nodes.push_u32_le(word) }
+    }
+    for tilt in tree.tilts {
+        for word in [tilt.count, 0u32, 0u32, 0u32] { tilts.push_u32_le(word) }
+        for plane in tilt.planes {
+            for value in plane { tilts.push_u32_le(value.to_bits()) }
+        }
     }
 }
 
@@ -152,8 +167,25 @@ priv fn render_pixels(tree: RayIndex, shot: Shot) -> Vec<u8> needs { std.tasks.T
     pixels
 }
 
-priv fn view_boxes(b: Building, blocks: [Block], scene: RenderScene, roofs: bool, strict: bool) -> Vec<RBox> fails { std.Malformed } {
+priv fn view_roofs(b: Building) -> Set<u64> {
+    let hidden: Set<u64> = Set.new()
+    for plate in b.plates {
+        if plate.roof { hidden.insert(plate.id) }
+    }
+    if b.pitched is .Some(roofs) {
+        for roof in roofs { hidden.insert(roof.id) }
+    }
+    if b.outlines is .Some(plates) {
+        for plate in plates {
+            if plate.roof { hidden.insert(plate.id) }
+        }
+    }
+    hidden
+}
+
+priv fn view_index(b: Building, blocks: [Block], solids: [Solid], scene: RenderScene, roofs: bool, strict: bool) -> RayIndex fails { std.Malformed } {
     let boxes = render_boxes(b, blocks)
+    let look = solid_look(b, solids)
     let coats: Map<u64, Finish> = Map.new()
     for coat in scene.finishes {
         if coats.contains(coat.host) { fail std.Malformed { at: 0 } }
@@ -167,14 +199,23 @@ priv fn view_boxes(b: Building, blocks: [Block], scene: RenderScene, roofs: bool
             hosts.insert(host, true)
         }
     }
-    if strict && hosts.len() != coats.len() { fail std.Malformed { at: 0 } }
-    if !roofs {
-        let hidden: Set<u64> = Set.new()
-        for plate in b.plates {
-            if plate.roof { hidden.insert(plate.id) }
+    for i in 0..look.surfaces.len() {
+        let host = solids[i].host
+        if coats.lookup(host) is .Some(finish) {
+            look.surfaces[i] = finish
+            hosts.insert(host, true)
         }
-        boxes.retain(|part| !hidden.contains(part.host))
     }
+    for i in 0..look.joinery.len() {
+        let host = look.joinery[i].solid.host
+        if coats.lookup(host) is .Some(finish) {
+            look.joinery[i].surface = finish
+            hosts.insert(host, true)
+        }
+    }
+    if strict && hosts.len() != coats.len() { fail std.Malformed { at: 0 } }
+    let hidden: Set<u64> = if roofs { Set.new() } else { view_roofs(b) }
+    if !roofs { boxes.retain(|part| !hidden.contains(part.host)) }
     for item in scene.site {
         let lo = render_point(item.low)?
         let hi = render_point(item.high)?
@@ -182,20 +223,29 @@ priv fn view_boxes(b: Building, blocks: [Block], scene: RenderScene, roofs: bool
         boxes.push(RBox { lo, hi, surface: render_finish(item.finish)?, host: 0 })
     }
     for rail in scene.rails { render_rail(mut boxes, rail)? }
-    boxes
-}
-
-priv fn view_index(b: Building, blocks: [Block], scene: RenderScene, roofs: bool, strict: bool) -> RayIndex fails { std.Malformed } {
-    ray_index(view_boxes(b, blocks, scene, roofs, strict)?)
+    let tilts: Vec<RTilt> = []
+    for i in 0..look.surfaces.len() {
+        if !hidden.contains(solids[i].host) { ray_add_solid(mut boxes, mut tilts, solids[i], look.surfaces[i]) }
+    }
+    for part in look.joinery {
+        if !hidden.contains(part.solid.host) { ray_add_solid(mut boxes, mut tilts, part.solid, part.surface) }
+    }
+    ray_index_tilted(move boxes, move tilts)
 }
 
 pub fn prepare_view(b: Building, scene: RenderScene, roofs: bool) -> RayIndex fails { BuildingError, std.Malformed } {
     let blocks = b.blocks()?
-    view_index(b, blocks.view_of(), scene, roofs, false)?
+    let solids = b.solids(blocks.view_of())?
+    view_index(b, blocks.view_of(), solids.view_of(), scene, roofs, false)?
 }
 
 pub fn prepare_blocks(b: Building, blocks: [Block], scene: RenderScene, roofs: bool) -> RayIndex fails { std.Malformed } {
-    view_index(b, blocks, scene, roofs, false)?
+    let solids = b.solids(blocks) catch { _ => fail std.Malformed { at: 0 } }
+    view_index(b, blocks, solids.view_of(), scene, roofs, false)?
+}
+
+pub fn prepare_solids(b: Building, blocks: [Block], solids: [Solid], scene: RenderScene, roofs: bool) -> RayIndex fails { std.Malformed } {
+    view_index(b, blocks, solids, scene, roofs, false)?
 }
 
 pub fn draw_view(tree: RayIndex, scene: RenderScene, width: u64, height: u64, samples: u64, clay: bool, selected: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { std.Malformed } {
@@ -222,7 +272,8 @@ pub fn render_view(b: Building, scene: RenderScene, width: u64, samples: u64) ->
     let height = (width * 9 + 8) / 16
     let lens = camera_lens(scene, width)?
     let blocks = b.blocks()?
-    let tree = view_index(b, blocks.view_of(), scene, true, true)?
+    let solids = b.solids(blocks.view_of())?
+    let tree = view_index(b, blocks.view_of(), solids.view_of(), scene, true, true)?
     let pixels = render_pixels(tree, Shot { lens, width, height, samples, channels: 3, clay: false, selected: 0, fast: false })
     render_png(width, height, pixels.view_of())
 }

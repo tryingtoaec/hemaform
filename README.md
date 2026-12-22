@@ -10,3 +10,5 @@ written in blood btw
 ![Umbral House in Studio](assets/studio.png)
 
 ![Inspecting a bedroom door from the upper gallery](assets/plan.png)
+
+![Ladera House with a wing at 30 degrees and tiled gable roofs](assets/ladera.png)
