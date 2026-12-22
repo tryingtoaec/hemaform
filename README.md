@@ -1,4 +1,4 @@
-# Hemaform
+<img src="assets/hemaform.png" alt="Hemaform" width="378">
 
 A programmable modeling engine for physical design.
 

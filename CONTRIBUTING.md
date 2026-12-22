@@ -76,7 +76,7 @@ Rows run south to north. Width includes two 200 mm outside walls. Depth is clear
 
 For a local preview without a key, use `./hemaform propose house.json '{"changes":[{"id":302,"field":"width","value":1000}]}' > review.json`. Use a separate output file: shell redirection truncates it before launch. Studio rejects reviews if the source file has changed. Choose Save to commit the preview or Discard to return to the original.
 
-Press 1 for 3D, 2 for plan, 3 for section or 4 for split. Press 5 to toggle materials. Run `./studio examples/umbral.json compare` to edit the plan beside a live perspective view. Studio reads camera and finishes from `umbral.scene.json` beside the model. Without a scene file, it frames the building automatically.
+Press 1 for 3D, 2 for plan, 3 for section or 4 for split. Press 5 to switch between clay and materials without moving the camera. Press 6 for an axonometric drawing. Run `./studio examples/umbral.json compare` to edit the plan beside a live perspective view. Studio reads camera and finishes from `umbral.scene.json` beside the model. Without a scene file, it frames the building automatically.
 
 Drag the shaded view to orbit and change eye height. Scroll to zoom. In drafting views, P pans and M measures between two points. Escape returns to selection. F fits, Home resets the camera, R toggles the roof in 3D and I toggles the inspector.
 
