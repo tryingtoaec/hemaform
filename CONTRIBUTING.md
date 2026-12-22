@@ -20,9 +20,12 @@ cp examples/courtyard.json house.json
 ./hemaform building house.json edit 0 301 width 3200
 ./hemaform building house.json plan 1 > ground.svg
 ./hemaform building house.json section 3700 > section.svg
+./hemaform building house.json pdf 3700 > drawings.pdf
 ./hemaform building house.json csv > quantities.csv
 ./hemaform building house.json obj > house.obj
 ```
+
+`pdf Y` draws one plan per populated level and a section at Y. Print on A3 landscape at actual size. Each sheet lists its own scale.
 
 ## Export IFC4
 
