@@ -18,7 +18,10 @@ pub struct Camera {
 }
 
 @derive(Copy, Eq)
-pub enum Tool { Navigate, Pan, Measure }
+pub enum Tool { Navigate, Pan, Measure, Wall, Door, Window }
+
+@derive(Copy, Eq)
+pub enum Dock { Inspect, Chat, Settings }
 
 pub enum Msg {
     ModeChange { mode: Mode },
@@ -47,9 +50,28 @@ pub enum Msg {
     Save,
     Revert,
     Reload,
+    ChatEvent { event: ChatEvent },
+    Preference { event: Preference },
+    DockChange { dock: Dock },
+    DeleteSelection,
 }
 
-pub struct Edit { id: u64, field: str, before: i64, after: i64 }
+@derive(Copy)
+pub enum Element {
+    Wall { wall: hemaform.Partition },
+    Opening { opening: hemaform.Aperture },
+    Plate { plate: hemaform.Plate },
+}
+
+@derive(Copy)
+pub struct Slot { index: u64, opening: hemaform.Aperture }
+
+pub enum Edit {
+    Batch { changes: Vec<hemaform.Change>, previous: Vec<i64> },
+    Set { id: u64, field: str, before: i64, after: i64 },
+    Create { element: Element, index: u64 },
+    Delete { element: Element, index: u64, hosted: Vec<Slot> },
+}
 
 pub struct Studio {
     path: str,
@@ -74,6 +96,9 @@ pub struct Studio {
     history: Vec<Edit>,
     cursor: u64 = 0,
     saved_at: u64 = 0,
+    prefs: Preferences = Preferences {},
+    chat: Chat = Chat {},
+    dock: Dock = .Inspect,
 }
 
 priv fn start_camera(b: hemaform.Building, blocks: [hemaform.Block]) -> Camera {
@@ -121,13 +146,13 @@ priv fn save_model(mut s: Studio) -> () needs { std.sys.Fs } fails { std.sys.IoE
 
 priv fn preview_review(mut s: Studio, review: hemaform.Review) -> () fails { hemaform.BuildingError } {
     if review.base != hemaform.review_key(s.saved) { fail .Conflict }
-    let next = hemaform.evaluate_proposal(s.building, review.proposal)?
+    if s.dirty { fail .Conflict }
+    let (next, previous) = hemaform.proposal_values(s.building, review.proposal)?
     let blocks = next.blocks()?
     s.building = move next
     s.blocks = move blocks
     s.cam.selected = review.proposal.changes[0].id
-    s.dirty = true
-    s.saved_at = u64.MAX
+    record(mut s, .Batch { changes: review.proposal.changes.clone(), previous: move previous })
     s.notice = "Review · ${review.proposal.changes.len()} changes"
 }
 
@@ -145,14 +170,18 @@ priv fn apply_value(mut s: Studio, id: u64, field: str, value: i64) -> i64 fails
     old
 }
 
+priv fn record(mut s: Studio, move edit: Edit) {
+    if s.saved_at > s.cursor { s.saved_at = u64.MAX }
+    s.history.truncate(s.cursor)
+    s.history.push(move edit)
+    s.cursor += 1
+    s.dirty = true
+}
+
 priv fn adjust(mut s: Studio, id: u64, field: str, value: i64) -> () fails { hemaform.BuildingError } {
     let before = apply_value(mut s, id, field, value)?
     if before == value { return }
-    if s.saved_at > s.cursor { s.saved_at = u64.MAX }
-    s.history.truncate(s.cursor)
-    s.history.push(Edit { id, field: field.clone(), before, after: value })
-    s.cursor += 1
-    s.dirty = true
+    record(mut s, .Set { id, field: field.clone(), before, after: value })
     s.notice = "Preview"
 }
 
@@ -161,10 +190,42 @@ priv fn can_redo(s: Studio) -> bool { s.cursor < s.history.len() }
 priv fn travel(mut s: Studio, forward: bool) -> () fails { hemaform.BuildingError } {
     if (forward && !can_redo(s)) || (!forward && s.cursor == 0) { return }
     let index = if forward { s.cursor } else { s.cursor - 1 }
-    let edit = s.history[index].clone()
-    apply_value(mut s, edit.id, edit.field, if forward { edit.after } else { edit.before })?
+    match move s.history[index].clone() {
+        .Batch { changes, previous } => {
+            let proposal = hemaform.Proposal { changes: move changes }
+            if !forward {
+                for i in 0..previous.len() { proposal.changes[i].value = previous[i] }
+            }
+            let next = hemaform.evaluate_proposal(s.building, proposal)?
+            let blocks = next.blocks()?
+            s.building = move next
+            s.blocks = move blocks
+            s.cam.selected = proposal.changes[0].id
+        },
+        .Set { id, field, before, after } => {
+            apply_value(mut s, id, field, if forward { after } else { before })?
+            s.cam.selected = id
+        },
+        .Create { element, index: at } => {
+            if forward {
+                restore(mut s, element, at, [])?
+                s.cam.selected = element_id(element)
+            } else {
+                erase(mut s, element_id(element))?
+                s.cam.selected = 0
+            }
+        },
+        .Delete { element, index: at, hosted } => {
+            if forward {
+                erase(mut s, element_id(element))?
+                s.cam.selected = 0
+            } else {
+                restore(mut s, element, at, hosted.view_of())?
+                s.cam.selected = element_id(element)
+            }
+        },
+    }
     s.cursor = if forward { index + 1 } else { index }
-    s.cam.selected = edit.id
     s.dirty = s.cursor != s.saved_at
     s.notice = if forward { "Redone" } else { "Undone" }
 }
