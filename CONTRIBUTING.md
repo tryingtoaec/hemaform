@@ -32,6 +32,16 @@ cp examples/courtyard.json house.json
 
 DXF uses millimetres at 1:1. Elevations accept `north`, `south`, `east` or `west`. The room schedule counts all enclosed spaces, including shafts and courtyards. Doors and windows preserve the boundary; a wall gap opens it. Room numbers are local to each plan, not persistent IDs. The limit is 4,096 walls per level.
 
+## Render Umbral House
+
+```sh
+./hemaform building examples/umbral.json render examples/umbral.scene.json 1920 96 > umbral.png
+```
+
+The last two arguments are width in pixels (64–4096) and samples per pixel (1–256). Use `640 4` to frame a shot. Output is a 16:9 PNG.
+
+Set `eye` and `target` in millimetres, `lens` in 35 mm equivalent focal length, and `sun` to a direction above the horizon. The camera keeps vertical lines straight. `finishes` assigns materials by element ID. `site` adds boxes and `rails` adds glass guards to the image only. These do not change the building or its quantities.
+
 ## Export IFC4
 
 ```sh
@@ -66,7 +76,9 @@ Rows run south to north. Width includes two 200 mm outside walls. Depth is clear
 
 For a local preview without a key, use `./hemaform propose house.json '{"changes":[{"id":302,"field":"width","value":1000}]}' > review.json`. Use a separate output file: shell redirection truncates it before launch. Studio rejects reviews if the source file has changed. Choose Save to commit the preview or Discard to return to the original.
 
-Press 1, 2 or 3 for the model, plan or section. Scroll to zoom at the pointer. P pans, F fits and Home resets the camera. In a plan or section, press M and click two points to measure in millimetres. Escape returns to selection. R toggles the roof and I toggles the inspector.
+Press 1 for 3D, 2 for plan, 3 for section or 4 for split. Press 5 to toggle materials. Run `./studio examples/umbral.json compare` to edit the plan beside a live perspective view. Studio reads camera and finishes from `umbral.scene.json` beside the model. Without a scene file, it frames the building automatically.
+
+Drag the shaded view to orbit and change eye height. Scroll to zoom. In drafting views, P pans and M measures between two points. Escape returns to selection. F fits, Home resets the camera, R toggles the roof in 3D and I toggles the inspector.
 
 In Plan, press W and click twice to draw an orthogonal wall. Press D for a door or N for a window, then click its host wall. Delete removes the selected element and its openings. Undo with Ctrl+Z, redo with Ctrl+Shift+Z and save with Ctrl+S.
 
