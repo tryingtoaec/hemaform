@@ -35,7 +35,9 @@ cp examples/courtyard.json house.json
 
 For a local preview without a key, use `./hemaform propose house.json '{"changes":[{"id":302,"field":"width","value":1000}]}' > review.json`. Use a separate output file: shell redirection truncates it before launch. Studio rejects reviews if the source file has changed. Choose Save to commit the preview or Discard to return to the original.
 
-Press 1, 2 or 3 for the model, plan or section. F fits the view, R toggles the roof and I toggles the inspector. Click a dimension to enter millimetres. Ctrl+Z undoes, Ctrl+Shift+Z redoes and Ctrl+S saves.
+Press 1, 2 or 3 for the model, plan or section. Scroll to zoom at the pointer. P pans, F fits and Home resets the camera. In a plan or section, press M and click two points to measure in millimetres. Escape returns to selection. R toggles the roof and I toggles the inspector.
+
+Click a door or window to select it, then click a dimension to edit it. Ctrl+Z undoes, Ctrl+Shift+Z redoes and Ctrl+S saves.
 
 ## Build Studio on Linux x86-64
 

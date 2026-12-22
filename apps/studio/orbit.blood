@@ -4,6 +4,8 @@ const ORBIT_FEATHER: f32 = 1.0
 const ORBIT_TRI_CAPACITY: u64 = 4096
 const ORBIT_TRI_RESERVE: u64 = 256
 const ORBIT_NONE: u64 = 18446744073709551615
+const ORBIT_DEPTH_SLACK: f32 = 0.5
+const ORBIT_EDGE_PIECES: u64 = 2
 
 @derive(Copy)
 priv struct OrbitView {
@@ -58,8 +60,8 @@ priv fn orbit_view(blocks: [hemaform.Block], cam: Camera, w: f32, h: f32) -> Orb
     OrbitView {
         cy, sy, cp, sp,
         scale: 0.92 * w.min(h) / diagonal * cam.zoom,
-        half_w: w * 0.5,
-        half_h: h * 0.5,
+        half_w: w * 0.5 + cam.pan_x,
+        half_h: h * 0.5 + cam.pan_y,
         center_x: (low_x + high_x).to_f32() * 0.5,
         center_y: (low_y + high_y).to_f32() * 0.5,
         center_z: (low_z + high_z).to_f32() * 0.5,
@@ -440,32 +442,97 @@ priv fn orbit_ground(mut mesh: Vec<ui.engine.TriInst>, view: OrbitView) {
     }
 }
 
-priv fn orbit_frame(mut mesh: Vec<ui.engine.TriInst>, b: hemaform.Building, view: OrbitView, selected: u64) {
+priv fn orbit_keep(mut from: f32, mut to: f32, value: f32, slope: f32) {
+    if slope > 0.0 {
+        from = from.max(-value / slope)
+    } else if slope < 0.0 {
+        to = to.min(-value / slope)
+    } else if value <= 0.0 {
+        to = from
+    }
+}
+
+priv fn orbit_cover(k: hemaform.Block, view: OrbitView, start: [f32; 3], run: [f32; 3]) -> (f32, f32) {
+    let low: [i64; 3] = [k.x, k.y, k.z]
+    let size: [i64; 3] = [k.dx, k.dy, k.dz]
+    let toward: [f32; 3] = [view.toward_x, view.toward_y, view.toward_z]
+    let enter: [f32; 4] = [-1000000000.0, -1000000000.0, -1000000000.0, ORBIT_DEPTH_SLACK]
+    let leave: [f32; 3] = [1000000000.0, 1000000000.0, 1000000000.0]
+    let slope: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let from: f32 = 0.0
+    let to: f32 = 1.0
+    for axis in 0..3 {
+        let under = low[axis].to_f32() - start[axis]
+        let over = (low[axis] + size[axis]).to_f32() - start[axis]
+        let facing = toward[axis]
+        if facing == 0.0 {
+            orbit_keep(mut from, mut to, -under, run[axis])
+            orbit_keep(mut from, mut to, over, -run[axis])
+        } else {
+            enter[axis] = (under / facing).min(over / facing)
+            leave[axis] = (under / facing).max(over / facing)
+            slope[axis] = -run[axis] / facing
+        }
+    }
+    for i in 0..4 {
+        for j in 0..3 {
+            orbit_keep(mut from, mut to, leave[j] - enter[i], slope[j] - slope[i])
+        }
+    }
+    (from, to)
+}
+
+priv fn orbit_edge(mut mesh: Vec<ui.engine.TriInst>, solids: [OrbitSolid], view: OrbitView, a: [f32; 3], b: [f32; 3], ink: ui.Color) {
+    let run: [f32; 3] = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    let from = orbit_project(view, a[0], a[1], a[2])
+    let to = orbit_project(view, b[0], b[1], b[2])
+    let cursor: f32 = 0.0
+    let pieces: u64 = 0
+    while cursor < 0.999 && pieces < ORBIT_EDGE_PIECES {
+        let stop: f32 = 1.0
+        let resume: f32 = cursor
+        for solid in solids {
+            let (enter, leave) = orbit_cover(solid.block, view, a, run)
+            if enter >= leave || leave <= cursor { continue }
+            if enter <= cursor + 0.001 {
+                resume = resume.max(leave)
+            } else {
+                stop = stop.min(enter)
+            }
+        }
+        if resume > cursor {
+            cursor = resume
+            continue
+        }
+        orbit_stroke(mut mesh,
+            ui.canvas.Pt { x: from.x + (to.x - from.x) * cursor, y: from.y + (to.y - from.y) * cursor },
+            ui.canvas.Pt { x: from.x + (to.x - from.x) * stop, y: from.y + (to.y - from.y) * stop },
+            1.0, ink)
+        pieces += 1
+        cursor = stop
+    }
+}
+
+priv fn orbit_frame(mut mesh: Vec<ui.engine.TriInst>, b: hemaform.Building, solids: [OrbitSolid], view: OrbitView, selected: u64) {
     for hole in b.openings {
         if hole.id != selected { continue }
         for wall in b.walls {
             if wall.id != hole.host { continue }
             for level in b.levels {
                 if level.id != wall.level { continue }
-                let low = level.elevation + hole.sill
-                let high = low + hole.height
-                let start = (if wall.vertical { wall.y } else { wall.x }) + hole.offset
-                let end = start + hole.width
-                let face = if wall.vertical {
-                    if view.toward_x > 0.0 { wall.x + wall.thickness } else { wall.x }
+                let low = (level.elevation + hole.sill).to_f32()
+                let high = low + hole.height.to_f32()
+                let start = ((if wall.vertical { wall.y } else { wall.x }) + hole.offset).to_f32()
+                let end = start + hole.width.to_f32()
+                let face = orbit_face(wall, view).to_f32()
+                let corner: [[f32; 3]; 4] = if wall.vertical {
+                    [[face, start, low], [face, end, low], [face, end, high], [face, start, high]]
                 } else {
-                    if view.toward_y > 0.0 { wall.y + wall.thickness } else { wall.y }
-                }
-                let corner: [ui.canvas.Pt; 4] = if wall.vertical {
-                    [orbit_point(view, face, start, low), orbit_point(view, face, end, low),
-                        orbit_point(view, face, end, high), orbit_point(view, face, start, high)]
-                } else {
-                    [orbit_point(view, start, face, low), orbit_point(view, end, face, low),
-                        orbit_point(view, end, face, high), orbit_point(view, start, face, high)]
+                    [[start, face, low], [end, face, low], [end, face, high], [start, face, high]]
                 }
                 let ink = ui.Color.srgb(255, 80, 89, 1.0)
                 for i in 0..4 {
-                    orbit_stroke(mut mesh, corner[i], corner[(i + 1) % 4], 1.0, ink)
+                    orbit_edge(mut mesh, solids, view, corner[i], corner[(i + 1) % 4], ink)
                 }
             }
         }
@@ -485,7 +552,7 @@ priv fn orbit_mesh(b: hemaform.Building, blocks: [hemaform.Block], cam: Camera, 
     for index in orbit_order(solids.view_of(), view) {
         orbit_solid(mut mesh, solids[index], view, cam.selected, silhouette, creases)
     }
-    orbit_frame(mut mesh, b, view, cam.selected)
+    orbit_frame(mut mesh, b, solids.view_of(), view, cam.selected)
     mesh
 }
 
@@ -503,6 +570,53 @@ priv fn orbit_clip(mut near: f32, mut far: f32, origin: f32, toward: f32, low: i
     near = near.max(a.min(b))
     far = far.min(a.max(b))
     near <= far
+}
+
+priv fn orbit_face(wall: hemaform.Partition, view: OrbitView) -> i64 {
+    if wall.vertical {
+        if view.toward_x > 0.0 { wall.x + wall.thickness } else { wall.x }
+    } else {
+        if view.toward_y > 0.0 { wall.y + wall.thickness } else { wall.y }
+    }
+}
+
+priv fn orbit_aperture(b: hemaform.Building, view: OrbitView, origin_x: f32, origin_y: f32, origin_z: f32, floor: f32) -> u64 {
+    let host: u64 = 0
+    let closest = floor
+    let across: f32 = 0.0
+    let up: f32 = 0.0
+    for wall in b.walls {
+        let facing = if wall.vertical { view.toward_x } else { view.toward_y }
+        if facing == 0.0 { continue }
+        let t = (orbit_face(wall, view).to_f32() - if wall.vertical { origin_x } else { origin_y }) / facing
+        if t < closest { continue }
+        let along = if wall.vertical {
+            origin_y + view.toward_y * t - wall.y.to_f32()
+        } else {
+            origin_x + view.toward_x * t - wall.x.to_f32()
+        }
+        if along < 0.0 || along > wall.span.to_f32() { continue }
+        for level in b.levels {
+            if level.id != wall.level { continue }
+            let height = origin_z + view.toward_z * t - level.elevation.to_f32()
+            if height >= 0.0 && height <= level.height.to_f32() {
+                host = wall.id
+                closest = t
+                across = along
+                up = height
+            }
+            break
+        }
+    }
+    if host == 0 { return 0 }
+    for hole in b.openings {
+        if hole.host == host
+            && across >= hole.offset.to_f32() && across <= (hole.offset + hole.width).to_f32()
+            && up >= hole.sill.to_f32() && up <= (hole.sill + hole.height).to_f32() {
+            return hole.id
+        }
+    }
+    0
 }
 
 priv fn orbit_hidden(b: hemaform.Building, cam: Camera, host: u64) -> bool {
@@ -536,5 +650,7 @@ pub fn pick_orbit(b: hemaform.Building, blocks: [hemaform.Block], cam: Camera, w
             closest = far
         }
     }
-    host
+    let floor: f32 = if host == 0 { -1000000000.0 } else { closest - ORBIT_DEPTH_SLACK }
+    let hole = orbit_aperture(b, view, origin_x, origin_y, origin_z, floor)
+    if hole != 0 { hole } else { host }
 }
