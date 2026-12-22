@@ -24,6 +24,18 @@ cp examples/courtyard.json house.json
 ./hemaform building house.json obj > house.obj
 ```
 
+## Start from a layout
+
+Use `layout` locally or `design` with DeepSeek. Redirect to a new file. Both produce a single-storey model you can open in Studio.
+
+```sh
+./hemaform layout '{"width":8400,"height":2800,"rows":[{"depth":3600,"cuts":[]},{"depth":3200,"cuts":[4140]}]}' > cabin.json
+./studio cabin.json plan
+./hemaform design "An 8.4 m wide house with an open room to the south and two rooms to the north" > draft.json
+```
+
+Rows run south to north. Width includes two 200 mm outside walls. Depth is clear space. Cuts are the west edges of 120 mm partitions, measured from the building's west face. Each room needs 1600 mm clear in both directions. Doors, windows, floor and flat roof are generated automatically. This is a geometric layout, not a code check.
+
 ## Review a change
 
 `ask` sends your prompt and a compact description of the building to DeepSeek Flash. It needs `/usr/bin/curl` and `DEEPSEEK_API_KEY` in the environment. Never put the key in a command argument or project file. Each invocation allows up to eight model calls. The model can inspect elements and preview batches of up to 64 changes. It cannot save files.
