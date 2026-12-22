@@ -16,28 +16,55 @@ priv struct IfcFrame { o: IfcVec, x: IfcVec, y: IfcVec, z: IfcVec }
 priv struct IfcRect { x: i64, y: i64, to_x: i64, to_y: i64 }
 
 @derive(Copy)
-priv struct IfcStorey { id: u64, elevation: i64, level: u64 }
+priv struct IfcStorey { id: u64, elevation: i64 }
 
-@derive(Copy)
-priv struct IfcWallItem { id: u64, storey: u64, piece: Block, vertical: bool }
+priv struct IfcWallItem { id: u64, pieces: Vec<Block>, vertical: bool, holes: Vec<Block> }
+
+priv struct IfcSlabItem { id: u64, roof: bool, pieces: Vec<Block>, holes: Vec<Block> }
+
+priv struct IfcMemberItem { id: u64, kind: str, pieces: Vec<Block> }
+
+priv struct IfcStairItem { id: u64, pieces: Vec<Block> }
+
+priv struct IfcShapes {
+    storeys: Vec<IfcStorey>,
+    walls: Vec<IfcWallItem>,
+    slabs: Vec<IfcSlabItem>,
+    members: Vec<IfcMemberItem>,
+    stairs: Vec<IfcStairItem>,
+    fills: Map<u64, u64>,
+    filling: Vec<u64>,
+}
+
+priv struct IfcWall { step: u64, level: u64, wall: Partition, holes: Vec<Aperture> }
+
+priv struct IfcElement { rank: u64, step: u64, index: u64, column: bool, beam: bool, volume: i64, boxes: Vec<Block> }
 
 priv struct IfcSource {
     file: StepFile,
     unit: f64,
     contained: Map<u64, u64>,
     parents: Map<u64, u64>,
+    base: u64 = 0,
 }
 
 priv struct IfcDraft {
     levels: Vec<Level>,
     owners: Vec<u64>,
     next: u64 = 1,
+    conflicts: u64 = 0,
+    round: bool,
+    got: Set<u64>,
+    shifts: Map<u64, i64>,
     losses: Vec<IfcLoss>,
     notes: Vec<IfcLoss>,
 }
 
 priv const IFC_MM: i64 = 1000000
 priv const IFC_SNAP: i64 = 1000
+priv const IFC_OFF_GRID: str = "not on a whole millimetre"
+priv const IFC_REACH: i64 = 100000
+priv const IFC_LISTED_CONFLICTS: u64 = 20
 
 pub fn ImportError.message(e: ImportError) -> str {
     match e {
@@ -45,7 +72,6 @@ pub fn ImportError.message(e: ImportError) -> str {
         .Reference { from, to } => "record #$from references missing record #$to",
         .Duplicate { id } => "record #$id is defined twice",
         .Units => "the file has no supported length unit",
-        .Storeys => "the file has no building storey",
         .Invalid { cause } => match cause {
             .Collision => "imported elements overlap; Hemaform does not allow intersecting solids",
             .Dimensions => "a dimension or position is outside the model range of 100000 mm",
@@ -111,9 +137,17 @@ priv fn IfcSource.length_at(s: IfcSource, record: StepRecord, at: u64) -> i64 fa
     s.length_nm(value)?
 }
 
-priv fn ifc_mm(nm: i64) -> i64 fails { IfcSkip } {
-    if nm % IFC_MM != 0 { fail .Why { reason: "not on a whole millimetre" } }
-    nm / IFC_MM
+priv fn ifc_face(nm: i64, round: bool, mut shift: i64) -> i64 fails { IfcSkip } {
+    let um = std.f64.round(nm.to_f64() / 1000.0).to_i64()
+    let up = um + 500
+    let whole = if up >= 0 { up / 1000 } else { -((999 - up) / 1000) }
+    let off = um - whole * 1000
+    let size = if off < 0 { -off } else { off }
+    if size > 2 {
+        if !round { fail .Why { reason: IFC_OFF_GRID.clone() } }
+        shift = std.num.max(shift, size)
+    }
+    whole
 }
 
 priv fn IfcSource.point(s: IfcSource, id: u64) -> IfcVec fails { IfcSkip } {
@@ -212,7 +246,12 @@ priv fn IfcSource.placement(s: IfcSource, record: StepRecord) -> IfcFrame fails 
     let frame = ifc_identity()
     let next = record.ref_at(5)
     let depth: u64 = 0
+    let based = s.base == 0
     while next is .Some(id) {
+        if id == s.base {
+            based = true
+            break
+        }
         if depth > 64 { fail .Why { reason: "cyclic placement" } }
         let place = s.file.record(id)
         if place.kind != "IFCLOCALPLACEMENT" { fail .Why { reason: "unsupported placement ${place.kind}" } }
@@ -221,6 +260,7 @@ priv fn IfcSource.placement(s: IfcSource, record: StepRecord) -> IfcFrame fails 
         next = place.ref_at(0)
         depth += 1
     }
+    if !based { fail .Why { reason: "placed outside the rotated building frame" } }
     frame
 }
 
@@ -349,14 +389,14 @@ priv fn IfcSource.extrusion(s: IfcSource, mut boxes: Vec<Block>, solid: StepReco
     for r in ifc_rectangles(points.view_of())? {
         let a = world.apply(IfcVec { x: r.x, y: r.y, z: 0 })
         let b = world.apply(IfcVec { x: r.to_x, y: r.to_y, z: along.z * depth })
-        let x = ifc_mm(std.num.min(a.x, b.x))?
-        let y = ifc_mm(std.num.min(a.y, b.y))?
-        let z = ifc_mm(std.num.min(a.z, b.z))?
+        let x = std.num.min(a.x, b.x)
+        let y = std.num.min(a.y, b.y)
+        let z = std.num.min(a.z, b.z)
         boxes.push(Block {
             host, x, y, z,
-            dx: ifc_mm(std.num.max(a.x, b.x))? - x,
-            dy: ifc_mm(std.num.max(a.y, b.y))? - y,
-            dz: ifc_mm(std.num.max(a.z, b.z))? - z,
+            dx: std.num.max(a.x, b.x) - x,
+            dy: std.num.max(a.y, b.y) - y,
+            dz: std.num.max(a.z, b.z) - z,
         })
     }
 }
@@ -380,8 +420,8 @@ priv fn IfcSource.items(s: IfcSource, mut boxes: Vec<Block>, representation: Ste
         let .Some(origin) = target.ref_at(2) else { fail .Why { reason: "mapped geometry without origin" } }
         moved.o = s.point(origin)?
         moved.x = s.direction(target, 0, moved.x)?
-        moved.y = s.direction(target, 1, moved.y)?
         moved.z = s.direction(target, 4, moved.z)?
+        moved.y = s.direction(target, 1, ifc_cross(moved.z, moved.x))?
         let .Some(base) = map.ref_at(0) else { fail .Why { reason: "mapped geometry without origin" } }
         s.items(mut boxes, s.follow(map, 1)?, frame.compose(moved.compose(s.axis(base)?)), host, depth + 1)?
     }
@@ -477,23 +517,33 @@ priv fn ifc_open(text: str) -> IfcSource fails { ImportError } {
     IfcSource { file: move file, unit, contained: move contained, parents: move parents }
 }
 
-priv fn ifc_storeys(s: IfcSource) -> Vec<IfcStorey> fails { ImportError } {
+priv fn ifc_rotated_base(s: IfcSource) -> u64 {
+    for kind in ["IFCBUILDING", "IFCSITE"] {
+        for record in s.file.records {
+            if record.kind != kind { continue }
+            let .Some(place) = record.ref_at(5) else { continue }
+            let frame = try s.placement(record)
+            if frame.is_err() { return place }
+        }
+    }
+    0
+}
+
+priv fn ifc_storeys(s: IfcSource, mut d: IfcDraft) -> Vec<IfcStorey> {
     let out: Vec<IfcStorey> = []
     for record in s.file.records {
         if record.kind != "IFCBUILDINGSTOREY" { continue }
-        let elevation = try {
+        try {
             let nm = if record.ref_at(5) is .Some(_) { s.placement(record)?.o.z } else { s.length_at(record, 9)? }
-            ifc_mm(nm)?
+            out.push(IfcStorey { id: record.id, elevation: nm })
         } catch {
-            IfcSkip.Why(_) => {
-                let fallback = try { ifc_mm(s.length_at(record, 9)?)? }
-                let .Ok(z) = fallback else { fail .Storeys }
-                z
-            },
+            IfcSkip.Why(reason) => { d.lose("IFCBUILDINGSTOREY", reason) },
         }
-        out.push(IfcStorey { id: record.id, elevation, level: 0 })
     }
-    if out.len() == 0 { fail .Storeys }
+    if out.len() == 0 {
+        out.push(IfcStorey { id: 0, elevation: 0 })
+        d.note("IFCBUILDINGSTOREY", "the file has no usable storey; one level was added at elevation 0")
+    }
     out.sort_by { a, b => a.elevation.cmp(b.elevation) }
     out
 }
@@ -532,8 +582,7 @@ priv fn ifc_member_kind(record: StepRecord) -> Option<str> {
     if kind == "" { .None } else { .Some(kind) }
 }
 
-priv fn IfcSource.stair(s: IfcSource, mut d: IfcDraft, record: StepRecord, level: u64) -> Stair fails { IfcSkip } {
-    let pieces = s.boxes(record.id)?
+priv fn IfcSource.stair(s: IfcSource, d: IfcDraft, pieces: [Block], level: u64) -> Stair fails { IfcSkip } {
     if pieces.len() % 4 != 0 { fail .Why { reason: "not a Hemaform half-turn stair" } }
     let first = pieces[0]
     let lower = d.levels[level]
@@ -555,29 +604,24 @@ priv fn IfcSource.stair(s: IfcSource, mut d: IfcDraft, record: StepRecord, level
                 break
             }
         }
-        if same {
-            d.next += 1
-            return stair
-        }
+        if same { return stair }
     }
     fail .Why { reason: "not a Hemaform half-turn stair" }
 }
 
-priv fn ifc_common_height(walls: [IfcWallItem], storey: u64, base: Option<i64>) -> Option<i64> {
+priv fn ifc_common_height(walls: [IfcWallItem], homes: [u64], storey: u64, base: Option<i64>) -> Option<i64> {
     let counts: Map<i64, u64> = Map.new()
-    for wall in walls {
-        if wall.storey != storey { continue }
-        if base is .Some(z) && wall.piece.z != z { continue }
-        counts.insert(wall.piece.dz, (counts.lookup(wall.piece.dz) ?? 0) + 1)
-    }
     let best: Option<i64> = .None
     let most: u64 = 0
-    for wall in walls {
-        if wall.storey != storey { continue }
-        let count = counts.lookup(wall.piece.dz) ?? 0
+    for i in 0..walls.len() {
+        if homes[i] != storey { continue }
+        let piece = walls[i].pieces[0]
+        if base is .Some(z) && piece.z != z { continue }
+        let count = (counts.lookup(piece.dz) ?? 0) + 1
+        counts.insert(piece.dz, count)
         if count > most {
             most = count
-            best = .Some(wall.piece.dz)
+            best = .Some(piece.dz)
         }
     }
     best
@@ -588,23 +632,62 @@ priv fn IfcSource.roofed(s: IfcSource, record: StepRecord) -> bool {
     s.parents.lookup(record.id) is .Some(parent) && s.file.record(parent).kind == "IFCROOF"
 }
 
-priv fn ifc_cut_plate(mut pieces: Vec<Block>, hole: Block) {
+priv fn ifc_overlap(a: Block, b: Block) -> bool {
+    a.x < b.x + b.dx && b.x < a.x + a.dx && a.y < b.y + b.dy && b.y < a.y + a.dy && a.z < b.z + b.dz && b.z < a.z + a.dz
+}
+
+priv fn ifc_touch(first: [Block], second: [Block]) -> bool {
+    for a in first {
+        for b in second {
+            if ifc_overlap(a, b) { return true }
+        }
+    }
+    false
+}
+
+priv fn ifc_subtract(mut pieces: Vec<Block>, hole: Block) {
     let out: Vec<Block> = []
     for p in pieces {
-        let left = std.num.max(p.x, hole.x)
-        let right = std.num.min(p.x + p.dx, hole.x + hole.dx)
-        let low = std.num.max(p.y, hole.y)
-        let high = std.num.min(p.y + p.dy, hole.y + hole.dy)
-        if left >= right || low >= high {
+        if !ifc_overlap(p, hole) {
             out.push(p)
             continue
         }
-        if p.x < left { out.push(Block { dx: left - p.x, ..p }) }
-        if right < p.x + p.dx { out.push(Block { x: right, dx: p.x + p.dx - right, ..p }) }
-        if p.y < low { out.push(Block { x: left, dx: right - left, dy: low - p.y, ..p }) }
-        if high < p.y + p.dy { out.push(Block { x: left, dx: right - left, y: high, dy: p.y + p.dy - high, ..p }) }
+        let x = std.num.max(p.x, hole.x)
+        let to_x = std.num.min(p.x + p.dx, hole.x + hole.dx)
+        let y = std.num.max(p.y, hole.y)
+        let to_y = std.num.min(p.y + p.dy, hole.y + hole.dy)
+        let z = std.num.max(p.z, hole.z)
+        let to_z = std.num.min(p.z + p.dz, hole.z + hole.dz)
+        if p.x < x { out.push(Block { dx: x - p.x, ..p }) }
+        if to_x < p.x + p.dx { out.push(Block { x: to_x, dx: p.x + p.dx - to_x, ..p }) }
+        if p.y < y { out.push(Block { x, dx: to_x - x, dy: y - p.y, ..p }) }
+        if to_y < p.y + p.dy { out.push(Block { x, dx: to_x - x, y: to_y, dy: p.y + p.dy - to_y, ..p }) }
+        if p.z < z { out.push(Block { x, dx: to_x - x, y, dy: to_y - y, dz: z - p.z, ..p }) }
+        if to_z < p.z + p.dz { out.push(Block { x, dx: to_x - x, y, dy: to_y - y, z: to_z, dz: p.z + p.dz - to_z, ..p }) }
     }
     pieces = move out
+}
+
+priv fn ifc_wall_body(pieces: [Block], holes: [Block]) -> Block fails { IfcSkip } {
+    let whole = pieces[0]
+    for p in pieces {
+        let x = std.num.min(whole.x, p.x)
+        let y = std.num.min(whole.y, p.y)
+        let z = std.num.min(whole.z, p.z)
+        whole = Block {
+            x, y, z,
+            dx: std.num.max(whole.x + whole.dx, p.x + p.dx) - x,
+            dy: std.num.max(whole.y + whole.dy, p.y + p.dy) - y,
+            dz: std.num.max(whole.z + whole.dz, p.z + p.dz) - z,
+            ..whole
+        }
+    }
+    if pieces.len() == 1 { return whole }
+    let rest: Vec<Block> = [whole]
+    for p in pieces { ifc_subtract(mut rest, p) }
+    for h in holes { ifc_subtract(mut rest, h) }
+    if rest.len() != 0 { fail .Why { reason: "shape is not a single box, even with its openings" } }
+    whole
 }
 
 priv fn ifc_is_bare_spatial(record: StepRecord) -> bool {
@@ -621,13 +704,13 @@ priv fn IfcSource.is_product(s: IfcSource, record: StepRecord) -> bool {
     record.ref_at(6) is .Some(shape) && s.file.record(shape).kind == "IFCPRODUCTDEFINITIONSHAPE"
 }
 
-pub fn building_from_ifc(text: str) -> IfcImport fails { ImportError } {
-    let s = ifc_open(text)?
-    let storeys = ifc_storeys(s)?
-    let d = IfcDraft { levels: [], owners: [], losses: [], notes: [] }
+priv fn ifc_gather(s: IfcSource, mut d: IfcDraft) -> IfcShapes {
+    let shapes = IfcShapes {
+        storeys: ifc_storeys(s, mut d),
+        walls: [], slabs: [], members: [], stairs: [], fills: Map.new(), filling: [],
+    }
 
     let voids: Map<u64, Vec<u64>> = Map.new()
-    let fills: Map<u64, u64> = Map.new()
     let voided: Set<u64> = Set.new()
     for record in s.file.records {
         if record.kind == "IFCRELVOIDSELEMENT" && record.ref_at(4) is .Some(host) && record.ref_at(5) is .Some(hole) {
@@ -637,25 +720,21 @@ pub fn building_from_ifc(text: str) -> IfcImport fails { ImportError } {
             voided.insert(hole)
         }
         if record.kind == "IFCRELFILLSELEMENT" && record.ref_at(4) is .Some(hole) && record.ref_at(5) is .Some(fill) {
-            fills.insert(hole, fill)
+            shapes.fills.insert(hole, fill)
         }
     }
 
-    let wall_items: Vec<IfcWallItem> = []
-    let slabs: Vec<u64> = []
-    let members: Vec<u64> = []
-    let stairs: Vec<u64> = []
-    let filling: Vec<u64> = []
     let containers: Set<u64> = Set.new()
     for (child, parent) in s.parents.entries() {
         if s.is_product(s.file.record(child)) { containers.insert(parent) }
     }
+    let consumed: Set<u64> = Set.new()
     for record in s.file.records {
         let kind = record.kind.clone()
         if !s.is_product(record) && !(s.contained.contains(record.id) && record.args.len() >= 7) { continue }
         if ifc_is_bare_spatial(record) { continue }
         if ifc_is_fill(kind) {
-            filling.push(record.id)
+            shapes.filling.push(record.id)
             continue
         }
         if ifc_is_opening(kind) {
@@ -669,251 +748,818 @@ pub fn building_from_ifc(text: str) -> IfcImport fails { ImportError } {
             d.lose(kind, "assembled from parts; only Hemaform half-turn stairs are supported")
             continue
         }
-        let is_member = ifc_member_kind(record).is_some()
-        if !is_member && !ifc_is_wall(kind) && !ifc_is_slab(kind) && kind != "IFCSTAIR" {
+        let member = ifc_member_kind(record)
+        if member.is_none() && !ifc_is_wall(kind) && !ifc_is_slab(kind) && kind != "IFCSTAIR" {
             d.lose(kind, "unsupported element type")
             continue
         }
-        if s.storey_of(record.id) is .None {
-            d.lose(kind, "not contained in a storey")
-            continue
-        }
-        if is_member {
-            members.push(record.id)
-        } else if ifc_is_slab(kind) {
-            slabs.push(record.id)
-        } else if kind == "IFCSTAIR" {
-            stairs.push(record.id)
-        } else {
-            try {
-                let piece = s.single_box(record.id)?
-                let turned = s.placement(record)?.x
-                if turned.z != 0 { fail IfcSkip.Why { reason: "wall axis is not horizontal" } }
-                let storey = s.storey_of(record.id) ?? 0
-                wall_items.push(IfcWallItem { id: record.id, storey, piece, vertical: turned.y != 0 })
-            } catch {
-                IfcSkip.Why(reason) => { d.lose(kind, reason) },
-            }
-        }
-    }
-
-    let primary: Map<u64, u64> = Map.new()
-    for i in 0..storeys.len() {
-        let storey = storeys[i]
-        let elevation = storey.elevation
-        let height = ifc_common_height(wall_items.view_of(), storey.id, .Some(elevation))
-            ?? ifc_common_height(wall_items.view_of(), storey.id, .None)
-            ?? 0
-        if height == 0 {
-            for id in slabs {
-                let record = s.file.record(id)
-                if s.storey_of(id) != .Some(storey.id) || !s.roofed(record) { continue }
-                let found = try s.boxes(id)
-                if found is .Ok(boxes) && boxes[0].z > elevation {
-                    height = boxes[0].z - elevation
-                    break
-                }
-            }
-            if height == 0 {
-                height = if i + 1 < storeys.len() && storeys[i + 1].elevation > elevation {
-                    storeys[i + 1].elevation - elevation
-                } else if d.levels.len() > 0 {
-                    d.levels[d.levels.len() - 1].height
-                } else {
-                    3000
-                }
-                d.note("IFCBUILDINGSTOREY", "has no walls or roof; storey height was assumed")
-            }
-        }
-        primary.insert(storey.id, d.add_level(storey.id, elevation, height))
-    }
-
-    let walls: Vec<Partition> = []
-    let wall_levels: Vec<u64> = []
-    let wall_ids: Map<u64, u64> = Map.new()
-    for item in wall_items {
-        let piece = item.piece
-        let level = primary.lookup(item.storey) ?? 0
-        if d.levels[level].elevation != piece.z || d.levels[level].height != piece.dz {
-            let found: Option<u64> = .None
-            for i in 0..d.levels.len() {
-                if d.owners[i] == item.storey && d.levels[i].elevation == piece.z && d.levels[i].height == piece.dz {
-                    found = .Some(i)
-                    break
-                }
-            }
-            level = match found {
-                .Some(i) => i,
-                .None => {
-                    d.note("IFCBUILDINGSTOREY", "extra level added for walls with another base or height")
-                    d.add_level(item.storey, piece.z, piece.dz)
-                },
-            }
-        }
-        wall_ids.insert(item.id, walls.len())
-        wall_levels.push(level)
-        walls.push(Partition {
-            id: d.claim(), level: d.levels[level].id, x: piece.x, y: piece.y, vertical: item.vertical,
-            span: if item.vertical { piece.dy } else { piece.dx },
-            thickness: if item.vertical { piece.dx } else { piece.dy },
-        })
-    }
-
-    let plates: Vec<Plate> = []
-    let consumed: Set<u64> = Set.new()
-    for id in slabs {
-        let record = s.file.record(id)
-        let kind = record.kind.clone()
-        let pieces = s.boxes(id) catch {
+        let pieces = s.boxes(record.id) catch {
             IfcSkip.Why(reason) => {
                 d.lose(kind, reason)
                 continue
             },
         }
-        for hole in voids.lookup(id) ?? [] {
-            try {
-                for cut in s.boxes(hole)? {
-                    for p in pieces {
-                        if cut.z > p.z || cut.z + cut.dz < p.z + p.dz { fail IfcSkip.Why { reason: "does not cut through the slab; slab kept solid" } }
-                    }
-                    ifc_cut_plate(mut pieces, cut)
+        if member is .Some(part) {
+            if voids.contains(record.id) { d.note(kind, "openings in this element are not cut") }
+            shapes.members.push(IfcMemberItem { id: record.id, kind: part.clone(), pieces: move pieces })
+        } else if ifc_is_slab(kind) {
+            let holes: Vec<Block> = []
+            for hole in voids.lookup(record.id) ?? [] {
+                consumed.insert(hole)
+                try {
+                    for cut in s.boxes(hole)? { holes.push(cut) }
+                } catch {
+                    IfcSkip.Why(reason) => { d.lose("IFCOPENINGELEMENT", "$reason (in a slab, left solid)") },
                 }
-                if fills.contains(hole) { d.note("IFCSLAB", "opening cut; its door or window is not imported") }
-                else { d.note("IFCSLAB", "opening cut into separate plates") }
-            } catch {
-                IfcSkip.Why(reason) => { d.lose("IFCOPENINGELEMENT", "$reason (in a slab, left solid)") },
             }
-            consumed.insert(hole)
+            shapes.slabs.push(IfcSlabItem { id: record.id, roof: s.roofed(record), pieces: move pieces, holes: move holes })
+        } else if kind == "IFCSTAIR" {
+            shapes.stairs.push(IfcStairItem { id: record.id, pieces: move pieces })
+        } else {
+            try {
+                let turned = s.placement(record)?.x
+                if turned.z != 0 { fail IfcSkip.Why { reason: "wall axis is not horizontal" } }
+                let holes: Vec<Block> = []
+                for hole in voids.lookup(record.id) ?? [] {
+                    consumed.insert(hole)
+                    try {
+                        holes.push(s.single_box(hole)?)
+                    } catch {
+                        IfcSkip.Why(reason) => { d.lose("IFCOPENINGELEMENT", reason) },
+                    }
+                }
+                shapes.walls.push(IfcWallItem { id: record.id, pieces: move pieces, vertical: turned.y != 0, holes: move holes })
+            } catch {
+                IfcSkip.Why(reason) => { d.lose(kind, reason) },
+            }
         }
-        if pieces.len() > 1 { d.note(kind, "outline split into several rectangular plates") }
-        let roof = s.roofed(record)
-        let storey = s.storey_of(id) ?? 0
-        let base = primary.lookup(storey) ?? 0
-        for p in pieces {
-            let found: Option<u64> = .None
-            for i in 0..d.levels.len() {
-                if d.owners[i] != storey { continue }
-                let level = d.levels[i]
-                let fits = if roof { level.elevation + level.height == p.z } else { level.elevation == p.z + p.dz }
-                if fits {
-                    found = .Some(i)
+    }
+    for record in s.file.records {
+        if record.kind != "IFCRELVOIDSELEMENT" { continue }
+        if record.ref_at(4) is .Some(host) && record.ref_at(5) is .Some(hole) && !consumed.contains(hole) {
+            if ifc_member_kind(s.file.record(host)).is_none() { d.lose("IFCOPENINGELEMENT", "host element was not imported") }
+        }
+    }
+    shapes
+}
+
+priv fn ifc_axis_offset(mut values: Vec<i64>, ground: Option<i64>) -> i64 {
+    if values.len() == 0 { return 0 }
+    values.sort()
+    let low = values[0]
+    let high = values[values.len() - 1]
+    if low >= -IFC_REACH && high <= IFC_REACH { return 0 }
+    if ground is .Some(z) && high - z <= IFC_REACH && z - low <= IFC_REACH { return z }
+    if high - low <= IFC_REACH * 2 { return low + (high - low) / 2 }
+    values[values.len() / 2]
+}
+
+priv fn ifc_phase(values: [i64]) -> i64 {
+    let counts: Map<i64, u64> = Map.new()
+    let best: i64 = 0
+    let phase: i64 = 0
+    let most: u64 = 0
+    for value in values {
+        let residue = (value % IFC_MM + IFC_MM) % IFC_MM
+        let bin = (residue + 500) / 1000 % 1000
+        let count = (counts.lookup(bin) ?? 0) + 1
+        counts.insert(bin, count)
+        if count > most {
+            most = count
+            best = bin
+            phase = residue
+        }
+    }
+    if best == 0 || (counts.lookup(0) ?? 0) == most { return 0 }
+    if phase > IFC_MM / 2 { phase - IFC_MM } else { phase }
+}
+
+priv fn ifc_whole(b: Block, phase: IfcVec, round: bool, mut shift: i64) -> Block fails { IfcSkip } {
+    let x = ifc_face(b.x - phase.x, round, mut shift)?
+    let y = ifc_face(b.y - phase.y, round, mut shift)?
+    let z = ifc_face(b.z - phase.z, round, mut shift)?
+    let dx = ifc_face(b.x + b.dx - phase.x, round, mut shift)? - x
+    let dy = ifc_face(b.y + b.dy - phase.y, round, mut shift)? - y
+    let dz = ifc_face(b.z + b.dz - phase.z, round, mut shift)? - z
+    if dx <= 0 || dy <= 0 || dz <= 0 { fail .Why { reason: "thinner than a millimetre on the grid" } }
+    Block { host: b.host, x, y, z, dx, dy, dz }
+}
+
+priv fn IfcDraft.snap(mut d: IfcDraft, id: u64, blocks: [Block], phase: IfcVec) -> Vec<Block> fails { IfcSkip } {
+    let out: Vec<Block> = []
+    let shift: i64 = 0
+    for b in blocks { out.push(ifc_whole(b, phase, d.round, mut shift)?) }
+    if shift > 0 { d.shifts.insert(id, shift) }
+    out
+}
+
+priv fn ifc_openings_on_grid(mut d: IfcDraft, holes: [Block], phase: IfcVec) -> Vec<Block> {
+    let out: Vec<Block> = []
+    for hole in holes {
+        try {
+            let shift: i64 = 0
+            out.push(ifc_whole(hole, phase, d.round, mut shift)?)
+            if shift > 0 { d.shifts.insert(hole.host, std.num.max(shift, d.shifts.lookup(hole.host) ?? 0)) }
+        } catch {
+            IfcSkip.Why(reason) => { d.lose("IFCOPENINGELEMENT", reason) },
+        }
+    }
+    out
+}
+
+priv fn ifc_grid_phase(shapes: IfcShapes) -> IfcVec {
+    let all: Vec<Block> = []
+    for wall in shapes.walls { for p in wall.pieces { all.push(p) } }
+    for slab in shapes.slabs { for p in slab.pieces { all.push(p) } }
+    if all.len() == 0 {
+        for member in shapes.members { for p in member.pieces { all.push(p) } }
+        for stair in shapes.stairs { for p in stair.pieces { all.push(p) } }
+    }
+    let xs: Vec<i64> = []
+    let ys: Vec<i64> = []
+    let zs: Vec<i64> = []
+    for b in all {
+        xs.push(b.x)
+        xs.push(b.x + b.dx)
+        ys.push(b.y)
+        ys.push(b.y + b.dy)
+        zs.push(b.z)
+        zs.push(b.z + b.dz)
+    }
+    IfcVec { x: ifc_phase(xs.view_of()), y: ifc_phase(ys.view_of()), z: ifc_phase(zs.view_of()) }
+}
+
+priv fn ifc_grid(s: IfcSource, mut d: IfcDraft, mut shapes: IfcShapes) -> IfcVec {
+    let phase = ifc_grid_phase(shapes)
+
+    let walls: Vec<IfcWallItem> = []
+    for wall in shapes.walls {
+        try {
+            let pieces = d.snap(wall.id, wall.pieces.view_of(), phase)?
+            let holes = ifc_openings_on_grid(mut d, wall.holes.view_of(), phase)
+            walls.push(IfcWallItem { id: wall.id, pieces: move pieces, vertical: wall.vertical, holes: move holes })
+        } catch {
+            IfcSkip.Why(reason) => {
+                d.lose(s.file.record(wall.id).kind.clone(), reason)
+                for _ in wall.holes { d.lose("IFCOPENINGELEMENT", "host element was left out") }
+            },
+        }
+    }
+    shapes.walls = move walls
+    let slabs: Vec<IfcSlabItem> = []
+    for slab in shapes.slabs {
+        try {
+            let pieces = d.snap(slab.id, slab.pieces.view_of(), phase)?
+            let holes = ifc_openings_on_grid(mut d, slab.holes.view_of(), phase)
+            slabs.push(IfcSlabItem { id: slab.id, roof: slab.roof, pieces: move pieces, holes: move holes })
+        } catch {
+            IfcSkip.Why(reason) => {
+                d.lose(s.file.record(slab.id).kind.clone(), reason)
+                for _ in slab.holes { d.lose("IFCOPENINGELEMENT", "host element was left out") }
+            },
+        }
+    }
+    shapes.slabs = move slabs
+    let members: Vec<IfcMemberItem> = []
+    for member in shapes.members {
+        try {
+            let pieces = d.snap(member.id, member.pieces.view_of(), phase)?
+            members.push(IfcMemberItem { id: member.id, kind: member.kind.clone(), pieces: move pieces })
+        } catch {
+            IfcSkip.Why(reason) => { d.lose(s.file.record(member.id).kind.clone(), reason) },
+        }
+    }
+    shapes.members = move members
+    let stairs: Vec<IfcStairItem> = []
+    for stair in shapes.stairs {
+        try {
+            let pieces = d.snap(stair.id, stair.pieces.view_of(), phase)?
+            stairs.push(IfcStairItem { id: stair.id, pieces: move pieces })
+        } catch {
+            IfcSkip.Why(reason) => { d.lose(s.file.record(stair.id).kind.clone(), reason) },
+        }
+    }
+    shapes.stairs = move stairs
+    let storeys: Vec<IfcStorey> = []
+    for storey in shapes.storeys {
+        try {
+            let shift: i64 = 0
+            storeys.push(IfcStorey { id: storey.id, elevation: ifc_face(storey.elevation - phase.z, d.round, mut shift)? })
+            if shift > 0 { d.shifts.insert(storey.id, shift) }
+        } catch {
+            IfcSkip.Why(reason) => { d.lose("IFCBUILDINGSTOREY", reason) },
+        }
+    }
+    if storeys.len() == 0 {
+        storeys.push(IfcStorey { id: 0, elevation: 0 })
+        d.note("IFCBUILDINGSTOREY", "the file has no usable storey; one level was added at elevation 0")
+    }
+    shapes.storeys = move storeys
+    phase
+}
+
+priv fn ifc_shift(mut blocks: Vec<Block>, o: IfcVec) {
+    for b in mut blocks {
+        b.x -= o.x
+        b.y -= o.y
+        b.z -= o.z
+    }
+}
+
+priv fn ifc_decimal(nm: i64) -> str {
+    let size = if nm < 0 { -nm } else { nm }
+    let text = if nm < 0 { "-" } else { "" }
+    std.text.push_i64(mut text, size / IFC_MM)
+    let rest = size % IFC_MM
+    if rest == 0 { return text }
+    text.push(".")
+    let place = IFC_MM / 10
+    while rest > 0 {
+        std.text.push_i64(mut text, rest / place)
+        rest = rest % place
+        place = place / 10
+    }
+    text
+}
+
+priv fn ifc_recentre(mut shapes: IfcShapes, mut d: IfcDraft, phase: IfcVec) {
+    let all: Vec<Block> = []
+    for wall in shapes.walls { for p in wall.pieces { all.push(p) } }
+    for slab in shapes.slabs { for p in slab.pieces { all.push(p) } }
+    for member in shapes.members { for p in member.pieces { all.push(p) } }
+    for stair in shapes.stairs { for p in stair.pieces { all.push(p) } }
+    let xs = [b.x for b in all]
+    let ys = [b.y for b in all]
+    let zs: Vec<i64> = []
+    for b in all {
+        zs.push(b.z)
+        zs.push(b.z + b.dz)
+    }
+    for storey in shapes.storeys { zs.push(storey.elevation) }
+    let offset = IfcVec {
+        x: ifc_axis_offset(mut xs, .None),
+        y: ifc_axis_offset(mut ys, .None),
+        z: ifc_axis_offset(mut zs, .Some(shapes.storeys[0].elevation)),
+    }
+    let total = IfcVec {
+        x: offset.x * IFC_MM + phase.x,
+        y: offset.y * IFC_MM + phase.y,
+        z: offset.z * IFC_MM + phase.z,
+    }
+    if total.x == 0 && total.y == 0 && total.z == 0 { return }
+    d.note("IFC", "site offset subtracted from all coordinates: X ${ifc_decimal(total.x)} Y ${ifc_decimal(total.y)} Z ${ifc_decimal(total.z)} mm")
+    for wall in mut shapes.walls {
+        ifc_shift(mut wall.pieces, offset)
+        ifc_shift(mut wall.holes, offset)
+    }
+    for slab in mut shapes.slabs {
+        ifc_shift(mut slab.pieces, offset)
+        ifc_shift(mut slab.holes, offset)
+    }
+    for member in mut shapes.members { ifc_shift(mut member.pieces, offset) }
+    for stair in mut shapes.stairs { ifc_shift(mut stair.pieces, offset) }
+    for storey in mut shapes.storeys { storey.elevation -= offset.z }
+}
+
+priv fn ifc_cut(s: IfcSource, mut d: IfcDraft, mut shapes: IfcShapes) {
+    let walls: Vec<IfcWallItem> = []
+    for wall in shapes.walls {
+        try {
+            let body = ifc_wall_body(wall.pieces.view_of(), wall.holes.view_of())?
+            walls.push(IfcWallItem { id: wall.id, pieces: [body], vertical: wall.vertical, holes: wall.holes.clone() })
+        } catch {
+            IfcSkip.Why(reason) => {
+                d.lose(s.file.record(wall.id).kind.clone(), reason)
+                for _ in wall.holes { d.lose("IFCOPENINGELEMENT", "host element was left out") }
+            },
+        }
+    }
+    shapes.walls = move walls
+    for slab in mut shapes.slabs {
+        let kind = s.file.record(slab.id).kind.clone()
+        let applied: Vec<Block> = []
+        for hole in slab.holes {
+            let through = true
+            for p in slab.pieces {
+                if ifc_overlap(p, Block { z: p.z, dz: p.dz, ..hole }) && (hole.z > p.z || hole.z + hole.dz < p.z + p.dz) { through = false }
+            }
+            if !through {
+                d.lose("IFCOPENINGELEMENT", "does not cut through the slab; slab kept solid")
+                continue
+            }
+            ifc_subtract(mut slab.pieces, hole)
+            applied.push(hole)
+            if shapes.fills.contains(hole.host) { d.note(kind, "opening cut; its door or window is not imported") }
+            else { d.note(kind, "opening cut into separate plates") }
+        }
+        if slab.pieces.len() > 1 { d.note(kind, "outline split into several rectangular plates") }
+        slab.holes = move applied
+    }
+    for member in shapes.members {
+        if member.pieces.len() > 1 { d.note(s.file.record(member.id).kind.clone(), "split into several rectangular members") }
+    }
+}
+
+priv fn ifc_within(value: i64) -> bool {
+    value >= -IFC_REACH && value <= IFC_REACH
+}
+
+priv fn ifc_fits(b: Block) -> bool {
+    ifc_within(b.x) && ifc_within(b.y) && ifc_within(b.z) && ifc_within(b.z + b.dz)
+        && b.dx > 0 && b.dx <= IFC_REACH && b.dy > 0 && b.dy <= IFC_REACH && b.dz > 0 && b.dz <= IFC_REACH
+}
+
+priv fn ifc_limit_pieces(s: IfcSource, mut d: IfcDraft, mut pieces: Vec<Block>) {
+    let kept: Vec<Block> = []
+    for p in pieces {
+        if ifc_fits(p) { kept.push(p) }
+        else { d.lose(s.file.record(p.host).kind.clone(), "outside the model range of 100000 mm") }
+    }
+    pieces = move kept
+}
+
+priv fn ifc_limit(s: IfcSource, mut d: IfcDraft, mut shapes: IfcShapes) {
+    let walls: Vec<IfcWallItem> = []
+    for wall in shapes.walls {
+        if ifc_fits(wall.pieces[0]) {
+            walls.push(wall.clone())
+            continue
+        }
+        d.lose(s.file.record(wall.id).kind.clone(), "outside the model range of 100000 mm")
+        for _ in wall.holes { d.lose("IFCOPENINGELEMENT", "host element was left out") }
+    }
+    shapes.walls = move walls
+    for slab in mut shapes.slabs { ifc_limit_pieces(s, mut d, mut slab.pieces) }
+    for member in mut shapes.members { ifc_limit_pieces(s, mut d, mut member.pieces) }
+    for stair in mut shapes.stairs { ifc_limit_pieces(s, mut d, mut stair.pieces) }
+    let storeys = [storey for storey in shapes.storeys if ifc_within(storey.elevation)]
+    if storeys.len() == 0 { storeys.push(IfcStorey { id: 0, elevation: 0 }) }
+    shapes.storeys = move storeys
+}
+
+priv fn IfcSource.home(s: IfcSource, mut d: IfcDraft, storeys: [IfcStorey], id: u64, z: i64) -> u64 {
+    if s.storey_of(id) is .Some(storey) {
+        for i in 0..storeys.len() {
+            if storeys[i].id == storey { return i }
+        }
+    }
+    let best: u64 = 0
+    for i in 0..storeys.len() {
+        if storeys[i].elevation <= z { best = i }
+    }
+    if storeys[0].id != 0 { d.note(s.file.record(id).kind.clone(), "not contained in a storey; placed on a level by elevation") }
+    best
+}
+
+priv fn IfcDraft.level_for(mut d: IfcDraft, owner: u64, elevation: i64, height: i64, reason: str) -> u64 {
+    for i in 0..d.levels.len() {
+        if d.owners[i] == owner && d.levels[i].elevation == elevation && d.levels[i].height == height { return i }
+    }
+    d.note("IFCBUILDINGSTOREY", reason)
+    d.add_level(owner, elevation, height)
+}
+
+priv fn IfcDraft.plate_level(mut d: IfcDraft, owner: u64, base: u64, roof: bool, piece: Block) -> u64 {
+    for i in 0..d.levels.len() {
+        if d.owners[i] != owner { continue }
+        let level = d.levels[i]
+        let fits = if roof { level.elevation + level.height == piece.z } else { level.elevation == piece.z + piece.dz }
+        if fits { return i }
+    }
+    let elevation = d.levels[base].elevation
+    let height = d.levels[base].height
+    let reason = "extra level added for a slab at another height"
+    if !roof { return d.level_for(owner, piece.z + piece.dz, height, reason) }
+    if piece.z > elevation && piece.z - elevation <= IFC_REACH { return d.level_for(owner, elevation, piece.z - elevation, reason) }
+    d.level_for(owner, std.num.max(piece.z - height, -IFC_REACH), height, reason)
+}
+
+priv fn ifc_aperture(mut d: IfcDraft, wall: Partition, level: Level, cut: Block) -> Aperture fails { IfcSkip } {
+    let (from, size, low, deep) = if wall.vertical { (cut.y, cut.dy, cut.x, cut.dx) } else { (cut.x, cut.dx, cut.y, cut.dy) }
+    let start = if wall.vertical { wall.y } else { wall.x }
+    let face = if wall.vertical { wall.x } else { wall.y }
+    if low > face || low + deep < face + wall.thickness {
+        fail .Why { reason: "does not cut through the wall; wall kept solid" }
+    }
+    let offset = std.num.max(from - start, 0)
+    let end = std.num.min(from + size - start, wall.span)
+    let sill = std.num.max(cut.z - level.elevation, 0)
+    let top = std.num.min(cut.z + cut.dz - level.elevation, level.height)
+    if offset >= end || sill >= top { fail .Why { reason: "does not intersect its wall" } }
+    if offset != from - start || end != from + size - start || sill != cut.z - level.elevation
+        || top != cut.z + cut.dz - level.elevation {
+        d.note("IFCOPENINGELEMENT", "trimmed to the extent of its wall")
+    }
+    Aperture { id: cut.host, host: wall.id, offset, width: end - offset, height: top - sill, sill }
+}
+
+priv fn ifc_clashes(holes: [Aperture], a: Aperture) -> bool {
+    for b in holes {
+        if a.offset < b.offset + b.width && b.offset < a.offset + a.width
+            && a.sill < b.sill + b.height && b.sill < a.sill + a.height { return true }
+    }
+    false
+}
+
+priv fn ifc_wall_block(w: Partition, from: i64, length: i64, z: i64, height: i64) -> Block {
+    if w.vertical {
+        Block { host: 0, x: w.x, y: w.y + from, z, dx: w.thickness, dy: length, dz: height }
+    } else {
+        Block { host: 0, x: w.x + from, y: w.y, z, dx: length, dy: w.thickness, dz: height }
+    }
+}
+
+priv fn ifc_wall_boxes(w: Partition, level: Level, holes: [Aperture]) -> Vec<Block> {
+    let pieces: Vec<Block> = [ifc_wall_block(w, 0, w.span, level.elevation, level.height)]
+    for a in holes { ifc_subtract(mut pieces, ifc_wall_block(w, a.offset, a.width, level.elevation + a.sill, a.height)) }
+    pieces
+}
+
+priv fn ifc_volume(boxes: [Block]) -> i64 {
+    let total: i64 = 0
+    for b in boxes { total += b.dx * b.dy * b.dz }
+    total
+}
+
+priv fn ifc_allowed(a: IfcElement, b: IfcElement) -> bool {
+    (a.column && (b.rank == 0 || b.beam)) || (b.column && (a.rank == 0 || a.beam))
+        || (a.rank == 3 && b.rank == 1) || (b.rank == 3 && a.rank == 1)
+}
+
+priv fn ifc_sweep(elements: [IfcElement], mut rivals: Vec<Vec<u64>>, mut columns: Vec<Vec<u64>>) {
+    let boxes: Vec<Block> = []
+    for i in 0..elements.len() {
+        rivals.push([])
+        columns.push([])
+        for b in elements[i].boxes { boxes.push(Block { host: i, ..b }) }
+    }
+    boxes.sort_by { a, b => a.x.cmp(b.x) }
+    let active: Vec<Block> = []
+    for b in boxes {
+        let index: u64 = 0
+        while index < active.len() {
+            let a = active[index]
+            if a.x + a.dx <= b.x {
+                let last = active[active.len() - 1]
+                active[index] = last
+                active.pop() ?? last
+                continue
+            }
+            index += 1
+            if a.host == b.host || !ifc_overlap(a, b) { continue }
+            if !ifc_allowed(elements[a.host], elements[b.host]) {
+                rivals[a.host].push(b.host)
+                rivals[b.host].push(a.host)
+            } else if elements[a.host].column {
+                columns[b.host].push(a.host)
+            } else if elements[b.host].column {
+                columns[a.host].push(b.host)
+            }
+        }
+        active.push(b)
+    }
+}
+
+priv fn ifc_trimmed(wall: Partition, other: Partition) -> Option<(i64, i64)> {
+    if wall.vertical == other.vertical { return .None }
+    let low = if wall.vertical { other.y } else { other.x }
+    let high = low + other.thickness
+    let start = if wall.vertical { wall.y } else { wall.x }
+    let end = start + wall.span
+    if low <= start && start < high && high < end { return .Some((high - start, end - high)) }
+    if start < low && low < end && end <= high { return .Some((0, low - start)) }
+    .None
+}
+
+priv fn ifc_join(mut d: IfcDraft, mut walls: Vec<IfcWall>, mut elements: Vec<IfcElement>, victim: u64, other: u64) -> bool {
+    let at = elements[victim].index
+    let .Some((shift, span)) = ifc_trimmed(walls[at].wall, walls[elements[other].index].wall) else { return false }
+    let wall = walls[at].wall
+    if wall.vertical { wall.y += shift } else { wall.x += shift }
+    wall.span = span
+    let holes: Vec<Aperture> = []
+    let changed: u64 = 0
+    let removed: u64 = 0
+    for a in walls[at].holes {
+        let offset = std.num.max(a.offset - shift, 0)
+        let width = std.num.min(a.offset - shift + a.width, span) - offset
+        if width <= 0 {
+            removed += 1
+            continue
+        }
+        if width != a.width { changed += 1 }
+        holes.push(Aperture { offset, width, ..a })
+    }
+    let boxes = ifc_wall_boxes(wall, d.levels[walls[at].level], holes.view_of())
+    if ifc_touch(boxes.view_of(), elements[other].boxes.view_of()) { return false }
+    for _ in 0..changed { d.note("IFCOPENINGELEMENT", "narrowed by a joined-corner trim") }
+    for _ in 0..removed { d.lose("IFCOPENINGELEMENT", "removed by a joined-corner trim") }
+    d.note("IFCWALL", "end trimmed at a joined corner")
+    walls[at].wall = wall
+    walls[at].holes = move holes
+    elements[victim].boxes = move boxes
+    true
+}
+
+priv fn IfcDraft.conflict(mut d: IfcDraft, kind: str, loser: u64, winner: u64) {
+    d.conflicts += 1
+    if d.conflicts <= IFC_LISTED_CONFLICTS { d.lose(kind, "#$loser overlaps #$winner and was left out") }
+    else { d.lose(kind, "overlaps a higher-priority element and was left out") }
+}
+
+priv fn IfcSource.resolve(s: IfcSource, mut d: IfcDraft, mut walls: Vec<IfcWall>, mut elements: Vec<IfcElement>) -> Vec<bool> {
+    let rivals: Vec<Vec<u64>> = []
+    let columns: Vec<Vec<u64>> = []
+    ifc_sweep(elements.view_of(), mut rivals, mut columns)
+    let order: Vec<u64> = [i for i in 0..elements.len()]
+    order.sort_by { i, j => match elements[i].rank.cmp(elements[j].rank) {
+        .Equal => match elements[j].volume.cmp(elements[i].volume) { .Equal => i.cmp(j), by => by },
+        by => by,
+    } }
+    let kept: Vec<bool> = [false for _ in 0..elements.len()]
+    for i in order {
+        let keep = true
+        for j in rivals[i] {
+            if !kept[j] || !ifc_touch(elements[i].boxes.view_of(), elements[j].boxes.view_of()) { continue }
+            if elements[i].rank == 0 && elements[j].rank == 0
+                && (ifc_join(mut d, mut walls, mut elements, i, j) || ifc_join(mut d, mut walls, mut elements, j, i)) { continue }
+            d.conflict(s.file.record(elements[i].step).kind.clone(), elements[i].step, elements[j].step)
+            keep = false
+            break
+        }
+        kept[i] = keep
+    }
+    for i in 0..elements.len() {
+        if !kept[i] || columns[i].len() == 0 { continue }
+        let rest = elements[i].boxes.clone()
+        let by: u64 = 0
+        for column in columns[i] {
+            if !kept[column] { continue }
+            for b in elements[column].boxes { ifc_subtract(mut rest, b) }
+            by = elements[column].step
+        }
+        if rest.len() == 0 && by != 0 {
+            kept[i] = false
+            d.conflict(s.file.record(elements[i].step).kind.clone(), elements[i].step, by)
+        }
+    }
+    kept
+}
+
+priv fn ifc_draft(round: bool) -> IfcDraft {
+    IfcDraft { levels: [], owners: [], losses: [], notes: [], round, got: Set.new(), shifts: Map.new() }
+}
+
+priv fn ifc_report_rounding(s: IfcSource, mut d: IfcDraft) {
+    let count: u64 = 0
+    let largest: i64 = 0
+    for id in d.got.items_view() {
+        let .Some(shift) = d.shifts.lookup(id) else { continue }
+        largest = std.num.max(largest, shift)
+        let kind = s.file.record(id).kind.clone()
+        if kind == "IFCBUILDINGSTOREY" {
+            d.note(kind, "elevation rounded to a whole millimetre")
+        } else {
+            count += 1
+            d.note(kind, "rounded to the millimetre grid")
+        }
+    }
+    if largest > 0 {
+        d.note("IFC", "$count elements rounded; largest face shift ${ifc_decimal(largest * 1000)} mm")
+    }
+}
+
+priv fn ifc_gained(s: IfcSource, from: Set<u64>, to: Set<u64>) -> u64 {
+    let count: u64 = 0
+    for id in to.items_view() {
+        if !from.contains(id) && s.file.record(id).kind != "IFCBUILDINGSTOREY" { count += 1 }
+    }
+    count
+}
+
+priv fn ifc_offer_rounding(s: IfcSource, mut d: IfcDraft) {
+    let rounded = ifc_draft(true)
+    if (try ifc_build(s, mut rounded)).is_err() { return }
+    let gained = ifc_gained(s, d.got, rounded.got)
+    if gained == 0 { return }
+    let displaced = ifc_gained(s, rounded.got, d.got)
+    let price = if displaced == 0 { "" } else { " and leave out $displaced that import now" }
+    d.note("IFC", "--round would recover $gained elements$price")
+}
+
+pub fn building_from_ifc(text: str, round: bool) -> IfcImport fails { ImportError } {
+    let s = ifc_open(text)?
+    s.base = ifc_rotated_base(s)
+    let d = ifc_draft(round)
+    let building = ifc_build(s, mut d)?
+    if !round && (d.losses.find_index { loss => loss.reason == IFC_OFF_GRID }).is_some() {
+        ifc_offer_rounding(s, mut d)
+    }
+    IfcImport { building: move building, losses: d.losses.clone(), notes: d.notes.clone() }
+}
+
+priv fn ifc_build(s: IfcSource, mut d: IfcDraft) -> Building fails { ImportError } {
+    if s.base != 0 { d.note("IFC", "the site or building is rotated by other than quarter turns; coordinates are relative to it") }
+    let shapes = ifc_gather(s, mut d)
+    let phase = ifc_grid(s, mut d, mut shapes)
+    ifc_recentre(mut shapes, mut d, phase)
+    ifc_cut(s, mut d, mut shapes)
+    ifc_limit(s, mut d, mut shapes)
+
+    let storeys = shapes.storeys.view_of()
+    let homes: Vec<u64> = [s.home(mut d, storeys, wall.id, wall.pieces[0].z) for wall in shapes.walls]
+    let primary: Vec<u64> = []
+    for i in 0..storeys.len() {
+        let storey = storeys[i]
+        let elevation = storey.elevation
+        let height = ifc_common_height(shapes.walls.view_of(), homes.view_of(), i, .Some(elevation))
+            ?? ifc_common_height(shapes.walls.view_of(), homes.view_of(), i, .None)
+            ?? 0
+        if height == 0 {
+            for slab in shapes.slabs {
+                if !slab.roof || slab.pieces.len() == 0 || s.storey_of(slab.id) != .Some(storey.id) { continue }
+                let top = slab.pieces[0].z
+                if top > elevation && top - elevation <= IFC_REACH {
+                    height = top - elevation
                     break
                 }
             }
-            let level = match found {
-                .Some(i) => i,
-                .None => {
-                    d.note("IFCBUILDINGSTOREY", "extra level added for a slab at another height")
-                    let elevation = d.levels[base].elevation
-                    let height = d.levels[base].height
-                    if !roof {
-                        d.add_level(storey, p.z + p.dz, height)
-                    } else if p.z > elevation {
-                        d.add_level(storey, elevation, p.z - elevation)
-                    } else {
-                        d.add_level(storey, p.z - height, height)
-                    }
-                },
+        }
+        if height == 0 {
+            height = if i + 1 < storeys.len() && storeys[i + 1].elevation > elevation
+                && storeys[i + 1].elevation - elevation <= IFC_REACH {
+                storeys[i + 1].elevation - elevation
+            } else if d.levels.len() > 0 {
+                d.levels[d.levels.len() - 1].height
+            } else {
+                3000
             }
+            d.note("IFCBUILDINGSTOREY", "has no walls or roof; storey height was assumed")
+        }
+        primary.push(d.add_level(storey.id, elevation, height))
+    }
+
+    let walls: Vec<IfcWall> = []
+    let elements: Vec<IfcElement> = []
+    for i in 0..shapes.walls.len() {
+        let item_id = shapes.walls[i].id
+        let piece = shapes.walls[i].pieces[0]
+        let vertical = shapes.walls[i].vertical
+        let level = primary[homes[i]]
+        if d.levels[level].elevation != piece.z || d.levels[level].height != piece.dz {
+            level = d.level_for(storeys[homes[i]].id, piece.z, piece.dz, "extra level added for walls with another base or height")
+        }
+        let wall = Partition {
+            id: item_id, level: d.levels[level].id, x: piece.x, y: piece.y, vertical,
+            span: if vertical { piece.dy } else { piece.dx },
+            thickness: if vertical { piece.dx } else { piece.dy },
+        }
+        let holes: Vec<Aperture> = []
+        for cut in shapes.walls[i].holes {
+            try {
+                let a = ifc_aperture(mut d, wall, d.levels[level], cut)?
+                if ifc_clashes(holes.view_of(), a) { fail IfcSkip.Why { reason: "overlaps another opening in the same wall" } }
+                holes.push(a)
+            } catch {
+                IfcSkip.Why(reason) => { d.lose("IFCOPENINGELEMENT", reason) },
+            }
+        }
+        let boxes = ifc_wall_boxes(wall, d.levels[level], holes.view_of())
+        elements.push(IfcElement {
+            rank: 0, step: item_id, index: walls.len(), column: false, beam: false,
+            volume: ifc_volume(boxes.view_of()), boxes: move boxes,
+        })
+        walls.push(IfcWall { step: item_id, level, wall, holes: move holes })
+    }
+
+    let plates: Vec<Plate> = []
+    for slab in shapes.slabs {
+        if slab.pieces.len() == 0 { continue }
+        let home = s.home(mut d, storeys, slab.id, slab.pieces[0].z + slab.pieces[0].dz)
+        for p in slab.pieces {
+            let level = d.plate_level(storeys[home].id, primary[home], slab.roof, p)
+            elements.push(IfcElement {
+                rank: 1, step: slab.id, index: plates.len(), column: false, beam: false,
+                volume: ifc_volume([p]), boxes: [p],
+            })
             plates.push(Plate {
-                id: d.claim(), level: d.levels[level].id, roof, x: p.x, y: p.y,
+                id: 0, level: d.levels[level].id, roof: slab.roof, x: p.x, y: p.y,
                 width: p.dx, depth: p.dy, thickness: p.dz,
             })
         }
     }
 
+    let parts: Vec<Member> = []
+    for item in shapes.members {
+        if item.pieces.len() == 0 { continue }
+        let level = d.levels[primary[s.home(mut d, storeys, item.id, item.pieces[0].z)]].id
+        for p in item.pieces {
+            elements.push(IfcElement {
+                rank: 2, step: item.id, index: parts.len(), column: item.kind == "column", beam: item.kind == "beam",
+                volume: ifc_volume([p]), boxes: [p],
+            })
+            parts.push(Member { id: 0, level, kind: item.kind.clone(), x: p.x, y: p.y, z: p.z, dx: p.dx, dy: p.dy, dz: p.dz })
+        }
+    }
+
+    let flights: Vec<Stair> = []
+    for item in shapes.stairs {
+        if item.pieces.len() == 0 { continue }
+        try {
+            let level = primary[s.home(mut d, storeys, item.id, item.pieces[0].z)]
+            flights.push(s.stair(d, item.pieces.view_of(), level)?)
+            elements.push(IfcElement {
+                rank: 3, step: item.id, index: flights.len() - 1, column: false, beam: false,
+                volume: ifc_volume(item.pieces.view_of()), boxes: item.pieces.clone(),
+            })
+        } catch {
+            IfcSkip.Why(reason) => { d.lose(s.file.record(item.id).kind.clone(), reason) },
+        }
+    }
+
+    let kept = s.resolve(mut d, mut walls, mut elements)
+    let out_walls: Vec<Partition> = []
     let openings: Vec<Aperture> = []
+    let out_plates: Vec<Plate> = []
+    let members: Vec<Member> = []
+    let stairs: Vec<Stair> = []
     let filled: Set<u64> = Set.new()
-    for item in wall_items {
-        let .Some(index) = wall_ids.lookup(item.id) else { continue }
-        let wall = walls[index]
-        let level = d.levels[wall_levels[index]]
-        for hole in voids.lookup(item.id) ?? [] {
-            consumed.insert(hole)
-            try {
-                let cut = s.single_box(hole)?
-                let (from, size, low, deep) = if wall.vertical { (cut.y, cut.dy, cut.x, cut.dx) } else { (cut.x, cut.dx, cut.y, cut.dy) }
-                let start = if wall.vertical { wall.y } else { wall.x }
-                let face = if wall.vertical { wall.x } else { wall.y }
-                if low > face || low + deep < face + wall.thickness {
-                    fail IfcSkip.Why { reason: "does not cut through the wall; wall kept solid" }
-                }
-                let offset = std.num.max(from - start, 0)
-                let end = std.num.min(from + size - start, wall.span)
-                let sill = std.num.max(cut.z - level.elevation, 0)
-                let top = std.num.min(cut.z + cut.dz - level.elevation, level.height)
-                if offset >= end || sill >= top { fail IfcSkip.Why { reason: "does not intersect its wall" } }
-                if offset != from - start || end != from + size - start || sill != cut.z - level.elevation
-                    || top != cut.z + cut.dz - level.elevation {
-                    d.note("IFCOPENINGELEMENT", "trimmed to the extent of its wall")
-                }
-                if fills.lookup(hole) is .Some(fill) {
+    let used: Set<u64> = Set.new()
+    for i in primary { used.insert(d.levels[i].id) }
+    for i in 0..elements.len() {
+        let at = elements[i].index
+        if elements[i].rank == 0 {
+            if !kept[i] {
+                for _ in walls[at].holes { d.lose("IFCOPENINGELEMENT", "host element was left out") }
+                continue
+            }
+            let wall = walls[at].wall
+            wall.id = d.claim()
+            used.insert(wall.level)
+            d.got.insert(walls[at].step)
+            out_walls.push(wall)
+            for a in walls[at].holes {
+                if shapes.fills.lookup(a.id) is .Some(fill) {
                     let kind = s.file.record(fill).kind.clone()
                     if ifc_is_fill(kind) {
                         filled.insert(fill)
-                        if kind.starts_with("IFCDOOR") != (sill == 0) {
+                        d.got.insert(fill)
+                        if kind.starts_with("IFCDOOR") != (a.sill == 0) {
                             d.note(kind, "door or window type follows the sill height in Hemaform")
                         }
                     }
                 } else {
                     d.note("IFCOPENINGELEMENT", "empty opening becomes a door or window")
                 }
-                openings.push(Aperture { id: d.claim(), host: wall.id, offset, width: end - offset, height: top - sill, sill })
-            } catch {
-                IfcSkip.Why(reason) => { d.lose("IFCOPENINGELEMENT", reason) },
+                d.got.insert(a.id)
+                openings.push(Aperture { id: d.claim(), host: wall.id, ..a })
             }
+        } else if !kept[i] {
+            continue
+        } else if elements[i].rank == 1 {
+            let plate = plates[at]
+            plate.id = d.claim()
+            used.insert(plate.level)
+            d.got.insert(elements[i].step)
+            out_plates.push(plate)
+        } else if elements[i].rank == 2 {
+            let part = parts[at].clone()
+            part.id = d.claim()
+            used.insert(part.level)
+            d.got.insert(elements[i].step)
+            members.push(move part)
+        } else {
+            let stair = flights[at]
+            stair.id = d.claim()
+            used.insert(stair.level)
+            used.insert(stair.upper)
+            d.got.insert(elements[i].step)
+            stairs.push(stair)
         }
     }
-    for record in s.file.records {
-        if record.kind != "IFCRELVOIDSELEMENT" { continue }
-        if record.ref_at(5) is .Some(hole) && !consumed.contains(hole) {
-            d.lose("IFCOPENINGELEMENT", "host element was not imported")
-        }
+    for slab in shapes.slabs {
+        if !d.got.contains(slab.id) { continue }
+        for hole in slab.holes { d.got.insert(hole.host) }
     }
-    for fill in filling {
+    for i in 0..storeys.len() {
+        if storeys[i].id != 0 { d.got.insert(storeys[i].id) }
+    }
+    ifc_report_rounding(s, mut d)
+    for fill in shapes.filling {
         if !filled.contains(fill) { d.lose(s.file.record(fill).kind.clone(), "does not fill an imported wall opening") }
-    }
-
-    let flights: Vec<Stair> = []
-    for id in stairs {
-        let record = s.file.record(id)
-        try {
-            let level = primary.lookup(s.storey_of(id) ?? 0) ?? 0
-            flights.push(s.stair(mut d, record, level)?)
-        } catch {
-            IfcSkip.Why(reason) => { d.lose(record.kind.clone(), reason) },
-        }
-    }
-
-    let parts: Vec<Member> = []
-    for id in members {
-        let record = s.file.record(id)
-        let .Some(kind) = ifc_member_kind(record) else { continue }
-        let pieces = s.boxes(id) catch {
-            IfcSkip.Why(reason) => {
-                d.lose(record.kind.clone(), reason)
-                continue
-            },
-        }
-        if voids.contains(id) { d.note(record.kind.clone(), "openings in this element are not cut") }
-        if pieces.len() > 1 { d.note(record.kind.clone(), "split into several rectangular members") }
-        let level = d.levels[primary.lookup(s.storey_of(id) ?? 0) ?? 0].id
-        for p in pieces {
-            parts.push(Member { id: d.claim(), level, kind: kind.clone(), x: p.x, y: p.y, z: p.z, dx: p.dx, dy: p.dy, dz: p.dz })
-        }
     }
     d.note("IFC", "names, materials, properties and types are not imported")
 
     let building = Building {
         version: 2, revision: 0,
-        levels: d.levels.clone(),
-        walls: move walls,
+        levels: [level for level in d.levels if used.contains(level.id)],
+        walls: move out_walls,
         openings: move openings,
-        plates: move plates,
-        stairs: if flights.len() == 0 { .None } else { .Some(move flights) },
-        members: if parts.len() == 0 { .None } else { .Some(move parts) },
+        plates: move out_plates,
+        stairs: if stairs.len() == 0 { .None } else { .Some(move stairs) },
+        members: if members.len() == 0 { .None } else { .Some(move members) },
     }
     let checked = try building.blocks()
     if checked is .Err(cause) { fail .Invalid { cause } }
-    IfcImport { building: move building, losses: d.losses.clone(), notes: d.notes.clone() }
+    building
 }

@@ -61,7 +61,7 @@ The file contains storeys, typed walls and slabs, quantities and hosted openings
 ./hemaform building house.json schedule > openings.csv
 ```
 
-Import reads axis-aligned extrusions and lists everything it could not convert on stderr.
+Import reads axis-aligned extrusions and lists everything it could not convert on stderr. Add `--round` to move faces that fall between millimetres by up to 0.5 mm.
 
 ## Connect an agent
 
