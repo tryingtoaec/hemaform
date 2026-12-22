@@ -7,3 +7,49 @@ Write in English. Use sentence case and plain verbs.
 - Name things by what they do. Include units where a number could be ambiguous.
 - No comments in code. Explain trade-offs in commit messages.
 - Keep each commit to one change and its tests. Use a short imperative subject without a trailing period.
+
+## Run the two-storey example
+
+Use Blood 0.0.19. Dimensions are whole millimetres. Preview and edit take a base revision followed by one or more `ID FIELD VALUE` triples.
+
+```sh
+blood pkg fetch
+blood build hf.main --release -o hemaform
+cp examples/courtyard.json house.json
+./hemaform building house.json preview 0 301 width 3200
+./hemaform building house.json edit 0 301 width 3200
+./hemaform building house.json plan 1 > ground.svg
+./hemaform building house.json section 3700 > section.svg
+./hemaform building house.json csv > quantities.csv
+./hemaform building house.json obj > house.obj
+```
+
+## Build Studio on Linux x86-64
+
+Blood 0.0.19 rejects the Linux UI host's inline assembly in external packages. Build the pinned SDK as local workspace members in a temporary directory. Install Clang, Vulkan, Wayland, XKB, XCB, FreeType, HarfBuzz and Fontconfig development files first.
+
+```sh
+set -e
+blood pkg fetch
+dir=$(mktemp -d)
+cp -r apps pkg examples tests "$dir/"
+awk '/hash: / {hash=substr($2,9,64)} /path: / {gsub(/"/,"",$2); print hash,$2}' package.lock |
+while read -r hash path; do
+    mkdir -p "$dir/$path"
+    cp -r ".blood/pkgs/$hash/." "$dir/$path/"
+done
+(
+    cd "$dir"
+    echo 'Workspace { members: ["apps/*", "pkg/*", "pkg/ui/*"] }' > workspace.blood
+    sed -i 's/, source: \.Blood//; s/, allow_callbacks: \[[^]]*\]//' apps/studio/package.blood
+    sed -i 's/name: "verify"/name: "verify", source: .Blood/; s/"linux\/third_party", "mac"\]/"linux\/third_party", "mac", "include"]\n            lib_dirs: ["lib"]/' pkg/ui/package.blood
+    curl -fsSL https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip -o wgpu.zip
+    echo '95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  wgpu.zip' | sha256sum -c -
+    unzip -q wgpu.zip 'include/*' lib/libwgpu_native.a -d pkg/ui
+    blood pkg lock
+    blood test apps/studio/*_tests.blood
+    blood build studio.main -o studio
+)
+cp "$dir/studio" ./studio
+./studio house.json
+```
