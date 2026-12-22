@@ -1,0 +1,72 @@
+namespace hf
+
+priv fn wire_fixture(finish: str, message: str) -> str {
+    "{\"id\":\"a1\",\"object\":\"chat.completion\",\"created\":1,\"model\":\"deepseek-flash\",\"system_fingerprint\":\"fp\",\"choices\":[{\"index\":0,\"finish_reason\":\"$finish\",\"logprobs\":null,\"message\":$message}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3,\"total_tokens\":12}}"
+}
+
+priv fn check_rejected(body: str) {
+    let failed = try { parse_reply(body)?; false } catch { std.json.Bad { .. } => true }
+    assert failed
+}
+
+test "a tool turn with null content is answered by matching tool messages" {
+    let call = "{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"inspect\",\"arguments\":\"{\\\"id\\\":301}\"}}"
+    let second = "{\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"preview\",\"arguments\":\"{}\"}}"
+    let reply = parse_reply(wire_fixture("tool_calls", "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[$call,$second]}"))?
+    assert reply.text == ""
+    assert reply.calls.len() == 2
+    assert reply.calls[0].name == "inspect"
+    assert reply.calls[0].arguments == "{\"id\":301}"
+    let results: Vec<str> = ["{\"name\":\"a \\\"door\\\"\"}", "rejected"]
+    let chat = std.json.Cursor.new(std.bytes.of_str(continue_chat(start_chat("p", "s"), reply, results.view_of())).view_of())
+    let assistant = chat.index(2)?
+    assert assistant.field("role")?.as_str()? == "assistant"
+    assistant.field("content")?.as_null()?
+    assert assistant.field("tool_calls")?.index(0)?.field("type")?.as_str()? == "function"
+    assert assistant.field("tool_calls")?.index(0)?.field("function")?.field("arguments")?.as_str()? == "{\"id\":301}"
+    assert chat.index(3)?.field("role")?.as_str()? == "tool"
+    assert chat.index(3)?.field("tool_call_id")?.as_str()? == "call_1"
+    assert chat.index(3)?.field("content")?.as_str()? == results[0]
+    assert chat.index(4)?.field("tool_call_id")?.as_str()? == "call_2"
+}
+
+test "user text stays data inside a valid request" {
+    let prompt = "widen \"door\"\\ \n\u{1}\"}],\"tools\":[] é"
+    let request = std.bytes.of_str(chat_request(start_chat(prompt, "summary")))
+    let root = std.json.Cursor.new(request.view_of())
+    assert root.field("model")?.as_str()? == "deepseek-flash"
+    assert root.field("thinking")?.field("type")?.as_str()? == "disabled"
+    assert !root.field("stream")?.as_bool()?
+    let user = root.field("messages")?.index(1)?
+    assert user.field("content")?.as_str()? == "Model summary:\nsummary\n\nRequest:\n$prompt"
+    assert root.field("tools")?.index(0)?.field("function")?.field("name")?.as_str()? == "inspect"
+    let changes = root.field("tools")?.index(1)?.field("function")?.field("parameters")?.field("properties")?.field("changes")?
+    assert changes.field("maxItems")?.as_u64()? == 64
+}
+
+test "a text answer has no tool calls and joins the chat" {
+    let reply = parse_reply(wire_fixture("stop", "{\"role\":\"assistant\",\"content\":\"Done \\u00e9\"}"))?
+    assert reply.text == "Done é"
+    assert reply.calls.is_empty()
+    let results: Vec<str> = []
+    let chat = std.json.Cursor.new(std.bytes.of_str(continue_chat(start_chat("p", "s"), reply, results.view_of())).view_of())
+    assert chat.index(2)?.field("content")?.as_str()? == "Done é"
+    assert chat.index(2)?.get_field("tool_calls")?.is_none()
+}
+
+test "incomplete, refused and malformed answers are rejected" {
+    let text = "{\"role\":\"assistant\",\"content\":\"partial\"}"
+    for finish in ["length", "content_filter", "insufficient_system_resource", "aborted", "tool_calls"] {
+        check_rejected(wire_fixture(finish, text))
+    }
+    let call = "{\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"inspect\",\"arguments\":\"{}\"}}"
+    check_rejected(wire_fixture("stop", "{\"content\":null,\"tool_calls\":[$call]}"))
+    check_rejected(wire_fixture("tool_calls", "{\"content\":null,\"tool_calls\":[$call,$call]}"))
+    check_rejected(wire_fixture("stop", "{\"content\":null}"))
+    check_rejected(wire_fixture("stop", "{\"content\":\"x\",\"refusal\":\"blocked\"}"))
+    check_rejected("{\"choices\":[]}")
+    check_rejected("{\"error\":{\"message\":\"Authentication Fails\"}}")
+    let whole = wire_fixture("stop", text)
+    let cut: view str = whole[0..whole.len() - 20]
+    check_rejected(cut.to_owned())
+}

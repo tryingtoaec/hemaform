@@ -1,0 +1,107 @@
+namespace hf
+
+pub struct Call { id: str, name: str, arguments: str }
+
+pub struct Reply { text: str, calls: Vec<Call> }
+
+@derive(std.Json)
+priv struct ChatMessage { role: str, content: Option<str> }
+
+@derive(std.Json)
+priv struct ToolRequestMessage { role: str, content: Option<str>, tool_calls: Vec<ToolCall> }
+
+@derive(std.Json)
+priv struct ToolResultMessage { role: str, tool_call_id: str, content: str }
+
+@derive(std.Json)
+priv struct ToolCall { id: str, r#type: str, function: ToolFunction }
+
+@derive(std.Json)
+priv struct ToolFunction { name: str, arguments: str }
+
+@derive(std.Json)
+priv struct Completion { choices: Vec<Choice> }
+
+@derive(std.Json)
+priv struct Choice { finish_reason: str, message: AnswerMessage }
+
+@derive(std.Json)
+priv struct AnswerMessage { content: Option<str>, refusal: Option<str>, tool_calls: Option<Vec<ToolCall>> }
+
+const SYSTEM_PROMPT: str = "You edit a building model. Dimensions are whole millimetres. Use inspect to read an element by ID before changing it. Use preview to validate a parameter batch. Every preview applies to the original model, not to earlier previews, so always send the complete batch. If a preview is rejected, fix it and preview again. The last successful preview becomes the proposal the user reviews, unless your last preview attempt was rejected. Nothing is saved without that review. When finished, answer in plain text."
+
+const TOOLS: str = """
+[
+{"type":"function","function":{"name":"inspect","description":"Read one element of the original model","parameters":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":false}}},
+{"type":"function","function":{"name":"preview","description":"Validate the complete parameter batch against the original model without saving it","parameters":{"type":"object","properties":{"changes":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{"id":{"type":"integer"},"field":{"type":"string","enum":["elevation","height","x","y","span","thickness","offset","width","sill","depth"]},"value":{"type":"integer"}},"required":["id","field","value"],"additionalProperties":false}}},"required":["changes"],"additionalProperties":false}}}
+]
+"""
+
+pub fn start_chat(prompt: str, summary: str) -> str {
+    let messages: Vec<ChatMessage> = [
+        ChatMessage { role: "system", content: .Some(SYSTEM_PROMPT) },
+        ChatMessage { role: "user", content: .Some("Model summary:\n$summary\n\nRequest:\n$prompt") },
+    ]
+    std.json.encode(messages)
+}
+
+pub fn chat_request(messages: str) -> str {
+    "{\"model\":\"deepseek-flash\",\"thinking\":{\"type\":\"disabled\"},\"stream\":false,\"messages\":$messages,\"tools\":$TOOLS}"
+}
+
+pub fn parse_reply(body: str) -> Reply fails { std.json.Bad } {
+    let completion = std.json.decode<Completion>(body)?
+    if completion.choices.len() != 1 { fail rejected("exactly one choice") }
+    let choice = completion.choices[0]
+    if choice.message.refusal is .Some(_) { fail rejected("an answer without refusal") }
+    let text = choice.message.content.clone() ?? ""
+    let calls: Vec<Call> = []
+    if choice.message.tool_calls is .Some(requested) {
+        for call in requested {
+            if call.r#type != "function" || call.id.is_empty() { fail rejected("a function call with an id") }
+            for earlier in calls {
+                if earlier.id == call.id { fail rejected("unique tool call ids") }
+            }
+            calls.push(Call {
+                id: call.id.clone(), name: call.function.name.clone(), arguments: call.function.arguments.clone(),
+            })
+        }
+    }
+    let complete = match choice.finish_reason {
+        "tool_calls" => !calls.is_empty(),
+        "stop" => calls.is_empty() && !text.is_empty(),
+        _ => false,
+    }
+    if !complete { fail rejected("a complete text or tool call answer") }
+    Reply { text, calls }
+}
+
+pub fn continue_chat(messages: str, reply: Reply, results: [str]) -> str requires results.len() == reply.calls.len() {
+    let content: Option<str> = if reply.text.is_empty() { .None } else { .Some(reply.text.clone()) }
+    if reply.calls.is_empty() { return extend_chat(messages, ChatMessage { role: "assistant", content }) }
+    let tool_calls: Vec<ToolCall> = []
+    for call in reply.calls {
+        tool_calls.push(ToolCall {
+            id: call.id.clone(),
+            r#type: "function",
+            function: ToolFunction { name: call.name.clone(), arguments: call.arguments.clone() },
+        })
+    }
+    let chat = extend_chat(messages, ToolRequestMessage { role: "assistant", content, tool_calls })
+    for i in 0..results.len() {
+        chat = extend_chat(chat, ToolResultMessage {
+            role: "tool", tool_call_id: reply.calls[i].id.clone(), content: results[i].clone(),
+        })
+    }
+    chat
+}
+
+priv fn extend_chat<T: std.Json>(messages: str, message: T) -> str {
+    let open: view str = messages[0..messages.len() - 1]
+    let encoded = std.json.encode(message)
+    "$open,$encoded]"
+}
+
+priv fn rejected(expected: str) -> std.json.Bad {
+    std.json.Bad { at: 0, expected: expected.clone(), found: .Other }
+}

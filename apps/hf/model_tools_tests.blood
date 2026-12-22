@@ -1,0 +1,119 @@
+namespace hf
+
+priv fn model_test_building() -> hemaform.Building {
+    hemaform.Building {
+        version: 2,
+        revision: 7,
+        levels: [hemaform.Level { id: 1, elevation: 0, height: 2700 }],
+        walls: [hemaform.Partition { id: 101, level: 1, x: 0, y: 0, vertical: false, span: 4000, thickness: 200 }],
+        openings: [
+            hemaform.Aperture { id: 301, host: 101, offset: 500, width: 900, sill: 0, height: 2100 },
+            hemaform.Aperture { id: 302, host: 101, offset: 2000, width: 1000, sill: 900, height: 1200 },
+        ],
+        plates: [hemaform.Plate { id: 401, level: 1, roof: false, x: 0, y: 0, width: 4000, depth: 3000, thickness: 200 }],
+    }
+}
+
+priv fn model_test_refusal(b: hemaform.Building, proposal: hemaform.Proposal) -> str {
+    let evaluated = try { hemaform.evaluate_proposal(b, proposal)?; "accepted" } catch {
+        hemaform.BuildingError.Duplicate => "duplicate",
+        hemaform.BuildingError.Dimensions => "dimensions",
+        hemaform.BuildingError.Opening => "opening",
+        hemaform.BuildingError.Collision => "collision",
+        hemaform.BuildingError.UnknownField => "field",
+        hemaform.BuildingError.Version | hemaform.BuildingError.MissingLevel
+        | hemaform.BuildingError.MissingWall | hemaform.BuildingError.Conflict => "other",
+    }
+    let described = hemaform.describe(b, proposal) ?? ""
+    assert described.is_empty() == (evaluated != "accepted")
+    evaluated
+}
+
+priv fn model_test_change(id: u64, field: str, value: i64) -> hemaform.Change {
+    hemaform.Change { id, field: field.clone(), value }
+}
+
+test "changes that are only valid together apply atomically and leave the source alone" {
+    let b = model_test_building()
+    let before = std.json.encode(b)
+    let proposal = hemaform.Proposal { changes: [model_test_change(101, "span", 6000), model_test_change(302, "offset", 4500)] }
+    let alone = hemaform.Proposal { changes: [model_test_change(302, "offset", 4500)] }
+    assert model_test_refusal(b, alone) == "opening"
+
+    let next = hemaform.evaluate_proposal(b, proposal)?
+    assert next.walls[0].span == 6000 && next.openings[1].offset == 4500
+    assert next.revision == 7
+    assert std.json.encode(b) == before
+    assert hemaform.describe(b, proposal)? == "101 span: 4000 -> 6000 mm\n302 offset: 2000 -> 4500 mm\n"
+    assert std.json.encode(b) == before
+}
+
+test "a proposal survives a JSON round trip" {
+    let b = model_test_building()
+    let proposal = std.json.decode<hemaform.Proposal>("{\"changes\":[{\"id\":301,\"field\":\"width\",\"value\":1000}]}")?
+    let copy = std.json.decode<hemaform.Proposal>(std.json.encode(proposal.clone()))?
+    assert hemaform.describe(b, copy)? == "301 width: 900 -> 1000 mm\n"
+}
+
+test "invalid proposals are refused as a whole" {
+    let b = model_test_building()
+    let before = std.json.encode(b)
+    assert model_test_refusal(b, hemaform.Proposal { changes: [] }) == "dimensions"
+    let repeated = hemaform.Proposal { changes: [model_test_change(301, "width", 800), model_test_change(301, "width", 800)] }
+    assert model_test_refusal(b, repeated) == "duplicate"
+    for field in ["host", "id", "vertical"] {
+        assert model_test_refusal(b, hemaform.Proposal { changes: [model_test_change(301, field, 1)] }) == "field"
+    }
+    assert model_test_refusal(b, hemaform.Proposal { changes: [model_test_change(999, "width", 800)] }) == "field"
+    let late = hemaform.Proposal { changes: [model_test_change(101, "span", 5000), model_test_change(301, "width", 0)] }
+    assert model_test_refusal(b, late) == "opening"
+    let overlap = hemaform.Proposal { changes: [model_test_change(301, "width", 2000)] }
+    assert model_test_refusal(b, overlap) == "collision"
+    let huge = hemaform.Proposal { changes: [model_test_change(1, "height", i64.MAX)] }
+    assert model_test_refusal(b, huge) == "dimensions"
+    assert std.json.encode(b) == before
+
+    let empty = model_test_building()
+    empty.walls = []
+    empty.openings = []
+    empty.plates = []
+    assert model_test_refusal(empty, hemaform.Proposal { changes: [model_test_change(1, "height", 3000)] }) == "dimensions"
+}
+
+test "sixty four changes are accepted and sixty five are not" {
+    let b = model_test_building()
+    b.plates = []
+    for i in 0..65u64 {
+        b.plates.push(hemaform.Plate { id: 1000 + i, level: 1, roof: true, x: i.to_i64() * 100, y: 0, width: 100, depth: 100, thickness: 100 })
+    }
+    let changes: Vec<hemaform.Change> = []
+    for i in 0..64u64 {
+        changes.push(model_test_change(1000 + i, "thickness", 150))
+    }
+    let proposal = hemaform.Proposal { changes: move changes }
+    assert model_test_refusal(b, proposal) == "accepted"
+    proposal.changes.push(model_test_change(1064, "thickness", 150))
+    assert model_test_refusal(b, proposal) == "dimensions"
+}
+
+test "summary carries revision, ids, relationships and millimetre values" {
+    let summary = model_summary(model_test_building())
+    assert summary.starts_with("revision 7;")
+    assert summary.contains("\nL 1 0 2700\nW 101 1 0 0 x 4000 200\nD 301 101 500 900 0 2100\nN 302 101 2000 1000 900 1200\nS 401 1 0 0 4000 3000 200\n")
+}
+
+test "inspection reports related elements and explains bad input" {
+    let b = model_test_building()
+    let wall = inspect_element(b, "{\"id\":101}")
+    assert wall.starts_with("wall 101:") && wall.contains("on level 1:") && wall.contains("hosts door 301:") && wall.contains("hosts window 302:")
+    let door = inspect_element(b, "{\"id\":301}")
+    assert door.starts_with("door 301:") && door.contains("in wall 101:") && door.contains("on level 1:") && door.contains("same wall window 302:")
+    let level = inspect_element(b, "{\"id\":1}")
+    assert level.contains("wall 101:") && level.contains("door 301:") && level.contains("slab 401:")
+    let slab = inspect_element(b, "{\"id\":401}")
+    assert slab.starts_with("slab 401:") && slab.contains("on level 1:")
+    assert inspect_element(b, "{\"id\":999}").contains("no element has id 999")
+    for bad in ["", "101", "{}", "{\"id\":\"101\"}", "{\"id\":-1}", "{\"id\":1.5}", "{\"id\":101}x"] {
+        assert inspect_element(b, bad).starts_with("Error: arguments must be JSON")
+    }
+}

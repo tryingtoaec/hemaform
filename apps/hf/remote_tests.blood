@@ -1,0 +1,92 @@
+namespace hf
+
+priv fn remote_test_label(error: RemoteError) -> str {
+    match error {
+        RemoteError.MissingKey => "missing",
+        RemoteError.InvalidKey => "invalid",
+        RemoteError.Transport => "transport",
+        RemoteError.Authentication => "authentication",
+        RemoteError.RateLimited => "rate",
+        RemoteError.Rejected => "rejected",
+    }
+}
+
+priv fn remote_test_completion(key: str) -> str needs { std.sys.Process } fails { std.Malformed } {
+    let pairs: Vec<(str, str)> = if key.is_empty() { [] } else { [("DEEPSEEK_API_KEY", key.clone())] }
+    let map = std.sys.EnvMap.from(pairs.view_of())?
+    provide { std.sys.Env.Fixed(move map) } {
+        let outcome = try completion("{}")
+        match move outcome {
+            std.Result.Ok { value } => value,
+            std.Result.Err { error } => remote_test_label(error),
+        }
+    }
+}
+
+priv fn remote_test_reply(text: str) -> str {
+    let outcome = try remote_reply(text)
+    match move outcome {
+        std.Result.Ok { value } => value,
+        std.Result.Err { error } => remote_test_label(error),
+    }
+}
+
+priv fn remote_test_config(key: str, body: str) -> str fails { std.Malformed } {
+    let outcome = try remote_config(key, body)
+    match move outcome {
+        std.Result.Ok { value } => value.to_str()?,
+        std.Result.Err { error } => remote_test_label(error),
+    }
+}
+
+test "completion rejects missing or unsafe keys and never spawns under a test process layer" {
+    provide { std.sys.Process.Test } {
+        assert remote_test_completion("")? == "missing"
+        assert remote_test_completion("sk-a\"\nurl = http://x")? == "invalid"
+        assert remote_test_completion("sk-a b")? == "invalid"
+        assert remote_test_completion("sk-fake_123")? == "transport"
+    }
+}
+
+test "request body is escaped into a single curl config value" {
+    let config = remote_test_config("sk-fake", "{\"a\":\"x\\ny\",\n\t\"b\":\"@é\"}\r")?
+    let lines = config.lines()
+    assert lines.len() == 5
+    assert lines[3] == "header = \"Authorization: Bearer sk-fake\""
+    assert lines[4] == "data-raw = \"{\\\"a\\\":\\\"x\\\\ny\\\",\\n\\t\\\"b\\\":\\\"@é\\\"}\\r\""
+    assert remote_test_config("sk-fake", "\0")? == "rejected"
+}
+
+test "curl arguments carry no secret and ignore user configuration" {
+    let command = remote_curl()
+    assert command.args[0] == "--disable"
+    for arg in command.args {
+        assert !arg.contains("Bearer") && arg != "--location"
+    }
+    let inherited = command.env.is_none()
+    assert !inherited
+}
+
+test "HTTP status decides the outcome" {
+    assert remote_test_reply("{\"ok\":1}200") == "{\"ok\":1}"
+    assert remote_test_reply("{}401") == "authentication"
+    assert remote_test_reply("429") == "rate"
+    assert remote_test_reply("moved302") == "rejected"
+    assert remote_test_reply("{}500") == "rejected"
+    assert remote_test_reply("000") == "transport"
+    assert remote_test_reply("") == "transport"
+}
+
+test "input reaches the child through stdin and a failing child is a transport error" {
+    provide { std.sys.Host } {
+        let input = std.bytes.of_str("secret stays off argv\n")
+        let echoed = remote_exchange(std.sys.command("/usr/bin/cat"), input.view_of())?
+        assert echoed.to_str()? == "secret stays off argv\n"
+        let failed = try { remote_exchange(std.sys.command("/usr/bin/false"), input.view_of())?; false } catch {
+            RemoteError.Transport => true,
+            std.sys.IoError { .. } => true,
+            _ => ?,
+        }
+        assert failed
+    }
+}

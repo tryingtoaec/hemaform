@@ -1,0 +1,111 @@
+namespace hf
+
+@derive(Copy)
+pub enum RemoteError {
+    MissingKey,
+    InvalidKey,
+    Transport,
+    Authentication,
+    RateLimited,
+    Rejected,
+}
+
+priv const REMOTE_KEY_LIMIT: u64 = 256
+priv const REMOTE_REQUEST_LIMIT: u64 = 4194304
+priv const REMOTE_REPLY_LIMIT: u64 = 8388608
+
+pub fn completion(body: str) -> str needs { std.sys.Env, std.sys.Process } fails { RemoteError } {
+    let key = std.sys.Env.var("DEEPSEEK_API_KEY") ?? ""
+    let config = remote_config(key, body)?
+    let reply = remote_exchange(remote_curl(), config.view_of()) catch {
+        std.sys.IoError { .. } => fail .Transport,
+        _ => ?,
+    }
+    let text = reply.to_str() catch { std.Malformed {} => fail .Transport }
+    remote_reply(text)?
+}
+
+priv fn remote_key_byte(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9')
+        || byte == '-' || byte == '_'
+}
+
+priv fn remote_config(key: str, body: str) -> std.bytes.Bytes fails { RemoteError } {
+    if key.is_empty() { fail .MissingKey }
+    if key.len() > REMOTE_KEY_LIMIT { fail .InvalidKey }
+    for i in 0..key.len() {
+        if !remote_key_byte(key.byte(i)) { fail .InvalidKey }
+    }
+    if body.len() > REMOTE_REQUEST_LIMIT { fail .Rejected }
+    let config = std.bytes.Bytes.with_capacity(body.len() + body.len() / 4 + 512)
+    config.push_str("url = \"https://api.deepseek.com/chat/completions\"\n")
+    config.push_str("header = \"Content-Type: application/json\"\n")
+    config.push_str("header = \"Expect:\"\n")
+    config.push_str("header = \"Authorization: Bearer ")
+    config.push_str(key)
+    config.push_str("\"\ndata-raw = \"")
+    for i in 0..body.len() {
+        let byte = body.byte(i)
+        if byte == '"' || byte == '\\' {
+            config.push_byte('\\')
+            config.push_byte(byte)
+        } else if byte == '\n' {
+            config.push_str("\\n")
+        } else if byte == '\r' {
+            config.push_str("\\r")
+        } else if byte == '\t' {
+            config.push_str("\\t")
+        } else if byte < 32 {
+            fail .Rejected
+        } else {
+            config.push_byte(byte)
+        }
+    }
+    config.push_str("\"\n")
+    config
+}
+
+priv fn remote_curl() -> std.sys.Command {
+    let command = std.sys.command("/usr/bin/curl")
+    let args: Vec<str> = [
+        "--disable", "--silent", "--proto", "=https", "--tlsv1.2", "--connect-timeout", "20",
+        "--max-time", "600", "--write-out", "%{http_code}", "--config", "-",
+    ]
+    for arg in args { std.sys.arg(mut command, arg) }
+    command.env = .Some(Vec.new())
+    std.sys.timeout(mut command, 610000000000)
+    command
+}
+
+priv fn remote_exchange(command: std.sys.Command, input: [u8]) -> std.bytes.Bytes needs { std.sys.Process } fails { std.sys.IoError, RemoteError } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(command, options)?
+    let output = std.bytes.Bytes.new()
+    let complete = try {
+        child.write_all(input)?
+        child.close_stdin()
+        while output.len() <= REMOTE_REPLY_LIMIT && child.read_stdout_some(mut output)? > 0 {}
+        output.len() <= REMOTE_REPLY_LIMIT
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !complete {
+        child.abort()
+        fail .Transport
+    }
+    let status = child.wait()?
+    match status {
+        std.sys.Exit.Code { code } => if code != 0 { fail .Transport },
+        _ => fail .Transport,
+    }
+    output
+}
+
+priv fn remote_reply(text: str) -> str fails { RemoteError } {
+    if text.ends_with("401") || text.ends_with("403") { fail .Authentication }
+    if text.ends_with("429") { fail .RateLimited }
+    if text.len() < 3 || text.ends_with("000") { fail .Transport }
+    if !text.ends_with("200") { fail .Rejected }
+    text[0..text.len() - 3].clone()
+}
