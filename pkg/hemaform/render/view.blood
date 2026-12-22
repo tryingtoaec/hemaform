@@ -1,0 +1,134 @@
+namespace hemaform
+
+@derive(std.Json, Copy)
+pub struct RenderPoint { x: i64, y: i64, z: i64 }
+
+@derive(std.Json)
+pub struct RenderCoat { host: u64, finish: str }
+
+@derive(std.Json)
+pub struct RenderSite { low: RenderPoint, high: RenderPoint, finish: str }
+
+@derive(std.Json)
+pub struct RenderScene {
+    eye: RenderPoint,
+    target: RenderPoint,
+    sun: RenderPoint,
+    lens: u64,
+    finishes: Vec<RenderCoat>,
+    site: Vec<RenderSite>,
+    rails: Vec<RenderRail>,
+}
+
+priv fn render_point(p: RenderPoint) -> R3 fails { std.Malformed } {
+    if p.x < -1000000 || p.x > 1000000 || p.y < -1000000 || p.y > 1000000 || p.z < -1000000 || p.z > 1000000 { fail std.Malformed { at: 0 } }
+    rgb3(p.x.to_f32(), p.y.to_f32(), p.z.to_f32())
+}
+
+priv fn render_finish(name: str) -> Finish fails { std.Malformed } {
+    match name {
+        "plaster" => .Plaster,
+        "stone" => .Stone,
+        "wood" => .Wood,
+        "metal" => .Metal,
+        "glass" => .Glass,
+        "concrete" => .Concrete,
+        "grass" => .Grass,
+        "water" => .Water,
+        "light" => .Light,
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+@derive(Copy)
+priv struct Lens { eye: R3, forward: R3, right: R3, sun: R3, scale: f32 }
+
+priv fn camera_lens(scene: RenderScene, width: u64) -> Lens fails { std.Malformed } {
+    let eye = render_point(scene.eye)?
+    let target = render_point(scene.target)?
+    let sun = render_point(scene.sun)?
+    let delta = r_add(target, r_scale(eye, -1.0))
+    let horizontal = (delta.x * delta.x + delta.y * delta.y).sqrt()
+    if horizontal < 1.0 || scene.lens < 10 || scene.lens > 200 || sun.z <= 0.0 { fail std.Malformed { at: 0 } }
+    let forward = r_scale(delta, 1.0 / horizontal)
+    Lens { eye, forward, right: rgb3(forward.y, -forward.x, 0.0), sun: r_unit(sun), scale: 36.0 / (scene.lens * width).to_f32() }
+}
+
+priv fn display_byte(linear: f32) -> u8 {
+    let x = linear * 0.72
+    let y = std.num.clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0)
+    let s = if y <= 0.0031308 { y * 12.92 } else { 1.055 * y.pow(0.41666667) - 0.055 }
+    (s * 255.0 + 0.5).to_u8()
+}
+
+priv fn render_row(tree: RayIndex, lens: Lens, width: u64, height: u64, samples: u64, row: u64, alpha: bool) -> Vec<u8> {
+    let channels: u64 = if alpha { 4 } else { 3 }
+    let out: Vec<u8> = Vec.with_capacity(width * channels)
+    let inv = 1.0 / samples.to_f32()
+    let y = height.to_f32() * 0.5 - row.to_f32()
+    for col in 0..width {
+        let x = col.to_f32() - width.to_f32() * 0.5
+        let key = (row * width + col) * 4096 + 1
+        let shift = r_rand(key)
+        let sum = rgb3(0.0, 0.0, 0.0)
+        for sample in 0..samples {
+            let dx = (sample.to_f32() + 0.5) * inv
+            let dy = (shift + sample.to_f32() * 0.618034).fract()
+            let ray = r_add(lens.forward, r_scale(lens.right, (x + dx) * lens.scale))
+            ray.z = ray.z + (y - dy) * lens.scale
+            sum = r_add(sum, trace_view(tree, lens.eye, r_unit(ray), lens.sun, key + 16 * sample + 1))
+        }
+        out.push(display_byte(sum.x * inv))
+        out.push(display_byte(sum.y * inv))
+        out.push(display_byte(sum.z * inv))
+        if alpha { out.push(255u8) }
+    }
+    out
+}
+
+pub fn render_view(b: Building, scene: RenderScene, width: u64, samples: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { BuildingError, std.Malformed } {
+    if width < 64 || width > 4096 { fail std.Malformed { at: 0 } }
+    let height = (width * 9 + 8) / 16
+    let pixels = render_pixels(b, scene, width, height, samples, false)?
+    render_png(width, height, pixels.view_of())
+}
+
+pub fn render_rgba(b: Building, scene: RenderScene, width: u64, height: u64, samples: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { BuildingError, std.Malformed } {
+    if width < 1 || width > 4096 || height < 1 || height > 4096 { fail std.Malformed { at: 0 } }
+    render_pixels(b, scene, width, height, samples, true)?
+}
+
+priv fn render_pixels(b: Building, scene: RenderScene, width: u64, height: u64, samples: u64, viewport: bool) -> Vec<u8> needs { std.tasks.Tasks } fails { BuildingError, std.Malformed } {
+    if samples < 1 || samples > 256 { fail std.Malformed { at: 0 } }
+    let lens = camera_lens(scene, width)?
+    let blocks = b.blocks()?
+    let boxes = render_boxes(b, blocks.view_of())
+    let coats: Map<u64, Finish> = Map.new()
+    for coat in scene.finishes {
+        if coats.contains(coat.host) { fail std.Malformed { at: 0 } }
+        coats.insert(coat.host, render_finish(coat.finish)?)
+    }
+    let hosts: Map<u64, bool> = Map.new()
+    for i in 0..boxes.len() {
+        let host = boxes[i].host
+        if coats.lookup(host) is .Some(finish) {
+            boxes[i].surface = finish
+            hosts.insert(host, true)
+        }
+    }
+    if !viewport && hosts.len() != coats.len() { fail std.Malformed { at: 0 } }
+    for item in scene.site {
+        let lo = render_point(item.low)?
+        let hi = render_point(item.high)?
+        if lo.x >= hi.x || lo.y >= hi.y || lo.z >= hi.z { fail std.Malformed { at: 0 } }
+        boxes.push(RBox { lo, hi, surface: render_finish(item.finish)?, host: 0 })
+    }
+    for rail in scene.rails { render_rail(mut boxes, rail)? }
+    let tree = ray_index(move boxes)
+    let indices: Vec<u64> = Vec.with_capacity(height)
+    for i in 0..height { indices.push(i) }
+    let rows = std.tasks.par_map_dynamic(indices.view_of(), 2, |i| render_row(tree, lens, width, height, samples, i, viewport))
+    let pixels: Vec<u8> = Vec.with_capacity(width * height * if viewport { 4 } else { 3 })
+    for row in rows { pixels.append_copy(row) }
+    pixels
+}
