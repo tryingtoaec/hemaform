@@ -21,11 +21,16 @@ cp examples/courtyard.json house.json
 ./hemaform building house.json plan 1 > ground.svg
 ./hemaform building house.json section 3700 > section.svg
 ./hemaform building house.json pdf 3700 > drawings.pdf
+./hemaform building house.json dxf 1 > ground.dxf
+./hemaform building house.json elevation south > south.svg
+./hemaform building house.json rooms > rooms.csv
 ./hemaform building house.json csv > quantities.csv
 ./hemaform building house.json obj > house.obj
 ```
 
 `pdf Y` draws one plan per populated level and a section at Y. Print on A3 landscape at actual size. Each sheet lists its own scale.
+
+DXF uses millimetres at 1:1. Elevations accept `north`, `south`, `east` or `west`. The room schedule counts all enclosed spaces, including shafts and courtyards. Doors and windows preserve the boundary; a wall gap opens it. Room numbers are local to each plan, not persistent IDs. The limit is 4,096 walls per level.
 
 ## Export IFC4
 
@@ -63,7 +68,11 @@ For a local preview without a key, use `./hemaform propose house.json '{"changes
 
 Press 1, 2 or 3 for the model, plan or section. Scroll to zoom at the pointer. P pans, F fits and Home resets the camera. In a plan or section, press M and click two points to measure in millimetres. Escape returns to selection. R toggles the roof and I toggles the inspector.
 
-Click a door or window to select it, then click a dimension to edit it. Ctrl+Z undoes, Ctrl+Shift+Z redoes and Ctrl+S saves.
+In Plan, press W and click twice to draw an orthogonal wall. Press D for a door or N for a window, then click its host wall. Delete removes the selected element and its openings. Undo with Ctrl+Z, redo with Ctrl+Shift+Z and save with Ctrl+S.
+
+Click a dimension in Inspect to edit it. Settings controls wall thickness, snap spacing, nudge distance and roof visibility. Save preferences to use them in future sessions.
+
+AI chat runs `hemaform ask` from the same directory as Studio. Set `DEEPSEEK_API_KEY` before launch. Each message starts a separate request against the saved model. Preview a proposal to inspect it, then Save or Discard.
 
 ## Build Studio on Linux x86-64
 
