@@ -1,0 +1,376 @@
+namespace hemaform
+
+pub enum StepValue {
+    Missing,
+    Number(f64),
+    Text(str),
+    Word(str),
+    Ref(u64),
+    List(Vec<StepValue>),
+    Typed { name: str, args: Vec<StepValue> },
+}
+
+pub struct StepRecord { id: u64, kind: str, args: Vec<StepValue> }
+
+pub struct StepFile { records: Vec<StepRecord>, index: Map<u64, u64> }
+
+pub enum ImportError {
+    Syntax { line: u64 },
+    Reference { from: u64, to: u64 },
+    Duplicate { id: u64 },
+    Units,
+    Storeys,
+    Invalid { cause: BuildingError },
+}
+
+priv const STEP_DEPTH: u64 = 64
+
+priv fn step_error(text: str, at: u64) -> ImportError {
+    let line: u64 = 1
+    for i in 0..std.num.min(at, text.len()) {
+        if text.byte(i) == 10 { line += 1 }
+    }
+    ImportError.Syntax { line }
+}
+
+priv fn step_byte(text: str, at: u64) -> u8 {
+    if at < text.len() { text.byte(at) } else { 0 }
+}
+
+priv fn step_space(text: str, mut at: u64) -> () fails { ImportError } {
+    while at < text.len() {
+        let c = text.byte(at)
+        if c <= 32 {
+            at += 1
+        } else if c == '/' && step_byte(text, at + 1) == '*' {
+            let open = at
+            at += 2
+            while !(step_byte(text, at) == '*' && step_byte(text, at + 1) == '/') {
+                if at >= text.len() { fail step_error(text, open) }
+                at += 1
+            }
+            at += 2
+        } else {
+            return
+        }
+    }
+}
+
+priv fn step_expect(text: str, mut at: u64, c: u8) -> () fails { ImportError } {
+    step_space(text, mut at)?
+    if step_byte(text, at) != c { fail step_error(text, at) }
+    at += 1
+}
+
+priv fn step_is_name(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+        || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '!'
+}
+
+priv fn step_name(text: str, mut at: u64) -> str fails { ImportError } {
+    step_space(text, mut at)?
+    let start = at
+    while step_is_name(step_byte(text, at)) { at += 1 }
+    if start == at { fail step_error(text, at) }
+    let name: view str = text[start..at]
+    std.text.upper(name)
+}
+
+priv fn step_integer(text: str, mut at: u64) -> u64 fails { ImportError } {
+    let start = at
+    let value: u64 = 0
+    while step_byte(text, at) >= '0' && step_byte(text, at) <= '9' {
+        if value > 1000000000000000 { fail step_error(text, at) }
+        value = value * 10 + (text.byte(at) - '0').to_u64()
+        at += 1
+    }
+    if start == at { fail step_error(text, at) }
+    value
+}
+
+priv fn step_hex(text: str, at: u64, count: u64) -> u32 fails { ImportError } {
+    let value: u32 = 0
+    for i in at..at + count {
+        let c = step_byte(text, i)
+        let digit: u8 = if c >= '0' && c <= '9' {
+            c - '0'
+        } else if c >= 'A' && c <= 'F' {
+            c - 'A' + 10
+        } else if c >= 'a' && c <= 'f' {
+            c - 'a' + 10
+        } else {
+            fail step_error(text, i)
+        }
+        value = value * 16 + digit.to_u32()
+    }
+    value
+}
+
+priv fn step_wide(text: str, mut at: u64, mut out: str, digits: u64) -> () fails { ImportError } {
+    let high: u32 = 0
+    while step_byte(text, at) != '\\' {
+        let unit = step_hex(text, at, digits)?
+        at += digits
+        if unit >= 55296 && unit < 56320 {
+            high = unit
+            continue
+        }
+        let code = if unit >= 56320 && unit < 57344 && high != 0 {
+            65536u32 + (high - 55296) * 1024 + (unit - 56320)
+        } else {
+            unit
+        }
+        high = 0
+        std.text.push_scalar(mut out, code)
+    }
+    if step_byte(text, at + 1) != 'X' || step_byte(text, at + 2) != '0' || step_byte(text, at + 3) != '\\' {
+        fail step_error(text, at)
+    }
+    at += 4
+}
+
+priv fn step_escape(text: str, mut at: u64, mut out: str) -> () fails { ImportError } {
+    let code = step_byte(text, at + 1)
+    if code == '\\' {
+        out.push("\\")
+        at += 2
+    } else if code == 'S' && step_byte(text, at + 2) == '\\' {
+        std.text.push_scalar(mut out, step_byte(text, at + 3).to_u32() + 128)
+        at += 4
+    } else if code == 'P' && step_byte(text, at + 3) == '\\' {
+        at += 4
+    } else if code == 'X' && step_byte(text, at + 2) == '\\' {
+        std.text.push_scalar(mut out, step_hex(text, at + 3, 2)?)
+        at += 5
+    } else if code == 'X' && (step_byte(text, at + 2) == '2' || step_byte(text, at + 2) == '4')
+        && step_byte(text, at + 3) == '\\' {
+        let digits: u64 = if step_byte(text, at + 2) == '2' { 4 } else { 8 }
+        at += 4
+        step_wide(text, mut at, mut out, digits)?
+    } else {
+        fail step_error(text, at)
+    }
+}
+
+priv fn step_string(text: str, mut at: u64) -> str fails { ImportError } {
+    let open = at
+    at += 1
+    let out = ""
+    let start = at
+    loop {
+        if at >= text.len() { fail step_error(text, open) }
+        let c = text.byte(at)
+        if c != '\'' && c != '\\' {
+            at += 1
+            continue()
+        }
+        let plain: view str = text[start..at]
+        out.push(plain)
+        if c == '\\' {
+            step_escape(text, mut at, mut out)?
+        } else if step_byte(text, at + 1) == '\'' {
+            out.push("'")
+            at += 2
+        } else {
+            at += 1
+            break
+        }
+        start = at
+    }
+    out
+}
+
+priv fn step_list(text: str, mut at: u64, depth: u64) -> Vec<StepValue> fails { ImportError } {
+    step_expect(text, mut at, '(')?
+    let values: Vec<StepValue> = []
+    step_space(text, mut at)?
+    if step_byte(text, at) == ')' {
+        at += 1
+        return values
+    }
+    loop {
+        values.push(step_value(text, mut at, depth + 1)?)
+        step_space(text, mut at)?
+        let c = step_byte(text, at)
+        at += 1
+        if c == ')' { break }
+        if c != ',' { fail step_error(text, at - 1) }
+    }
+    values
+}
+
+priv fn step_number(text: str, mut at: u64) -> f64 fails { ImportError } {
+    let start = at
+    while true {
+        let c = step_byte(text, at)
+        if !((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+            || c == 'E' || c == 'e') { break }
+        at += 1
+    }
+    if start == at { fail step_error(text, at) }
+    let trimmed = ""
+    for i in start..at {
+        let c = text.byte(i)
+        if (c == 'E' || c == 'e') && i > start && text.byte(i - 1) == '.' { trimmed.push("0") }
+        std.text.push_scalar(mut trimmed, c.to_u32())
+    }
+    if trimmed.ends_with(".") { trimmed.push("0") }
+    std.num.parse_f64(trimmed) catch { std.Malformed {} => fail step_error(text, start) }
+}
+
+priv fn step_value(text: str, mut at: u64, depth: u64) -> StepValue fails { ImportError } {
+    if depth > STEP_DEPTH { fail step_error(text, at) }
+    step_space(text, mut at)?
+    let c = step_byte(text, at)
+    if c == '$' || c == '*' {
+        at += 1
+        return .Missing
+    }
+    if c == '\'' { return .Text(step_string(text, mut at)?) }
+    if c == '(' { return .List(step_list(text, mut at, depth)?) }
+    if c == '#' {
+        at += 1
+        return .Ref(step_integer(text, mut at)?)
+    }
+    if c == '.' {
+        at += 1
+        let word = step_name(text, mut at)?
+        step_expect(text, mut at, '.')?
+        return .Word(word)
+    }
+    if c == '"' {
+        at += 1
+        let start = at
+        while step_byte(text, at) != '"' {
+            if at >= text.len() { fail step_error(text, start) }
+            at += 1
+        }
+        let bits: view str = text[start..at]
+        at += 1
+        return .Text(bits.to_owned())
+    }
+    if (c >= '0' && c <= '9') || c == '-' || c == '+' {
+        return .Number(step_number(text, mut at)?)
+    }
+    let name = step_name(text, mut at)?
+    .Typed { name, args: step_list(text, mut at, depth)? }
+}
+
+priv fn step_record(text: str, mut at: u64) -> StepRecord fails { ImportError } {
+    step_expect(text, mut at, '#')?
+    let id = step_integer(text, mut at)?
+    step_expect(text, mut at, '=')?
+    step_space(text, mut at)?
+    let record = if step_byte(text, at) == '(' {
+        at += 1
+        let parts: Vec<StepValue> = []
+        loop {
+            step_space(text, mut at)?
+            if step_byte(text, at) == ')' {
+                at += 1
+                break
+            }
+            parts.push(step_value(text, mut at, 1)?)
+        }
+        StepRecord { id, kind: "", args: parts }
+    } else {
+        let kind = step_name(text, mut at)?
+        StepRecord { id, kind, args: step_list(text, mut at, 0)? }
+    }
+    step_expect(text, mut at, ';')?
+    record
+}
+
+priv fn step_skip_statement(text: str, mut at: u64) -> () fails { ImportError } {
+    loop {
+        step_space(text, mut at)?
+        if at >= text.len() { fail step_error(text, at) }
+        let c = text.byte(at)
+        if c == '\'' {
+            let _ = step_string(text, mut at)?
+            continue()
+        }
+        at += 1
+        if c == ';' { break }
+    }
+}
+
+priv fn step_check_refs(value: StepValue, index: Map<u64, u64>, from: u64) -> () fails { ImportError } {
+    match value {
+        .Ref(to) => { if !index.contains(to) { fail .Reference { from, to } } },
+        .List(values) => { for v in values { step_check_refs(v, index, from)? } },
+        .Typed { args, .. } => { for v in args { step_check_refs(v, index, from)? } },
+        .Missing | .Number(_) | .Text(_) | .Word(_) => {},
+    }
+}
+
+pub fn step_parse(text: str) -> StepFile fails { ImportError } {
+    let at: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    if step_name(text, mut at)? != "ISO-10303-21" { fail step_error(text, 0) }
+    step_expect(text, mut at, ';')?
+    let records: Vec<StepRecord> = []
+    let index: Map<u64, u64> = Map.new()
+    let data = false
+    loop {
+        step_space(text, mut at)?
+        let section = step_name(text, mut at)?
+        if section == "END-ISO-10303-21" { break }
+        let body = section == "DATA"
+        step_skip_statement(text, mut at)?
+        if !body { continue() }
+        data = true
+        loop {
+            step_space(text, mut at)?
+            if step_byte(text, at) != '#' { break }
+            let record = step_record(text, mut at)?
+            if index.contains(record.id) { fail .Duplicate { id: record.id } }
+            index.insert(record.id, records.len())
+            records.push(move record)
+        }
+        if step_name(text, mut at)? != "ENDSEC" { fail step_error(text, at) }
+        step_expect(text, mut at, ';')?
+    }
+    if !data { fail step_error(text, at) }
+    for record in records {
+        for value in record.args { step_check_refs(value, index, record.id)? }
+    }
+    StepFile { records: move records, index: move index }
+}
+
+pub fn StepFile.record(f: StepFile, id: u64) -> view StepRecord {
+    f.records[f.index.lookup(id) ?? 0]
+}
+
+pub fn StepRecord.ref_at(r: StepRecord, at: u64) -> Option<u64> {
+    if at < r.args.len() && r.args[at] is .Ref(id) { .Some(id) } else { .None }
+}
+
+pub fn StepRecord.word_at(r: StepRecord, at: u64) -> str {
+    if at < r.args.len() && r.args[at] is .Word(word) { word.clone() } else { "" }
+}
+
+pub fn StepRecord.text_at(r: StepRecord, at: u64) -> str {
+    if at < r.args.len() && r.args[at] is .Text(text) { text.clone() } else { "" }
+}
+
+pub fn StepValue.number(v: StepValue) -> Option<f64> {
+    match v {
+        .Number(n) => .Some(n),
+        .Typed { args, .. } => if args.len() == 1 && args[0] is .Number(n) { .Some(n) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn StepRecord.number_at(r: StepRecord, at: u64) -> Option<f64> {
+    if at < r.args.len() { r.args[at].number() } else { .None }
+}
+
+pub fn StepRecord.refs_at(r: StepRecord, at: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    if at < r.args.len() && r.args[at] is .List(values) {
+        for value in values {
+            if value is .Ref(id) { ids.push(id) }
+        }
+    }
+    ids
+}

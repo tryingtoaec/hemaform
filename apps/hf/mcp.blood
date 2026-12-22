@@ -1,0 +1,430 @@
+namespace hf
+
+priv const MCP_PROTOCOLS: [str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"]
+
+priv const MCP_TOOLS: str = """
+{"tools":[
+{"name":"summary","description":"Whole model, one element per line, with the current revision","inputSchema":{"type":"object"}},
+{"name":"inspect","description":"One element and what it touches","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},
+{"name":"preview","description":"Diff or refusal for a batch of up to 64 field changes. Writes nothing","inputSchema":{"type":"object","properties":{"changes":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"field":{"type":"string"},"value":{"type":"integer"}},"required":["id","field","value"]}}},"required":["changes"]}},
+{"name":"apply","description":"Save a batch of field changes atomically. Refused unless revision is current","inputSchema":{"type":"object","properties":{"revision":{"type":"integer"},"changes":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"field":{"type":"string"},"value":{"type":"integer"}},"required":["id","field","value"]}}},"required":["revision","changes"]}},
+{"name":"create","description":"Add elements atomically, whole mm. id is optional; set it to host a new opening on a new wall. levels{elevation,height} walls{level,x,y,vertical,span,thickness} openings{host,offset,width,sill,height; sill 0 is a door} plates{level,roof,x,y,width,depth,thickness} stairs{level,upper,x,y,width,going,risers} members{level,kind,x,y,z,dx,dy,dz; kind footing|column|beam|guard|parapet|finish|flashing|deck|basin|insulation|lintel}","inputSchema":{"type":"object","properties":{"revision":{"type":"integer"},"levels":{"type":"array","items":{"type":"object"}},"walls":{"type":"array","items":{"type":"object"}},"openings":{"type":"array","items":{"type":"object"}},"plates":{"type":"array","items":{"type":"object"}},"stairs":{"type":"array","items":{"type":"object"}},"members":{"type":"array","items":{"type":"object"}}},"required":["revision"]}},
+{"name":"delete","description":"Delete elements by id atomically. A wall takes its openings with it","inputSchema":{"type":"object","properties":{"revision":{"type":"integer"},"ids":{"type":"array","items":{"type":"integer"}}},"required":["revision","ids"]}},
+{"name":"rooms","description":"Enclosed rooms as CSV with area and perimeter","inputSchema":{"type":"object"}},
+{"name":"schedule","description":"Door and window schedule as CSV","inputSchema":{"type":"object"}}
+]}
+"""
+
+priv struct McpOutcome { response: str = "", write: Option<str> = .None, id: str = "null" }
+
+priv struct McpAnswer { text: str, write: Option<str> = .None }
+
+priv struct McpRefusal { message: str }
+
+@derive(std.Json)
+priv struct McpBatch { revision: u64, changes: Vec<hemaform.Change> }
+
+@derive(std.Json)
+priv struct McpDeletion { revision: u64, ids: Vec<u64> }
+
+@derive(std.Json)
+priv struct McpRevision { revision: u64 }
+
+priv fn mcp_result(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+priv fn mcp_error(id: str, code: i64, message: str) -> str {
+    let quoted = std.json.encode(message.clone())
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":$quoted}}"
+}
+
+priv fn mcp_text(id: str, text: str, failed: bool) -> str {
+    let quoted = std.json.encode(text.clone())
+    mcp_result(id, "{\"content\":[{\"type\":\"text\",\"text\":$quoted}],\"isError\":$failed}")
+}
+
+priv fn mcp_refuse(message: str) -> McpRefusal {
+    McpRefusal { message: message.clone() }
+}
+
+priv fn mcp_summary(b: hemaform.Building) -> str {
+    let text = model_summary(b)
+    if b.stairs is .Some(stairs) {
+        text.push("T id level upper x y width going risers (stair; editable x,y,width,going,risers)\n")
+        for s in stairs {
+            text.push("T ${s.id} ${s.level} ${s.upper} ${s.x} ${s.y} ${s.width} ${s.going} ${s.risers}\n")
+        }
+    }
+    if b.members is .Some(parts) {
+        text.push("M id level kind x y z dx dy dz (member; editable x,y,z,dx,dy,dz)\n")
+        for m in parts {
+            text.push("M ${m.id} ${m.level} ${m.kind} ${m.x} ${m.y} ${m.z} ${m.dx} ${m.dy} ${m.dz}\n")
+        }
+    }
+    text
+}
+
+priv fn mcp_stair_line(s: hemaform.Stair) -> str {
+    "stair ${s.id}: level ${s.level} to ${s.upper}, x ${s.x}, y ${s.y}, width ${s.width}, going ${s.going}, risers ${s.risers}"
+}
+
+priv fn mcp_member_line(m: hemaform.Member) -> str {
+    "${m.kind} ${m.id}: level ${m.level}, x ${m.x}, y ${m.y}, z ${m.z}, dx ${m.dx}, dy ${m.dy}, dz ${m.dz}"
+}
+
+priv fn mcp_inspect(b: hemaform.Building, arguments: str) -> str fails { std.json.Bad, McpRefusal } {
+    let id = std.json.decode<InspectArguments>(arguments)?.id
+    if b.stairs is .Some(stairs) {
+        for s in stairs {
+            if s.id == id { return mcp_stair_line(s) }
+        }
+    }
+    if b.members is .Some(parts) {
+        for m in parts {
+            if m.id == id { return mcp_member_line(m) }
+        }
+    }
+    let text = inspect_element(b, arguments)
+    if text.starts_with("Error:") { fail mcp_refuse(text) }
+    for level in b.levels {
+        if level.id != id { continue }
+        if b.stairs is .Some(stairs) {
+            for s in stairs {
+                if s.level == id { text.push("\n${mcp_stair_line(s)}") }
+            }
+        }
+        if b.members is .Some(parts) {
+            for m in parts {
+                if m.level == id { text.push("\n${mcp_member_line(m)}") }
+            }
+        }
+    }
+    text
+}
+
+priv fn mcp_current(b: hemaform.Building, revision: u64) fails { McpRefusal } {
+    if b.revision != revision {
+        fail mcp_refuse("Stale revision $revision: the model is at ${b.revision}. Call summary and retry.")
+    }
+}
+
+priv fn mcp_document(mut b: hemaform.Building) -> str fails { std.Overflow } {
+    b.revision = b.revision.checked_add(1)?
+    let text = std.json.encode_pretty(b)
+    text.push("\n")
+    text
+}
+
+priv fn mcp_check(b: hemaform.Building) fails { hemaform.BuildingError } {
+    if b.blocks()?.len() == 0 { fail .Dimensions }
+}
+
+priv fn mcp_apply(b: hemaform.Building, arguments: str) -> McpAnswer fails { std.json.Bad, McpRefusal, hemaform.BuildingError, std.Overflow } {
+    let batch = std.json.decode<McpBatch>(arguments)?
+    mcp_current(b, batch.revision)?
+    let McpBatch { changes, .. } = move batch
+    let count = changes.len()
+    let next = hemaform.evaluate_proposal(b, hemaform.Proposal { changes: move changes })?
+    let document = mcp_document(mut next)?
+    McpAnswer { text: "Applied $count changes. Revision is now ${next.revision}.", write: .Some(move document) }
+}
+
+priv fn mcp_stamped(
+    arguments: std.json.Value, key: str, mut next: u64, mut report: str,
+) -> Vec<str> fails { McpRefusal, std.Overflow } {
+    let stamped: Vec<str> = []
+    let .Some(list) = arguments.get_view(key) else { return stamped }
+    let .List { items } = list else { fail mcp_refuse("Error: $key must be an array.") }
+    if items.len() > 0 { report.push(" $key") }
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let text = std.json.encode(item.clone())
+        if !text.starts_with("{") || text.len() < 3 { fail mcp_refuse("Error: every entry of $key must be an element object.") }
+        if item.get_view("id") is .Some(given) {
+            let .Some(id) = given.clone().as_u64() else { fail mcp_refuse("Error: $key id must be a positive integer.") }
+            report.push(" $id")
+            stamped.push(move text)
+        } else {
+            next = next.checked_add(1)?
+            report.push(" $next")
+            stamped.push("{\"id\":$next,${text[1..text.len()]}")
+        }
+    }
+    stamped
+}
+
+priv fn mcp_element<T: std.Json>(text: str, key: str) -> T fails { McpRefusal } {
+    try { std.json.decode<T>(text)? } catch {
+        std.json.Bad { field, expected, .. } => {
+            let name = field ?? "?"
+            fail mcp_refuse("Error: $key entry, field $name: expected $expected.")
+        },
+    }
+}
+
+priv fn mcp_highest_id(b: hemaform.Building, arguments: std.json.Value) -> u64 {
+    let highest: u64 = 0
+    for l in b.levels { highest = std.num.max(highest, l.id) }
+    for w in b.walls { highest = std.num.max(highest, w.id) }
+    for o in b.openings { highest = std.num.max(highest, o.id) }
+    for p in b.plates { highest = std.num.max(highest, p.id) }
+    if b.stairs is .Some(stairs) {
+        for s in stairs { highest = std.num.max(highest, s.id) }
+    }
+    if b.members is .Some(parts) {
+        for m in parts { highest = std.num.max(highest, m.id) }
+    }
+    for key in ["levels", "walls", "openings", "plates", "stairs", "members"] {
+        let .Some(list) = arguments.get_view(key) else { continue }
+        let .List { items } = list else { continue }
+        for i in 0..items.len() {
+            let .Some(given) = items.get(i).get_view("id") else { continue }
+            highest = std.num.max(highest, given.clone().as_u64() ?? 0)
+        }
+    }
+    highest
+}
+
+priv fn mcp_create(mut b: hemaform.Building, arguments: str) -> McpAnswer fails { std.json.Bad, McpRefusal, hemaform.BuildingError, std.Overflow } {
+    mcp_current(b, std.json.decode<McpRevision>(arguments)?.revision)?
+    let request = std.json.decode<std.json.Value>(arguments)?
+    if request is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            match keys.get(i) {
+                "revision" | "levels" | "walls" | "openings" | "plates" | "stairs" | "members" => {},
+                other => fail mcp_refuse("Error: unknown key $other. Use levels, walls, openings, plates, stairs or members."),
+            }
+        }
+    }
+    let next = mcp_highest_id(b, request)
+    let report = ""
+    for text in mcp_stamped(request, "levels", mut next, mut report)? {
+        b.levels.push(mcp_element<hemaform.Level>(text, "levels")?)
+    }
+    for text in mcp_stamped(request, "walls", mut next, mut report)? {
+        b.walls.push(mcp_element<hemaform.Partition>(text, "walls")?)
+    }
+    for text in mcp_stamped(request, "openings", mut next, mut report)? {
+        b.openings.push(mcp_element<hemaform.Aperture>(text, "openings")?)
+    }
+    for text in mcp_stamped(request, "plates", mut next, mut report)? {
+        b.plates.push(mcp_element<hemaform.Plate>(text, "plates")?)
+    }
+    for text in mcp_stamped(request, "stairs", mut next, mut report)? {
+        let flights: Vec<hemaform.Stair> = b.stairs.take().unwrap_or([])
+        flights.push(mcp_element<hemaform.Stair>(text, "stairs")?)
+        b.stairs = .Some(move flights)
+    }
+    for text in mcp_stamped(request, "members", mut next, mut report)? {
+        let parts: Vec<hemaform.Member> = b.members.take().unwrap_or([])
+        parts.push(mcp_element<hemaform.Member>(text, "members")?)
+        b.members = .Some(move parts)
+    }
+    if report.is_empty() { fail mcp_refuse("Error: nothing to create.") }
+    mcp_check(b)?
+    let document = mcp_document(mut b)?
+    McpAnswer { text: "Created$report. Revision is now ${b.revision}.", write: .Some(move document) }
+}
+
+priv fn mcp_delete(mut b: hemaform.Building, arguments: str) -> McpAnswer fails { std.json.Bad, McpRefusal, hemaform.BuildingError, std.Overflow } {
+    let request = std.json.decode<McpDeletion>(arguments)?
+    mcp_current(b, request.revision)?
+    if request.ids.is_empty() { fail mcp_refuse("Error: nothing to delete.") }
+    let known: Set<u64> = Set.new()
+    for l in b.levels { known.insert(l.id) }
+    for w in b.walls { known.insert(w.id) }
+    for o in b.openings { known.insert(o.id) }
+    for p in b.plates { known.insert(p.id) }
+    if b.stairs is .Some(stairs) {
+        for s in stairs { known.insert(s.id) }
+    }
+    if b.members is .Some(parts) {
+        for m in parts { known.insert(m.id) }
+    }
+    let gone: Set<u64> = Set.new()
+    let report = ""
+    for id in request.ids {
+        if !known.contains(id) { fail mcp_refuse("Error: no element has id $id. Nothing was deleted.") }
+        if gone.insert(id) { report.push(" $id") }
+    }
+    for o in b.openings {
+        if gone.contains(o.host) && gone.insert(o.id) { report.push(" ${o.id}") }
+    }
+    b.levels.retain { l => !gone.contains(l.id) }
+    b.walls.retain { w => !gone.contains(w.id) }
+    b.openings.retain { o => !gone.contains(o.id) }
+    b.plates.retain { p => !gone.contains(p.id) }
+    if move b.stairs.take() is .Some(flights) {
+        flights.retain { s => !gone.contains(s.id) }
+        if !flights.is_empty() { b.stairs = .Some(move flights) }
+    }
+    if move b.members.take() is .Some(parts) {
+        parts.retain { m => !gone.contains(m.id) }
+        if !parts.is_empty() { b.members = .Some(move parts) }
+    }
+    mcp_check(b)?
+    let document = mcp_document(mut b)?
+    McpAnswer { text: "Deleted$report. Revision is now ${b.revision}.", write: .Some(move document) }
+}
+
+priv fn mcp_tool(source: Option<str>, name: str, arguments: str) -> McpAnswer fails {
+    std.json.Bad, McpRefusal, hemaform.BuildingError, std.Overflow,
+} {
+    let .Some(text) = source else { fail mcp_refuse("Error: cannot read the model file.") }
+    let b = try { std.json.decode<hemaform.Building>(text)? } catch {
+        std.json.Bad { .. } => fail mcp_refuse("Error: the model file is not a building document."),
+    }
+    if name == "create" { return mcp_create(mut b, arguments)? }
+    if name == "delete" { return mcp_delete(mut b, arguments)? }
+    let blocks = b.blocks()?
+    let reply = match name {
+        "summary" => mcp_summary(b),
+        "inspect" => mcp_inspect(b, arguments)?,
+        "preview" => {
+            let diff = hemaform.describe(b, std.json.decode<hemaform.Proposal>(arguments)?)?
+            "Valid at revision ${b.revision}. Not saved.\n$diff"
+        },
+        "apply" => return mcp_apply(b, arguments)?,
+        "rooms" => hemaform.rooms_csv(b)?,
+        _ => hemaform.schedule_csv(b),
+    }
+    McpAnswer { text: move reply }
+}
+
+priv fn mcp_call(source: Option<str>, id: str, name: str, arguments: str) -> McpOutcome {
+    let answer = try { mcp_tool(source, name, arguments)? } catch {
+        McpRefusal { message } => return McpOutcome { response: mcp_text(id, message, true) },
+        std.json.Bad { field, expected, .. } => {
+            let at = field ?? "?"
+            return McpOutcome { response: mcp_text(id, "Error: invalid arguments, field $at: expected $expected.", true) }
+        },
+        hemaform.BuildingError.Collision => return McpOutcome { response: mcp_text(id, "Refused: elements overlap. Check adjoining walls, slabs, stairs and members.", true) },
+        hemaform.BuildingError.Opening => return McpOutcome { response: mcp_text(id, "Refused: opening does not fit its wall. Check span and level height.", true) },
+        hemaform.BuildingError.UnknownField => return McpOutcome { response: mcp_text(id, "Refused: unknown element, field or member kind.", true) },
+        hemaform.BuildingError.Duplicate => return McpOutcome { response: mcp_text(id, "Refused: repeated or zero id, or repeated element and field.", true) },
+        hemaform.BuildingError.Dimensions => return McpOutcome { response: mcp_text(id, "Refused: invalid size or position, batch length outside 1 to 64, or empty model.", true) },
+        hemaform.BuildingError.MissingLevel => return McpOutcome { response: mcp_text(id, "Refused: unknown level, or a level that still has elements.", true) },
+        hemaform.BuildingError.MissingWall => return McpOutcome { response: mcp_text(id, "Refused: opening host is not a wall.", true) },
+        hemaform.BuildingError.Version | hemaform.BuildingError.Conflict => return McpOutcome { response: mcp_text(id, "Refused: unsupported model version.", true) },
+        std.Overflow {} => return McpOutcome { response: mcp_text(id, "Refused: number out of range.", true) },
+    }
+    let McpAnswer { text, write } = move answer
+    McpOutcome { response: mcp_text(id, text, false), write: move write, id: id.clone() }
+}
+
+priv fn mcp_string(object: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = object.get_view(key) else { return .None }
+    let .Str { value } = found else { return .None }
+    .Some(value.clone())
+}
+
+priv fn mcp_initialize(request: std.json.Value) -> str {
+    let version = MCP_PROTOCOLS[0].clone()
+    if request.get_view("params") is .Some(params) {
+        if mcp_string(params, "protocolVersion") is .Some(asked) {
+            for known in MCP_PROTOCOLS {
+                if asked == known { version = known.clone() }
+            }
+        }
+    }
+    "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"hemaform\",\"version\":\"0.1.0\"},\"instructions\":\"Building model editor. Whole millimetres. Read summary, preview changes, then apply with the current revision.\"}"
+}
+
+priv fn mcp_handle(source: Option<str>, line: str) -> McpOutcome {
+    let request = try { std.json.decode<std.json.Value>(line)? } catch {
+        std.json.Bad { .. } => return McpOutcome { response: mcp_error("null", -32700, "Parse error") },
+    }
+    let invalid = McpOutcome { response: mcp_error("null", -32600, "Invalid request") }
+    if !(request is .Object { .. }) { return invalid }
+    let id: Option<str> = .None
+    if request.get_view("id") is .Some(given) {
+        if !(given is .Str { .. } || given is .Number { .. }) { return invalid }
+        id = .Some(std.json.encode(given.clone()))
+    }
+    let .Some(method) = mcp_string(request, "method") else {
+        if request.get_view("result").is_some() || request.get_view("error").is_some() { return McpOutcome {} }
+        return invalid
+    }
+    if (mcp_string(request, "jsonrpc") ?? "") != "2.0" { return invalid }
+    let .Some(id) = move id else { return McpOutcome {} }
+    match method {
+        "initialize" => return McpOutcome { response: mcp_result(id, mcp_initialize(request)) },
+        "ping" => return McpOutcome { response: mcp_result(id, "{}") },
+        "tools/list" => return McpOutcome { response: mcp_result(id, MCP_TOOLS.replace("\n", "")) },
+        "tools/call" => {},
+        _ => return McpOutcome { response: mcp_error(id, -32601, "Method not found") },
+    }
+    let bad_params = McpOutcome { response: mcp_error(id, -32602, "Invalid params") }
+    let .Some(params) = request.get_view("params") else { return bad_params }
+    let .Some(name) = mcp_string(params, "name") else { return bad_params }
+    let arguments = "{}"
+    if params.get_view("arguments") is .Some(given) {
+        if !(given is .Object { .. }) { return bad_params }
+        arguments = std.json.encode(given.clone())
+    }
+    match name {
+        "summary" | "inspect" | "preview" | "apply" | "create" | "delete" | "rooms" | "schedule" =>
+            mcp_call(source, id, name, arguments),
+        _ => McpOutcome { response: mcp_error(id, -32602, "Unknown tool: $name") },
+    }
+}
+
+priv fn mcp_step(path: str, line: str) -> str needs { std.sys.Fs } {
+    let source = try { Option.Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed {} => .None,
+    }
+    let outcome = mcp_handle(source, line)
+    let McpOutcome { response, write, id } = move outcome
+    if write is .Some(text) {
+        try { std.sys.Fs.write_durable(path, text, .Stable)? } catch {
+            std.sys.IoError { .. } => return mcp_text(id, "Error: could not write the model file. Nothing changed.", true),
+        }
+    }
+    response
+}
+
+priv fn mcp_serve(path: str, line: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let response = try {
+        let text = std.text.from_utf8_slice(line)?
+        let request: view str = text.trim()
+        if request.is_empty() { return }
+        try { std.sys.Fs.with_lock("$path.lock", .Exclusive) { mcp_step(path, request) }? } catch {
+            std.sys.IoError { .. } => mcp_handle(.None, request).response.clone(),
+        }
+    } catch {
+        std.Malformed {} => mcp_error("null", -32700, "Parse error"),
+    }
+    if response.is_empty() { return }
+    response.push("\n")
+    std.sys.Stdio.write_out(response)?
+}
+
+priv fn run_mcp(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("Usage: hemaform mcp FILE.json")
+        return 2
+    }
+    let input = std.bytes.Bytes.new()
+    loop {
+        let scanned = input.len()
+        let open = std.sys.Stdio.read_in(mut input)? > 0
+        let start: u64 = 0
+        for i in scanned..input.len() {
+            if input.view_of()[i] != '\n' { continue }
+            mcp_serve(args[1], input.view_of()[start..i])?
+            start = i + 1
+        }
+        if !open {
+            mcp_serve(args[1], input.view_of()[start..input.len()])?
+            break
+        }
+        if start > 0 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(input.view_of()[start..input.len()])
+            input = move rest
+        }
+    }
+    0
+}

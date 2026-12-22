@@ -1,0 +1,518 @@
+namespace trace
+
+priv fn shader_source() -> str {
+    "
+struct Params { eye: vec4f, forward: vec4f, right: vec4f, sun: vec4f, width: u32, height: u32, first: u32, samples: u32, clay: u32, selected: u32, nodes: u32, fast: u32 }
+struct Part { lo: vec3f, surface: u32, hi: vec3f, host: u32 }
+struct Node { lx: array<vec4f, 2>, ly: array<vec4f, 2>, lz: array<vec4f, 2>, hx: array<vec4f, 2>, hy: array<vec4f, 2>, hz: array<vec4f, 2>, link: array<vec4u, 2> }
+struct Hit { found: bool, distance: f32, normal: vec3f, surface: u32, host: u32 }
+struct Draw { sun_u: f32, sun_v: f32, sky_u: f32, sky_v: f32 }
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> parts: array<Part>;
+@group(0) @binding(2) var<storage, read> nodes: array<Node>;
+@group(0) @binding(3) var<storage, read_write> accum: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> pixels: array<u32>;
+
+var<private> pending: array<u32, 64>;
+var<private> pending_near: array<f32, 64>;
+
+const PLASTER = 0u;
+const STONE = 1u;
+const WOOD = 2u;
+const METAL = 3u;
+const GLASS = 4u;
+const CONCRETE = 5u;
+const GRASS = 6u;
+const WATER = 7u;
+const LIGHT = 8u;
+const LEAF = 2147483648u;
+
+fn mul_wide(a: u32, b: u32) -> vec2u {
+    let al = a & 65535u;
+    let ah = a >> 16u;
+    let bl = b & 65535u;
+    let bh = b >> 16u;
+    let low = al * bl;
+    let mid = ah * bl + (low >> 16u);
+    let cross = al * bh + (mid & 65535u);
+    return vec2u((cross << 16u) | (low & 65535u), ah * bh + (mid >> 16u) + (cross >> 16u));
+}
+fn mul64(a: vec2u, b: vec2u) -> vec2u {
+    let p = mul_wide(a.x, b.x);
+    return vec2u(p.x, p.y + a.x * b.y + a.y * b.x);
+}
+fn add64(a: vec2u, b: vec2u) -> vec2u {
+    let low = a.x + b.x;
+    return vec2u(low, a.y + b.y + u32(low < a.x));
+}
+fn mix64(x: vec2u) -> vec2u {
+    let a = mul64(vec2u(x.x ^ (x.y >> 1u), x.y), vec2u(0xed558ccdu, 0xff51afd7u));
+    let b = mul64(vec2u(a.x ^ (a.y >> 1u), a.y), vec2u(0x1a85ec53u, 0xc4ceb9feu));
+    return vec2u(b.x ^ (b.y >> 1u), b.y);
+}
+fn rand(key: vec2u) -> f32 { return f32(mix64(key).y >> 8u) / 16777216.0; }
+
+fn finish_hash(i: i32, j: i32, seed: u32) -> f32 {
+    let a = vec2u(u32(i) + 1073741824u, 0u);
+    let b = vec2u(u32(j) + 1073741824u, 0u);
+    let h = add64(add64(mul64(a, vec2u(0x7f4a7c15u, 0x9e3779b9u)), mul64(b, vec2u(0x27d4eb4fu, 0xc2b2ae3du))), mul64(vec2u(seed, 0u), vec2u(0x9e3779f9u, 0x165667b1u)));
+    let shifted = vec2u((h.x >> 31u) | (h.y << 1u), h.y >> 31u);
+    let m = mul64(h ^ shifted, vec2u(0x1ce4e5b9u, 0xbf58476du));
+    return f32(m.y >> 8u) / 16777216.0;
+}
+fn noise(x: f32, y: f32, seed: u32) -> f32 {
+    let fx = floor(x);
+    let fy = floor(y);
+    let i = i32(fx);
+    let j = i32(fy);
+    let dx = x - fx;
+    let dy = y - fy;
+    let sx = dx * dx * (3.0 - 2.0 * dx);
+    let sy = dy * dy * (3.0 - 2.0 * dy);
+    let low = mix(finish_hash(i, j, seed), finish_hash(i + 1, j, seed), sx);
+    let high = mix(finish_hash(i, j + 1, seed), finish_hash(i + 1, j + 1, seed), sx);
+    return mix(low, high, sy);
+}
+fn edge_distance(fu: f32, fv: f32, width: f32, height: f32) -> f32 {
+    return min(min(fu, 1.0 - fu) * width, min(fv, 1.0 - fv) * height);
+}
+
+fn plaster(u: f32, v: f32) -> vec3f {
+    let cloud = noise(u / 720.0, v / 610.0, 11u) - 0.5;
+    let trowel = noise((u + v * 0.6) / 150.0, (v - u * 0.6) / 75.0, 12u) - 0.5;
+    let grain = noise(u / 7.0, v / 7.0, 13u) - 0.5;
+    let tone = 1.0 + cloud * 0.07 + trowel * 0.032 + grain * 0.035;
+    return vec3f(0.76 * tone, 0.705 * tone, 0.605 * tone + cloud * 0.006);
+}
+fn concrete(u: f32, v: f32) -> vec3f {
+    let su = (u + 370.0) / 2400.0;
+    let sv = (v + 130.0) / 1200.0;
+    let cu = floor(su);
+    let cv = floor(sv);
+    let slab = finish_hash(i32(cu), i32(cv), 21u) - 0.5;
+    let cloud = noise(u / 520.0, v / 430.0, 22u) - 0.5;
+    let mottle = noise((u - v * 0.5) / 115.0, (v + u * 0.5) / 115.0, 23u) - 0.5;
+    let grain = noise(u / 11.0, v / 11.0, 24u) - 0.5;
+    let pore = smoothstep(0.80, 0.94, noise(u / 17.0, v / 17.0, 25u));
+    let seam = 1.0 - smoothstep(3.0, 7.0, edge_distance(su - cu, sv - cv, 2400.0, 1200.0));
+    let tone = (1.0 + slab * 0.07 + cloud * 0.14 + mottle * 0.07 + grain * 0.055) * (1.0 - pore * 0.16) * (1.0 - seam * 0.34);
+    return vec3f(0.455, 0.428, 0.385) * tone;
+}
+fn travertine(u: f32, v: f32) -> vec3f {
+    let sv = v / 600.0;
+    let row = floor(sv);
+    let su = u / 1200.0 + row * 0.5;
+    let column = floor(su);
+    let id = finish_hash(i32(column), i32(row), 31u);
+    let shift = id * 9000.0;
+    let wave = noise((u + shift) / 410.0, v / 160.0, 32u) - 0.5;
+    let bed = v + shift + wave * 46.0;
+    let band = noise((u + shift) / 900.0, bed / 52.0, 33u) - 0.5;
+    let vein = noise((u + shift) / 260.0, bed / 13.0, 34u) - 0.5;
+    let grain = noise(u / 6.0, v / 6.0, 35u) - 0.5;
+    let pocket = noise((u + shift) / 24.0, bed / 7.0, 36u);
+    let porous = smoothstep(0.34, 0.72, noise((u + shift) / 310.0, bed / 44.0, 37u));
+    let pore = smoothstep(0.74, 0.90, pocket) * porous;
+    let warm = band * 0.17 + vein * 0.085;
+    let tone = 1.0 + (id - 0.5) * 0.075 + warm + grain * 0.03;
+    let stone = vec3f(0.69 * tone, 0.615 * tone - warm * 0.015, 0.50 * tone - warm * 0.04);
+    let pitted = mix(stone, vec3f(0.34, 0.27, 0.185), pore * 0.72);
+    let joint = 1.0 - smoothstep(1.2, 3.2, edge_distance(su - column, sv - row, 1200.0, 600.0));
+    return mix(pitted, vec3f(0.43, 0.385, 0.315), joint);
+}
+fn teak(along: f32, across: f32) -> vec3f {
+    let sc = across / 140.0;
+    let plank = floor(sc);
+    let stagger = finish_hash(i32(plank), 0, 41u);
+    let sl = along / 2200.0 + stagger;
+    let board = floor(sl);
+    let id = finish_hash(i32(board), i32(plank), 42u);
+    let a = along + id * 17000.0;
+    let c = across + id * 3100.0;
+    let warp = noise(a / 640.0, c / 75.0, 43u) * 3.2 + noise(a / 190.0, c / 40.0, 44u) * 0.7;
+    let ring = c / 24.0 + warp;
+    let phase = ring - floor(ring);
+    let line = smoothstep(0.45, 0.86, phase) * (1.0 - smoothstep(0.86, 1.0, phase));
+    let figure = smoothstep(0.22, 0.80, noise(a / 800.0, c / 34.0, 45u));
+    let fibre = noise(a / 85.0, c / 2.8, 46u) - 0.5;
+    let heart = mix(vec3f(0.265, 0.112, 0.036), vec3f(0.42, 0.205, 0.070), figure);
+    let grained = mix(heart, vec3f(0.125, 0.050, 0.017), line * 0.54);
+    let gap = 1.0 - smoothstep(0.7, 2.0, edge_distance(sl - board, sc - plank, 2200.0, 140.0));
+    let tone = (1.0 + (id - 0.5) * 0.23 + fibre * 0.20) * (1.0 - gap * 0.55);
+    return grained * tone;
+}
+fn graphite(u: f32, v: f32) -> vec3f {
+    let brush = noise(u / 260.0, v / 3.0, 51u) - 0.5;
+    let cloud = noise(u / 480.0, v / 480.0, 52u) - 0.5;
+    return vec3f(0.086, 0.091, 0.099) * (1.0 + brush * 0.08 + cloud * 0.07);
+}
+fn grass(u: f32, v: f32) -> vec3f {
+    let patches = noise(u / 2900.0, v / 2300.0, 61u);
+    let clump = noise((u + v * 0.7) / 430.0, (v - u * 0.7) / 430.0, 62u);
+    let tuft = noise((u - v * 0.4) / 105.0, (v + u * 0.4) / 105.0, 63u);
+    let blade = noise((u + v * 0.3) / 19.0, (v - u * 0.3) / 34.0, 64u);
+    let lush = smoothstep(0.2, 0.8, patches * 0.65 + clump * 0.35);
+    let green = mix(vec3f(0.070, 0.128, 0.027), vec3f(0.118, 0.198, 0.043), lush);
+    let dry = smoothstep(0.62, 0.90, noise(u / 1300.0, v / 1500.0, 65u) * 0.7 + tuft * 0.3);
+    let turf = mix(green, vec3f(0.195, 0.190, 0.066), dry * 0.55);
+    return turf * (1.0 + (clump - 0.5) * 0.20 + (tuft - 0.5) * 0.28 + (blade - 0.5) * 0.46);
+}
+fn albedo(surface: u32, p: vec3f, n: vec3f) -> vec3f {
+    let a = abs(n);
+    let flat_face = a.z >= a.x && a.z >= a.y;
+    let u = select(p.x, p.y, !flat_face && a.x >= a.y);
+    let v = select(p.z, p.y, flat_face);
+    switch surface {
+        case 0u: { return plaster(u, v); }
+        case 1u: { return travertine(u, v); }
+        case 2u: { if flat_face { return teak(u, v); } return teak(v, u); }
+        case 3u: { return graphite(u, v); }
+        case 4u: { return vec3f(0.62, 0.74, 0.75); }
+        case 5u: { return concrete(u, v); }
+        case 6u: { return grass(u, v); }
+        case 7u: { return vec3f(0.025, 0.105, 0.12); }
+        default: { return vec3f(1.0, 0.86, 0.66); }
+    }
+}
+
+fn inverse_of(d: f32) -> f32 { if d == 0.0 { return 1.0e30; } return 1.0 / d; }
+fn sign_of(d: f32) -> f32 { if d < 0.0 { return -1.0; } return 1.0; }
+
+fn lanes(mask: vec4<bool>) -> u32 {
+    return u32(mask.x) | (u32(mask.y) << 1u) | (u32(mask.z) << 2u) | (u32(mask.w) << 3u);
+}
+
+fn box_normal(part: Part, origin: vec3f, direction: vec3f, inverse: vec3f, distance: f32) -> vec3f {
+    let a = (part.lo - origin) * inverse;
+    let b = (part.hi - origin) * inverse;
+    let low = min(a, b);
+    let near = max(max(low.x, low.y), low.z);
+    let entering = near >= 0.05;
+    let flip = select(1.0, -1.0, entering);
+    let x = select(part.lo.x, part.hi.x, (direction.x < 0.0) == entering);
+    let y = select(part.lo.y, part.hi.y, (direction.y < 0.0) == entering);
+    let z = select(part.lo.z, part.hi.z, (direction.z < 0.0) == entering);
+    let gap = abs((vec3f(x, y, z) - origin) * inverse - vec3f(distance));
+    if gap.x <= gap.y && gap.x <= gap.z { return vec3f(flip * sign_of(direction.x), 0.0, 0.0); }
+    if gap.y <= gap.z { return vec3f(0.0, flip * sign_of(direction.y), 0.0); }
+    return vec3f(0.0, 0.0, flip * sign_of(direction.z));
+}
+
+fn ray_hit(origin: vec3f, direction: vec3f, limit: f32, skip_glass: bool) -> Hit {
+    var result = Hit(false, limit, vec3f(0.0), 0u, 0u);
+    if params.nodes == 0u { return result; }
+    let inverse = vec3f(inverse_of(direction.x), inverse_of(direction.y), inverse_of(direction.z));
+    var depth = 0u;
+    var current = 0u;
+    var best = limit;
+    var found = 0u;
+    var hit = false;
+    loop {
+        let at = current & 2147483647u;
+        var near: array<vec4f, 2>;
+        var far: array<vec4f, 2>;
+        for (var half = 0u; half < 2u; half += 1u) {
+            let ax = (nodes[at].lx[half] - origin.x) * inverse.x;
+            let bx = (nodes[at].hx[half] - origin.x) * inverse.x;
+            let ay = (nodes[at].ly[half] - origin.y) * inverse.y;
+            let by = (nodes[at].hy[half] - origin.y) * inverse.y;
+            let az = (nodes[at].lz[half] - origin.z) * inverse.z;
+            let bz = (nodes[at].hz[half] - origin.z) * inverse.z;
+            near[half] = max(max(min(ax, bx), min(ay, by)), min(az, bz));
+            far[half] = min(min(max(ax, bx), max(ay, by)), max(az, bz));
+        }
+        if current < LEAF {
+            var bits = 0u;
+            for (var half = 0u; half < 2u; half += 1u) {
+                bits |= lanes((near[half] <= far[half]) & (far[half] >= vec4f(0.05)) & (near[half] <= vec4f(best))) << (half * 4u);
+            }
+            let base = depth;
+            while bits != 0u {
+                let lane = countTrailingZeros(bits);
+                let distance = near[lane >> 2u][lane & 3u];
+                var i = depth;
+                while i > base && pending_near[i - 1u] < distance {
+                    pending[i] = pending[i - 1u];
+                    pending_near[i] = pending_near[i - 1u];
+                    i -= 1u;
+                }
+                pending[i] = nodes[at].link[lane >> 2u][lane & 3u];
+                pending_near[i] = distance;
+                depth += 1u;
+                bits &= bits - 1u;
+            }
+        } else {
+            var t: array<vec4f, 2>;
+            var bits = 0u;
+            for (var half = 0u; half < 2u; half += 1u) {
+                t[half] = select(far[half], near[half], near[half] >= vec4f(0.05));
+                bits |= lanes((near[half] <= far[half]) & (t[half] >= vec4f(0.05)) & (t[half] <= vec4f(best))) << (half * 4u);
+            }
+            if skip_glass { bits &= nodes[at].link[0].y; }
+            let first = nodes[at].link[0].x;
+            while bits != 0u {
+                let lane = countTrailingZeros(bits);
+                let distance = t[lane >> 2u][lane & 3u];
+                if distance < best || (hit && distance == best && parts[first + lane].host < parts[found].host) {
+                    best = distance;
+                    found = first + lane;
+                    hit = true;
+                }
+                bits &= bits - 1u;
+            }
+        }
+        while depth > 0u && pending_near[depth - 1u] > best { depth -= 1u; }
+        if depth == 0u { break; }
+        depth -= 1u;
+        current = pending[depth];
+    }
+    if !hit { return result; }
+    let part = parts[found];
+    return Hit(true, best, box_normal(part, origin, direction, inverse, best), part.surface, part.host);
+}
+
+fn ray_shadow(origin: vec3f, direction: vec3f, limit: f32) -> bool {
+    if params.nodes == 0u { return false; }
+    let inverse = vec3f(inverse_of(direction.x), inverse_of(direction.y), inverse_of(direction.z));
+    var depth = 0u;
+    var current = 0u;
+    loop {
+        let at = current & 2147483647u;
+        let leaf = current >= LEAF;
+        for (var half = 0u; half < 2u; half += 1u) {
+            let ax = (nodes[at].lx[half] - origin.x) * inverse.x;
+            let bx = (nodes[at].hx[half] - origin.x) * inverse.x;
+            let ay = (nodes[at].ly[half] - origin.y) * inverse.y;
+            let by = (nodes[at].hy[half] - origin.y) * inverse.y;
+            let az = (nodes[at].lz[half] - origin.z) * inverse.z;
+            let bz = (nodes[at].hz[half] - origin.z) * inverse.z;
+            let near = max(max(min(ax, bx), min(ay, by)), min(az, bz));
+            let far = min(min(max(ax, bx), max(ay, by)), max(az, bz));
+            if leaf {
+                let t = select(far, near, near >= vec4f(0.05));
+                let bits = lanes((near <= far) & (t >= vec4f(0.05)) & (t < vec4f(limit))) << (half * 4u);
+                if (bits & nodes[at].link[0].y) != 0u { return true; }
+            } else {
+                var bits = lanes((near <= far) & (far >= vec4f(0.05)) & (near < vec4f(limit)));
+                while bits != 0u {
+                    let lane = countTrailingZeros(bits);
+                    pending[depth] = nodes[at].link[half][lane];
+                    depth += 1u;
+                    bits &= bits - 1u;
+                }
+            }
+        }
+        if depth == 0u { return false; }
+        depth -= 1u;
+        current = pending[depth];
+    }
+    return false;
+}
+
+fn horizon_noise(u: f32) -> f32 {
+    let s = u + 65536.0;
+    let i = u32(s);
+    let t = s - f32(i);
+    let k = t * t * (3.0 - 2.0 * t);
+    return rand(vec2u(i, 0u)) * (1.0 - k) + rand(vec2u(i + 1u, 0u)) * k;
+}
+fn horizon_tone(d: vec3f, sun: vec3f) -> vec3f {
+    let toward = max(0.0, d.x * sun.x + d.y * sun.y);
+    return mix(vec3f(0.76, 0.84, 0.97), vec3f(1.40, 1.10, 0.82), toward * toward);
+}
+fn surroundings(d: vec3f, sun: vec3f) -> vec3f {
+    let clay = params.clay != 0u;
+    let h = d.z;
+    let haze = horizon_tone(d, sun);
+    if h < 0.0 {
+        let ground = select(vec3f(0.12, 0.22, 0.045), vec3f(0.40, 0.40, 0.39), clay);
+        return mix(ground, haze, 0.32 * (1.0 - smoothstep(0.0, 0.08, -h)));
+    }
+    let low = mix(haze, vec3f(0.43, 0.62, 0.93), smoothstep(0.0, 0.30, h));
+    var sky = mix(low, vec3f(0.13, 0.29, 0.66), smoothstep(0.18, 0.85, h));
+    let glow = max(0.0, dot(d, sun));
+    let g2 = glow * glow;
+    let g8 = g2 * g2 * g2 * g2;
+    let g32 = g8 * g8 * g8 * g8;
+    sky += vec3f(1.5, 1.05, 0.62) * (g8 * 0.35 + g32 * g32 * 1.6);
+    if h > 0.025 {
+        let k = 1.0 / (h + 0.11);
+        let x = (d.x * 0.8 + d.y * 0.6) * k;
+        let y = (d.y * 0.8 - d.x * 0.6) * k;
+        let body = noise(x * 0.9, y * 2.6, 81u) * 0.56 + noise(x * 2.3 + y, y * 6.5, 82u) * 0.30 + noise(x * 7.0, y * 15.0, 83u) * 0.14;
+        let cover = smoothstep(0.50, 0.82, body) * smoothstep(0.025, 0.22, h);
+        sky = mix(sky, vec3f(1.20, 1.18, 1.18) + vec3f(0.9, 0.55, 0.25) * g8, cover * 0.72);
+    }
+    if h < 0.17 {
+        let u = d.x * 1.7 + d.y * 0.8;
+        let rock = select(vec3f(0.10, 0.18, 0.29), vec3f(0.20, 0.23, 0.27), clay);
+        for (var i = 0; i < 3; i += 1) {
+            let t = f32(i);
+            let x = u * (3.0 + t) + 150.0 * t;
+            let ridge = 0.045 + horizon_noise(x) * 0.084 + horizon_noise(x * 4.1) * 0.024 + horizon_noise(x * 21.0) * 0.007 - t * 0.038;
+            let cover = 1.0 - smoothstep(ridge - 0.0012, ridge + 0.0012, h);
+            if cover > 0.0 {
+                let body = mix(haze, rock, 0.26 + t * 0.20);
+                let mist = 1.0 - smoothstep(-0.01, max(ridge, 0.02), h);
+                sky = mix(sky, mix(body, haze, mist * 0.45), cover);
+            }
+        }
+        if h < 0.02 {
+            let trees = 0.003 + horizon_noise(u * 70.0) * 0.008 + horizon_noise(u * 290.0) * 0.005;
+            let cover = 1.0 - smoothstep(trees - 0.0015, trees + 0.0015, h);
+            let leaf = select(vec3f(0.045, 0.105, 0.075), vec3f(0.26, 0.27, 0.27), clay);
+            sky = mix(sky, mix(leaf, haze, 0.24), cover);
+        }
+    }
+    return sky;
+}
+
+fn sun_direction(sun: vec3f, draw: Draw) -> vec3f {
+    let flat_length = sun.x * sun.x + sun.y * sun.y;
+    var side = vec3f(1.0, 0.0, 0.0);
+    if flat_length > 0.000001 { side = vec3f(sun.y, -sun.x, 0.0) * (1.0 / sqrt(flat_length)); }
+    let up = cross(side, sun);
+    let radius = sqrt(draw.sun_u) * 0.011;
+    let angle = draw.sun_v * 6.2831853;
+    return sun + side * (radius * cos(angle)) + up * (radius * sin(angle));
+}
+fn sunlight(p: vec3f, n: vec3f, sun: vec3f, draw: Draw) -> f32 {
+    let cosine = dot(n, sun);
+    if cosine <= 0.0 { return 0.0; }
+    var toward = sun;
+    if params.fast == 0u { toward = sun_direction(sun, draw); }
+    if ray_shadow(p, toward, 1000000.0) { return 0.0; }
+    return cosine;
+}
+fn ambient_visibility(p: vec3f, n: vec3f, draw: Draw) -> f32 {
+    let z = draw.sky_u * 2.0 - 1.0;
+    let angle = draw.sky_v * 6.2831853;
+    let r = sqrt(1.0 - z * z);
+    let v = n + vec3f(r * cos(angle), r * sin(angle), z);
+    if dot(v, v) < 0.00001 { return 1.0; }
+    let hit = ray_hit(p, normalize(v), 3000.0, true);
+    if !hit.found { return 1.0; }
+    let t = hit.distance / 3000.0;
+    return 0.42 + 0.58 * t * (2.0 - t);
+}
+fn clay_albedo(surface: u32) -> vec3f {
+    if surface == METAL { return vec3f(0.075, 0.078, 0.084); }
+    if surface == GRASS { return vec3f(0.29, 0.29, 0.28); }
+    return vec3f(0.63, 0.625, 0.61);
+}
+fn matte(hit: Hit, p: vec3f, sun: vec3f, draw: Draw, occlusion: bool) -> vec3f {
+    if hit.surface == LIGHT { return vec3f(4.0, 2.2, 0.85); }
+    let n = hit.normal;
+    var base: vec3f;
+    if params.clay != 0u && hit.surface != WATER { base = clay_albedo(hit.surface); } else { base = albedo(hit.surface, p, n); }
+    var ambient = 0.80;
+    if occlusion { ambient = ambient_visibility(p, n, draw); }
+    var bounce: vec3f;
+    if n.z >= 0.0 {
+        bounce = mix(vec3f(0.58, 0.60, 0.68), vec3f(0.46, 0.62, 0.95), n.z);
+    } else {
+        bounce = mix(vec3f(0.58, 0.60, 0.68), vec3f(0.50, 0.40, 0.27), -n.z);
+    }
+    let direct = sunlight(p, n, sun, draw);
+    return base * (bounce * (ambient * (0.82 + n.z * 0.18)) + vec3f(2.66, 2.02, 1.38) * direct);
+}
+fn aerial(color: vec3f, distance: f32, d: vec3f, sun: vec3f) -> vec3f {
+    if distance <= 30000.0 { return color; }
+    let clear = exp(-(distance - 30000.0) / 520000.0);
+    return mix(horizon_tone(d, sun), color, clear);
+}
+fn secondary(p: vec3f, d: vec3f, sun: vec3f, draw: Draw) -> vec3f {
+    let hit = ray_hit(p, d, 1000000.0, true);
+    if !hit.found { return surroundings(d, sun); }
+    let point = p + d * (hit.distance - 0.2);
+    return aerial(matte(hit, point, sun, draw, false), hit.distance, d, sun);
+}
+fn water_normal(p: vec3f, distance: f32) -> vec3f {
+    let calm = 1.0 / (1.0 + distance / 18000.0);
+    let a = noise((p.x + p.y * 0.35) / 680.0, p.y / 290.0, 71u) - 0.5;
+    let b = noise((p.x - p.y * 0.55) / 240.0, p.y / 130.0, 72u) - 0.5;
+    let c = noise(p.x / 410.0, (p.y + p.x * 0.2) / 340.0, 73u) - 0.5;
+    return normalize(vec3f((c * 0.016 + b * 0.007) * calm, (a * 0.030 + b * 0.012) * calm, 1.0));
+}
+fn surface_color(hit: Hit, p: vec3f, d: vec3f, sun: vec3f, draw: Draw) -> vec3f {
+    let water = hit.surface == WATER;
+    if !water && hit.surface != GLASS { return matte(hit, p, sun, draw, params.fast == 0u); }
+    var n = hit.normal;
+    if water { n = water_normal(p, hit.distance); }
+    let cosine = clamp(-dot(n, d), 0.0, 1.0);
+    let reflected_direction = d + n * (2.0 * cosine);
+    let f = 1.0 - cosine;
+    let edge = f * f * f * f * f;
+    if water {
+        let mirrored = secondary(p, reflected_direction, sun, draw);
+        return mix(vec3f(0.016, 0.17, 0.19), mirrored, 0.15 + 0.85 * edge);
+    }
+    var reflected: vec3f;
+    if params.fast != 0u { reflected = surroundings(reflected_direction, sun); } else { reflected = secondary(p, reflected_direction, sun, draw); }
+    let transmitted = secondary(p, d, sun, draw);
+    return mix(transmitted * vec3f(0.36, 0.45, 0.48), reflected, 0.15 + 0.85 * edge);
+}
+fn trace_view(origin: vec3f, d: vec3f, sun: vec3f, draw: Draw) -> vec3f {
+    let hit = ray_hit(origin, d, 1000000.0, false);
+    if !hit.found { return surroundings(d, sun); }
+    let p = origin + d * hit.distance + hit.normal * 0.25;
+    let color = aerial(surface_color(hit, p, d, sun, draw), hit.distance, d, sun);
+    if params.selected == 0u || hit.host != params.selected { return color; }
+    let level = 0.45 + 0.45 * dot(color, vec3f(0.2126, 0.7152, 0.0722));
+    return mix(color, vec3f(1.0, 0.16, 0.09) * level, 0.34);
+}
+fn display(linear: vec3f) -> vec3u {
+    let x = linear * 0.72;
+    let y = clamp((x * (2.51 * x + vec3f(0.03))) / (x * (2.43 * x + vec3f(0.59)) + vec3f(0.14)), vec3f(0.0), vec3f(1.0));
+    let s = select(1.055 * pow(y, vec3f(0.41666667)) - vec3f(0.055), y * 12.92, y <= vec3f(0.0031308));
+    return vec3u(s * 255.0 + vec3f(0.5));
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+    if id.x >= params.width || id.y >= params.height { return; }
+    let pixel = id.y * params.width + id.x;
+    let x = f32(id.x) - f32(params.width) * 0.5;
+    let y = f32(params.height) * 0.5 - f32(id.y);
+    let shift_key = add64(mul_wide(pixel, 4096u), vec2u(1u, 0u));
+    var shift = 0.5;
+    if params.fast == 0u { shift = rand(shift_key); }
+    let phase = f32(pixel & 65535u);
+    let seed = rand(vec2u(pixel * 4u + 1u, 0u));
+    let scale = params.eye.w;
+    var sum = vec3f(0.0);
+    for (var s = 0u; s < params.samples; s += 1u) {
+        let index = params.first + s;
+        var dx = (f32(s) + 0.5) / f32(params.samples);
+        if params.first != 0u { dx = fract((f32(index) + 0.5) * 0.7548776662); }
+        let dy = fract(shift + f32(index) * 0.618034);
+        var ray = params.forward.xyz + params.right.xyz * ((x + dx) * scale);
+        ray.z += (y - dy) * scale;
+        var origin = params.eye.xyz;
+        if params.right.w != 0.0 {
+            ray = normalize(params.forward.xyz);
+            let up = cross(params.right.xyz, ray);
+            let span = params.forward.w;
+            origin = origin - ray * 20000.0 + params.right.xyz * ((x + dx) * span) + up * ((y - dy) * span);
+        }
+        var draw = Draw(0.0, 0.0, 0.0, 0.0);
+        if params.fast == 0u {
+            let n = f32(index & 255u);
+            draw = Draw(
+                fract(phase * 0.618034 + n * 0.7548776662),
+                fract(seed + n * 0.5698402910),
+                fract(phase * 0.754877 + n * 0.7548776662),
+                fract(phase * 0.569840 + n * 0.5698402910),
+            );
+        }
+        sum += trace_view(origin, normalize(ray), params.sun.xyz, draw);
+    }
+    var total = vec4f(sum, f32(params.samples));
+    if params.first != 0u { total += accum[pixel]; }
+    accum[pixel] = total;
+    let c = display(total.xyz / total.w);
+    pixels[pixel] = c.x | (c.y << 8u) | (c.z << 16u) | 0xff000000u;
+}
+"
+}

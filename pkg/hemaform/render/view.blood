@@ -18,6 +18,7 @@ pub struct RenderScene {
     finishes: Vec<RenderCoat>,
     site: Vec<RenderSite>,
     rails: Vec<RenderRail>,
+    parallel: Option<bool> = .None,
 }
 
 priv fn render_point(p: RenderPoint) -> R3 fails { std.Malformed } {
@@ -41,7 +42,7 @@ priv fn render_finish(name: str) -> Finish fails { std.Malformed } {
 }
 
 @derive(Copy)
-priv struct Lens { eye: R3, forward: R3, right: R3, sun: R3, scale: f32 }
+priv struct Lens { eye: R3, forward: R3, right: R3, sun: R3, scale: f32, parallel: bool, span: f32 }
 
 priv fn camera_lens(scene: RenderScene, width: u64) -> Lens fails { std.Malformed } {
     let eye = render_point(scene.eye)?
@@ -51,13 +52,47 @@ priv fn camera_lens(scene: RenderScene, width: u64) -> Lens fails { std.Malforme
     let horizontal = (delta.x * delta.x + delta.y * delta.y).sqrt()
     if horizontal < 1.0 || scene.lens < 10 || scene.lens > 200 || sun.z <= 0.0 { fail std.Malformed { at: 0 } }
     let forward = r_scale(delta, 1.0 / horizontal)
-    Lens { eye, forward, right: rgb3(forward.y, -forward.x, 0.0), sun: r_unit(sun), scale: 36.0 / (scene.lens * width).to_f32() }
+    let scale = 36.0 / (scene.lens * width).to_f32()
+    Lens { eye, forward, right: rgb3(forward.y, -forward.x, 0.0), sun: r_unit(sun), scale, parallel: scene.parallel is .Some(true), span: horizontal * scale }
 }
 
-priv fn lens_ray(lens: Lens, x: f32, y: f32) -> R3 {
+priv const PARALLEL_BACK: f32 = 20000.0
+
+priv fn view_ray(lens: Lens, x: f32, y: f32) -> (R3, R3) {
+    if lens.parallel {
+        let d = r_unit(lens.forward)
+        let up = rgb3(lens.right.y * d.z - lens.right.z * d.y, lens.right.z * d.x - lens.right.x * d.z, lens.right.x * d.y - lens.right.y * d.x)
+        let start = r_add(lens.eye, r_scale(d, -PARALLEL_BACK))
+        return (r_add(start, r_add(r_scale(lens.right, x * lens.span), r_scale(up, y * lens.span))), d)
+    }
     let ray = r_add(lens.forward, r_scale(lens.right, x * lens.scale))
     ray.z = ray.z + y * lens.scale
-    r_unit(ray)
+    (lens.eye, r_unit(ray))
+}
+
+pub fn view_camera(scene: RenderScene, width: u64) -> [f32; 13] fails { std.Malformed } {
+    check_frame(width, width)?
+    let l = camera_lens(scene, width)?
+    [l.eye.x, l.eye.y, l.eye.z, l.forward.x, l.forward.y, l.forward.z, l.right.x, l.right.y, l.right.z, l.sun.x, l.sun.y, l.sun.z, l.scale]
+}
+
+pub fn RayIndex.encode(tree: RayIndex, mut boxes: Vec<u8>, mut nodes: Vec<u8>) fails { std.Malformed } {
+    for part in tree.boxes {
+        if part.host > 4294967295 { fail std.Malformed { at: 0 } }
+        let surface: u32 = match part.surface {
+            .Plaster => 0, .Stone => 1, .Wood => 2, .Metal => 3, .Glass => 4,
+            .Concrete => 5, .Grass => 6, .Water => 7, .Light => 8,
+        }
+        for word in [part.lo.x.to_bits(), part.lo.y.to_bits(), part.lo.z.to_bits(), surface, part.hi.x.to_bits(), part.hi.y.to_bits(), part.hi.z.to_bits(), part.host.to_u32()] {
+            boxes.push_u32_le(word)
+        }
+    }
+    for node in tree.nodes {
+        for lanes in [node.lx, node.ly, node.lz, node.hx, node.hy, node.hz] {
+            for value in std.simd.f32x8.to_array(lanes) { nodes.push_u32_le(value.to_bits()) }
+        }
+        for word in node.link { nodes.push_u32_le(word) }
+    }
 }
 
 priv fn srgb_exact(y: f32) -> f32 {
@@ -100,8 +135,8 @@ priv fn render_row(tree: RayIndex, shot: Shot, row: u64, mut out: [u8]) {
         for sample in 0..shot.samples {
             let dx = (sample.to_f32() + 0.5) * inv
             let dy = (shift + sample.to_f32() * 0.618034).fract()
-            let d = lens_ray(shot.lens, x + dx, y - dy)
-            sum = r_add(sum, trace_view(tree, shot.lens.eye, d, shot.lens.sun, key + 16 * sample + 1, shot.clay, shot.selected, shot.fast))
+            let (origin, d) = view_ray(shot.lens, x + dx, y - dy)
+            sum = r_add(sum, trace_view(tree, origin, d, shot.lens.sun, key + 16 * sample + 1, shot.clay, shot.selected, shot.fast))
         }
         let at = col * shot.channels
         out[at] = display_byte(sum.x * inv, shot.fast)
@@ -117,9 +152,8 @@ priv fn render_pixels(tree: RayIndex, shot: Shot) -> Vec<u8> needs { std.tasks.T
     pixels
 }
 
-priv fn view_index(b: Building, scene: RenderScene, roofs: bool, strict: bool) -> RayIndex fails { BuildingError, std.Malformed } {
-    let blocks = b.blocks()?
-    let boxes = render_boxes(b, blocks.view_of())
+priv fn view_boxes(b: Building, blocks: [Block], scene: RenderScene, roofs: bool, strict: bool) -> Vec<RBox> fails { std.Malformed } {
+    let boxes = render_boxes(b, blocks)
     let coats: Map<u64, Finish> = Map.new()
     for coat in scene.finishes {
         if coats.contains(coat.host) { fail std.Malformed { at: 0 } }
@@ -148,11 +182,20 @@ priv fn view_index(b: Building, scene: RenderScene, roofs: bool, strict: bool) -
         boxes.push(RBox { lo, hi, surface: render_finish(item.finish)?, host: 0 })
     }
     for rail in scene.rails { render_rail(mut boxes, rail)? }
-    ray_index(move boxes)
+    boxes
+}
+
+priv fn view_index(b: Building, blocks: [Block], scene: RenderScene, roofs: bool, strict: bool) -> RayIndex fails { std.Malformed } {
+    ray_index(view_boxes(b, blocks, scene, roofs, strict)?)
 }
 
 pub fn prepare_view(b: Building, scene: RenderScene, roofs: bool) -> RayIndex fails { BuildingError, std.Malformed } {
-    view_index(b, scene, roofs, false)?
+    let blocks = b.blocks()?
+    view_index(b, blocks.view_of(), scene, roofs, false)?
+}
+
+pub fn prepare_blocks(b: Building, blocks: [Block], scene: RenderScene, roofs: bool) -> RayIndex fails { std.Malformed } {
+    view_index(b, blocks, scene, roofs, false)?
 }
 
 pub fn draw_view(tree: RayIndex, scene: RenderScene, width: u64, height: u64, samples: u64, clay: bool, selected: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { std.Malformed } {
@@ -168,8 +211,8 @@ pub fn pick_view(tree: RayIndex, scene: RenderScene, width: u64, height: u64, x:
     let w = width.to_f32()
     let h = height.to_f32()
     if !(x >= 0.0 && x < w && y >= 0.0 && y < h) { return 0 }
-    let d = lens_ray(lens, x - w * 0.5, h * 0.5 - y)
-    let .Some(hit) = ray_hit(tree, lens.eye, d, 1000000.0, false) else { return 0 }
+    let (origin, d) = view_ray(lens, x - w * 0.5, h * 0.5 - y)
+    let .Some(hit) = ray_hit(tree, origin, d, 1000000.0, false) else { return 0 }
     hit.host
 }
 
@@ -178,7 +221,73 @@ pub fn render_view(b: Building, scene: RenderScene, width: u64, samples: u64) ->
     check_samples(samples)?
     let height = (width * 9 + 8) / 16
     let lens = camera_lens(scene, width)?
-    let tree = view_index(b, scene, true, true)?
+    let blocks = b.blocks()?
+    let tree = view_index(b, blocks.view_of(), scene, true, true)?
     let pixels = render_pixels(tree, Shot { lens, width, height, samples, channels: 3, clay: false, selected: 0, fast: false })
     render_png(width, height, pixels.view_of())
+}
+
+pub struct Exposure { width: u64, height: u64, count: u64 = 0, row: u64 = 0, sum: Vec<f32> }
+
+pub fn Exposure.new(width: u64, height: u64) -> Exposure fails { std.Malformed } {
+    check_frame(width, height)?
+    Exposure { width, height, sum: Vec.filled(width * height * 3, 0.0f32) }
+}
+
+pub fn Exposure.reset(mut e: Exposure) {
+    e.count = 0
+    e.row = 0
+}
+
+priv fn expose_row(tree: RayIndex, shot: Shot, sample: u64, row: u64, mut out: [f32]) {
+    let y = shot.height.to_f32() * 0.5 - row.to_f32()
+    let n = sample.to_f32()
+    for col in 0..shot.width {
+        let x = col.to_f32() - shot.width.to_f32() * 0.5
+        let key = (row * shot.width + col) * 4096 + 1
+        let shift = r_rand(key)
+        let dx = (shift + n * 0.7548777).fract()
+        let dy = (shift + n * 0.5698403).fract()
+        let (origin, d) = view_ray(shot.lens, x + dx, y - dy)
+        let c = trace_view(tree, origin, d, shot.lens.sun, key + 16 * sample + 1, shot.clay, shot.selected, false)
+        let at = col * 3
+        if sample == 0 {
+            out[at] = c.x
+            out[at + 1] = c.y
+            out[at + 2] = c.z
+        } else {
+            out[at] = out[at] + c.x
+            out[at + 1] = out[at + 1] + c.y
+            out[at + 2] = out[at + 2] + c.z
+        }
+    }
+}
+
+pub fn expose_view(tree: RayIndex, scene: RenderScene, mut e: Exposure, clay: bool, selected: u64, rows: u64) -> bool needs { std.tasks.Tasks } fails { std.Malformed } {
+    check_samples(e.count + 1)?
+    let shot = Shot { lens: camera_lens(scene, e.width)?, width: e.width, height: e.height, samples: 1, channels: 3, clay, selected, fast: false }
+    let first = e.row
+    let last = std.num.min(e.height, first + std.num.max(rows, 1u64))
+    let stride = e.width * 3
+    let sample = e.count
+    std.tasks.par_for_chunks_mut(mut e.sum.items.slice_mut(first * stride, last * stride), stride, |i, mut out| expose_row(tree, shot, sample, first + i, mut out))
+    if last < e.height { e.row = last; return false }
+    e.row = 0
+    e.count += 1
+    true
+}
+
+pub fn Exposure.develop(e: Exposure) -> Vec<u8> needs { std.tasks.Tasks } {
+    let stride = e.width * 4
+    let pixels: Vec<u8> = Vec.filled(stride * e.height, 255u8)
+    let inv = 1.0 / std.num.max(e.count, 1u64).to_f32()
+    let width = e.width
+    let sum = e.sum.view_of()
+    std.tasks.par_for_chunks_mut(mut pixels.items.slice_mut(0, stride * e.height), stride, |row, mut out| {
+        for col in 0..width {
+            let from = (row * width + col) * 3
+            for k in 0u64..3 { out[col * 4 + k] = display_byte(sum[from + k] * inv, true) }
+        }
+    })
+    pixels
 }

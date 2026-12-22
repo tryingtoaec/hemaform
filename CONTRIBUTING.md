@@ -53,6 +53,20 @@ Keep the project key stable across revisions and distinct across projects. The o
 
 The file contains storeys, typed walls and slabs, quantities and hosted openings. Doors and windows are simple panels. It does not carry edit history or constraints.
 
+## Exchange and schedules
+
+```sh
+./hemaform import model.ifc > house.json
+./hemaform building house.json glb > model.glb
+./hemaform building house.json schedule > openings.csv
+```
+
+Import reads axis-aligned extrusions and lists everything it could not convert on stderr.
+
+## Connect an agent
+
+`./hemaform mcp house.json` serves the model over MCP on stdio. Agents can inspect, preview, apply, create and delete. Writes require the current revision and are refused if the file has changed.
+
 ## Start from a layout
 
 Use `layout` locally or `design` with DeepSeek. Redirect to a new file. Both produce a single-storey model you can open in Studio.
@@ -76,13 +90,15 @@ Rows run south to north. Width includes two 200 mm outside walls. Depth is clear
 
 For a local preview without a key, use `./hemaform propose house.json '{"changes":[{"id":302,"field":"width","value":1000}]}' > review.json`. Use a separate output file: shell redirection truncates it before launch. Studio rejects reviews if the source file has changed. Choose Save to commit the preview or Discard to return to the original.
 
-Press 1 for 3D, 2 for plan, 3 for section or 4 for split. Press 5 to switch between clay and materials without moving the camera. Press 6 for an axonometric drawing. Run `./studio examples/umbral.json compare` to edit the plan beside a live perspective view. Studio reads camera and finishes from `umbral.scene.json` beside the model. Without a scene file, it frames the building automatically.
+Press 1 for 3D, 2 for plan, 3 for section or 4 for split. Split shows two views: click a view to make it active, then choose what it shows. In 3D, press 5 to switch between Rendered and Clay and 6 to switch between Perspective and Parallel. Run `./studio examples/umbral.json compare` to edit the plan beside a live perspective view. Studio reads camera and finishes from `umbral.scene.json` beside the model. Without a scene file, it frames the building automatically.
 
-Drag the shaded view to orbit and change eye height. Scroll to zoom. In drafting views, P pans and M measures between two points. Escape returns to selection. F fits, Home resets the camera, R toggles the roof in 3D and I toggles the inspector.
+Drag the 3D view to orbit and change eye height. Scroll to zoom. Escape returns to selection. F fits, Home resets the camera, R toggles the roof and I toggles the inspector. Ctrl+K searches every command.
 
-In Plan, press W and click twice to draw an orthogonal wall. Press D for a door or N for a window, then click its host wall. Delete removes the selected element and its openings. Undo with Ctrl+Z, redo with Ctrl+Shift+Z and save with Ctrl+S.
+Select an element and drag its grips in any view to move or resize it. The construction tools draw in Plan: W wall, D door, N window, S slab, O roof, C column, B beam and T stair. P pans and M measures. Ctrl+D duplicates, Delete removes, Ctrl+Z undoes, Ctrl+Shift+Z redoes and Ctrl+S saves.
 
-Click a dimension in Inspect to edit it. Settings controls wall thickness, snap spacing, nudge distance and roof visibility. Save preferences to use them in future sessions.
+Click a dimension in Inspect to type it, or pick a material. Settings controls wall thickness, snap spacing, nudge distance and roof visibility. Studio reloads the file when another program changes it, unless you have unsaved edits.
+
+Studio traces the 3D view on the GPU through wgpu and falls back to the CPU when no adapter is available.
 
 AI chat runs `hemaform ask` from the same directory as Studio. Set `DEEPSEEK_API_KEY` before launch. Each message starts a separate request against the saved model. Preview a proposal to inspect it, then Save or Discard.
 
@@ -108,6 +124,8 @@ done
     curl -fsSL https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip -o wgpu.zip
     echo '95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  wgpu.zip' | sha256sum -c -
     unzip -q wgpu.zip 'include/*' lib/libwgpu_native.a -d pkg/ui
+    mkdir -p pkg/trace/lib
+    cp pkg/ui/lib/libwgpu_native.a pkg/trace/lib/
     blood pkg lock
     blood test apps/studio/*_tests.blood
     blood build studio.main -o studio

@@ -60,6 +60,88 @@ priv fn building_cut_wall(mut blocks: Vec<Block>, wall: Partition, level: Level,
     }
 }
 
+priv fn building_overlaps(a: Block, b: Block) -> bool {
+    a.x < b.x + b.dx && b.x < a.x + a.dx && a.y < b.y + b.dy && b.y < a.y + a.dy && a.z < b.z + b.dz && b.z < a.z + a.dz
+}
+
+priv fn building_subtract(mut out: Vec<Block>, piece: Block, hole: Block) {
+    if !building_overlaps(piece, hole) {
+        out.push(piece)
+        return
+    }
+    let left = std.num.max(piece.x, hole.x)
+    let right = std.num.min(piece.x + piece.dx, hole.x + hole.dx)
+    let front = std.num.max(piece.y, hole.y)
+    let back = std.num.min(piece.y + piece.dy, hole.y + hole.dy)
+    if piece.x < left { out.push(Block { dx: left - piece.x, ..piece }) }
+    if right < piece.x + piece.dx { out.push(Block { x: right, dx: piece.x + piece.dx - right, ..piece }) }
+    if piece.y < front { out.push(Block { x: left, dx: right - left, dy: front - piece.y, ..piece }) }
+    if back < piece.y + piece.dy { out.push(Block { x: left, dx: right - left, y: back, dy: piece.y + piece.dy - back, ..piece }) }
+    let core = Block { x: left, dx: right - left, y: front, dy: back - front, ..piece }
+    if piece.z < hole.z { out.push(Block { dz: hole.z - piece.z, ..core }) }
+    let top = hole.z + hole.dz
+    if top < piece.z + piece.dz { out.push(Block { z: top, dz: piece.z + piece.dz - top, ..core }) }
+}
+
+priv fn building_carve(mut out: Vec<Block>, block: Block, holes: [Block]) -> () fails { BuildingError } {
+    let clear = true
+    for hole in holes {
+        if building_overlaps(block, hole) {
+            clear = false
+            break
+        }
+    }
+    if clear {
+        out.push(block)
+        return
+    }
+    let pieces: Vec<Block> = [block]
+    for hole in holes {
+        let rest: Vec<Block> = []
+        for piece in pieces { building_subtract(mut rest, piece, hole) }
+        pieces = move rest
+    }
+    if pieces.is_empty() { fail .Collision }
+    for piece in pieces { out.push(piece) }
+}
+
+priv fn building_bounds(blocks: [Block]) -> Block {
+    let low = blocks[0]
+    let east = low.x + low.dx
+    let north = low.y + low.dy
+    let top = low.z + low.dz
+    for b in blocks {
+        low.x = std.num.min(low.x, b.x)
+        low.y = std.num.min(low.y, b.y)
+        low.z = std.num.min(low.z, b.z)
+        east = std.num.max(east, b.x + b.dx)
+        north = std.num.max(north, b.y + b.dy)
+        top = std.num.max(top, b.z + b.dz)
+    }
+    Block { dx: east - low.x, dy: north - low.y, dz: top - low.z, ..low }
+}
+
+priv fn building_trim(b: Building, blocks: [Block], ends: [u64; 3], wells: [Block], columns: [Block]) -> Vec<Block> fails { BuildingError } {
+    let walls_end = ends[0]
+    let plates_end = ends[1]
+    let members_start = ends[2]
+    let trimmed: Vec<Block> = Vec.with_capacity(blocks.len())
+    for i in 0..walls_end { building_carve(mut trimmed, blocks[i], columns)? }
+    for i in walls_end..plates_end { building_carve(mut trimmed, blocks[i], wells)? }
+    for i in plates_end..members_start { trimmed.push(blocks[i]) }
+    if b.members is .Some(parts) {
+        for i in 0..parts.len() {
+            let block = blocks[members_start + i]
+            if parts[i].kind == "beam" {
+                building_carve(mut trimmed, block, columns)?
+            } else {
+                trimmed.push(block)
+            }
+        }
+    }
+    trimmed
+}
+
 priv fn building_reject_overlaps(blocks: [Block]) -> () fails { BuildingError } {
     if blocks.len() == 0 { return }
     let first = blocks[0]
@@ -163,6 +245,7 @@ pub fn Building.blocks(b: Building) -> Vec<Block> fails { BuildingError } {
     for i in 0..b.walls.len() {
         building_cut_wall(mut blocks, b.walls[i], wall_levels[i], cuts[i].view_of())?
     }
+    let walls_end = blocks.len()
     for plate in b.plates {
         let level = match levels.lookup(plate.level) {
             .Some(found) => found,
@@ -171,14 +254,20 @@ pub fn Building.blocks(b: Building) -> Vec<Block> fails { BuildingError } {
         let z = if plate.roof { level.elevation + level.height } else { level.elevation - plate.thickness }
         blocks.push(Block { host: plate.id, x: plate.x, y: plate.y, z, dx: plate.width, dy: plate.depth, dz: plate.thickness })
     }
+    let plates_end = blocks.len()
+    let wells: Vec<Block> = []
     if b.stairs is .Some(stairs) {
         for stair in stairs {
             building_claim_id(mut ids, stair.id)?
             let .Some(lower) = levels.lookup(stair.level) else { fail .MissingLevel }
             let .Some(upper) = levels.lookup(stair.upper) else { fail .MissingLevel }
+            let first = blocks.len()
             stair_blocks(mut blocks, stair, lower, upper)?
+            wells.push(building_bounds(blocks.view_of()[first..]))
         }
     }
+    let members_start = blocks.len()
+    let columns: Vec<Block> = []
     if b.members is .Some(parts) {
         for m in parts {
             building_claim_id(mut ids, m.id)?
@@ -194,8 +283,13 @@ pub fn Building.blocks(b: Building) -> Vec<Block> fails { BuildingError } {
             building_check_size(m.dx)?
             building_check_size(m.dy)?
             building_check_size(m.dz)?
-            blocks.push(Block { host: m.id, x: m.x, y: m.y, z: m.z, dx: m.dx, dy: m.dy, dz: m.dz })
+            let block = Block { host: m.id, x: m.x, y: m.y, z: m.z, dx: m.dx, dy: m.dy, dz: m.dz }
+            if m.kind == "column" { columns.push(block) }
+            blocks.push(block)
         }
+    }
+    if !wells.is_empty() || !columns.is_empty() {
+        blocks = building_trim(b, blocks.view_of(), [walls_end, plates_end, members_start], wells.view_of(), columns.view_of())?
     }
     building_reject_overlaps(blocks.view_of())?
     blocks
