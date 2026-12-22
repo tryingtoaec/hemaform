@@ -1,0 +1,154 @@
+namespace hemaform
+
+pub struct IfcFile {
+    text: str, scope: str, count: u64 = 0, context: u64 = 0,
+    axis: u64 = 0, up: u64 = 0, east: u64 = 0, origin: u64 = 0,
+}
+
+pub struct IfcExport {
+    key: str, timestamp: std.time.Timestamp,
+    x: i64 = 0, y: i64 = 0, turns: i64 = 0, material: str = "",
+}
+
+pub fn IfcFile.add(mut f: IfcFile, entity: str) -> u64 {
+    f.count += 1
+    f.text.push("#")
+    std.text.push_u64(mut f.text, f.count)
+    f.text.push("=")
+    f.text.push(entity)
+    f.text.push(";\n")
+    f.count
+}
+
+priv const IFC_DIGITS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$$"
+
+pub fn IfcFile.guid(f: IfcFile, role: str, id: u64) -> str {
+    let hash = std.hash.blake3("hemaform:${f.scope}:$role:$id")
+    let result = ""
+    let bits: u64 = 4
+    let buffer: u64 = 0
+    for i in 0..16 {
+        let byte = hash[i].to_u64()
+        if i == 6 { byte = (byte & 15) | 128 }
+        if i == 8 { byte = (byte & 63) | 128 }
+        buffer = (buffer << 8) | byte
+        bits += 8
+        while bits >= 6 {
+            bits -= 6
+            let digit = IFC_DIGITS.byte((buffer >> bits) & 63)
+            if digit < 128 { std.text.push_ascii(mut result, digit) }
+        }
+        buffer = buffer & ((1u64 << bits) - 1)
+    }
+    result
+}
+
+priv fn ifc_label(text: str) -> bool {
+    if text.len() > 128 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 32 || c > 126 || c == 39 || c == 92 || c == 58 { return false }
+    }
+    true
+}
+
+priv fn ifc_append(mut refs: str, id: u64) {
+    if !refs.is_empty() { refs.push(",") }
+    refs.push("#")
+    std.text.push_u64(mut refs, id)
+}
+
+priv fn ifc_units(mut f: IfcFile) -> u64 {
+    let length = f.add("IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.)")
+    let area = f.add("IFCSIUNIT(*,.AREAUNIT.,.MILLI.,.SQUARE_METRE.)")
+    let volume = f.add("IFCSIUNIT(*,.VOLUMEUNIT.,.MILLI.,.CUBIC_METRE.)")
+    f.add("IFCUNITASSIGNMENT((#$length,#$area,#$volume))")
+}
+
+priv fn ifc_hierarchy(mut f: IfcFile, opt: IfcExport) -> (u64, u64) {
+    f.origin = f.add("IFCCARTESIANPOINT((0.,0.,0.))")
+    f.east = f.add("IFCDIRECTION((1.,0.,0.))")
+    f.up = f.add("IFCDIRECTION((0.,0.,1.))")
+    f.axis = f.add("IFCAXIS2PLACEMENT3D(#${f.origin},#${f.up},#${f.east})")
+    f.context = f.add("IFCGEOMETRICREPRESENTATIONCONTEXT($$,'Model',3,0.0001,#${f.axis},$$)")
+    let units = ifc_units(mut f)
+    let project = f.add("IFCPROJECT('${f.guid("project", 0)}',$$,'${opt.key}',$$,$$,$$,$$,(#${f.context}),#$units)")
+    let point = f.add("IFCCARTESIANPOINT((${opt.x}.,${opt.y}.,0.))")
+    let direction = match opt.turns {
+        1 => f.add("IFCDIRECTION((0.,1.,0.))"),
+        2 => f.add("IFCDIRECTION((-1.,0.,0.))"),
+        3 => f.add("IFCDIRECTION((0.,-1.,0.))"),
+        _ => f.east,
+    }
+    let frame = f.add("IFCAXIS2PLACEMENT3D(#$point,#${f.up},#$direction)")
+    let site_place = f.add("IFCLOCALPLACEMENT($$,#$frame)")
+    let site = f.add("IFCSITE('${f.guid("site", 0)}',$$,'Site',$$,$$,#$site_place,$$,$$,.ELEMENT.,$$,$$,$$,$$,$$)")
+    let place = ifc_place(mut f, site_place, 0, 0, 0, false)
+    let building = f.add("IFCBUILDING('${f.guid("building", 0)}',$$,'Building',$$,$$,#$place,$$,$$,.ELEMENT.,$$,$$,$$)")
+    f.add("IFCRELAGGREGATES('${f.guid("project-site", 0)}',$$,$$,$$,#$project,(#$site))")
+    f.add("IFCRELAGGREGATES('${f.guid("site-building", 0)}',$$,$$,$$,#$site,(#$building))")
+    (building, place)
+}
+
+@derive(Copy)
+priv struct IfcHost { product: u64, place: u64, level: u64, thickness: i64 }
+
+pub fn building_ifc(b: Building, opt: IfcExport) -> str fails { BuildingError } {
+    if opt.key.is_empty() || !ifc_label(opt.key) || !ifc_label(opt.material) || opt.turns < 0 || opt.turns > 3
+        || opt.x < -1000000000 || opt.x > 1000000000 || opt.y < -1000000000 || opt.y > 1000000000 { fail .Dimensions }
+    let _ = b.blocks()?
+    let timestamp = std.time.format_rfc3339(opt.timestamp)
+    let header = "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Hemaform building'),'2;1');\nFILE_NAME('building.ifc','$timestamp',(''),(''),'Hemaform','Hemaform','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
+    let f = IfcFile { text: move header, scope: opt.key.clone() }
+    let (building, placement) = ifc_hierarchy(mut f, opt)
+    let levels: Map<u64, u64> = Map.new()
+    let storeys: Vec<u64> = []
+    let places: Vec<u64> = []
+    let contents: Vec<str> = []
+    let refs = ""
+    for level in b.levels {
+        levels.insert(level.id, places.len())
+        let pos = ifc_place(mut f, placement, 0, 0, level.elevation, false)
+        let ref = f.add("IFCBUILDINGSTOREY('${f.guid("level", level.id)}',$$,'Level ${level.id}',$$,$$,#$pos,$$,$$,.ELEMENT.,${level.elevation}.)")
+        ifc_append(mut refs, ref)
+        storeys.push(ref)
+        places.push(pos)
+        contents.push("")
+    }
+    f.add("IFCRELAGGREGATES('${f.guid("storeys", 0)}',$$,$$,$$,#$building,($refs))")
+    let hosts: Map<u64, IfcHost> = Map.new()
+    let walls: Vec<u64> = []
+    let plates: Vec<u64> = []
+    for wall in b.walls {
+        let .Some(i) = levels.lookup(wall.level) else { fail .MissingLevel }
+        let x = if wall.vertical { wall.x + wall.thickness } else { wall.x }
+        let pos = ifc_place(mut f, places[i], x, wall.y, 0, wall.vertical)
+        let shape = ifc_box(mut f, wall.span, wall.thickness, b.levels[i].height)
+        let ref = f.add("IFCWALL('${f.guid("wall", wall.id)}',$$,'Wall ${wall.id}',$$,$$,#$pos,#$shape,'${wall.id}',.NOTDEFINED.)")
+        hosts.insert(wall.id, IfcHost { product: ref, place: pos, level: i, thickness: wall.thickness })
+        ifc_append(mut contents[i], ref)
+        walls.push(ref)
+    }
+    for p in b.plates {
+        let .Some(i) = levels.lookup(p.level) else { fail .MissingLevel }
+        let z = if p.roof { b.levels[i].height } else { -p.thickness }
+        let pos = ifc_place(mut f, places[i], p.x, p.y, z, false)
+        let shape = ifc_box(mut f, p.width, p.depth, p.thickness)
+        let kind = if p.roof { "ROOF" } else { "FLOOR" }
+        let ref = f.add("IFCSLAB('${f.guid("plate", p.id)}',$$,'$kind ${p.id}',$$,$$,#$pos,#$shape,'${p.id}',.$kind.)")
+        ifc_append(mut contents[i], ref)
+        plates.push(ref)
+    }
+    for opening in b.openings {
+        let .Some(host) = hosts.lookup(opening.host) else { fail .MissingWall }
+        let fill = ifc_opening(mut f, opening, host.thickness, host.product, host.place)
+        ifc_append(mut contents[host.level], fill)
+    }
+    for i in 0..storeys.len() {
+        if contents[i].is_empty() { continue }
+        f.add("IFCRELCONTAINEDINSPATIALSTRUCTURE('${f.guid("contents", b.levels[i].id)}',$$,$$,$$,(${contents[i]}),#${storeys[i]})")
+    }
+    ifc_definitions(mut f, b, walls.view_of(), plates.view_of(), opt.material)
+    f.text.push("ENDSEC;\nEND-ISO-10303-21;\n")
+    move f.text
+}

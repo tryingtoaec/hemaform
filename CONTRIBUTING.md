@@ -24,6 +24,17 @@ cp examples/courtyard.json house.json
 ./hemaform building house.json obj > house.obj
 ```
 
+## Export IFC4
+
+```sh
+./hemaform building house.json ifc courtyard-01 > house.ifc
+./hemaform building house.json ifc courtyard-01 20000 -6000 1 Concrete > rotated.ifc
+```
+
+Keep the project key stable across revisions and distinct across projects. The optional site transform is X and Y in millimetres followed by 0–3 counterclockwise quarter turns. The optional material applies to every wall and slab. Use plain ASCII without quotes, colons or backslashes.
+
+The file contains storeys, typed walls and slabs, quantities and hosted openings. Doors and windows are simple panels. It does not carry edit history or constraints.
+
 ## Start from a layout
 
 Use `layout` locally or `design` with DeepSeek. Redirect to a new file. Both produce a single-storey model you can open in Studio.
