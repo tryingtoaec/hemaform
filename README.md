@@ -2,6 +2,9 @@
 
 A programmable modeling engine for physical design.
 
+YES I KNOW THIS IS VERY BAD YET JUST LET ME PROMPT 
+written in blood btw
+
 ![Umbral House from the pool deck](assets/umbral.jpg)
 
 ![Umbral House in Studio](assets/studio.png)
