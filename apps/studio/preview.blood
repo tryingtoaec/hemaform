@@ -2,6 +2,7 @@ namespace studio
 
 priv const PHOTO_EYE_CLEARANCE: i64 = 300
 priv const PHOTO_SETTLE_TICKS: u64 = 6
+priv const PHOTO_SETTLE_NS: u64 = 120000000
 priv const PHOTO_REST_TICKS: u64 = 12
 priv const PHOTO_REST_SAMPLES: u64 = 4
 priv const PHOTO_STILL_MS: f32 = 45.0
@@ -78,6 +79,7 @@ priv struct PhotoCache {
     shape: u64 = 0,
     shown: u64 = 0,
     queued_epoch: u64 = 0,
+    moved_at: u64 = 0,
 }
 
 priv struct PhotoSlot {
@@ -308,18 +310,8 @@ priv fn photo_trace(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache,
         return true
     }
     if live && !restart && !cache.rough && cache.traced >= quality_samples(quality(s)) && tracer.pending() {
-        let last: Option<Option<Vec<u8>>> = try { .Some(tracer.flush()?) } catch { _ => .None }
-        let .Some(late) = move last else {
-            photo_retire(mut cache, move tracer)
-            return false
-        }
-        cache.gpu = .Some(move tracer)
+        if !photo_flush(mut s, mut window, mut cache, move tracer, width, height) { return false }
         s.photo.refining = false
-        if move late is .Some(rgba) {
-            cache.shown = cache.queued_epoch
-            photo_unpaint(mut s, mut cache)
-            photo_show(mut s, mut window, mut cache, rgba.view_of(), width, height)
-        }
         return true
     }
     tracer.hover(s.draw.under)
@@ -353,6 +345,32 @@ priv fn photo_trace(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache,
     }
     cache.queued_epoch = cache.built_epoch
     true
+}
+
+priv fn photo_flush(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, move tracer: trace.Tracer, width: u64, height: u64) -> bool needs { ui.WindowHost, trace.Gpu } {
+    let last: Option<Option<Vec<u8>>> = try { .Some(tracer.flush()?) } catch { _ => .None }
+    let .Some(late) = move last else {
+        photo_retire(mut cache, move tracer)
+        return false
+    }
+    cache.gpu = .Some(move tracer)
+    if move late is .Some(rgba) {
+        cache.shown = cache.queued_epoch
+        photo_unpaint(mut s, mut cache)
+        photo_show(mut s, mut window, mut cache, rgba.view_of(), width, height)
+    }
+    true
+}
+
+priv fn photo_drain(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, width: u64, height: u64) needs { ui.WindowHost, trace.Gpu } {
+    if s.photo.shade != 0 || !cache.alone || cache.traced == 0 || cache.drew != cache.seat || s.photo.image.is_none() { return }
+    let slot = cache.gpu.take()
+    let .Some(tracer) = move slot else { return }
+    if !tracer.pending() || tracer.busy() {
+        cache.gpu = .Some(move tracer)
+        return
+    }
+    let _ = photo_flush(mut s, mut window, mut cache, move tracer, width, height)
 }
 
 priv fn photo_load(mut cache: PhotoCache) needs { trace.Gpu } {
@@ -414,8 +432,18 @@ priv fn photo_fail(mut s: Studio, notice: str) {
     s.photo.refining = false
 }
 
+priv fn photo_stance(nav: PhotoNav) -> PhotoNav {
+    PhotoNav { dragging: false, start_turn: 0.0, start_rise: 0.0, start_push: 0.0, start_x: 0.0, start_y: 0.0, ..nav }
+}
+
+priv fn photo_held(s: Studio) -> bool {
+    if s.photo.nav.dragging { return true }
+    let .Some(sweep) = s.gesture.sweep else { return false }
+    pane_camera(s, sweep.pane).mode == .Orbit
+}
+
 priv fn photo_key(s: Studio, width: u64, height: u64, lead: bool) -> PhotoKey {
-    PhotoKey { exposure: if lead { 0 } else { s.weather.metered ?? 0 }, width, height, nav: s.photo.nav, epoch: s.doc.epoch, roofs: s.cam.roofs, selected: s.cam.selected, materials: s.photo.on, look: s.weather.edit, hover: s.draw.under, shade: s.photo.shade, grade: s.photo.grade, lamp: s.photo.lamp, dark: s.cam.sheet_paper, veil: see_stamp(s, s.panes.focus) }
+    PhotoKey { exposure: if lead { 0 } else { s.weather.metered ?? 0 }, width, height, nav: photo_stance(s.photo.nav), epoch: s.doc.epoch, roofs: s.cam.roofs, selected: s.cam.selected, materials: s.photo.on, look: s.weather.edit, hover: s.draw.under, shade: s.photo.shade, grade: s.photo.grade, lamp: s.photo.lamp, dark: s.cam.sheet_paper, veil: see_stamp(s, s.panes.focus) }
 }
 
 priv fn photo_density(window: ui.Window) -> f32 needs { ui.WindowHost } {
@@ -429,7 +457,7 @@ priv fn photo_viewed(s: Studio, cache: PhotoCache, lead: bool) -> bool {
 }
 
 priv fn photo_resting(s: Studio, cache: PhotoCache, w: f32, h: f32, lead: bool) -> bool {
-    if quality(s) != .Balanced || cache.gpu is .None || s.photo.nav.dragging || !(s.gesture.sweep is .None) || stage_sunning(s) { return false }
+    if quality(s) != .Balanced || cache.gpu is .None || photo_held(s) || stage_sunning(s) { return false }
     let held = (cache.key.width, cache.key.height)
     let sized = held == quality_extent(.Balanced, true, false, w, h) || held == quality_extent(.Balanced, true, true, w, h)
     sized && photo_viewed(s, cache, lead)
@@ -676,7 +704,7 @@ priv fn photo_preview(mut s: Studio, mut window: ui.Window, mut cache: PhotoCach
         return
     }
     if s.photo.shade != 0 {
-        if s.photo.nav.dragging || !(s.gesture.sweep is .None) {
+        if photo_held(s) {
             cache.quiet = 0
             cache.still = false
             s.photo.refining = true
@@ -701,7 +729,10 @@ priv fn photo_preview(mut s: Studio, mut window: ui.Window, mut cache: PhotoCach
 
 priv fn photo_refine(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, scene: hemaform.RenderScene, width: u64, height: u64) needs { ui.WindowHost, std.tasks.Tasks, std.sys.Clock, trace.Gpu } fails { std.Malformed } {
     if stage_sunning(s) { s.photo.refining = false; return }
-    if s.photo.nav.dragging { return }
+    if photo_held(s) || std.sys.Clock.now() - cache.moved_at < PHOTO_SETTLE_NS {
+        photo_drain(mut s, mut window, mut cache, width, height)
+        return
+    }
     if s.photo.shade == 0 && quality_traces(quality(s)) {
         if !(cache.gpu is .None) && photo_trace(mut s, mut window, mut cache, scene, width, height, false, true) { return }
         if cache.warming { return }
@@ -862,9 +893,11 @@ priv fn photo_pane(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, 
     let seat = scene.eye
     photo_dress(s, mut scene, width, height)
     photo_relight(s, mut cache)
+    if cache.key.width != 0 && cache.key.nav != photo_stance(s.photo.nav) { cache.moved_at = std.sys.Clock.now() }
     if cache.tree is .Some(tree) {
         if s.photo.lamp == 0 {
-            weather_meter(mut s.weather, tree, mut scene, s.doc.epoch, !lead || !(s.sculpt.drag is .None))
+            let frozen = !lead || !(s.sculpt.drag is .None) || photo_held(s) && !(s.weather.metered is .None)
+            weather_meter(mut s.weather, tree, mut scene, s.doc.epoch, frozen)
             if lead && weather_adapting(s.weather) { s.photo.refining = true }
         } else {
             let own = Weather {}
