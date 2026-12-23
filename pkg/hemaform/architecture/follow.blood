@@ -1,0 +1,441 @@
+namespace hemaform
+
+const FOLLOW_REACH: f64 = 1000.0
+const FOLLOW_EAVE_SLACK: f64 = 50.0
+priv const FOLLOW_NEAR: f64 = 5.0
+priv const FOLLOW_ALIGN: f64 = 50.0
+priv const FOLLOW_GUARD_BAND: i64 = 150
+
+@derive(Copy)
+pub struct AlignedWall { id: u64, level: u64, dx: i64, dy: i64, above: bool }
+
+pub struct Followed { changed: Vec<Element>, aligned: Vec<AlignedWall>, held: Vec<u64> }
+
+@derive(Copy)
+struct FollowLine { id: u64, level: u64, ux: f64, uy: f64, c: f64, half: f64, from: f64, to: f64, open: bool, marked: bool }
+
+@derive(Copy)
+struct FollowPair { was: FollowLine, now: FollowLine }
+
+struct FollowFrame { walls: Vec<FollowPair>, levels: Vec<Level> }
+
+@derive(Copy)
+priv struct EdgeLine { a: f64, b: f64, c: f64 }
+
+@derive(Copy)
+struct MovedEdge { upright: bool, at: i64, delta: i64, from: i64, to: i64, outward: i64 }
+
+struct FollowedRing { points: Vec<OutlinePoint>, edges: Vec<MovedEdge>, reversed: bool }
+
+priv fn follow_segment(id: u64, level: u64, ax: f64, ay: f64, bx: f64, by: f64, half: f64, external: Option<bool>) -> Option<FollowLine> {
+    let dx = bx - ax
+    let dy = by - ay
+    let length = (dx * dx + dy * dy).sqrt()
+    if length < 1.0 { return .None }
+    let ux = dx / length
+    let uy = dy / length
+    if ux < -0.000001 || (ux.abs() <= 0.000001 && uy < 0.0) {
+        ux = -ux
+        uy = -uy
+    }
+    let s = ux * ax + uy * ay
+    let t = ux * bx + uy * by
+    .Some(FollowLine { id, level, ux, uy, c: ux * ay - uy * ax, half, from: s.min(t), to: s.max(t), open: external != .Some(false), marked: external == .Some(true) })
+}
+
+priv fn follow_line(element: Element) -> Option<FollowLine> {
+    match element {
+        .Wall(w) => {
+            let half = w.thickness.to_f64() * 0.5
+            let x = w.x.to_f64()
+            let y = w.y.to_f64()
+            let span = w.span.to_f64()
+            if w.vertical { follow_segment(w.id, w.level, x + half, y, x + half, y + span, half, w.external) }
+            else { follow_segment(w.id, w.level, x, y + half, x + span, y + half, half, w.external) }
+        },
+        .Angled(w) => if w.bulge is .None {
+            follow_segment(w.id, w.level, w.x.to_f64(), w.y.to_f64(), w.x2.to_f64(), w.y2.to_f64(), w.thickness.to_f64() * 0.5, w.external)
+        } else { .None },
+        _ => .None,
+    }
+}
+
+fn follow_frame(b: Building, before: [Element], after: [Element]) -> FollowFrame {
+    let old: Map<u64, FollowLine> = Map.new()
+    let fresh: Map<u64, FollowLine> = Map.new()
+    for e in before { if follow_line(e) is .Some(line) { old.insert(line.id, line) } }
+    for e in after { if follow_line(e) is .Some(line) { fresh.insert(line.id, line) } }
+    let walls: Vec<FollowPair> = []
+    let add: Vec<Element> = [.Wall(w) for w in b.walls]
+    if b.angled is .Some(list) { for w in list { add.push(.Angled(w)) } }
+    for e in add {
+        let .Some(line) = follow_line(e) else { continue }
+        let now = fresh.lookup(line.id) ?? line
+        walls.push(FollowPair { was: old.lookup(line.id) ?? line, now })
+    }
+    let levels: Vec<Level> = [l for l in b.levels]
+    levels.sort_by { p, q => p.elevation.cmp(q.elevation) }
+    FollowFrame { walls, levels }
+}
+
+priv fn follow_same(a: FollowLine, b: FollowLine) -> bool {
+    (a.c - b.c).abs() < 0.5 && (a.half - b.half).abs() < 0.5 && (a.ux - b.ux).abs() < 0.000001 && (a.uy - b.uy).abs() < 0.000001
+}
+
+priv fn FollowFrame.rank(f: FollowFrame, level: u64) -> u64 {
+    for i in 0..f.levels.len() { if f.levels[i].id == level { return i } }
+    f.levels.len()
+}
+
+priv fn FollowFrame.walled(f: FollowFrame, level: u64) -> bool { f.walls.any({ w => w.was.level == level }) }
+
+priv fn FollowFrame.below(f: FollowFrame, level: u64) -> Option<u64> {
+    let at = f.rank(level)
+    if at == f.levels.len() { return .None }
+    for k in 0..at {
+        let under = f.levels[at - 1 - k].id
+        if f.walled(under) { return .Some(under) }
+    }
+    .None
+}
+
+fn FollowFrame.under(f: FollowFrame, level: u64, roof: bool) -> Vec<FollowPair> {
+    let carrying: Vec<u64> = []
+    if roof {
+        if f.walled(level) { carrying.push(level) } else if f.below(level) is .Some(found) { carrying.push(found) }
+    } else {
+        carrying.push(level)
+        if f.below(level) is .Some(found) { carrying.push(found) }
+    }
+    [w for w in f.walls if carrying.contains(w.was.level) && w.was.open]
+}
+
+priv fn follow_overlap(w: FollowLine, ax: f64, ay: f64, bx: f64, by: f64) -> bool {
+    let s = w.ux * ax + w.uy * ay
+    let t = w.ux * bx + w.uy * by
+    let low = s.min(t)
+    let high = s.max(t)
+    let shared = high.min(w.to) - low.max(w.from)
+    shared > 0.0 && shared >= (high - low).min(w.to - w.from) * 0.25
+}
+
+priv fn follow_area(points: [OutlinePoint]) -> i64 {
+    let sum: i64 = 0
+    for i in 0..points.len() {
+        let p = points[i]
+        let q = points[(i + 1) % points.len()]
+        sum += p.x * q.y - q.x * p.y
+    }
+    sum
+}
+
+priv fn follow_edge(p: OutlinePoint, q: OutlinePoint, turn: f64, walls: [FollowPair], reach: f64) -> (EdgeLine, bool) {
+    let px = p.x.to_f64()
+    let py = p.y.to_f64()
+    let qx = q.x.to_f64()
+    let qy = q.y.to_f64()
+    let dx = qx - px
+    let dy = qy - py
+    let length = (dx * dx + dy * dy).sqrt()
+    if length < 1.0 { return (EdgeLine { a: 0.0, b: 0.0, c: 0.0 }, false) }
+    let ox = dy / length * turn
+    let oy = -dx / length * turn
+    let kept = EdgeLine { a: ox, b: oy, c: ox * px + oy * py }
+    let found: Vec<(u64, f64)> = []
+    let outer = f64.MIN
+    for i in 0..walls.len() {
+        let w = walls[i].was
+        if (dx / length * w.uy - dy / length * w.ux).abs() > 0.001 { continue }
+        let side: f64 = if ox * -w.uy + oy * w.ux >= 0.0 { 1.0 } else { -1.0 }
+        let offset = ((w.ux * py - w.uy * px) - w.c) * side
+        if offset < -w.half - FOLLOW_NEAR || offset > w.half + reach + FOLLOW_NEAR { continue }
+        if !follow_overlap(w, px, py, qx, qy) { continue }
+        let at = w.c * side
+        found.push((i, at))
+        outer = outer.max(at)
+    }
+    if found.is_empty() { return (kept, false) }
+    let supports: Vec<u64> = [i for (i, at) in found if at >= outer - FOLLOW_NEAR]
+    if !supports.any({ i => !follow_same(walls[i].was, walls[i].now) }) { return (kept, false) }
+    let first = walls[supports[0]].was
+    let side: f64 = if ox * -first.uy + oy * first.ux >= 0.0 { 1.0 } else { -1.0 }
+    let edge = (first.ux * py - first.uy * px)
+    let gap = edge * side - outer
+    let face: f64 = if gap >= first.half - FOLLOW_NEAR { 1.0 } else if gap <= FOLLOW_NEAR - first.half { -1.0 } else { 0.0 }
+    let parallel = supports.all({ i => (walls[i].now.ux - walls[i].was.ux).abs() < 0.000001 && (walls[i].now.uy - walls[i].was.uy).abs() < 0.000001 })
+    if parallel {
+        let was = f64.MIN
+        let now = f64.MIN
+        for i in supports {
+            let pair = walls[i]
+            was = was.max(pair.was.c * side + face * pair.was.half)
+            now = now.max(pair.now.c * side + face * pair.now.half)
+        }
+        if (now - was).abs() < 0.5 { return (kept, false) }
+        return (EdgeLine { a: ox, b: oy, c: kept.c + now - was }, true)
+    }
+    if supports.len() != 1 { return (kept, false) }
+    let pair = walls[supports[0]]
+    if pair.now.ux * pair.was.ux + pair.now.uy * pair.was.uy < 0.7 { return (kept, false) }
+    let turned = pair.now.c + (edge - pair.was.c)
+    (EdgeLine { a: -pair.now.uy * side, b: pair.now.ux * side, c: turned * side }, true)
+}
+
+fn follow_ring(ring: [OutlinePoint], walls: [FollowPair], reach: f64) -> Option<FollowedRing> {
+    let n = ring.len()
+    if n < 3 || walls.is_empty() { return .None }
+    let turn: f64 = if follow_area(ring) >= 0 { 1.0 } else { -1.0 }
+    let lines: Vec<EdgeLine> = []
+    let moved: Vec<bool> = []
+    for i in 0..n {
+        let (line, changed) = follow_edge(ring[i], ring[(i + 1) % n], turn, walls, reach)
+        lines.push(line)
+        moved.push(changed)
+    }
+    if !moved.any({ m => m }) { return .None }
+    let points: Vec<OutlinePoint> = []
+    for i in 0..n {
+        let before = lines[(i + n - 1) % n]
+        let after = lines[i]
+        let p = ring[i]
+        if !moved[(i + n - 1) % n] && !moved[i] {
+            points.push(p)
+            continue
+        }
+        let det = before.a * after.b - after.a * before.b
+        if det.abs() > 0.000001 {
+            let x = (before.c * after.b - after.c * before.b) / det
+            let y = (before.a * after.c - after.a * before.c) / det
+            points.push(OutlinePoint { x: x.round().to_i64(), y: y.round().to_i64() })
+            continue
+        }
+        let first = follow_foot(p, before)
+        let second = follow_foot(p, after)
+        points.push(first)
+        if second != first { points.push(second) }
+    }
+    let edges: Vec<MovedEdge> = []
+    for i in 0..n {
+        if !moved[i] { continue }
+        let p = ring[i]
+        let q = ring[(i + 1) % n]
+        if p.x != q.x && p.y != q.y { continue }
+        let upright = p.x == q.x
+        let at = if upright { p.x } else { p.y }
+        let outward = if upright { if lines[i].a > 0.0 { 1i64 } else { -1i64 } } else { if lines[i].b > 0.0 { 1i64 } else { -1i64 } }
+        let next = (lines[i].c / (if upright { lines[i].a } else { lines[i].b })).round().to_i64()
+        let from = if upright { std.num.min(p.y, q.y) } else { std.num.min(p.x, q.x) }
+        let to = if upright { std.num.max(p.y, q.y) } else { std.num.max(p.x, q.x) }
+        edges.push(MovedEdge { upright, at, delta: next - at, from, to, outward })
+    }
+    let reversed = false
+    if points.len() == n {
+        for i in 0..n {
+            let j = (i + 1) % n
+            if (ring[j].x - ring[i].x) * (points[j].x - points[i].x) + (ring[j].y - ring[i].y) * (points[j].y - points[i].y) <= 0 { reversed = true }
+        }
+    }
+    .Some(FollowedRing { points, edges, reversed })
+}
+
+priv fn follow_foot(p: OutlinePoint, line: EdgeLine) -> OutlinePoint {
+    let x = p.x.to_f64()
+    let y = p.y.to_f64()
+    let short = line.c - (line.a * x + line.b * y)
+    OutlinePoint { x: (x + line.a * short).round().to_i64(), y: (y + line.b * short).round().to_i64() }
+}
+
+fn rect_outline(x: i64, y: i64, width: i64, depth: i64) -> Vec<OutlinePoint> {
+    [OutlinePoint { x, y }, OutlinePoint { x: x + width, y }, OutlinePoint { x: x + width, y: y + depth }, OutlinePoint { x, y: y + depth }]
+}
+
+fn outline_box(points: [OutlinePoint]) -> Option<(i64, i64, i64, i64)> {
+    if points.len() != 4 { return .None }
+    let low = points[0]
+    let high = points[0]
+    for p in points {
+        low = OutlinePoint { x: std.num.min(low.x, p.x), y: std.num.min(low.y, p.y) }
+        high = OutlinePoint { x: std.num.max(high.x, p.x), y: std.num.max(high.y, p.y) }
+    }
+    if high.x <= low.x || high.y <= low.y { return .None }
+    for p in points { if (p.x != low.x && p.x != high.x) || (p.y != low.y && p.y != high.y) { return .None } }
+    .Some((low.x, low.y, high.x - low.x, high.y - low.y))
+}
+
+fn holes_inside(points: [OutlinePoint], holes: [Vec<OutlinePoint>]) -> bool {
+    let outer: Vec<P2> = [P2 { x: p.x.to_f64(), y: p.y.to_f64() } for p in points]
+    for hole in holes {
+        let cx: f64 = 0.0
+        let cy: f64 = 0.0
+        for p in hole {
+            cx += p.x.to_f64() / hole.len().to_f64()
+            cy += p.y.to_f64() / hole.len().to_f64()
+        }
+        for p in hole {
+            let x = p.x.to_f64()
+            let y = p.y.to_f64()
+            if !ring_contains(outer.view_of(), P2 { x: x + (cx - x) * 0.001, y: y + (cy - y) * 0.001 }) { return false }
+        }
+    }
+    true
+}
+
+fn roof_ring(r: PitchedRoof) -> Option<Vec<OutlinePoint>> {
+    let quarter = (r.angle % 36000 + 36000) % 36000
+    if quarter % 9000 != 0 { return .None }
+    let (w, d) = (r.width, r.depth)
+    let (x, y, across, deep) = match quarter / 9000 {
+        1 => (r.x - d, r.y, d, w),
+        2 => (r.x - w, r.y - d, w, d),
+        3 => (r.x, r.y - w, d, w),
+        _ => (r.x, r.y, w, d),
+    }
+    .Some(rect_outline(x, y, across, deep))
+}
+
+fn roof_reframed(r: PitchedRoof, points: [OutlinePoint]) -> Option<PitchedRoof> {
+    let .Some((x, y, wide, deep)) = outline_box(points) else { return .None }
+    let quarter = (r.angle % 36000 + 36000) % 36000 / 9000
+    let (ox, oy, width, depth) = match quarter {
+        1 => (x + wide, y, deep, wide),
+        2 => (x + wide, y + deep, wide, deep),
+        3 => (x, y + deep, deep, wide),
+        _ => (x, y, wide, deep),
+    }
+    let next = PitchedRoof { x: ox, y: oy, width, depth, ..r.clone() }
+    let eave = r.overhang
+    let across_old = if r.along_y { r.width } else { r.depth }
+    let along = if next.along_y { depth } else { width }
+    let across = if next.along_y { width } else { depth }
+    if r.kind == "hip" && along < across {
+        next.along_y = !next.along_y
+    }
+    let along_new = if next.along_y { depth } else { width }
+    let across_new = if next.along_y { width } else { depth }
+    let run_old = if r.kind == "shed" { across_old - 2 * eave } else { across_old / 2 - eave }
+    let run_new = if r.kind == "shed" { across_new - 2 * eave } else { across_new / 2 - eave }
+    if run_new < 100 || run_old <= 0 || along_new <= 2 * eave { return .None }
+    next.rise = (r.rise * run_new + run_old / 2) / run_old
+    .Some(move next)
+}
+
+fn guarded_kind(kind: str) -> bool { kind == "guard" || kind == "parapet" || kind == "flashing" }
+
+priv fn guard_beside(e: MovedEdge, face: i64) -> bool {
+    let inward = (e.at - face) * e.outward
+    inward >= -5 && inward <= FOLLOW_GUARD_BAND
+}
+
+fn guard_follow(m: Member, edges: [(u64, MovedEdge)]) -> Option<Member> {
+    let x0 = m.x
+    let y0 = m.y
+    let x1 = m.x + m.dx
+    let y1 = m.y + m.dy
+    let changed = false
+    for (level, e) in edges {
+        if level != m.level { continue }
+        if e.upright {
+            if m.y >= e.to + 5 || m.y + m.dy <= e.from - 5 { continue }
+            if guard_beside(e, m.x) { x0 = m.x + e.delta; changed = true }
+            if guard_beside(e, m.x + m.dx) { x1 = m.x + m.dx + e.delta; changed = true }
+        } else {
+            if m.x >= e.to + 5 || m.x + m.dx <= e.from - 5 { continue }
+            if guard_beside(e, m.y) { y0 = m.y + e.delta; changed = true }
+            if guard_beside(e, m.y + m.dy) { y1 = m.y + m.dy + e.delta; changed = true }
+        }
+    }
+    if !changed || x1 <= x0 || y1 <= y0 { return .None }
+    .Some(Member { x: x0, y: y0, dx: x1 - x0, dy: y1 - y0, ..m.clone() })
+}
+
+pub fn Building.follow_walls(b: Building, before: [Element], after: [Element], skip: Set<u64>) -> Followed {
+    let frame = follow_frame(b, before, after)
+    let out = Followed { changed: [], aligned: aligned_walls(frame), held: [] }
+    if !frame.walls.any({ w => !follow_same(w.was, w.now) }) { return out }
+    let floors: Vec<(u64, MovedEdge)> = []
+    for p in b.plates {
+        if skip.contains(p.id) { continue }
+        let .Some(found) = follow_ring(rect_outline(p.x, p.y, p.width, p.depth).view_of(), frame.under(p.level, p.roof).view_of(), FOLLOW_REACH) else { continue }
+        let box = if found.reversed { Option<(i64, i64, i64, i64)>.None } else { outline_box(found.points.view_of()) }
+        let .Some((x, y, width, depth)) = box else { out.held.push(p.id); continue }
+        out.changed.push(.Plate(Plate { x, y, width, depth, ..p }))
+        if !p.roof { for e in found.edges { floors.push((p.level, e)) } }
+    }
+    if b.outlines is .Some(plates) {
+        for p in plates {
+            if skip.contains(p.id) { continue }
+            let .Some(found) = follow_ring(p.points.view_of(), frame.under(p.level, p.roof).view_of(), FOLLOW_REACH) else { continue }
+            if found.reversed || follow_area(found.points.view_of()) * follow_area(p.points.view_of()) <= 0 || !holes_inside(found.points.view_of(), p.holes.view_of()) {
+                out.held.push(p.id)
+                continue
+            }
+            let next = p.clone()
+            next.points = found.points.clone()
+            out.changed.push(.Outline(move next))
+            if !p.roof { for e in found.edges { floors.push((p.level, e)) } }
+        }
+    }
+    if b.pitched is .Some(roofs) {
+        for r in roofs {
+            if skip.contains(r.id) { continue }
+            let .Some(ring) = roof_ring(r) else { continue }
+            let .Some(found) = follow_ring(ring.view_of(), frame.under(r.level, true).view_of(), r.overhang.to_f64() + FOLLOW_EAVE_SLACK) else { continue }
+            let next = if found.reversed { Option<PitchedRoof>.None } else { roof_reframed(r, found.points.view_of()) }
+            let .Some(next) = next else { out.held.push(r.id); continue }
+            out.changed.push(.Pitched(move next))
+        }
+    }
+    if b.members is .Some(parts) {
+        for m in parts {
+            if skip.contains(m.id) || !guarded_kind(m.kind) { continue }
+            if guard_follow(m, floors.view_of()) is .Some(next) { out.changed.push(.Member(move next)) }
+        }
+    }
+    out
+}
+
+priv fn facade_side(frame: FollowFrame, w: FollowLine) -> f64 {
+    let above = false
+    let below = false
+    for other in frame.walls {
+        let v = other.was
+        if v.id == w.id || v.level != w.level || (v.ux * w.uy - v.uy * w.ux).abs() > 0.001 { continue }
+        if v.to.min(w.to) - v.from.max(w.from) <= w.half * 2.0 { continue }
+        if v.c > w.c + w.half + v.half { above = true }
+        if v.c < w.c - w.half - v.half { below = true }
+    }
+    if !above { 1.0 } else if !below || w.marked { -1.0 } else { 0.0 }
+}
+
+priv fn aligned_walls(frame: FollowFrame) -> Vec<AlignedWall> {
+    let out: Vec<AlignedWall> = []
+    let seen: Set<u64> = Set.new()
+    for pair in frame.walls {
+        let w = pair.was
+        if !w.open || (pair.now.ux - w.ux).abs() > 0.000001 || (pair.now.uy - w.uy).abs() > 0.000001 { continue }
+        let slid = pair.now.c - w.c
+        if slid.abs() < 0.5 { continue }
+        let side = facade_side(frame, w)
+        if side == 0.0 { continue }
+        for other in frame.walls {
+            let v = other.was
+            if v.level == w.level || !v.open || !follow_same(v, other.now) || (v.ux * w.uy - v.uy * w.ux).abs() > 0.001 { continue }
+            let flush = ((v.c + side * v.half) - (w.c + side * w.half)).abs() <= FOLLOW_ALIGN || (v.c - w.c).abs() <= FOLLOW_ALIGN
+            if !flush || (v.c - pair.now.c).abs() <= FOLLOW_ALIGN { continue }
+            let shared = v.to.min(w.to) - v.from.max(w.from)
+            if shared < (v.to - v.from).min(w.to - w.from) * 0.5 || !seen.insert(v.id) { continue }
+            out.push(AlignedWall {
+                id: v.id, level: v.level,
+                dx: (-w.uy * slid).round().to_i64(), dy: (w.ux * slid).round().to_i64(),
+                above: frame.rank(v.level) > frame.rank(w.level),
+            })
+        }
+    }
+    out
+}
+
+pub fn Building.wall_elements(b: Building) -> Vec<Element> {
+    let out: Vec<Element> = [.Wall(w) for w in b.walls]
+    if b.angled is .Some(list) { for w in list { out.push(.Angled(w)) } }
+    out
+}

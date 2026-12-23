@@ -1,0 +1,181 @@
+namespace studio
+
+priv fn wall_reverted(mut element: hemaform.Element, field: str, value: i64) {
+    match element {
+        .Wall(w) => {
+            let v = w
+            match field {
+                "x" => v.x = value,
+                "y" => v.y = value,
+                "span" => v.span = value,
+                "thickness" => v.thickness = value,
+                _ => {},
+            }
+            element = .Wall(v)
+        },
+        .Angled(w) => {
+            let v = w
+            match field {
+                "x" => v.x = value,
+                "y" => v.y = value,
+                "x2" => v.x2 = value,
+                "y2" => v.y2 = value,
+                "thickness" => v.thickness = value,
+                _ => {},
+            }
+            element = .Angled(v)
+        },
+        _ => {},
+    }
+}
+
+priv fn wall_written(b: hemaform.Building, id: u64, field: str, was: i64, mut before: Vec<hemaform.Element>, mut touched: Set<u64>) {
+    for element in mut before {
+        if element.id() == id {
+            wall_reverted(mut element, field, was)
+            return
+        }
+    }
+    let .Some(element) = b.element(id) else { return }
+    if !(element is .Wall(_) || element is .Angled(_)) {
+        touched.insert(id)
+        return
+    }
+    wall_reverted(mut element, field, was)
+    before.push(move element)
+}
+
+priv fn wall_changes(b: hemaform.Building, edit: Edit, mut before: Vec<hemaform.Element>, mut touched: Set<u64>) {
+    match edit {
+        .Swap { before: old, after, .. } => {
+            let kept: Set<u64> = Set.new()
+            for p in after {
+                kept.insert(p.element.id())
+                if !(p.element is .Wall(_) || p.element is .Angled(_)) { touched.insert(p.element.id()) }
+            }
+            for p in old {
+                if !(p.element is .Wall(_) || p.element is .Angled(_)) { touched.insert(p.element.id()) }
+                else if kept.contains(p.element.id()) { before.push(p.element.clone()) }
+            }
+        },
+        .Batch { changes, previous } => for i in 0..changes.len() {
+            let k = changes.len() - 1 - i
+            wall_written(b, changes[k].id, changes[k].field, previous[k], mut before, mut touched)
+        },
+        .Parametric { writes, .. } => for w in writes { wall_written(b, w.at.id, w.at.field, w.was, mut before, mut touched) },
+        .Group { edits } => for inner in edits { wall_changes(b, inner, mut before, mut touched) },
+        _ => {},
+    }
+}
+
+priv fn aligned_word(walls: [hemaform.AlignedWall]) -> str {
+    let above = walls.any({ w => w.above })
+    let below = walls.any({ w => !w.above })
+    let noun = if walls.len() > 1 { "walls" } else { "wall" }
+    if above && below { "walls above and below" } else if above { "$noun above" } else { "$noun below" }
+}
+
+priv fn wall_follow(mut s: Studio, edit: Edit) -> Option<Edit> {
+    let walls: Vec<hemaform.Element> = []
+    let touched: Set<u64> = Set.new()
+    wall_changes(s.doc.building, edit, mut walls, mut touched)
+    if walls.is_empty() { return .None }
+    let now: Vec<hemaform.Element> = []
+    for e in walls { if s.doc.building.element(e.id()) is .Some(found) { now.push(move found) } }
+    let followed = s.doc.building.follow_walls(walls.view_of(), now.view_of(), touched)
+    let before: Vec<hemaform.Placed> = []
+    let after: Vec<hemaform.Placed> = []
+    let slabs = false
+    let roofs = false
+    for next in followed.changed {
+        let id = next.id()
+        let .Some(old) = s.doc.building.element(id) else { continue }
+        let index = index_of(s.doc.building, id)
+        let word = hemaform.element_word(old)
+        if word == "slab" { slabs = true }
+        if word == "roof" { roofs = true }
+        before.push(hemaform.Placed { element: move old, index })
+        after.push(hemaform.Placed { element: next.clone(), index })
+    }
+    let moved = !before.is_empty()
+    if moved {
+        try { swap_elements(mut s, before.view_of(), after.view_of(), [], true)? } catch {
+            _ => {
+                s.notices.later = .Some(("The slab or roof could not move with the wall", .None))
+                return .None
+            },
+        }
+    }
+    let carried = if slabs && roofs { "Slab and roof moved with the wall" } else if slabs { "The slab moved with the wall" }
+        else if roofs { "The roof moved with the wall" } else { "Wall moved" }
+    if !followed.aligned.is_empty() {
+        s.notices.later = .Some(("$carried. The ${aligned_word(followed.aligned.view_of())} stayed", .Aligned))
+        s.notices.aligned = followed.aligned.clone()
+    } else if !followed.held.is_empty() {
+        s.notices.later = .Some(("A slab or roof could not move with the wall; reshape it", .None))
+    }
+    if !moved { return .None }
+    .Some(.Follow { before: move before, after: move after })
+}
+
+priv fn move_aligned(mut s: Studio) -> () fails { hemaform.BuildingError } {
+    let walls = std.mem.replace(mut s.notices.aligned, [])
+    if walls.is_empty() || s.doc.cursor == 0 || s.notices.aligned_at != s.doc.cursor { return }
+    let nudges: Vec<Nudge> = []
+    let before: Vec<hemaform.Placed> = []
+    let after: Vec<hemaform.Placed> = []
+    for w in walls {
+        if s.doc.building.element(w.id) is .Some(.Angled(a)) {
+            put_joints(s.doc.building, a.id, [Joint2 { ax: a.x, ay: a.y, x: a.x + w.dx, y: a.y + w.dy }, Joint2 { ax: a.x2, ay: a.y2, x: a.x2 + w.dx, y: a.y2 + w.dy }], mut before, mut after)
+        } else {
+            nudges.push(Nudge { id: w.id, dx: w.dx, dy: w.dy })
+        }
+    }
+    reflow(s.doc.building, move nudges, [], mut before, mut after)?
+    if before.is_empty() { return }
+    swap_elements(mut s, before.view_of(), after.view_of(), [], true)?
+    let was = selection(s)
+    if s.doc.saved_at == s.doc.cursor { s.doc.saved_at = u64.MAX }
+    amend(mut s, .Swap { before: move before, after: move after, coats: [], was: was.clone(), now: move was, notes: [] })
+    touch(mut s)
+    s.doc.dirty = true
+    s.notices.text = "Moved the ${aligned_word(walls.view_of())} too"
+}
+
+priv fn added_levels(edit: Edit, mut out: Vec<u64>) {
+    match edit {
+        .Swap { before, after, .. } => for p in after {
+            if p.element is .Level(level) && !before.any({ q => q.element.id() == level.id }) { out.push(level.id) }
+        },
+        .Group { edits } => for inner in edits { added_levels(inner, mut out) },
+        _ => {},
+    }
+}
+
+priv fn storey_follow(mut s: Studio, edit: Edit) -> Option<Edit> {
+    let levels: Vec<u64> = []
+    added_levels(edit, mut levels)
+    if levels.is_empty() { return .None }
+    let after: Vec<hemaform.Placed> = []
+    let plates = s.doc.building.plates.len()
+    let outlines = if s.doc.building.outlines is .Some(list) { list.len() } else { 0 }
+    let id = s.doc.building.next_id() catch { _ => return .None }
+    let under: u64 = 0
+    for level in levels {
+        for element in s.doc.building.storey_floor(level, id + after.len()) {
+            let index = if element is .Plate(_) {
+                plates += 1
+                plates - 1
+            } else {
+                outlines += 1
+                outlines - 1
+            }
+            after.push(hemaform.Placed { element: element.clone(), index })
+            under = level
+        }
+    }
+    if after.is_empty() { return .None }
+    try { swap_elements(mut s, [], after.view_of(), [], true)? } catch { _ => return .None }
+    s.notices.later = .Some(("Floor slab added under ${s.doc.building.level_title(under)}", .None))
+    .Some(.Follow { before: [], after: move after })
+}
