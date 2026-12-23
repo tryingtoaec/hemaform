@@ -6,23 +6,38 @@ priv const EXPAND_NEAR: i64 = 450
 priv const EXPAND_LARGE: i64 = 1500000
 priv const EXPAND_SHORT: i64 = 600
 priv const EXPAND_UNEVEN: f64 = 50.0
+priv const EXPAND_LONGEST: i64 = 90000
+
+@derive(Copy)
+pub enum ExpandTo { Keep, Percent { value: i64 }, Size { mm: i64 } }
 
 @derive(Copy)
 priv struct ExpandBand { low: i64, high: i64 }
 
 priv struct ExpandAxis { low: i64, high: i64, bands: Vec<ExpandBand>, gaps: i64, extra: i64 }
 
-priv struct ExpandPlan { x: ExpandAxis, y: ExpandAxis, solid: Vec<[i64; 4]> }
+@derive(Copy)
+priv struct ExpandSolid { level: u64, box: [i64; 4] }
 
-priv struct ExpandItem { box: [i64; 4], back: u64, indoor: bool, block: u64, dx: Option<i64>, dy: Option<i64> }
+priv struct ExpandCore { levels: Vec<u64>, box: [i64; 4], face: [Option<i64>; 4], pinned: [bool; 2], by: [i64; 2] }
+
+@derive(Copy)
+priv struct ExpandHold { box: [i64; 4], by: [i64; 2] }
+
+priv struct ExpandPlan { x: ExpandAxis, y: ExpandAxis, solid: Vec<ExpandSolid>, cores: Vec<ExpandCore> }
+
+priv struct ExpandItem { level: u64, box: [i64; 4], back: u64, indoor: bool, block: u64, dx: Option<i64>, dy: Option<i64> }
 
 pub fn expand_plan(mut b: Building, percent: i64) -> () fails { HouseError } {
-    if percent < 1 || percent > 100 { fail HouseError { message: "a plan grows by 1 to 100 percent per side, not $percent" } }
-    let level = expand_storey(b)?
+    let _ = expand_sides(mut b, .Percent(percent), .Percent(percent))?
+}
+
+pub fn expand_sides(mut b: Building, width: ExpandTo, depth: ExpandTo) -> Vec<str> fails { HouseError } {
+    if b.walls.is_empty() { fail HouseError { message: "there are no straight walls to grow" } }
     expand_supported(b)?
     let (blocks, solids) = b.geometry() catch { _ => fail HouseError { message: "the model has geometry errors; fix them before growing it" } }
     let before = expand_overlaps(b, blocks.view_of(), solids.view_of())
-    let plan = expand_measure(b, level, percent)?
+    let plan = expand_measure(b, width, depth)?
     plan.check_site(b)?
     plan.move_openings(mut b)
     plan.move_items(mut b)
@@ -32,24 +47,11 @@ pub fn expand_plan(mut b: Building, percent: i64) -> () fails { HouseError } {
         w.y = plan.y.at(y)
         w.span = if w.vertical { plan.y.at(y + w.span) - w.y } else { plan.x.at(x + w.span) - w.x }
     }
-    plan.move_covers(mut b)
+    let said = plan.move_covers(mut b)
     plan.move_parts(mut b)
     plan.move_marks(mut b)
     expand_verify(b, before.view_of())?
-}
-
-priv fn expand_storey(b: Building) -> u64 fails { HouseError } {
-    if b.walls.is_empty() { fail HouseError { message: "there are no straight walls to grow" } }
-    let level = b.walls[0].level
-    let used: Vec<u64> = []
-    for p in b.placed() { if p.element.level() is .Some(on) { used.push(on) } }
-    if b.notes is .Some(notes) { for n in notes { used.push(n.level) } }
-    for on in used {
-        if on != level {
-            fail HouseError { message: "only a one-storey plan can grow; ${b.level_title(level)} and ${b.level_title(on)} both have work on them" }
-        }
-    }
-    level
+    said
 }
 
 priv fn expand_supported(b: Building) -> () fails { HouseError } {
@@ -74,7 +76,23 @@ priv fn expand_supported(b: Building) -> () fails { HouseError } {
     }
 }
 
-priv fn expand_axis(move bands: Vec<ExpandBand>, percent: i64, side: str) -> ExpandAxis fails { HouseError } {
+priv fn expand_extra(size: i64, to: ExpandTo, side: str) -> i64 fails { HouseError } {
+    let extra = match to {
+        .Keep => 0i64,
+        .Percent(value) => {
+            if value < 1 || value > 100 { fail HouseError { message: "a plan grows by 1 to 100 percent per side, not $value" } }
+            (size * value + 50) / 100
+        },
+        .Size(mm) => {
+            if mm < size { fail HouseError { message: "the plan is already $size mm $side outside; expand only makes it larger, not $mm mm" } }
+            mm - size
+        },
+    }
+    if size + extra > EXPAND_LONGEST { fail HouseError { message: "the plan would be ${size + extra} mm $side; the limit is $EXPAND_LONGEST mm" } }
+    extra
+}
+
+priv fn expand_axis(mut bands: Vec<ExpandBand>, to: ExpandTo, side: str) -> ExpandAxis fails { HouseError } {
     let out = ExpandAxis { low: i64.MAX, high: i64.MIN, bands: [], gaps: 0, extra: 0 }
     bands.sort_by { a, c => a.low.cmp(c.low) }
     for band in bands {
@@ -88,13 +106,14 @@ priv fn expand_axis(move bands: Vec<ExpandBand>, percent: i64, side: str) -> Exp
         }
         out.bands.push(band)
     }
-    if out.gaps <= 0 { fail HouseError { message: "there is no clear space to grow $side" } }
     out.high = out.bands[out.bands.len() - 1].high
-    out.extra = ((out.high - out.low) * percent + 50) / 100
+    out.extra = expand_extra(out.high - out.low, to, side)?
+    if out.extra > 0 && out.gaps <= 0 { fail HouseError { message: "walls, columns and stairs leave no clear space to make the plan more $side" } }
     out
 }
 
 priv fn ExpandAxis.shift(a: ExpandAxis, value: i64) -> i64 {
+    if a.extra == 0 { return 0 }
     let v = std.num.clamp(value, a.low, a.high)
     let open: i64 = 0
     let from = a.low
@@ -110,39 +129,110 @@ priv fn ExpandAxis.at(a: ExpandAxis, value: i64) -> i64 { value + a.shift(value)
 
 priv fn ExpandPlan.shift(p: ExpandPlan, side: u64, value: i64) -> i64 { if side % 2 == 0 { p.x.shift(value) } else { p.y.shift(value) } }
 
-priv fn expand_measure(b: Building, level: u64, percent: i64) -> ExpandPlan fails { HouseError } {
-    let solid: Vec<[i64; 4]> = []
-    let across: Vec<ExpandBand> = []
-    let along: Vec<ExpandBand> = []
-    let west = i64.MAX
-    let south = i64.MAX
-    let east = i64.MIN
-    let north = i64.MIN
+priv fn expand_measure(b: Building, width: ExpandTo, depth: ExpandTo) -> ExpandPlan fails { HouseError } {
+    let solid: Vec<ExpandSolid> = []
+    let bands: [Vec<ExpandBand>; 2] = [[], []]
+    let plan: [i64; 4] = [i64.MAX, i64.MAX, i64.MIN, i64.MIN]
     for w in b.walls {
         let r = expand_wall(w)
-        solid.push(r)
-        west = std.num.min(west, r[0])
-        south = std.num.min(south, r[1])
-        east = std.num.max(east, r[2])
-        north = std.num.max(north, r[3])
-        if w.vertical { across.push(ExpandBand { low: r[0], high: r[2] }) } else { along.push(ExpandBand { low: r[1], high: r[3] }) }
+        solid.push(ExpandSolid { level: w.level, box: r })
+        plan = expand_cover(plan, r)
+        let axis: u64 = if w.vertical { 0 } else { 1 }
+        bands[axis].push(ExpandBand { low: r[axis], high: r[axis + 2] })
     }
-    let rigid: Vec<[i64; 4]> = []
-    if b.stairs is .Some(flights) {
-        for s in flights {
-            let (wide, deep) = s.footprint()
-            rigid.push([s.x, s.y, s.x + wide, s.y + deep])
+    let rigid: Vec<([i64; 4], [bool; 2])> = []
+    for m in b.members ?? [] {
+        if m.kind != "column" { continue }
+        let r: [i64; 4] = [m.x, m.y, m.x + m.dx, m.y + m.dy]
+        solid.push(ExpandSolid { level: m.level, box: r })
+        rigid.push((r, [true, true]))
+    }
+    let cores = expand_cores(b, solid.view_of())
+    for core in cores { rigid.push((core.box, core.pinned)) }
+    for axis in 0..2u64 {
+        for (r, held) in rigid {
+            if !held[axis] || r[axis + 2] <= plan[axis] || r[axis] >= plan[axis + 2] { continue }
+            bands[axis].push(ExpandBand { low: std.num.max(r[axis], plan[axis]), high: std.num.min(r[axis + 2], plan[axis + 2]) })
+        }
+        for edge in [plan[axis], plan[axis + 2]] { bands[axis].push(ExpandBand { low: edge, high: edge }) }
+    }
+    let out = ExpandPlan { x: expand_axis(mut bands[0], width, "wide")?, y: expand_axis(mut bands[1], depth, "deep")?, solid: move solid, cores: move cores }
+    for i in 0..out.cores.len() {
+        for axis in 0..2u64 {
+            let core: view ExpandCore = out.cores[i]
+            let middle = (core.box[axis] + core.box[axis + 2]) / 2
+            let by = out.shift(axis, if core.pinned[axis] { middle } else { core.face[axis] ?? core.face[axis + 2] ?? middle })
+            out.cores[i].by[axis] = by
         }
     }
-    if b.members is .Some(parts) { for m in parts { if m.kind == "column" { rigid.push([m.x, m.y, m.x + m.dx, m.y + m.dy]) } } }
-    for r in rigid {
-        solid.push(r)
-        if r[2] > west && r[0] < east { across.push(ExpandBand { low: std.num.max(r[0], west), high: std.num.min(r[2], east) }) }
-        if r[3] > south && r[1] < north { along.push(ExpandBand { low: std.num.max(r[1], south), high: std.num.min(r[3], north) }) }
+    out
+}
+
+priv fn expand_cover(a: [i64; 4], c: [i64; 4]) -> [i64; 4] {
+    [std.num.min(a[0], c[0]), std.num.min(a[1], c[1]), std.num.max(a[2], c[2]), std.num.max(a[3], c[3])]
+}
+
+priv fn expand_away(box: [i64; 4], from: [i64; 4], side: u64) -> Option<i64> {
+    let cross = 1 - side % 2
+    let away = (from[(side + 2) % 4] - box[side]).abs()
+    if away > EXPAND_TOUCH || from[cross + 2] <= box[cross] || from[cross] >= box[cross + 2] { .None } else { .Some(away) }
+}
+
+priv fn expand_flight(s: Stair) -> [i64; 4] {
+    let (wide, deep) = s.footprint()
+    [s.x, s.y, s.x + wide, s.y + deep]
+}
+
+priv fn expand_cores(b: Building, solid: [ExpandSolid]) -> Vec<ExpandCore> {
+    let out: Vec<ExpandCore> = []
+    for s in b.stairs ?? [] {
+        let core = ExpandCore { levels: [s.level, s.upper], box: expand_flight(s), face: [.None, .None, .None, .None], pinned: [false, false], by: [0, 0] }
+        let i: u64 = 0
+        while i < out.len() {
+            if expand_gap(out[i].box, core.box) > EXPAND_TOUCH { i += 1; continue }
+            core.box = expand_cover(core.box, out[i].box)
+            core.levels.append_copy(out[i].levels)
+            let _ = out.remove(i) catch { std.NotFound {} => { assert false; break } }
+            i = 0
+        }
+        out.push(move core)
     }
-    for edge in [west, east] { across.push(ExpandBand { low: edge, high: edge }) }
-    for edge in [south, north] { along.push(ExpandBand { low: edge, high: edge }) }
-    ExpandPlan { x: expand_axis(move across, percent, "along x")?, y: expand_axis(move along, percent, "along y")?, solid: move solid }
+    let around = expand_edges(b)
+    for core in mut out {
+        let fast = around.any({ r => expand_gap(r, core.box) <= EXPAND_TOUCH })
+        for r in solid {
+            if !core.levels.contains(r.level) { continue }
+            if expand_gap(r.box, core.box) < 0 { fast = true }
+            for side in 0..4u64 { if expand_away(core.box, r.box, side) is .Some(_) { core.face[side] = .Some(r.box[(side + 2) % 4]) } }
+        }
+        for axis in 0..2u64 { core.pinned[axis] = fast || (core.face[axis].is_some() && core.face[axis + 2].is_some()) }
+    }
+    out
+}
+
+priv fn expand_edges(b: Building) -> Vec<[i64; 4]> {
+    let rings: Vec<Vec<OutlinePoint>> = []
+    for q in b.plates {
+        if q.roof { continue }
+        let (x, y) = (q.x + q.width, q.y + q.depth)
+        rings.push([OutlinePoint { x: q.x, y: q.y }, OutlinePoint { x, y: q.y }, OutlinePoint { x, y }, OutlinePoint { x: q.x, y }])
+    }
+    for q in b.outlines ?? [] {
+        if q.roof { continue }
+        rings.push(q.points.clone())
+        for hole in q.holes { rings.push(hole.clone()) }
+    }
+    let out: Vec<[i64; 4]> = []
+    for ring in rings {
+        for i in 0..ring.len() {
+            let (p, q) = (ring[i], ring[(i + 1) % ring.len()])
+            out.push([std.num.min(p.x, q.x), std.num.min(p.y, q.y), std.num.max(p.x, q.x), std.num.max(p.y, q.y)])
+        }
+    }
+    for m in b.members ?? [] {
+        if m.kind != "column" && m.kind != "guard" && m.kind != "parapet" { out.push([m.x, m.y, m.x + m.dx, m.y + m.dy]) }
+    }
+    out
 }
 
 priv fn expand_wall(w: Partition) -> [i64; 4] {
@@ -191,7 +281,8 @@ priv fn ExpandPlan.move_openings(p: ExpandPlan, mut b: Building) {
     }
 }
 
-priv fn ExpandPlan.move_covers(p: ExpandPlan, mut b: Building) {
+priv fn ExpandPlan.move_covers(p: ExpandPlan, mut b: Building) -> Vec<str> {
+    let said: Vec<str> = []
     for q in mut b.plates {
         let (x, y) = (q.x, q.y)
         q.x = p.x.at(x)
@@ -207,9 +298,11 @@ priv fn ExpandPlan.move_covers(p: ExpandPlan, mut b: Building) {
         b.outlines = .Some(move plates)
     }
     if move b.pitched.take() is .Some(roofs) {
-        for r in mut roofs { p.refit_roof(mut r) }
+        let alone = roofs.len() == 1
+        for r in mut roofs { if p.refit_roof(mut r, alone) { said.push("roof #${r.id} now has its ridge along the longer side") } }
         b.pitched = .Some(move roofs)
     }
+    said
 }
 
 priv fn ExpandPlan.move_point(p: ExpandPlan, mut point: OutlinePoint) {
@@ -217,7 +310,7 @@ priv fn ExpandPlan.move_point(p: ExpandPlan, mut point: OutlinePoint) {
     point.y = p.y.at(point.y)
 }
 
-priv fn ExpandPlan.refit_roof(p: ExpandPlan, mut r: PitchedRoof) {
+priv fn ExpandPlan.refit_roof(p: ExpandPlan, mut r: PitchedRoof, alone: bool) -> bool {
     let turn = Turn { angle: r.angle, x: r.x, y: r.y }
     let eave = r.overhang
     let (ax, ay) = turn.point(r.x + eave, r.y + eave)
@@ -230,21 +323,27 @@ priv fn ExpandPlan.refit_roof(p: ExpandPlan, mut r: PitchedRoof) {
     let wide = if turned { along } else { across }
     let deep = if turned { across } else { along }
     let was = if r.along_y { r.width } else { r.depth } - 2 * eave
-    let now = if r.along_y { wide } else { deep }
+    let (now, ridge) = if r.along_y { (wide, deep) } else { (deep, wide) }
+    let turns = (r.kind == "hip" && now > ridge) || (r.kind == "gable" && alone && 2 * now > 3 * ridge && was <= (if r.along_y { r.depth } else { r.width }) - 2 * eave)
+    if turns {
+        r.along_y = !r.along_y
+        now = ridge
+    }
     if was > 0 { r.rise = (r.rise * now + was / 2) / was }
     let (left, low) = Turn { x, y, ..turn }.point(x - eave, y - eave)
     r.x = left
     r.y = low
     r.width = wide + 2 * eave
     r.depth = deep + 2 * eave
+    turns
 }
 
 priv fn ExpandPlan.move_parts(p: ExpandPlan, mut b: Building) {
     if move b.stairs.take() is .Some(flights) {
         for s in mut flights {
-            let (wide, deep) = s.footprint()
-            s.x += p.x.shift(s.x + wide / 2)
-            s.y += p.y.shift(s.y + deep / 2)
+            let .Some(core) = p.core_near(s.level, expand_flight(s)) else { continue }
+            s.x += core.by[0]
+            s.y += core.by[1]
         }
         b.stairs = .Some(move flights)
     }
@@ -252,8 +351,8 @@ priv fn ExpandPlan.move_parts(p: ExpandPlan, mut b: Building) {
         for m in mut parts {
             let box: [i64; 4] = [m.x, m.y, m.x + m.dx, m.y + m.dy]
             let rigid = m.kind == "column" || m.kind == "basin" || m.kind == "lintel"
-            let (x, dx) = p.part_run(box, 0, rigid)
-            let (y, dy) = p.part_run(box, 1, rigid)
+            let (x, dx) = p.part_run(m.level, box, 0, rigid)
+            let (y, dy) = p.part_run(m.level, box, 1, rigid)
             m.x = x
             m.dx = dx
             m.y = y
@@ -272,11 +371,23 @@ priv fn ExpandPlan.move_parts(p: ExpandPlan, mut b: Building) {
     }
 }
 
-priv fn ExpandPlan.part_run(p: ExpandPlan, box: [i64; 4], axis: u64, rigid: bool) -> (i64, i64) {
+priv fn ExpandPlan.core_near(p: ExpandPlan, level: u64, box: [i64; 4]) -> Option<ExpandHold> {
+    for core in p.cores { if core.levels.contains(level) && expand_gap(core.box, box) <= EXPAND_TOUCH { return .Some(ExpandHold { box: core.box, by: core.by }) } }
+    .None
+}
+
+priv fn ExpandPlan.part_run(p: ExpandPlan, level: u64, box: [i64; 4], axis: u64, rigid: bool) -> (i64, i64) {
     let from = box[axis]
     let to = box[axis + 2]
+    if !rigid && p.core_near(level, box) is .Some(core) {
+        let ends = [from, to]
+        for end in mut ends {
+            end += if end >= core.box[axis] - EXPAND_TOUCH && end <= core.box[axis + 2] + EXPAND_TOUCH { core.by[axis] } else { p.shift(axis, end) }
+        }
+        return (ends[0], ends[1] - ends[0])
+    }
     if rigid || to - from <= EXPAND_SHORT {
-        let by = p.contact(box, axis) ?? p.contact(box, axis + 2) ?? p.shift(axis, from + (to - from) / 2)
+        let by = p.contact(level, box, axis) ?? p.contact(level, box, axis + 2) ?? p.shift(axis, from + (to - from) / 2)
         return (from + by, to - from)
     }
     let start = from + p.shift(axis, from)
@@ -327,32 +438,40 @@ priv fn expand_item(item: Item, index: u64) -> ExpandItem {
         if !spec.backed { back = 4 }
         indoor = spec.group != "Outdoor" && spec.group != "Site"
     }
-    ExpandItem { box, back, indoor, block: index, dx: .None, dy: .None }
+    ExpandItem { level: item.level, box, back, indoor, block: index, dx: .None, dy: .None }
 }
 
 priv fn expand_gap(a: [i64; 4], c: [i64; 4]) -> i64 {
     std.num.max(std.num.max(a[0] - c[2], c[0] - a[2]), std.num.max(a[1] - c[3], c[1] - a[3]))
 }
 
-priv fn ExpandPlan.contact(p: ExpandPlan, box: [i64; 4], side: u64) -> Option<i64> {
-    let cross = 1 - side % 2
+priv fn ExpandPlan.contact(p: ExpandPlan, level: u64, box: [i64; 4], side: u64) -> Option<i64> {
     let nearest = EXPAND_TOUCH + 1
     let found: Option<i64> = .None
+    for core in p.cores {
+        if !core.levels.contains(level) { continue }
+        if expand_gap(core.box, box) < 0 { return .Some(core.by[side % 2]) }
+        if expand_away(box, core.box, side) is .Some(away) && away < nearest {
+            nearest = away
+            found = .Some(core.by[side % 2])
+        }
+    }
     for r in p.solid {
-        let face = r[(side + 2) % 4]
-        let away = (face - box[side]).abs()
-        if away >= nearest || r[cross + 2] <= box[cross] || r[cross] >= box[cross + 2] { continue }
-        nearest = away
-        found = .Some(p.shift(side, face))
+        if r.level != level { continue }
+        if expand_away(box, r.box, side) is .Some(away) && away < nearest {
+            nearest = away
+            found = .Some(p.shift(side, r.box[(side + 2) % 4]))
+        }
     }
     found
 }
 
-priv fn ExpandPlan.apart(p: ExpandPlan, a: [i64; 4], c: [i64; 4]) -> bool {
+priv fn ExpandPlan.apart(p: ExpandPlan, level: u64, a: [i64; 4], c: [i64; 4]) -> bool {
     let from = P2 { x: (a[0] + a[2]).to_f64() / 2.0, y: (a[1] + a[3]).to_f64() / 2.0 }
     let to = P2 { x: (c[0] + c[2]).to_f64() / 2.0, y: (c[1] + c[3]).to_f64() / 2.0 }
-    for r in p.solid {
-        if site_clip(from, to, P2 { x: r[0].to_f64(), y: r[1].to_f64() }, P2 { x: r[2].to_f64(), y: r[3].to_f64() }) is .Some(_) { return true }
+    for s in p.solid {
+        let r = s.box
+        if s.level == level && site_clip(from, to, P2 { x: r[0].to_f64(), y: r[1].to_f64() }, P2 { x: r[2].to_f64(), y: r[3].to_f64() }) is .Some(_) { return true }
     }
     false
 }
@@ -366,7 +485,7 @@ priv fn ExpandPlan.settle(p: ExpandPlan, mut held: Vec<ExpandItem>) {
     for i in 0..held.len() {
         if !held[i].indoor { continue }
         for j in 0..i {
-            if !held[j].indoor || held[j].block == held[i].block || expand_gap(held[i].box, held[j].box) > EXPAND_JOIN { continue }
+            if !held[j].indoor || held[j].level != held[i].level || held[j].block == held[i].block || expand_gap(held[i].box, held[j].box) > EXPAND_JOIN { continue }
             let from = held[j].block
             let into = held[i].block
             for one in mut held { if one.block == from { one.block = into } }
@@ -384,7 +503,7 @@ priv fn ExpandPlan.settle(p: ExpandPlan, mut held: Vec<ExpandItem>) {
             indoor = one.indoor
             for side in 0..4u64 {
                 around[side] = if side < 2 { std.num.min(around[side], one.box[side]) } else { std.num.max(around[side], one.box[side]) }
-                let touch = p.contact(one.box, side)
+                let touch = p.contact(one.level, one.box, side)
                 if sides[side] is .None { sides[side] = touch }
                 if side == one.back && backs[side % 2] is .None { backs[side % 2] = touch }
             }
@@ -395,7 +514,7 @@ priv fn ExpandPlan.settle(p: ExpandPlan, mut held: Vec<ExpandItem>) {
         if x is .None && y is .None && indoor && (around[2] - around[0]) * (around[3] - around[1]) < EXPAND_LARGE { continue }
         for one in mut held {
             if one.block != block { continue }
-            let own = if one.back < 4 { p.contact(one.box, one.back) } else { Option<i64>.None }
+            let own = if one.back < 4 { p.contact(one.level, one.box, one.back) } else { Option<i64>.None }
             let across = if one.back % 2 == 0 { own } else { x }
             let along = if one.back % 2 == 1 { own } else { y }
             one.dx = .Some(across ?? x ?? p.x.shift((around[0] + around[2]) / 2))
@@ -412,9 +531,9 @@ priv fn ExpandPlan.follow(p: ExpandPlan, mut held: Vec<ExpandItem>) {
         for i in 0..held.len() {
             if held[i].dx is .Some(_) { continue }
             for j in 0..held.len() {
-                if held[j].dx is .None || !held[j].indoor { continue }
+                if held[j].dx is .None || !held[j].indoor || held[j].level != held[i].level { continue }
                 let gap = expand_gap(held[i].box, held[j].box)
-                if gap >= nearest || p.apart(held[i].box, held[j].box) { continue }
+                if gap >= nearest || p.apart(held[i].level, held[i].box, held[j].box) { continue }
                 nearest = gap
                 pair = .Some((i, j))
             }
@@ -457,8 +576,8 @@ priv fn ExpandPlan.move_items(p: ExpandPlan, mut b: Building) {
 priv fn ExpandPlan.stretch(p: ExpandPlan, mut item: Item, box: [i64; 4]) {
     let turned = item.angle % 18000 != 0
     let whole = item.kind == "terrace"
-    let (x, wide) = p.part_run(box, 0, turned && !whole)
-    let (y, deep) = p.part_run(box, 1, !turned && !whole)
+    let (x, wide) = p.part_run(item.level, box, 0, turned && !whole)
+    let (y, deep) = p.part_run(item.level, box, 1, !turned && !whole)
     item.x = x + wide / 2
     item.y = y + deep / 2
     let was = item.width
