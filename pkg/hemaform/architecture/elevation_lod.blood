@@ -1,0 +1,189 @@
+namespace hemaform
+
+priv const LOD_CURTAINS: u64 = 200
+priv const LOD_PITCH: f64 = 0.7
+priv const LOD_BUCKET: f64 = 4000.0
+
+struct CurtainProxy { id: u64, u0: f64, u1: f64, z0: f64, z1: f64, d0: f64, d1: f64, us: Vec<f64> = [], vs: Vec<f64> = [], pitch_u: f64 = 0.0, pitch_v: f64 = 0.0 }
+
+struct Proxies { list: Vec<CurtainProxy> = [], slot: Map<u64, u64> = Map.new(), bands: Map<u64, u64> = Map.new(), chain: Vec<(u64, u64)> = [] }
+
+priv fn lod_curtains(b: Building) -> bool {
+    let .Some(items) = b.objects else { return false }
+    let count: u64 = 0
+    for item in items {
+        if item.kind == "curtain" { count += 1 }
+    }
+    count >= LOD_CURTAINS
+}
+
+priv fn lod_bucket(z: f64) -> u64 { ((z / LOD_BUCKET).floor().to_i64() + 1000000).to_u64() }
+
+priv fn lod_proxies(b: Building, axis: ViewAxis, limit: Option<f64>) -> Proxies {
+    let out = Proxies {}
+    let .Some(items) = b.objects else { return out }
+    let base_of: Map<u64, i64> = Map.new()
+    for level in b.levels { base_of.insert(level.id, level.elevation) }
+    for item in items {
+        if item.kind != "curtain" { continue }
+        let .Some(elevation) = base_of.lookup(item.level) else { continue }
+        let foot = item_footprint(item)
+        let left = P2 { x: (foot[0].x + foot[3].x) * 0.5, y: (foot[0].y + foot[3].y) * 0.5 }
+        let right = P2 { x: (foot[1].x + foot[2].x) * 0.5, y: (foot[1].y + foot[2].y) * 0.5 }
+        let half = P2 { x: (foot[3].x - foot[0].x) * 0.5, y: (foot[3].y - foot[0].y) * 0.5 }
+        let toward: f64 = if axis.dx * half.x + axis.dy * half.y >= 0.0 { 1.0 } else { -1.0 }
+        let from = P2 { x: left.x + half.x * toward, y: left.y + half.y * toward }
+        let to = P2 { x: right.x + half.x * toward, y: right.y + half.y * toward }
+        let p = facade_project(axis.dx, axis.dy, from)
+        let q = facade_project(axis.dx, axis.dy, to)
+        let width = item.width.to_f64()
+        let z0 = (b.item_base(item, elevation) + item.z).to_f64()
+        let span = q.x - p.x
+        if span.abs() < 1.0 { continue }
+        let rise = (q.y - p.y) / span
+        let u0 = p.x.min(q.x)
+        let u1 = p.x.max(q.x)
+        if limit is .Some(at) {
+            if p.y > at && q.y > at { continue }
+            if (p.y > at || q.y > at) && rise.abs() > 0.000000001 {
+                let cross = p.x + (at - p.y) / rise
+                if p.y + rise * (u0 - p.x) > at { u0 = cross } else { u1 = cross }
+            }
+        }
+        let proxy = CurtainProxy { id: item.id, u0, u1, z0, z1: z0 + item.height.to_f64(), d0: p.y + rise * (u0 - p.x), d1: p.y + rise * (u1 - p.x) }
+        if item.grid is .Some(grid) {
+            for g in grid.u {
+                let u = p.x + span * (g.to_f64() / width)
+                if u > u0 && u < u1 { proxy.us.push(u) }
+            }
+            for g in grid.v {
+                if g > 0 && g < item.height { proxy.vs.push(z0 + g.to_f64()) }
+            }
+            proxy.pitch_u = width / (grid.u.len() + 1).to_f64()
+            proxy.pitch_v = item.height.to_f64() / (grid.v.len() + 1).to_f64()
+        }
+        let at = out.list.len()
+        out.slot.insert(proxy.id, at)
+        for bucket in lod_bucket(proxy.z0)..lod_bucket(proxy.z1) + 1 {
+            out.chain.push((at, out.bands.lookup(bucket) ?? 0))
+            out.bands.insert(bucket, out.chain.len())
+        }
+        out.list.push(move proxy)
+    }
+    out
+}
+
+priv fn lod_covered(proxies: Proxies, s: Solid, axis: ViewAxis, mut spans: Vec<(f64, f64)>) -> bool {
+    if proxies.list.is_empty() || s.base.is_empty() { return false }
+    let u0 = f64.MAX
+    let u1 = -f64.MAX
+    let z0 = f64.MAX
+    let z1 = -f64.MAX
+    let depth = -f64.MAX
+    for p in s.base {
+        let q = facade_project(axis.dx, axis.dy, p)
+        u0 = u0.min(q.x)
+        u1 = u1.max(q.x)
+        depth = depth.max(q.y)
+        z0 = z0.min(s.low.at(p))
+        z1 = z1.max(s.high.at(p))
+    }
+    spans.clear()
+    let at = proxies.bands.lookup(lod_bucket(z0)) ?? 0
+    while at != 0 {
+        let (index, next) = proxies.chain[at - 1]
+        at = next
+        if proxies.list[index].z0 > z0 + 0.5 || proxies.list[index].z1 < z1 - 0.5 { continue }
+        let c = proxies.list[index].u0
+        let d = proxies.list[index].u1
+        let low = c.max(u0)
+        let high = d.min(u1)
+        if high <= low { continue }
+        let slope = (proxies.list[index].d1 - proxies.list[index].d0) / (d - c)
+        if proxies.list[index].d0 + slope * (low - c) < depth + 1.0 || proxies.list[index].d0 + slope * (high - c) < depth + 1.0 { continue }
+        spans.push((low, high))
+    }
+    spans.sort_by { a, b => level_order(a.0, b.0) }
+    let reach = u0
+    for (low, high) in spans {
+        if low > reach + 0.5 { return false }
+        reach = reach.max(high)
+    }
+    reach >= u1 - 0.5
+}
+
+priv fn lod_faces(mut scene: FacadeScene, proxies: Proxies) {
+    for i in 0..proxies.list.len() {
+        let c = proxies.list[i].u0
+        let d = proxies.list[i].u1
+        if d - c < 1.0 { continue }
+        let z0 = proxies.list[i].z0
+        let z1 = proxies.list[i].z1
+        let nu = (proxies.list[i].d1 - proxies.list[i].d0) / (d - c)
+        let plane = FacadePlane { n0: proxies.list[i].d0 - nu * c, nu, nz: 0.0 }
+        facade_face(mut scene, [P2 { x: c, y: z0 }, P2 { x: d, y: z0 }, P2 { x: d, y: z1 }, P2 { x: c, y: z1 }], plane, FURNITURE_KIND, proxies.list[i].id)
+    }
+}
+
+priv struct LodLine { at: f64, from: f64, to: f64, band: u8 }
+
+priv fn lod_merge(mut out: Vec<DrawItem>, mut lines: Vec<LodLine>, upright: bool, tone: u8, pens: Pens) {
+    lines.sort_by { a, b => {
+        let order = level_order((a.at * 2.0).round(), (b.at * 2.0).round())
+        if order != .Equal { order } else if a.band != b.band { a.band.cmp(b.band) } else { level_order(a.from, b.from) }
+    } }
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        let end = line.to
+        let next = i + 1
+        while next < lines.len() && lines[next].band == line.band && (lines[next].at - line.at).abs() < 0.5 && lines[next].from <= end + 1.0 {
+            end = end.max(lines[next].to)
+            next += 1
+        }
+        let from = if upright { P2 { x: line.at, y: line.from } } else { P2 { x: line.from, y: line.at } }
+        let to = if upright { P2 { x: line.at, y: end } } else { P2 { x: end, y: line.at } }
+        let tint: Ink = if line.band == 2 { .Faint } else if line.band == 1 || tone == TONE_BEYOND { .Soft } else { .Line }
+        pens.pen_line(mut out, from, to, LineClass { category: .Object, band: line.band }, tint, false)
+        i = next
+    }
+}
+
+priv fn lod_lines(mut out: Vec<DrawItem>, scene: FacadeScene, ink: FacadeInk, proxies: Proxies, depths: ViewDepths, tone: u8, pens: Pens) {
+    let upright: Vec<LodLine> = []
+    let level: Vec<LodLine> = []
+    for run in ink.runs {
+        let look = scene.looks[run.look - 1]
+        if look.kind != FURNITURE_KIND { continue }
+        let .Some(index) = proxies.slot.lookup(look.tag) else { continue }
+        let mid = (run.from + run.to) * 0.5
+        let low = (run.below.k + run.below.m * mid)
+        let high = (run.above.k + run.above.m * mid)
+        let band = view_band(look.plane, mid, (low + high) * 0.5, depths)
+        if proxies.list[index].pitch_u >= pens.scale * LOD_PITCH {
+            for u in proxies.list[index].us {
+                if u > run.from + 0.5 && u < run.to - 0.5 { upright.push(LodLine { at: u, from: (run.below.k + run.below.m * u), to: (run.above.k + run.above.m * u), band }) }
+            }
+        }
+        if proxies.list[index].pitch_v >= pens.scale * LOD_PITCH {
+            for z in proxies.list[index].vs {
+                if z > low + 0.5 && z < high - 0.5 { level.push(LodLine { at: z, from: run.from, to: run.to, band }) }
+            }
+        }
+    }
+    for m in ink.marks {
+        if m.look == 0 { continue }
+        let look = scene.looks[m.look - 1]
+        if look.kind != FURNITURE_KIND || !proxies.slot.contains(look.tag) { continue }
+        let band = view_band(look.plane, (m.from.x + m.to.x) * 0.5, (m.from.y + m.to.y) * 0.5, depths)
+        if (m.from.x - m.to.x).abs() < 0.001 {
+            upright.push(LodLine { at: m.from.x, from: m.from.y.min(m.to.y), to: m.from.y.max(m.to.y), band })
+        } else if (m.from.y - m.to.y).abs() < 0.001 {
+            level.push(LodLine { at: m.from.y, from: m.from.x.min(m.to.x), to: m.from.x.max(m.to.x), band })
+        } else {
+            pens.pen_line(mut out, m.from, m.to, LineClass { category: .Object, band }, .Line, false)
+        }
+    }
+    lod_merge(mut out, mut upright, true, tone, pens)
+    lod_merge(mut out, mut level, false, tone, pens)
+}

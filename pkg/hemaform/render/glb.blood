@@ -1,6 +1,6 @@
 namespace hemaform
 
-priv struct GlbElement { id: u64, kind: str }
+priv struct GlbElement { id: u64, kind: str, like: str = "" }
 
 priv struct GlbScene {
     nodes: str,
@@ -11,7 +11,15 @@ priv struct GlbScene {
     node_count: u64,
     accessor_count: u64,
     top: u64,
+    mesh_count: u64 = 0,
+    shared: Map<str, u64> = Map.new(),
 }
+
+priv struct GlbFrame { x: f64, y: f64, z: f64, yaw: f64 = 0.0 }
+
+priv struct GlbAccessor { from: u64, to: u64, target: u64, component: u64, count: u64, shape: str, extra: str }
+
+priv struct GlbPart { data: std.bytes.Bytes, accessors: Vec<GlbAccessor>, primitives: Vec<Finish> }
 
 priv struct GlbMesh { positions: Vec<f32>, normals: Vec<f32>, indices: Vec<u32> }
 
@@ -47,13 +55,27 @@ pub fn building_glb_solids(b: Building, boxes: [RBox], solids: [Solid]) -> Vec<u
         binary: std.bytes.Bytes.new(), node_count: 0, accessor_count: 0, top: 0,
     }
     let none: Vec<u64> = []
+    let items: Map<u64, u64> = Map.new()
+    if b.objects is .Some(objects) { for i in 0..objects.len() { items.insert(objects[i].id, i) } }
+    let heights: Map<u64, i64> = Map.new()
+    for level in b.levels { heights.insert(level.id, level.elevation) }
     for element in glb_elements(b) {
         let boxed = slots.lookup(element.id)
         let prisms = shaped.lookup(element.id)
         if boxed is .None && prisms is .None { continue }
         let list: view [u64] = if boxed is .Some(slot) { hosted[slot].view_of() } else { none.view_of() }
         let parts: view [u64] = if prisms is .Some(slot) { owned[slot].view_of() } else { none.view_of() }
-        glb_element(mut scene, element, boxes, list, solids, look, parts)
+        let yaw: f64 = 0.0
+        let home: Option<[f64; 3]> = .None
+        if list.is_empty() && items.lookup(element.id) is .Some(at) {
+            if b.objects is .Some(objects) {
+                let item = objects[at]
+                yaw = item.angle.to_f64() * (std.f64.PI / 18000.0)
+                home = .Some([item.x.to_f64(), item.y.to_f64(), (heights.lookup(item.level) ?? 0).to_f64() + item.z.to_f64()])
+            }
+        }
+        let frame = glb_frame(boxes, list, solids, look, parts, home, yaw)
+        glb_element(mut scene, element, boxes, list, solids, look, parts, frame)
     }
     if b.terrain is .Some(t) { glb_terrain(mut scene, t) }
     glb_container(scene)
@@ -80,7 +102,10 @@ priv fn glb_elements(b: Building) -> Vec<GlbElement> {
         for plate in plates { out.push(GlbElement { id: plate.id, kind: if plate.roof { "roof" } else { "slab" } }) }
     }
     if b.objects is .Some(items) {
-        for item in items { out.push(GlbElement { id: item.id, kind: item.kind.clone() }) }
+        for item in items {
+            let like = if item_spec(item.kind) is .Some(spec) && spec.ifc == "IFCGEOGRAPHICELEMENT" { "${item.kind}:${item.width}:${item.depth}:${item.height}:${item.finish ?? ""}" } else { "" }
+            out.push(GlbElement { id: item.id, kind: item.kind.clone(), like: move like })
+        }
     }
     out
 }
@@ -139,51 +164,119 @@ priv fn glb_materials(top: u64) -> str {
     "[{\"name\":\"plaster\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.76,0.705,0.605,1],\"metallicFactor\":0,\"roughnessFactor\":0.9}},{\"name\":\"stone\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.69,0.615,0.5,1],\"metallicFactor\":0,\"roughnessFactor\":0.6}},{\"name\":\"wood\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.34,0.16,0.055,1],\"metallicFactor\":0,\"roughnessFactor\":0.55}},{\"name\":\"metal\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.086,0.091,0.099,1],\"metallicFactor\":1,\"roughnessFactor\":0.4}},{\"name\":\"glass\",\"alphaMode\":\"BLEND\",\"doubleSided\":true,\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.62,0.74,0.75,0.3],\"metallicFactor\":0,\"roughnessFactor\":0.05}},{\"name\":\"concrete\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.455,0.428,0.385,1],\"metallicFactor\":0,\"roughnessFactor\":0.85}},{\"name\":\"grass\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.09,0.16,0.035,1],\"metallicFactor\":0,\"roughnessFactor\":1}},{\"name\":\"water\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.025,0.105,0.12,1],\"metallicFactor\":0,\"roughnessFactor\":0.05}},{\"name\":\"light\",\"emissiveFactor\":[1,0.86,0.66],\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0.86,0.66,1],\"metallicFactor\":0,\"roughnessFactor\":1}}$tile]"
 }
 
-priv fn glb_element(mut scene: GlbScene, element: GlbElement, boxes: [RBox], list: [u64], solids: [Solid], look: SolidLook, parts: [u64]) {
-    if scene.node_count > 0 {
-        scene.nodes.push(",")
-        scene.meshes.push(",")
+priv fn glb_frame(boxes: [RBox], list: [u64], solids: [Solid], look: SolidLook, parts: [u64], home: Option<[f64; 3]>, yaw: f64) -> GlbFrame {
+    if home is .Some(at) { return GlbFrame { x: at[0], y: at[1], z: at[2], yaw } }
+    let x: f64 = f64.MAX
+    let y: f64 = f64.MAX
+    let z: f64 = f64.MAX
+    for i in list {
+        x = x.min(boxes[i].lo.x.to_f64())
+        y = y.min(boxes[i].lo.y.to_f64())
+        z = z.min(boxes[i].lo.z.to_f64())
     }
+    for i in parts {
+        let r = if i < look.surfaces.len() { solids[i].bounds() } else { look.joinery[i - look.surfaces.len()].solid.bounds() }
+        x = x.min(r.lx)
+        y = y.min(r.ly)
+        z = z.min(r.lz)
+    }
+    GlbFrame { x, y, z }
+}
+
+priv fn glb_local(s: Solid, frame: GlbFrame, c: f64, sn: f64) -> Solid {
+    let base: Vec<P2> = [glb_turned(p, frame, c, sn) for p in s.base]
+    Solid { host: s.host, base: move base, low: glb_slope(s.low, frame, c, sn), high: glb_slope(s.high, frame, c, sn) }
+}
+
+priv fn glb_turned(p: P2, frame: GlbFrame, c: f64, sn: f64) -> P2 {
+    let dx = p.x - frame.x
+    let dy = p.y - frame.y
+    P2 { x: glb_snap(dx * c + dy * sn), y: glb_snap(dy * c - dx * sn) }
+}
+
+priv fn glb_slope(s: Slope, frame: GlbFrame, c: f64, sn: f64) -> Slope {
+    Slope { a: s.a * c + s.b * sn, b: s.b * c - s.a * sn, c: glb_snap(s.a * frame.x + s.b * frame.y + s.c - frame.z) }
+}
+
+priv fn glb_snap(value: f64) -> f64 { (value * 100.0).round() / 100.0 }
+
+priv fn glb_element(mut scene: GlbScene, element: GlbElement, boxes: [RBox], list: [u64], solids: [Solid], look: SolidLook, parts: [u64], frame: GlbFrame) {
+    if scene.node_count > 0 { scene.nodes.push(",") }
     let name = "${element.kind} ${element.id}"
-    scene.nodes.push("{\"name\":\"$name\",\"mesh\":${scene.node_count}}")
-    scene.meshes.push("{\"name\":\"$name\",\"primitives\":[")
+    let mesh = if element.like != "" && scene.shared.lookup(element.like) is .Some(found) { found } else {
+        glb_shape(mut scene, element, name, boxes, list, solids, look, parts, frame)
+    }
+    let turn = if frame.yaw == 0.0 { "" } else { ",\"rotation\":[0,${(frame.yaw * 0.5).sin()},0,${(frame.yaw * 0.5).cos()}]" }
+    scene.nodes.push("{\"name\":\"$name\",\"mesh\":$mesh,\"translation\":[${frame.x / 1000.0},${frame.z / 1000.0},${-frame.y / 1000.0}]$turn}")
+    scene.node_count += 1
+}
+
+priv fn glb_shape(mut scene: GlbScene, element: GlbElement, name: str, boxes: [RBox], list: [u64], solids: [Solid], look: SolidLook, parts: [u64], frame: GlbFrame) -> u64 {
+    let part = GlbPart { data: std.bytes.Bytes.new(), accessors: [], primitives: [] }
+    let c = frame.yaw.cos()
+    let sn = frame.yaw.sin()
     let surfaces: [Finish; 25] = [.Plaster, .Stone, .Wood, .Metal, .Glass, .Concrete, .Grass, .Water, .Light, .Tile, .Foliage, .Fabric, .Ceramic, .Travertine, .Marble, .Onyx, .Chrome, .Gravel, .Soil, .Paving, .Opal, .Carpet, .Velvet, .Bark, .Birchbark]
-    let first = true
     for surface in surfaces {
         let chosen: Vec<u64> = []
         for i in list {
             if boxes[i].surface == surface { chosen.push(i) }
         }
         if chosen.len() != 0 {
-            if !first { scene.meshes.push(",") }
-            first = false
-            let position = scene.accessor_count
-            glb_positions(mut scene, boxes, chosen.view_of())
-            glb_normals(mut scene, chosen.len())
-            glb_indices(mut scene, chosen.len())
-            glb_primitive(mut scene, position, surface)
+            glb_positions(mut part, boxes, chosen.view_of(), frame)
+            glb_normals(mut part, chosen.len())
+            glb_indices(mut part, chosen.len())
+            part.primitives.push(surface)
         }
         let mesh = GlbMesh { positions: [], normals: [], indices: [] }
         for i in parts {
             let own = i < look.surfaces.len()
             if (if own { look.surfaces[i] } else { look.joinery[i - look.surfaces.len()].surface }) != surface { continue }
-            if own { glb_prism(mut mesh, solids[i]) } else { glb_prism(mut mesh, look.joinery[i - look.surfaces.len()].solid) }
+            let solid = if own { glb_local(solids[i], frame, c, sn) } else { glb_local(look.joinery[i - look.surfaces.len()].solid, frame, c, sn) }
+            glb_prism(mut mesh, solid)
         }
         if !mesh.indices.is_empty() {
-            if !first { scene.meshes.push(",") }
-            first = false
-            let position = scene.accessor_count
-            glb_mesh(mut scene, mesh)
-            glb_primitive(mut scene, position, surface)
+            glb_mesh(mut part, mesh)
+            part.primitives.push(surface)
         }
     }
-    scene.meshes.push("]}")
-    scene.node_count += 1
+    let marks = ""
+    for surface in part.primitives { marks.push("${glb_surface(surface)}.") }
+    let hash = std.hash.blake3(part.data.view_of())
+    for i in 0..16 { marks.push("${hash[i]}.") }
+    let found = scene.shared.lookup(marks)
+    let index = found ?? scene.mesh_count
+    if found is .None {
+        glb_keep(mut scene, name, part)
+        scene.shared.insert(move marks, index)
+    }
+    if element.like != "" { scene.shared.insert(element.like.clone(), index) }
+    index
 }
 
-priv fn glb_primitive(mut scene: GlbScene, position: u64, surface: Finish) {
-    scene.top = std.num.max(scene.top, glb_surface(surface))
-    scene.meshes.push("{\"attributes\":{\"POSITION\":$position,\"NORMAL\":${position + 1}},\"indices\":${position + 2},\"material\":${glb_surface(surface)}}")
+priv fn glb_keep(mut scene: GlbScene, name: str, part: GlbPart) {
+    let base = scene.binary.len()
+    let first = scene.accessor_count
+    scene.binary.push_bytes(part.data.view_of())
+    for a in part.accessors {
+        if scene.accessor_count > 0 {
+            scene.accessors.push(",")
+            scene.views.push(",")
+        }
+        scene.views.push("{\"buffer\":0,\"byteOffset\":${base + a.from},\"byteLength\":${a.to - a.from},\"target\":${a.target}}")
+        scene.accessors.push("{\"bufferView\":${scene.accessor_count},\"componentType\":${a.component},\"count\":${a.count},\"type\":\"${a.shape}\"${a.extra}}")
+        scene.accessor_count += 1
+    }
+    if scene.mesh_count > 0 { scene.meshes.push(",") }
+    scene.meshes.push("{\"name\":\"$name\",\"primitives\":[")
+    for i in 0..part.primitives.len() {
+        if i > 0 { scene.meshes.push(",") }
+        let surface = part.primitives[i]
+        let position = first + i * 3
+        scene.top = std.num.max(scene.top, glb_surface(surface))
+        scene.meshes.push("{\"attributes\":{\"POSITION\":$position,\"NORMAL\":${position + 1}},\"indices\":${position + 2},\"material\":${glb_surface(surface)}}")
+    }
+    scene.meshes.push("]}")
+    scene.mesh_count += 1
 }
 
 priv fn glb_face(mut mesh: GlbMesh, corners: [[f64; 3]], normal: [f64; 3]) {
@@ -233,25 +326,25 @@ priv fn glb_prism(mut mesh: GlbMesh, solid: Solid) {
     }
 }
 
-priv fn glb_mesh(mut scene: GlbScene, mesh: GlbMesh) {
+priv fn glb_mesh(mut part: GlbPart, mesh: GlbMesh) {
     let count = mesh.positions.len() / 3
-    let start = scene.binary.len()
+    let start = part.data.len()
     let low: [f32; 3] = [mesh.positions[0], mesh.positions[1], mesh.positions[2]]
     let high = low
     for i in 0..mesh.positions.len() {
         let value = mesh.positions[i]
         low[i % 3] = std.f32.min(low[i % 3], value)
         high[i % 3] = std.f32.max(high[i % 3], value)
-        scene.binary.push_u32_le(value.to_bits())
+        part.data.push_u32_le(value.to_bits())
     }
     let bounds = ",\"min\":[${glb_exact(low)}],\"max\":[${glb_exact(high)}]"
-    glb_accessor(mut scene, start, 34962, 5126, count, "VEC3", bounds)
-    let turned = scene.binary.len()
-    for value in mesh.normals { scene.binary.push_u32_le(value.to_bits()) }
-    glb_accessor(mut scene, turned, 34962, 5126, count, "VEC3", "")
-    let joined = scene.binary.len()
-    for value in mesh.indices { scene.binary.push_u32_le(value) }
-    glb_accessor(mut scene, joined, 34963, 5125, mesh.indices.len(), "SCALAR", "")
+    glb_accessor(mut part, start, 34962, 5126, count, "VEC3", bounds)
+    let turned = part.data.len()
+    for value in mesh.normals { part.data.push_u32_le(value.to_bits()) }
+    glb_accessor(mut part, turned, 34962, 5126, count, "VEC3", "")
+    let joined = part.data.len()
+    for value in mesh.indices { part.data.push_u32_le(value) }
+    glb_accessor(mut part, joined, 34963, 5125, mesh.indices.len(), "SCALAR", "")
 }
 
 priv fn glb_exact(point: [f32; 3]) -> str {
@@ -263,17 +356,23 @@ priv fn glb_exact(point: [f32; 3]) -> str {
     text
 }
 
-priv fn glb_corners(part: RBox) -> [[f32; 3]; 2] {
-    [[part.lo.x, part.lo.z, -part.hi.y], [part.hi.x, part.hi.z, -part.lo.y]]
+priv fn glb_corners(part: RBox, frame: GlbFrame) -> [[f32; 3]; 2] {
+    let lx = (part.lo.x.to_f64() - frame.x).to_f32()
+    let ly = (part.lo.y.to_f64() - frame.y).to_f32()
+    let lz = (part.lo.z.to_f64() - frame.z).to_f32()
+    let hx = (part.hi.x.to_f64() - frame.x).to_f32()
+    let hy = (part.hi.y.to_f64() - frame.y).to_f32()
+    let hz = (part.hi.z.to_f64() - frame.z).to_f32()
+    [[lx, lz, -hy], [hx, hz, -ly]]
 }
 
-priv fn glb_positions(mut scene: GlbScene, boxes: [RBox], chosen: [u64]) {
-    let start = scene.binary.len()
-    let start_corners = glb_corners(boxes[chosen[0]])
+priv fn glb_positions(mut part: GlbPart, boxes: [RBox], chosen: [u64], frame: GlbFrame) {
+    let start = part.data.len()
+    let start_corners = glb_corners(boxes[chosen[0]], frame)
     let low = start_corners[0]
     let high = start_corners[1]
     for i in chosen {
-        let corners = glb_corners(boxes[i])
+        let corners = glb_corners(boxes[i], frame)
         for k in 0..3 {
             low[k] = std.f32.min(low[k], corners[0][k])
             high[k] = std.f32.max(high[k], corners[1][k])
@@ -290,40 +389,40 @@ priv fn glb_positions(mut scene: GlbScene, boxes: [RBox], chosen: [u64]) {
                     let along: u64 = if turn >= 2 { 1 } else { 0 }
                     point[u] = corners[across][u]
                     point[v] = corners[along][v]
-                    for value in point { scene.binary.push_u32_le((value / 1000.0).to_bits()) }
+                    for value in point { part.data.push_u32_le((value / 1000.0).to_bits()) }
                 }
             }
         }
     }
     let bounds = ",\"min\":[${glb_metres(low)}],\"max\":[${glb_metres(high)}]"
-    glb_accessor(mut scene, start, 34962, 5126, chosen.len() * 24, "VEC3", bounds)
+    glb_accessor(mut part, start, 34962, 5126, chosen.len() * 24, "VEC3", bounds)
 }
 
-priv fn glb_normals(mut scene: GlbScene, count: u64) {
-    let start = scene.binary.len()
+priv fn glb_normals(mut part: GlbPart, count: u64) {
+    let start = part.data.len()
     for _ in 0..count {
         for axis in 0..3 {
             for side in 0..2 {
                 for _ in 0..4 {
                     for k in 0..3 {
                         let value: f32 = if k != axis { 0.0 } else if side == 1 { 1.0 } else { -1.0 }
-                        scene.binary.push_u32_le(value.to_bits())
+                        part.data.push_u32_le(value.to_bits())
                     }
                 }
             }
         }
     }
-    glb_accessor(mut scene, start, 34962, 5126, count * 24, "VEC3", "")
+    glb_accessor(mut part, start, 34962, 5126, count * 24, "VEC3", "")
 }
 
-priv fn glb_indices(mut scene: GlbScene, count: u64) {
-    let start = scene.binary.len()
+priv fn glb_indices(mut part: GlbPart, count: u64) {
+    let start = part.data.len()
     let quad: [u32; 6] = [0, 1, 2, 0, 2, 3]
     for face in 0..count * 6 {
         let base = (face * 4).to_u32()
-        for corner in quad { scene.binary.push_u32_le(base + corner) }
+        for corner in quad { part.data.push_u32_le(base + corner) }
     }
-    glb_accessor(mut scene, start, 34963, 5125, count * 36, "SCALAR", "")
+    glb_accessor(mut part, start, 34963, 5125, count * 36, "SCALAR", "")
 }
 
 priv fn glb_metres(point: [f32; 3]) -> str {
@@ -335,14 +434,8 @@ priv fn glb_metres(point: [f32; 3]) -> str {
     text
 }
 
-priv fn glb_accessor(mut scene: GlbScene, start: u64, target: u64, component: u64, count: u64, shape: str, extra: str) {
-    if scene.accessor_count > 0 {
-        scene.accessors.push(",")
-        scene.views.push(",")
-    }
-    scene.views.push("{\"buffer\":0,\"byteOffset\":$start,\"byteLength\":${scene.binary.len() - start},\"target\":$target}")
-    scene.accessors.push("{\"bufferView\":${scene.accessor_count},\"componentType\":$component,\"count\":$count,\"type\":\"$shape\"$extra}")
-    scene.accessor_count += 1
+priv fn glb_accessor(mut part: GlbPart, start: u64, target: u64, component: u64, count: u64, shape: str, extra: str) {
+    part.accessors.push(GlbAccessor { from: start, to: part.data.len(), target, component, count, shape: shape.clone(), extra: extra.clone() })
 }
 
 priv fn glb_container(scene: GlbScene) -> Vec<u8> {
