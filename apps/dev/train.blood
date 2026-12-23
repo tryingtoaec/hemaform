@@ -1,0 +1,165 @@
+namespace dev
+
+priv const TRAIN_MOST: u64 = 12
+priv const TRAIN_PAUSE_NS: i64 = 300000000
+
+@derive(std.Json)
+priv struct Ticket { id: str, pid: u64, message: str, changes: Vec<Change> }
+
+@derive(std.Json)
+priv struct Reply { code: u64, text: str }
+
+priv enum Fit { Aboard, Later, Refused { path: str } }
+
+priv struct Load { staged: Vec<Staged> = [], fits: Vec<Fit> = [] }
+
+priv fn ticket_changes(p: Paths, wanted: [Wanted]) -> Vec<Change> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Change> = []
+    for w in wanted {
+        let after = ""
+        if w.content is .Some(bytes) { after = store(p.state, bytes.view_of())? }
+        out.push(Change { path: w.path.clone(), before: w.base.clone(), after: move after })
+    }
+    move out
+}
+
+priv fn cargo_at(staged: [Staged], path: str) -> Option<u64> {
+    for i in 0..staged.len() { if staged[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn joined_change(p: Paths, c: Change, current: Option<Vec<u8>>) -> Option<Staged> needs { std.sys.Fs } {
+    let have = hash_or_none(current)
+    let mine = object(p.state, c.after)
+    if have == c.before || have == c.after { return .Some(Staged { path: c.path.clone(), before: .None, after: move mine }) }
+    if have == "" || c.after == "" { return .None }
+    let base = text_of((object(p.state, c.before) ?? []).view_of())
+    let shared = text_of((current.clone() ?? []).view_of())
+    let own = text_of((mine ?? []).view_of())
+    let merged = merge3(base, shared, own)
+    if merged.conflicts > 0 { return .None }
+    let bytes = std.bytes.of_str(merged.text)
+    .Some(Staged { path: c.path.clone(), before: .None, after: .Some(bytes.view_of().to_vec()) })
+}
+
+priv fn train_load(p: Paths, tickets: [Ticket]) -> Load needs { std.sys.Fs } {
+    let load = Load {}
+    for t in tickets {
+        let trial: Vec<Staged> = []
+        let fit = Fit.Aboard
+        for c in t.changes {
+            let root = read_bytes("${p.root}/${c.path}")
+            let held = cargo_at(load.staged.view_of(), c.path)
+            let current = if held is .Some(at) { load.staged[at].after.clone() } else { root.clone() }
+            if joined_change(p, c, current) is .Some(joined) {
+                trial.push(Staged { path: c.path.clone(), before: move root, after: joined.after.clone() })
+            } else {
+                fit = if held.is_some() && joined_change(p, c, root).is_some() { .Later } else { .Refused { path: c.path.clone() } }
+                break
+            }
+        }
+        if fit is .Aboard {
+            for s in trial {
+                let next = s.clone()
+                if cargo_at(load.staged.view_of(), s.path) is .Some(at) { load.staged[at] = move next } else { load.staged.push(move next) }
+            }
+        }
+        load.fits.push(move fit)
+    }
+    move load
+}
+
+priv fn suspects(tickets: [Ticket], detail: str) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for t in tickets { out.push(t.changes.any({ c => detail.contains(c.path) })) }
+    move out
+}
+
+priv fn train_reply(p: Paths, t: Ticket, code: u64, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_string("${p.state}/replies/${t.id}.json", std.json.encode(Reply { code, text: text.clone() }))?
+    std.sys.Fs.remove("${p.state}/queue/${t.id}.json")?
+}
+
+priv fn train_title(tickets: [Ticket]) -> str {
+    if tickets.len() == 1 { return tickets[0].message.clone() }
+    std.text.join([t.message.clone() for t in tickets], "; ")
+}
+
+priv fn train_try(p: Paths, tickets: [Ticket], timeout_s: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let load = train_load(p, tickets)
+    let aboard: Vec<Ticket> = []
+    for i in 0..tickets.len() {
+        match load.fits[i] {
+            .Aboard => aboard.push(tickets[i].clone()),
+            .Later => {},
+            .Refused { path } => train_reply(p, tickets[i], 3, "$path overlaps a change already in the shared tree")?,
+        }
+    }
+    if aboard.len() == 0 { return }
+    let wanted: Vec<Wanted> = []
+    for s in load.staged { wanted.push(Wanted { path: s.path.clone(), base: hash_or_none(s.before), content: s.after.clone() }) }
+    let parts: Vec<Part> = []
+    for t in aboard { parts.push(Part { message: t.message.clone(), paths: [c.path.clone() for c in t.changes] }) }
+    let ran = gate_run(p, move wanted, train_title(aboard.view_of()), move parts, timeout_s)?
+    if ran.code == 0 || aboard.len() == 1 {
+        let company = if aboard.len() > 1 { "\nTested together with ${aboard.len() - 1} other submissions" } else { "" }
+        for t in aboard { train_reply(p, t, ran.code.to_u64(), "${ran.text}$company")? }
+        return
+    }
+    let blamed = suspects(aboard.view_of(), ran.text)
+    let first: Vec<Ticket> = []
+    let second: Vec<Ticket> = []
+    for i in 0..aboard.len() { if blamed[i] { second.push(aboard[i].clone()) } else { first.push(aboard[i].clone()) } }
+    if first.len() == 0 || second.len() == 0 {
+        first.clear()
+        second.clear()
+        for i in 0..aboard.len() { if i * 2 < aboard.len() { first.push(aboard[i].clone()) } else { second.push(aboard[i].clone()) } }
+    }
+    train_try(p, first.view_of(), timeout_s)?
+    train_try(p, second.view_of(), timeout_s)?
+}
+
+priv fn train_waiting(p: Paths) -> Vec<Ticket> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    let dir = "${p.state}/queue"
+    for entry in std.sys.Fs.list(dir)? { if entry.name.ends_with(".json") { names.push(entry.name.clone()) } }
+    names.sort()
+    let out: Vec<Ticket> = []
+    for name in names {
+        let ticket: Option<Ticket> = try { .Some(std.json.decode<Ticket>(read_string("$dir/$name"))?) } catch { std.json.Bad { .. } => .None }
+        if move ticket is .Some(t) {
+            if !there("/proc/${t.pid}") { std.sys.Fs.remove("$dir/$name")?; continue }
+            if out.len() < TRAIN_MOST { out.push(move t) }
+        }
+    }
+    move out
+}
+
+priv fn train_lead(p: Paths, timeout_s: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let fd = std.sys.Fs.open("${p.state}/gate.lock", .ReadWriteCreate)?
+    let taken = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+    if !taken { std.sys.Fs.close_quiet(move fd); return false }
+    let ran = try { let tickets = train_waiting(p)?; train_try(p, tickets.view_of(), timeout_s)?; Option<str>.None } catch {
+        Stop.Why { text } => .Some(text.clone()),
+        std.sys.IoError { kind, path } => .Some("${kind.message()}: $path"),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if ran is .Some(text) { stop<()>(text)? }
+    true
+}
+
+priv fn train_ride(p: Paths, move changes: Vec<Change>, message: str, timeout_s: u64) -> Reply needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let pid = std.sys.Process.pid().to_u64()
+    let ticket = Ticket { id: "${wall_time()}-$pid", pid, message: message.clone(), changes: move changes }
+    let answer = "${p.state}/replies/${ticket.id}.json"
+    write_string("${p.state}/queue/${ticket.id}.json", std.json.encode(ticket))?
+    say("Waiting for the next train")
+    loop {
+        if there(answer) {
+            let reply = try { std.json.decode<Reply>(read_string(answer))? } catch { std.json.Bad { .. } => return stop("Unreadable gate reply")? }
+            std.sys.Fs.remove(answer)?
+            return move reply
+        }
+        if !train_lead(p, timeout_s)? { std.sys.Clock.sleep(std.time.Duration { ns: TRAIN_PAUSE_NS }) }
+    }
+}

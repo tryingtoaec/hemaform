@@ -146,17 +146,16 @@ priv fn overlay(p: Paths, lane: Lane, staged: [Staged]) needs { std.sys.Fs, std.
     if manifests { blood_pkg(p, "lock", lane.dir)? }
 }
 
-priv fn gate_run(p: Paths, move wanted: Vec<Wanted>, message: str, timeout_s: u64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+priv struct Ran { code: u8, text: str = "" }
+
+priv fn gate_run(p: Paths, move wanted: Vec<Wanted>, message: str, move parts: Vec<Part>, timeout_s: u64) -> Ran needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
     let started = now_ms()
     let plan = plan_changes(p.root, move wanted)
     if plan.clashes.len() > 0 {
         report_clashes(p, plan.clashes.view_of(), message)?
-        return 3u8
+        return Ran { code: 3u8 }
     }
-    if plan.staged.len() == 0 {
-        say("Nothing to submit: the shared tree already has these files")
-        return 0u8
-    }
+    if plan.staged.len() == 0 { return Ran { code: 0u8, text: "Nothing to submit: the shared tree already has these files" } }
     let shared = Paths { tree: p.root.clone(), root: p.root.clone(), cache: p.cache.clone(), state: p.state.clone() }
     let lane = prepare(shared, p.root, "gate")?
     defer lane_close(move lane)
@@ -172,46 +171,35 @@ priv fn gate_run(p: Paths, move wanted: Vec<Wanted>, message: str, timeout_s: u6
     let files = staged_files(p.root, plan.staged.view_of())?
     let verdict = verify(shared, lane, files.view_of(), changed.view_of(), timeout_s)?
     record_tests(p, verdict)?
-    say(verdict_line(verdict))
-    if !verdict.ok { say(verdict.detail.trim()) }
+    let text = verdict_line(verdict)
+    if !verdict.ok { text.push("\n${verdict.detail.trim()}") }
     let result = Result { ok: verdict.ok, passed: verdict.passed, ms: now_ms() - started, detail: verdict.detail.clone() }
-    let entry = settle(p.root, p.state, plan.staged.view_of(), result, message, wall_time())?
-    say("#${entry.id} ${entry.outcome} in ${seconds(entry.ms)}: ${entry.changes.len()} files")
-    if entry.outcome == "conflict" { say(entry.detail) }
-    if entry.outcome == "accepted" { 0u8 } else { 1u8 }
+    let entry = settle(p.root, p.state, plan.staged.view_of(), result, message, move parts, wall_time())?
+    text.push("\n#${entry.id} ${entry.outcome} in ${seconds(entry.ms)}: ${entry.changes.len()} files")
+    if entry.outcome == "conflict" { text.push("\n${entry.detail}") }
+    Ran { code: if entry.outcome == "accepted" { 0u8 } else { 1u8 }, text: move text }
 }
 
 priv fn gate_submit(p: Paths, paths: [str], message: str, timeout_s: u64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
     if p.tree == p.root { stop<()>("Run gate submit inside a copy made by dev gate start DIR")? }
     if message.trim() == "" { stop<()>("gate submit needs --message TEXT")? }
     if paths.len() == 0 { stop<()>("gate submit needs the files you changed")? }
-    let lock = lock_file("${p.state}/gate.lock")?
-    let code = try { Option<u8>.Some(submit_locked(p, paths, message, timeout_s)?) } catch {
-        Stop.Why { text } => { std.sys.Fs.close_quiet(move lock); fail Stop.Why { text: text.clone() } },
-        std.sys.IoError { kind, path } => { std.sys.Fs.close_quiet(move lock); fail std.sys.IoError { kind, path: path.clone() } },
-    }
-    std.sys.Fs.close_quiet(move lock)
-    code ?? 1u8
-}
-
-priv fn submit_locked(p: Paths, paths: [str], message: str, timeout_s: u64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
-    if gate_rebase(p, paths)? != 0 {
-        say("Resolve the marked regions in your copy, then submit again")
-        return 3u8
-    }
     let base = read_base(p.tree)?
     let wanted = wanted_from(p, paths, base)?
-    let sent: Vec<(str, str)> = []
-    for w in wanted {
-        if w.content is .Some(bytes) { let _ = store(p.state, bytes.view_of())? }
-        sent.push((w.path.clone(), hash_or_none(w.content.clone())))
+    if wanted.len() == 0 { say("Nothing to submit: these files match your base"); return 0u8 }
+    let sent = ticket_changes(p, wanted.view_of())?
+    let reply = train_ride(p, sent.clone(), message, timeout_s)?
+    say(reply.text)
+    if reply.code == 3 {
+        let left = gate_rebase(p, paths)?
+        say(if left == 0u8 { "Your copy has the shared changes now: submit again" } else { "Resolve the marked regions in your copy, then submit again" })
+        return 3u8
     }
-    let code = gate_run(p, move wanted, message, timeout_s)?
-    if code == 0 {
-        for (path, hash) in sent { set_base(mut base, path, hash) }
-        write_base(p.tree, base)?
-    }
-    code
+    if reply.code != 0 { return 1u8 }
+    let held = read_base(p.tree)?
+    for c in sent { set_base(mut held, c.path, c.after) }
+    write_base(p.tree, held)?
+    0u8
 }
 
 priv fn gate_undo(p: Paths, id: u64, timeout_s: u64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
@@ -227,7 +215,9 @@ priv fn gate_undo(p: Paths, id: u64, timeout_s: u64) -> u8 needs { std.sys.Fs, s
 priv fn undo_locked(p: Paths, id: u64, timeout_s: u64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
     let .Some(entry) = journal_read(p.state, id) else { return stop("No journal entry #$id")? }
     let wanted = undo_wanted(p.state, entry)?
-    gate_run(p, move wanted, "undo #$id: ${entry.message}", timeout_s)?
+    let ran = gate_run(p, move wanted, "undo #$id: ${entry.message}", [], timeout_s)?
+    say(ran.text)
+    ran.code
 }
 
 priv fn gate_rebase(p: Paths, paths: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError } {
