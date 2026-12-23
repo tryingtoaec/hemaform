@@ -147,16 +147,12 @@ fn ScriptHost.readings(mut s: ScriptHost, mut heap: ProgramHeap, id: u64) -> Vec
             out.push(("cx", program_length((axis.x0 + axis.ux * t).round().to_i64())))
             out.push(("cy", program_length((axis.y0 + axis.uy * t).round().to_i64())))
         },
+        .Axis(g) => out[2] = ("name", heap.text(g.name)?),
         .Stair(st) => {
             out.push(("upper", .Element { id: st.upper }))
             let (across, deep) = st.footprint()
             out.push(("across", program_length(across)))
             out.push(("deep", program_length(deep)))
-        },
-        .Item(it) => {
-            if it.component is .Some(_) {
-                for row in s.model.value_rows(it) { out.push((row.name.clone(), heap.text(row.shown)?)) }
-            }
         },
         _ => {},
     }
@@ -224,106 +220,91 @@ fn ScriptHost.change(mut s: ScriptHost, mut heap: ProgramHeap, target: ProgramVa
         return
     }
     if target is .Nothing { return }
-    let id = s.target(heap, target, s.level)?
-    let .Some(element) = s.model.element(id) else { fail heap.fault("there is no element #$id") }
+    let id = s.target(mut heap, target, s.level)?
+    let element = s.model.element(id)
     s.stamp += 1
     s.touched.push((id, heap.line))
     let field = script_alias(name)
-    if element is .Member(_) { field = script_box_field(field) }
-    if field == "finish" { s.paint(heap, id, heap.word(value)?)?; return }
-    if field == "name" { s.rename(id, heap.word(value)?); return }
-    if field == "at" && element is .Opening(o) {
-        let axis = s.axis(heap, o.host)?
-        let span = axis.length.round().to_i64()
-        let now = o.offset + o.width / 2
-        let asked = s.along(heap, value, span)?
-        let next = match op { .Set => asked, .Add => now + heap.mm(value)?, .Sub => now - heap.mm(value)? }
-        s.opening_fits(heap, element_word(element), o.host, next - o.width / 2, o.width, o.sill, o.height, id)?
-        s.table_driven(heap, id, "offset")?
-        let _ = try s.model.set(id, "offset", next - o.width / 2)
+    let value = value
+    if element is .Some(.Member(_)) { field = script_box_field(field) }
+    if element is .Some(.Opening(o)) {
+        if field == "at" { s.slide(mut heap, o, op, value)?; return }
+        if field == "flip" { field = "hinge"; value = heap.text(if heap.flag(value)? { "far" } else { "near" })? }
+        if field == "kind" { field = "style" }
+    }
+    if element is .Some(.Pitched(_)) && field == "kind" { field = "style" }
+    if element is .Some(.Item(it)) {
+        if field == "at" {
+            let (x, y) = s.points(heap, value)? ?? { fail heap.fault("at takes a point x,y") }
+            let next = it.clone()
+            next.x = x
+            next.y = y
+            s.put_item(move next)
+            return
+        }
+        if field == "kind" { s.replace_kind(heap, id, heap.word(value)?)?; return }
+    }
+    let fields = s.model.card_fields(id)
+    let found: Option<u64> = .None
+    for i in 0..fields.len() { if fields[i].name == field { found = .Some(i) } }
+    let .Some(k) = found else {
+        let done = try s.model.set_field(id, field, .Number(0))
+        if done is .Err(e) { fail heap.fault(e.message) }
         return
     }
-    if element is .Opening(o) && (field == "width" || field == "height" || field == "sill" || field == "offset") {
-        let now = match field { "width" => o.width, "height" => o.height, "sill" => o.sill, _ => o.offset }
-        let delta = heap.mm(value)?
-        let next = match op { .Set => delta, .Add => now + delta, .Sub => now - delta }
-        let offset = if field == "width" { o.offset + o.width / 2 - next / 2 } else if field == "offset" { next } else { o.offset }
-        let width = if field == "width" { next } else { o.width }
-        let height = if field == "height" { next } else { o.height }
-        let sill = if field == "sill" { next } else { o.sill }
-        s.opening_fits(heap, element_word(element), o.host, offset, width, sill, height, id)?
-        s.table_driven(heap, id, field)?
-        let _ = try s.model.set(id, field, next)
+    let kind = fields[k].kind
+    let next: FieldValue = match kind {
+        .Choice | .Text => {
+            if op != .Set { fail heap.fault("$name takes = only") }
+            .Word(if heap.string(value) is .Some(t) { t } else { param_quantity_text(heap.quantity(value)?) })
+        },
+        .Flag => .Number(if heap.flag(value)? { 1 } else { 0 }),
+        .Angle | .Count | .Length => {
+            let delta = match kind { .Angle => heap.degrees(value)?, .Count => heap.whole(value)?, _ => heap.mm(value)? }
+            let old = fields[k].number
+            .Number(match op { .Set => delta, .Add => old + delta, .Sub => old - delta })
+        },
+    }
+    if next is .Number(v) && kind != .Flag { s.table_driven(heap, id, field)? }
+    if element is .Some(.Opening(o)) && (field == "width" || field == "height" || field == "sill" || field == "offset") && next is .Number(v) {
+        let offset = if field == "width" { o.offset + o.width / 2 - v / 2 } else if field == "offset" { v } else { o.offset }
+        let width = if field == "width" { v } else { o.width }
+        let height = if field == "height" { v } else { o.height }
+        let sill = if field == "sill" { v } else { o.sill }
+        s.opening_fits(heap, "${element_word(.Opening(o))}", o.host, offset, width, sill, height, id)?
         if field == "width" { let _ = try s.model.set(id, "offset", offset) }
-        return
     }
-    if element is .Wall(_) && (field == "height" || field == "base") {
-        for w in mut s.model.walls {
-            if w.id != id { continue }
-            let rise = w.rise ?? WallRise {}
-            let now = if field == "height" { rise.height ?? 0 } else { rise.base ?? 0 }
-            let delta = heap.mm(value)?
-            let base = if now == 0 && field == "height" && op != .Set {
-                let found: i64 = 0
-                for l in s.model.levels { if l.id == w.level { found = l.height } }
-                found
-            } else { now }
-            let next = match op { .Set => delta, .Add => base + delta, .Sub => base - delta }
-            if field == "height" { rise.height = if next == 0 { .None } else { .Some(next) } }
-            else { rise.base = if next == 0 { .None } else { .Some(next) } }
-            w.rise = .Some(rise)
-        }
-        return
+    let done = try s.model.set_field(id, field, next)
+    if done is .Err(e) { fail heap.fault(e.message) }
+}
+
+fn ScriptHost.slide(mut s: ScriptHost, mut heap: ProgramHeap, o: Aperture, op: ProgramAssign, value: ProgramValue) -> () fails { ProgramError } {
+    let axis = s.axis(heap, o.host)?
+    let span = axis.length.round().to_i64()
+    let now = o.offset + o.width / 2
+    let next = match op { .Set => s.along(heap, value, span)?, .Add => now + heap.mm(value)?, .Sub => now - heap.mm(value)? }
+    s.opening_fits(heap, element_word(.Opening(o)), o.host, next - o.width / 2, o.width, o.sill, o.height, o.id)?
+    s.table_driven(heap, o.id, "offset")?
+    let _ = try s.model.set(o.id, "offset", next - o.width / 2)
+}
+
+fn ScriptHost.put_item(mut s: ScriptHost, move next: Item) {
+    if move s.model.objects.take() is .Some(items) {
+        for x in mut items { if x.id == next.id { x = next.clone() } }
+        s.model.objects = .Some(move items)
     }
-    if element is .Item(it) {
-        if field == "kind" {
-            let word = heap.word(value)?
-            if item_spec(word) is .None { fail heap.fault("unknown item '$word'") }
-            if move s.model.objects.take() is .Some(items) {
-                for x in mut items { if x.id == id { x.kind = word.clone() } }
-                s.model.objects = .Some(move items)
-            }
-            return
-        }
-        let numbers = element_numbers(element)
-        if it.component is .Some(_) && !script_has(numbers.view_of(), field) {
-            let text = if heap.string(value) is .Some(word) { word } else { param_quantity_text(heap.quantity(value)?) }
-            let asked = it.clone()
-            let kept = asked.values
-            kept.retain { v => v.name != field }
-            if !text.is_empty() { kept.push(Setting { name: field.clone(), text: move text }) }
-            asked.values = move kept
-            let sizes = [asked.width, asked.depth, asked.height]
-            if s.model.component_of(it) is .Some(c) && c.problem(sizes, asked.values.view_of()) is .Some(message) { fail heap.fault(message) }
-            if move s.model.objects.take() is .Some(items) {
-                for x in mut items { if x.id == id { x.values = clone_settings(asked.values.view_of()) } }
-                s.model.objects = .Some(move items)
-            }
-            return
-        }
+}
+
+fn ScriptHost.replace_kind(mut s: ScriptHost, heap: ProgramHeap, id: u64, word: str) -> () fails { ProgramError } {
+    if item_spec(word) is .None {
+        let known: Vec<str> = [spec.kind.clone() for spec in ITEM_SPECS]
+        fail heap.fault("unknown item '$word'${program_hint(word, known.view_of())}")
     }
-    let numbers = element_numbers(element)
-    let now: Option<i64> = .None
-    for (known, n) in numbers { if known == field { now = .Some(n) } }
-    let .Some(old) = now else {
-        let names: Vec<str> = [known.clone() for (known, _) in numbers]
-        for extra in ["finish", "name"] { names.push(extra.clone()) }
-        fail heap.fault("${element_word(element)} has no field '$name'${program_hint(field, names.view_of())} (has ${std.text.join(names, ", ")})")
+    if s.model.element(id) is .Some(.Item(it)) {
+        let next = it.clone()
+        next.kind = word.clone()
+        s.put_item(move next)
     }
-    let delta = match field {
-        "angle" => heap.degrees(value)?,
-        "risers" => heap.whole(value)?,
-        _ => heap.mm(value)?,
-    }
-    if field == "angle" && op == .Sub { delta = (36000 - delta) % 36000 }
-    let next = match op {
-        .Set => delta,
-        .Add => if field == "angle" { (old + delta) % 36000 } else { old + delta },
-        .Sub => if field == "angle" { (old + delta) % 36000 } else { old - delta },
-    }
-    s.table_driven(heap, id, field)?
-    let done = try s.model.set(id, field, next)
-    if done.is_err() { fail heap.fault("${element_word(element)} field '$field' cannot be set") }
 }
 
 fn script_box_field(name: str) -> str {
@@ -335,19 +316,38 @@ fn script_box_field(name: str) -> str {
     }
 }
 
-fn script_has(list: [(str, i64)], name: str) -> bool {
-    for (known, _) in list { if known == name { return true } }
-    false
+fn program_quantity(text: str) -> Option<Quantity> {
+    let parsed = try param_parse(text)
+    let .Ok(formula) = move parsed else { return .None }
+    let done = try formula.value([], [])
+    let .Ok(q) = move done else { return .None }
+    .Some(q)
 }
 
-fn ScriptHost.delete(mut s: ScriptHost, heap: ProgramHeap, value: ProgramValue) -> () fails { ProgramError } {
+fn ScriptHost.field_reading(mut s: ScriptHost, mut heap: ProgramHeap, id: u64, name: str) -> Option<ProgramValue> fails { ProgramError } {
+    s.note_read("el:$id")
+    for f in s.model.card_fields(id) {
+        if f.name != name { continue }
+        if f.kind == .Text && s.model.element(id) is .Some(.Item(_)) && f.name != "name" && program_quantity(f.word) is .Some(q) { return .Some(.Amount(q)) }
+        return .Some(match f.kind {
+            .Length => program_length(f.number),
+            .Angle => .Amount(.Angle(f.number)),
+            .Count => program_number(f.number),
+            .Flag => program_truth(f.number != 0),
+            .Choice | .Text => heap.text(f.word)?,
+        })
+    }
+    .None
+}
+
+fn ScriptHost.delete(mut s: ScriptHost, mut heap: ProgramHeap, value: ProgramValue) -> () fails { ProgramError } {
     if value is .List(_) {
-        for item in heap.items(value) { s.delete(heap, item)? }
+        for item in heap.items(value) { s.delete(mut heap, item)? }
         return
     }
     if value is .Nothing { return }
-    let id = s.target(heap, value, s.level)?
-    if s.model.element(id) is .None { return }
+    let id = s.target(mut heap, value, s.level)?
+    if s.model.element(id) is .None && !s.model.room_note_exists(id) { return }
     s.stamp += 1
     s.model.erase([id])
 }
@@ -460,7 +460,7 @@ fn ScriptHost.table_word(mut s: ScriptHost, mut heap: ProgramHeap, a: ScriptArgs
         }
     } else if a.verb == "drive" {
         a.allow(heap, [])?
-        let id = s.target(heap, a.at(heap, 0, "an element: drive #id width \"w / 2\"")?, s.level)?
+        let id = s.target(mut heap, a.at(heap, 0, "an element: drive #id width \"w / 2\"")?, s.level)?
         let field = script_alias(heap.word(a.at(heap, 1, "a field")?)?)
         let value = a.at(heap, 2, "an expression")?
         let text = if heap.string(value) is .Some(t) { t } else { param_quantity_text(heap.quantity(value)?) }
@@ -531,14 +531,15 @@ pub fn ScriptHost.run_word(mut s: ScriptHost, mut heap: ProgramHeap, verb: str, 
             return heap.list(move out)?
         },
         "el" => {
-            let id = s.target(heap, a.at(heap, 0, "an id or name")?, s.level)?
+            let id = s.target(mut heap, a.at(heap, 0, "an id or name")?, s.level)?
             s.note_read("el:$id")
             return .Element { id }
         },
         "face" => {
             let value = a.at(heap, 0, "a wall: face(wall, \"south\")")?
             let side = if a.plain.len() > 1 { heap.word(a.plain[1])? } else { "left" }
-            return s.face(mut heap, s.target(heap, value, s.level)?, side)?
+            let id = s.target(mut heap, value, s.level)?
+            return s.face(mut heap, id, side)?
         },
         "room_at" => {
             let level = s.level_id(heap, a.at(heap, 0, "a level, x and y")?)?
@@ -569,7 +570,7 @@ pub fn ScriptHost.run_word(mut s: ScriptHost, mut heap: ProgramHeap, verb: str, 
                 for i in 0..a.names.len() { s.change(mut heap, target, a.names[i], a.ops[i], a.values[i])? }
             }
         },
-        "del" => { for value in a.plain { s.delete(heap, value)? } },
+        "del" => { for value in a.plain { s.delete(mut heap, value)? } },
         "finish" => s.change(mut heap, a.at(heap, 0, "a target")?, "finish", .Set, a.at(heap, 1, "a finish")?)?,
         "name" => s.change(mut heap, a.at(heap, 0, "a target")?, "name", .Set, a.at(heap, 1, "a name")?)?,
         "component" => return s.component_word(mut heap, a)?,
@@ -624,13 +625,16 @@ impl ProgramHost for ScriptHost {
         if target is .Record(_) && heap.member(target, name) is .Some(found) { return found }
         let .Element(id) = target else { fail heap.fault("${heap.kind_of(target)} has no field '$name'") }
         heap.spend(8)?
-        let fields = host.readings(mut heap, id)?
         let wanted = script_alias(name)
+        if host.model.element(id) is .None { if host.field_reading(mut heap, id, wanted)? is .Some(found) { return found } }
+        let fields = host.readings(mut heap, id)?
         for (known, value) in fields { if known == name || known == wanted { return value } }
         let sized = script_box_field(wanted)
         for (known, value) in fields { if known == sized { return value } }
         if wanted == "span" { for (known, value) in fields { if known == "length" { return value } } }
+        if host.field_reading(mut heap, id, wanted)? is .Some(found) { return found }
         let known: Vec<str> = [known.clone() for (known, _) in fields]
+        for f in host.model.card_fields(id) { if !known.contains(f.name) { known.push(f.name.clone()) } }
         fail heap.fault("no field '$name'${program_hint(name, known.view_of())} (has ${std.text.join(known, ", ")})")
     }
 
@@ -651,7 +655,7 @@ impl ProgramHost for ScriptHost {
                 let value = if given is .Some(text) {
                     if script_id(text) is .Some(id) { program_number(id.to_i64()) } else { heap.text(text)? }
                 } else { fallback }
-                let id = host.target(heap, value, host.level)?
+                let id = host.target(mut heap, value, host.level)?
                 host.note_read("el:$id")
                 return .Element { id }
             },
@@ -659,7 +663,7 @@ impl ProgramHost for ScriptHost {
                 let text = given ?? heap.show(fallback)
                 let parts = text.split(".")
                 let value = if script_id(parts[0]) is .Some(id) { program_number(id.to_i64()) } else { heap.text(parts[0])? }
-                let id = host.target(heap, value, host.level)?
+                let id = host.target(mut heap, value, host.level)?
                 let side = if parts.len() > 1 { parts[1].clone() } else if script_id(parts[0]).is_some() { "left" } else { parts[0].clone() }
                 return host.face(mut heap, id, side)?
             },
