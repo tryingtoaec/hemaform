@@ -49,6 +49,7 @@ priv struct PhotoCache {
     wanted_veil: u64 = 0,
     quiet: u64 = 0,
     gpu: Option<trace.Tracer> = .None,
+    retiring: Option<trace.Tracer> = .None,
     traced: u64 = 0,
     rough: bool = false,
     deferred: bool = false,
@@ -200,6 +201,7 @@ priv fn photo_build(wanted: std.sync.Channel<PhotoOrder>, move out: std.sync.Sin
 }
 
 priv fn photo_request(mut s: Studio, mut cache: PhotoCache, wanted: std.sync.Channel<PhotoOrder>) needs { trace.Gpu } {
+    if cache.building || cache.warming { return }
     if panes_want_trace(s) {
         if !cache.asked && !s.files.home {
             let _ = wanted.send(.Open { software: s.chrome.look.quality != .Auto })
@@ -216,7 +218,6 @@ priv fn photo_request(mut s: Studio, mut cache: PhotoCache, wanted: std.sync.Cha
     } else if move cache.gpu.take() is .Some(tracer) {
         let _ = wanted.send(.Close { tracer: move tracer })
         cache.asked = false
-        cache.building = false
     }
 }
 
@@ -241,6 +242,11 @@ priv fn photo_arrive(mut s: Studio, mut cache: PhotoCache, ready: std.sync.Chann
         },
         .Compiled { program } => {
             cache.building = false
+            if move cache.retiring.take() is .Some(old) {
+                old.adopt(move program)
+                old.close()
+                return false
+            }
             if move cache.gpu.take() is .Some(tracer) {
                 tracer.adopt(move program)
                 cache.gpu = .Some(move tracer)
@@ -250,6 +256,10 @@ priv fn photo_arrive(mut s: Studio, mut cache: PhotoCache, ready: std.sync.Chann
     cache.key = PhotoKey {}
     for i in 0..cache.slots.len() { cache.slots[i].key = PhotoKey {} }
     true
+}
+
+priv fn photo_retire(mut cache: PhotoCache, move tracer: trace.Tracer) needs { trace.Gpu } {
+    if cache.building { cache.retiring = .Some(move tracer) } else { tracer.close() }
 }
 
 priv fn photo_close(mut cache: PhotoCache) needs { trace.Gpu } {
@@ -279,7 +289,7 @@ priv fn photo_trace(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache,
     if live && !restart && !cache.rough && cache.traced >= quality_samples(quality(s)) && tracer.pending() {
         let last: Option<Option<Vec<u8>>> = try { .Some(tracer.flush()?) } catch { _ => .None }
         let .Some(late) = move last else {
-            tracer.close()
+            photo_retire(mut cache, move tracer)
             return false
         }
         cache.gpu = .Some(move tracer)
@@ -301,7 +311,7 @@ priv fn photo_trace(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache,
         }
     } catch { _ => .None }
     let .Some(shown) = move drawn else {
-        tracer.close()
+        photo_retire(mut cache, move tracer)
         return false
     }
     let tracer_us = tracer.spent()
@@ -324,13 +334,11 @@ priv fn photo_trace(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache,
 }
 
 priv fn photo_load(mut cache: PhotoCache) needs { trace.Gpu } {
-    let slot = cache.gpu.take()
-    let .Some(tracer) = move slot else { return }
-    let loaded = false
     if cache.tree is .Some(tree) {
-        loaded = try { tracer.load(tree)?; tracer.light(tree.lamp_list().view_of())?; true } catch { _ => false }
+        let .Some(tracer) = move cache.gpu.take() else { return }
+        let loaded = try { tracer.load(tree)?; tracer.light(tree.lamp_list().view_of())?; true } catch { _ => false }
+        if loaded { cache.gpu = .Some(move tracer) } else { photo_retire(mut cache, move tracer) }
     }
-    if loaded { cache.gpu = .Some(move tracer) } else { tracer.close() }
 }
 
 priv fn photo_patch(s: Studio, mut cache: PhotoCache, scene: hemaform.RenderScene) -> bool needs { trace.Gpu } {
@@ -347,7 +355,7 @@ priv fn photo_patch(s: Studio, mut cache: PhotoCache, scene: hemaform.RenderScen
     let slot = cache.gpu.take()
     if move slot is .Some(tracer) {
         let sent = try { tracer.patch(tree, patch)?; tracer.light(tree.lamp_list().view_of())?; true } catch { _ => false }
-        if sent { cache.gpu = .Some(move tracer) } else { tracer.close() }
+        if sent { cache.gpu = .Some(move tracer) } else { photo_retire(mut cache, move tracer) }
     }
     cache.tree = .Some(move tree)
     photo_unlight(mut cache)
@@ -361,7 +369,7 @@ priv fn photo_relight(s: Studio, mut cache: PhotoCache) needs { trace.Gpu } {
         let slot = cache.gpu.take()
         if move slot is .Some(tracer) {
             let sent = try { tracer.light(tree.lamp_list().view_of())?; true } catch { _ => false }
-            if sent { cache.gpu = .Some(move tracer) } else { tracer.close() }
+            if sent { cache.gpu = .Some(move tracer) } else { photo_retire(mut cache, move tracer) }
         }
     }
     cache.tree = .Some(move tree)
@@ -453,7 +461,9 @@ priv fn photo_card(mut s: Studio, mut cache: PhotoCache, mut model: hemaform.Lig
         cache.gpu = .Some(move tracer)
         return .None
     }
-    let plan = model.plan(scene, width, height, s.cam.selected, style, smooth, stage_sunning(s), inverted)?
+    let plan = model.plan(scene, width, height, s.cam.selected, style, smooth, stage_sunning(s), inverted) catch {
+        error => { cache.gpu = .Some(move tracer); fail error },
+    }
     let stream = cache.alone && s.photo.nav.dragging && !s.photo.image.is_none()
     let drawn = try {
         if tracer.sketch_holds() != cache.lights { tracer.sketch_load(model.mesh(), cache.lights)? }
@@ -470,7 +480,7 @@ priv fn photo_card(mut s: Studio, mut cache: PhotoCache, mut model: hemaform.Lig
                 cache.unfit = cache.lights
                 cache.gpu = .Some(move tracer)
             } else {
-                tracer.close()
+                photo_retire(mut cache, move tracer)
             }
             .None
         },
