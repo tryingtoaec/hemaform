@@ -274,36 +274,106 @@ priv fn mcp_image(id: str, png: [u8]) -> str {
     mcp_result(id, "{\"content\":[{\"type\":\"image\",\"data\":\"$data\",\"mimeType\":\"image/png\"}],\"isError\":false}")
 }
 
-priv fn mcp_step(path: str, line: str, mut history: Vec<Snapshot>) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
-    let source = try { Option.Some(std.sys.Fs.read_text(path)?) } catch {
-        std.sys.IoError { .. } => .None,
-        std.Malformed {} => .None,
+priv struct McpSession { history: Vec<Snapshot> = [], seen: Option<str> = .None, look: Option<str> = .None }
+
+@derive(std.Json)
+priv struct McpAsked { name: str = "", revision: Option<u64> = .None }
+
+priv fn mcp_asked(line: str) -> McpAsked {
+    let parsed = try std.json.decode<std.json.Value>(line)
+    let .Ok(request) = move parsed else { return McpAsked {} }
+    let .Some(params) = request.get_view("params") else { return McpAsked {} }
+    let revision: Option<u64> = .None
+    if params.get_view("arguments") is .Some(given) && given.get_view("revision") is .Some(number) { revision = number.as_u64() }
+    McpAsked { name: mcp_string(params, "name") ?? "", revision }
+}
+
+priv fn mcp_source(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { Option.Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } | std.Malformed {} => .None,
     }
-    if source is .Some(text) { mcp_remember(mut history, text) }
+}
+
+priv fn mcp_look(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let scene = std.json.decode<hemaform.RenderScene>(std.sys.Fs.read_text(mcp_scene_path(path))?)?
+        if scene.atmosphere is .Some(air) { std.json.encode(air) } else { "" }
+    } catch { std.sys.IoError { .. } | std.Malformed {} | std.json.Bad { .. } => "" }
+}
+
+priv fn mcp_listed(labels: [str]) -> str {
+    let shown = std.num.min(labels.len(), 12)
+    let text = std.text.join([labels[i].clone() for i in 0..shown], ", ")
+    if labels.len() > shown { text.push(" and ${labels.len() - shown} more") }
+    text
+}
+
+priv fn mcp_news(before: hemaform.Building, now: hemaform.Building, records: [str]) -> str {
+    let text = now.changes_since(before)
+    let rest: Vec<str> = [r.clone() for r in records if !r.contains("#")]
+    if text.is_empty() { return mcp_listed(records) }
+    if !rest.is_empty() { text.push("\nalso ${mcp_listed(rest.view_of())}") }
+    text
+}
+
+priv fn mcp_merge(source: str, line: str, session: McpSession, move outcome: McpOutcome) -> McpOutcome fails { std.json.Bad } {
+    let .Some(seen) = session.seen else { return move outcome }
+    if seen == source || outcome.text.is_empty() { return move outcome }
+    let asked = mcp_asked(line)
+    if asked.name != "read" && asked.name != "run" { return move outcome }
+    let before = std.json.decode<hemaform.Building>(seen)?
+    let now = std.json.decode<hemaform.Building>(source)?
+    let records = hemaform.changed_records(before, now)
+    if records.is_empty() { return move outcome }
+    let news = mcp_news(before, now, records.view_of())
+    let when = "since your last read (rev ${before.revision}, now rev ${now.revision})"
+    if outcome.write is .Some(document) {
+        let next = std.json.decode<hemaform.Building>(document)?
+        let mine = hemaform.changed_records(now, next)
+        let both: Vec<str> = [r.clone() for r in records if mine.any({ m => m == r })]
+        let blind = asked.revision is .None && !both.is_empty()
+        if blind || (asked.revision is .Some(_) && before.revision == now.revision) {
+            let what = if both.is_empty() { "the file" } else { mcp_listed(both.view_of()) }
+            let refusal = "Conflict, nothing changed: $what also changed $when.\n$news\nCall read, then send the edit again if it still applies."
+            return McpOutcome { response: mcp_text(outcome.id, refusal, true), id: outcome.id.clone() }
+        }
+    }
+    if outcome.text.contains(news) { return move outcome }
+    let text = "${outcome.text}\nchanged by others $when:\n$news"
+    outcome.response = mcp_text(outcome.id, text, false)
+    outcome.text = move text
+    move outcome
+}
+
+priv fn mcp_decide(source: Option<str>, line: str, session: McpSession, defaults: [hemaform.RuleSet]) -> McpOutcome {
+    let outcome = mcp_handle(source, line, session.history.view_of(), [], defaults)
+    let .Some(text) = source else { return move outcome }
+    let id = outcome.id.clone()
+    try { mcp_merge(text, line, session, move outcome)? } catch {
+        std.json.Bad { .. } => McpOutcome { response: mcp_text(id, "Error: the model file is not a building document.", true) },
+    }
+}
+
+priv fn mcp_observe(mut session: McpSession, source: str) {
+    if session.history.any({ kept => kept.source == source }) { return }
+    mcp_remember(mut session.history, source)
+}
+
+priv fn mcp_step(path: str, line: str, mut session: McpSession) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let real = model_path(path)
+    let source = mcp_source(real)
+    if source is .Some(text) {
+        mcp_observe(mut session, text)
+        if session.seen is .None { session.seen = .Some(text.clone()) }
+    }
+    if session.look is .None { session.look = .Some(mcp_look(real)) }
     let defaults = agent_rules()
-    let outcome = mcp_handle(source, line, history.view_of(), [], defaults.view_of())
-    let McpOutcome { response, write, look, view, id, .. } = move outcome
-    if write is .Some(text) {
-        try { std.sys.Fs.write_durable(path, text, .Stable)? } catch {
-            std.sys.IoError { .. } => return mcp_text(id, "Error: could not write the model file. Nothing changed.", true),
-        }
-        mcp_remember(mut history, text)
-    }
-    if look is .Some(air) && source is .Some(text) {
-        try {
-            let scene = mcp_scene(path, std.json.decode<hemaform.Building>(text)?)?
-            scene.atmosphere = .Some(air.clone())
-            std.sys.Fs.write_durable(mcp_scene_path(path), std.json.encode_pretty(scene), .Stable)?
-        } catch {
-            std.sys.IoError { .. } | std.Malformed {} | std.json.Bad { .. } | hemaform.BuildingError.Version
-            | hemaform.BuildingError.Duplicate | hemaform.BuildingError.MissingLevel | hemaform.BuildingError.MissingWall
-            | hemaform.BuildingError.Dimensions | hemaform.BuildingError.Opening | hemaform.BuildingError.Stranded { .. } | hemaform.BuildingError.Collision
-            | hemaform.BuildingError.UnknownField | hemaform.BuildingError.Conflict =>
-                return mcp_text(id, "Error: could not write the scene file.", true),
-        }
-    }
-    if view is .Some(request) && source is .Some(text) {
-        let png = try { mcp_picture(path, text, request)? } catch {
+    let outcome = mcp_decide(source, line, session, defaults.view_of())
+    if outcome.write is .Some(_) || outcome.look is .Some(_) { return mcp_commit(real, line, source, move outcome, mut session, defaults.view_of()) }
+    let McpOutcome { response, text, view, id, .. } = move outcome
+    let .Some(document) = source else { return response }
+    if view is .Some(request) {
+        let png = try { mcp_picture(real, document, request)? } catch {
             std.sys.IoError { .. } | std.Malformed {} | std.json.Bad { .. } | hemaform.BuildingError.Version
             | hemaform.BuildingError.Duplicate | hemaform.BuildingError.MissingLevel | hemaform.BuildingError.MissingWall
             | hemaform.BuildingError.Dimensions | hemaform.BuildingError.Opening | hemaform.BuildingError.Stranded { .. } | hemaform.BuildingError.Collision
@@ -312,17 +382,68 @@ priv fn mcp_step(path: str, line: str, mut history: Vec<Snapshot>) -> str needs 
         }
         return mcp_image(id, png.view_of())
     }
+    if !text.is_empty() {
+        let name = mcp_asked(line).name
+        if name == "read" || name == "run" { session.seen = .Some(document.clone()) }
+    }
     response
 }
 
-priv fn mcp_serve(path: str, line: [u8], mut history: Vec<Snapshot>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn mcp_commit(path: str, line: str, drafted: Option<str>, move draft: McpOutcome, mut session: McpSession, defaults: [hemaform.RuleSet]) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let held = try { model_lock(path)? } catch {
+        std.sys.IoError { kind, .. } => return mcp_text(draft.id, model_lock_text(kind), true),
+    }
+    defer std.sys.Fs.close_quiet(move held)
+    let outcome = move draft
+    let source = mcp_source(path)
+    if source != drafted {
+        if source is .Some(text) { mcp_observe(mut session, text) }
+        outcome = mcp_decide(source, line, session, defaults)
+    }
+    let McpOutcome { response, text, write, look, id, .. } = move outcome
+    if look is .Some(_) {
+        let current = mcp_look(path)
+        if current != (session.look ?? "") {
+            session.look = .Some(current.clone())
+            return mcp_text(id, "Conflict, nothing changed: the look was also changed, to $current. Send the edit again to replace it.", true)
+        }
+    }
+    if write is .Some(document) {
+        let confirmed = try { std.sys.Fs.write_durable(path, document, .Stable)?; true } catch { std.sys.IoError { .. } => false }
+        if !confirmed {
+            if (mcp_source(path) ?? "") != document { return mcp_text(id, "Error: could not write the model file. Nothing changed.", true) }
+            response = mcp_text(id, "$text\nwarning: saved, but the disk did not confirm it", false)
+        }
+        mcp_observe(mut session, document)
+        session.seen = .Some(document.clone())
+    } else if source is .Some(document) && !text.is_empty() { session.seen = .Some(document.clone()) }
+    if look is .Some(air) {
+        let saved = write.is_some()
+        let document = write ?? source ?? ""
+        try {
+            let scene = mcp_scene(path, std.json.decode<hemaform.Building>(document)?)?
+            scene.atmosphere = .Some(air.clone())
+            std.sys.Fs.write_durable(mcp_scene_path(path), std.json.encode_pretty(scene), .Stable)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed {} | std.json.Bad { .. } | hemaform.BuildingError.Version
+            | hemaform.BuildingError.Duplicate | hemaform.BuildingError.MissingLevel | hemaform.BuildingError.MissingWall
+            | hemaform.BuildingError.Dimensions | hemaform.BuildingError.Opening | hemaform.BuildingError.Stranded { .. } | hemaform.BuildingError.Collision
+            | hemaform.BuildingError.UnknownField | hemaform.BuildingError.Conflict => {
+                if !saved { return mcp_text(id, "Error: could not write the scene file. Nothing changed.", true) }
+                return mcp_text(id, "$text\nError: the model was saved, but the scene file was not. Send only the look again.", true)
+            },
+        }
+        session.look = .Some(std.json.encode(air))
+    }
+    response
+}
+
+priv fn mcp_serve(path: str, line: [u8], mut session: McpSession) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let response = try {
         let text = std.text.from_utf8_slice(line)?
         let request: view str = text.trim()
         if request.is_empty() { return }
-        try { std.sys.Fs.with_lock("$path.lock", .Exclusive) { mcp_step(path, request, mut history) }? } catch {
-            std.sys.IoError { .. } => mcp_handle(.None, request, [], [], []).response.clone(),
-        }
+        mcp_step(path, request, mut session)
     } catch {
         std.Malformed {} => mcp_error("null", -32700, "Parse error"),
     }
@@ -331,24 +452,24 @@ priv fn mcp_serve(path: str, line: [u8], mut history: Vec<Snapshot>) needs { std
     std.sys.Stdio.write_out(response)?
 }
 
-priv fn run_mcp(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_mcp(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     if args.len() != 2 {
         std.sys.Stdio.eprintln("Usage: hemaform mcp FILE.json | mcp --live")
         return 2
     }
     let input = std.bytes.Bytes.new()
-    let history: Vec<Snapshot> = []
+    let session = McpSession {}
     loop {
         let scanned = input.len()
         let open = std.sys.Stdio.read_in(mut input)? > 0
         let start: u64 = 0
         for i in scanned..input.len() {
             if input.view_of()[i] != '\n' { continue }
-            mcp_serve(args[1], input.view_of()[start..i], mut history)?
+            mcp_serve(args[1], input.view_of()[start..i], mut session)?
             start = i + 1
         }
         if !open {
-            mcp_serve(args[1], input.view_of()[start..input.len()], mut history)?
+            mcp_serve(args[1], input.view_of()[start..input.len()], mut session)?
             break
         }
         if start > 0 {

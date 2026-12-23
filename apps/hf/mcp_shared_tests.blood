@@ -1,0 +1,147 @@
+namespace hf
+
+priv const SHARED_ROUNDS: u64 = 12
+
+priv fn shared_call(name: str, arguments: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$arguments}}"
+}
+
+priv fn shared_run(code: str) -> str { shared_call("run", "{\"code\":${std.json.encode(code.clone())}}") }
+
+priv fn shared_start(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = model_test_building()
+    b.walls.push(hemaform.Partition { id: 102, level: 1, x: 0, y: 6000, vertical: false, span: 4000, thickness: 200 })
+    std.sys.write_text(path, std.json.encode(b))?
+}
+
+priv fn shared_model(path: str) -> hemaform.Building needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<hemaform.Building>(std.sys.Fs.read_text(path)?)?
+}
+
+priv struct SharedTally { saved: u64 = 0, conflicts: u64 = 0 }
+
+priv fn shared_edits(path: str, code: str) -> SharedTally needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let session = McpSession {}
+    let tally = SharedTally {}
+    for _ in 0..SHARED_ROUNDS * 20 {
+        if tally.saved == SHARED_ROUNDS { break }
+        let answer = mcp_step(path, shared_run(code), mut session)
+        if answer.contains("\"isError\":false") { tally.saved += 1 }
+        else if answer.contains("Conflict, nothing changed") {
+            tally.conflicts += 1
+            let _ = mcp_step(path, shared_call("read", "{}"), mut session)
+        } else { break }
+    }
+    tally
+}
+
+test "two clients writing at the same time on disk lose no edit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("hemaform-shared")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("house.json")?
+        let alias = folder.join("alias.json")?
+        shared_start(path)?
+        std.sys.Fs.symlink(path, alias)?
+        let (left, right) = all {
+            shared_edits(path, "set el(302) width+=10"),
+            shared_edits(alias, "set el(102) thickness+=10"),
+        }
+        assert left.saved == SHARED_ROUNDS && right.saved == SHARED_ROUNDS && left.conflicts + right.conflicts == 0
+        let b = shared_model(path)?
+        assert b.revision == 7 + 2 * SHARED_ROUNDS
+        assert b.openings[1].width == 1000 + 10 * SHARED_ROUNDS.to_i64()
+        assert b.walls[1].thickness == 200 + 10 * SHARED_ROUNDS.to_i64()
+        assert std.sys.Fs.read_link(alias)? == path
+    }
+}
+
+test "two clients changing one window at the same time save exactly the edits they report" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("hemaform-shared")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("house.json")?
+        shared_start(path)?
+        let (left, right) = all {
+            shared_edits(path, "set el(302) width+=10"),
+            shared_edits(path, "set el(302) width+=10"),
+        }
+        let b = shared_model(path)?
+        assert left.saved >= 1 && right.saved >= 1 && b.revision == 7 + left.saved + right.saved
+        assert b.openings[1].width == 1000 + 10 * (left.saved + right.saved).to_i64()
+    }
+}
+
+test "an edit to something changed since the last read is refused until the client reads" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.tasks.PoolTasks } {
+        shared_start("/house.json")?
+        let ann = McpSession {}
+        let ben = McpSession {}
+        let read = shared_call("read", "{\"q\":\"windows()\"}")
+        let _ = mcp_step("/house.json", read, mut ann)
+        let _ = mcp_step("/house.json", read, mut ben)
+        assert mcp_step("/house.json", shared_run("set el(302) width=1200"), mut ben).contains("rev 8")
+        let clash = mcp_step("/house.json", shared_run("set el(302) width=1000"), mut ann)
+        assert clash.contains("\"isError\":true") && clash.contains("Conflict, nothing changed: #302") && clash.contains("rev 7, now rev 8")
+        assert mcp_step("/house.json", shared_run("set el(302) sill=800"), mut ann).contains("Conflict")
+        let _ = mcp_step("/house.json", shared_call("check", "{}"), mut ann)
+        assert mcp_step("/house.json", shared_run("del el(302)"), mut ann).contains("Conflict")
+        assert shared_model("/house.json")?.openings[1].width == 1200
+
+        let apart = mcp_step("/house.json", shared_run("set el(102) thickness=300"), mut ann)
+        assert apart.contains("rev 9") && apart.contains("changed by others") && apart.contains("window width +200")
+        assert mcp_step("/house.json", shared_run("set el(302) width=1000"), mut ann).contains("rev 10")
+        let news = mcp_step("/house.json", read, mut ben)
+        assert news.contains("changed by others since your last read (rev 8, now rev 10)") && news.contains("window width -200")
+        assert !mcp_step("/house.json", read, mut ben).contains("changed by others")
+        assert mcp_step("/house.json", shared_run("set el(302) width=1300"), mut ben).contains("rev 11")
+    }
+}
+
+test "an explicit revision is refused when stale or when the file changed without a new one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.tasks.PoolTasks } {
+        shared_start("/house.json")?
+        let ann = McpSession {}
+        let ben = McpSession {}
+        let _ = mcp_step("/house.json", shared_call("read", "{}"), mut ann)
+        assert mcp_step("/house.json", shared_run("set el(302) width=1200"), mut ben).contains("rev 8")
+        assert mcp_step("/house.json", shared_call("run", "{\"code\":\"set el(102) t=300\",\"revision\":7}"), mut ann).contains("Stale revision 7")
+        assert mcp_step("/house.json", shared_call("run", "{\"code\":\"set el(302) width=1100\",\"revision\":8}"), mut ann).contains("rev 9")
+        let b = shared_model("/house.json")?
+        b.openings[1].width = 1400
+        std.sys.write_text("/house.json", std.json.encode(b))?
+        let blind = mcp_step("/house.json", shared_call("run", "{\"code\":\"set el(102) t=300\",\"revision\":9}"), mut ann)
+        assert blind.contains("Conflict, nothing changed: the file") && shared_model("/house.json")?.walls[1].thickness == 200
+    }
+}
+
+test "a look set by another client is not replaced unseen" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.tasks.PoolTasks } {
+        shared_start("/house.json")?
+        let ann = McpSession {}
+        let ben = McpSession {}
+        let _ = mcp_step("/house.json", shared_call("read", "{}"), mut ann)
+        assert mcp_step("/house.json", shared_run("look weather=rain"), mut ben).contains("\"isError\":false")
+        let clash = mcp_step("/house.json", shared_run("look weather=snow"), mut ann)
+        assert clash.contains("Conflict") && clash.contains("rain") && mcp_look("/house.json").contains("rain")
+        assert mcp_step("/house.json", shared_run("look weather=snow"), mut ann).contains("\"isError\":false")
+        assert mcp_look("/house.json").contains("snow")
+    }
+}
+
+test "a lock held elsewhere stops a write with an error, never a read, and works once released" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.tasks.PoolTasks } {
+        shared_start("/house.json")?
+        let ann = McpSession {}
+        let edit = shared_run("set el(302) width=1200")
+        {
+            let held = model_lock("/house.json")?
+            defer std.sys.Fs.close_quiet(move held)
+            let waited = mcp_step("/house.json", edit, mut ann)
+            assert waited.contains("still writing this model. Nothing changed") && shared_model("/house.json")?.revision == 7
+            assert std.sys.Clock.Test.reading() >= 10000000000
+            assert mcp_step("/house.json", shared_call("read", "{}"), mut ann).contains("\"isError\":false")
+        }
+        assert mcp_step("/house.json", edit, mut ann).contains("rev 8")
+    }
+}
