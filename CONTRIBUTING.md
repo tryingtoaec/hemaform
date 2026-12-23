@@ -320,7 +320,7 @@ Settings has keyboard presets (Hemaform, Revit, Archicad, AutoCAD, SketchUp, Ble
 - R turns a stair, F mirrors it and Tab changes its shape. A hole cut for a stair moves, resizes, copies and goes away with it. Tab also changes the door type.
 - With Push and pull, drag a wall face to move the wall. Joined walls, slabs and roofs follow. Hold Ctrl to change its thickness. Digits set the distance while dragging.
 - Drag with the middle button to orbit in 3D and pan in 2D. Right-click for actions. Shift+click adds to the selection.
-- The left panel holds one of the project browser, furniture, time and weather, programs, parameters or settings. The browser opens by itself on screens at least 1600 wide.
+- The left panel holds one of the project browser, furniture, time and weather, programs, parameters or settings. The browser lists views, sheets and schedules above the model tree and opens by itself on screens at least 1600 wide.
 - **AI** opens a prompt at the bottom of the canvas. It shows the latest reply. **Expand** opens the project conversation, programs, suggestions and key settings. **Collapse** keeps your draft and × closes it.
 - Ctrl+E exports PDF, DXF, SVG, IFC, GLB, OBJ, CSV and a PNG of the 3D view.
 
