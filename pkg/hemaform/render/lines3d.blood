@@ -5,7 +5,7 @@ priv const LINE_CELL: u64 = 8
 priv const LINE_INK: u32 = 0x2b303a
 
 @derive(Copy)
-priv struct LitEdge { a: R3, b: R3, normal: R3, inward: R3, host: u64 = 0 }
+priv struct LitEdge { a: R3, b: R3, normal: R3, inward: R3, host: u64 = 0, light: bool = false }
 
 @derive(Copy)
 priv struct LitSpan { group: u64, line: u64, from: f32, to: f32, way: R3, foot: R3, above: bool }
@@ -228,9 +228,31 @@ priv fn lit_counted(drawn: [Option<[f32; 6]>], held: [u32], width: f32, height: 
     }
 }
 
-priv fn lit_covered(camera: RefCamera, drawn: [Option<[f32; 6]>], held: [u32], cells: [u32], across: u64, down: u64, width: u64, height: u64, reference: f32, strength: f32, top: u64, mut band: [u8]) {
+priv fn lit_hidden_line(shot: LitShot, solid: [RefPixel], x: f32, y: f32, z: f32) -> bool {
+    let g = shot.grain.to_i64()
+    let cx = x.floor().to_i64()
+    let cy = y.floor().to_i64()
+    let limit = z - std.f32.max(z * 0.004, 25.0)
+    for j in 0..3i64 {
+        for i in 0..3i64 {
+            let sx = (cx + i - 1) * g
+            let sy = (cy + j - 1) * g
+            if sx < 0 || sy < 0 || sx >= shot.width.to_i64() || sy >= shot.height.to_i64() { return false }
+            let pixel = solid[sy.to_u64() * shot.width + sx.to_u64()]
+            if pixel.hit == 0u32 || lit_away(shot, pixel.depth) >= limit { return false }
+        }
+    }
+    true
+}
+
+priv fn lit_covered(shot: LitShot, solid: [RefPixel], drawn: [Option<[f32; 6]>], held: [u32], strong: u64, cells: [u32], across: u64, down: u64, top: u64, mut band: [u8]) {
     for i in 0..band.len() { band[i] = 0u8 }
+    let width = shot.width / shot.grain
+    let height = shot.height / shot.grain
     let rows = band.len() / width
+    let xray = shot.style == .Xray
+    let full: f32 = if xray { 0.62 } else { 0.94 }
+    let faint: f32 = if xray { 0.38 } else { 0.24 }
     for index in held {
         let .Some(p) = drawn[index.to_u64()] else { continue }
         let steep = (p[3] - p[1]).abs() > (p[2] - p[0]).abs()
@@ -257,17 +279,19 @@ priv fn lit_covered(camera: RefCamera, drawn: [Option<[f32; 6]>], held: [u32], c
             high = std.num.min(high, std.num.clamp(std.f32.max(a, b).ceil() + 1.0, 0.0, limit).to_u64())
         }
         if low >= high { continue }
+        let weight_class: f32 = if index.to_u64() < strong { 1.0 } else { 0.4 }
         for u in low..high {
             let t = std.num.clamp((u.to_f32() + 0.5 - u0) / span, 0.0, 1.0)
             let v = v0 + (v1 - v0) * t - 0.5
             let base = v.floor()
             let part = v - base
-            let x = if steep { v } else { u.to_f32() }
-            let y = if steep { u.to_f32() } else { v }
-            let z = if camera.ortho { p[4] + (p[5] - p[4]) * t } else { 1.0 / (1.0 / p[4] + (1.0 / p[5] - 1.0 / p[4]) * t) }
+            let x = if steep { v + 0.5 } else { u.to_f32() + 0.5 }
+            let y = if steep { u.to_f32() + 0.5 } else { v + 0.5 }
+            let z = if shot.camera.ortho { p[4] + (p[5] - p[4]) * t } else { 1.0 / (1.0 / p[4] + (1.0 / p[5] - 1.0 / p[4]) * t) }
             let crowd = lit_crowding(cells, across, down, x, y, 24.0)
-            let weight = if crowd < 0.9 { std.num.clamp(length / 60.0, 0.35, 1.0) } else { 1.0 }
-            let alpha = strength * lit_receding(z, reference) * std.f32.max(crowd, 0.4) * weight * if crowd < 0.9 && length >= 60.0 { 1.15 } else { 1.0 }
+            let short = if crowd < 0.9 { std.num.clamp(length / 60.0, 0.35, 1.0) } else { 1.0 }
+            let seen = if lit_hidden_line(shot, solid, x, y, z) { faint } else { full }
+            let alpha = seen * weight_class * lit_receding(z, shot.reference) * std.f32.max(crowd, 0.4) * short
             let near = base.to_i64()
             if steep {
                 lit_blot(mut band, width, top, near, u.to_i64(), alpha * (1.0 - part))
@@ -280,7 +304,11 @@ priv fn lit_covered(camera: RefCamera, drawn: [Option<[f32; 6]>], held: [u32], c
     }
 }
 
-priv fn lit_strokes(camera: RefCamera, width: u64, height: u64, lines: [[R3; 2]], reference: f32, strength: f32, mut work: LitStrokes, mut pixels: Vec<u8>) needs { std.tasks.Tasks } {
+priv fn lit_strokes(shot: LitShot, solid: [RefPixel], lines: [[R3; 2]], strong: u64, mut work: LitStrokes, mut pixels: Vec<u8>) needs { std.tasks.Tasks } {
+    let width = shot.width / shot.grain
+    let height = shot.height / shot.grain
+    let camera = shot.camera
+    camera.focal = camera.focal / shot.grain.to_f32()
     let across = width / LINE_CELL + 1
     let down = height / LINE_CELL + 1
     let rows = LINE_BAND / LINE_CELL
@@ -311,7 +339,7 @@ priv fn lit_strokes(camera: RefCamera, width: u64, height: u64, lines: [[R3; 2]]
     })
     let crowded = cells.view_of()
     lanes_chunks(mut cover.items.slice_mut(0, width * height), width * LINE_BAND, |band, mut out| {
-        lit_covered(camera, seen, bins[band].view_of(), crowded, across, down, width, height, reference, strength, band * LINE_BAND, mut out)
+        lit_covered(shot, solid, seen, bins[band].view_of(), strong, crowded, across, down, band * LINE_BAND, mut out)
     })
     let covered = cover.view_of()
     lanes_chunks(mut pixels.items.slice_mut(0, width * height * 4), width * 4, |row, mut out| {
@@ -327,54 +355,137 @@ priv fn lit_strokes(camera: RefCamera, width: u64, height: u64, lines: [[R3; 2]]
     work = LitStrokes { drawn: move drawn, bins: move bins, cells: move cells, cover: move cover }
 }
 
-priv fn lit_broke(solid: [RefPixel], at: u64, to: u64, opposite: u64, parallel: bool) -> bool {
+priv fn lit_bend(model: LightModel, shot: LitShot, solid: [RefPixel], at: u64, to: u64, opposite: u64, col: u64, row: u64, tcol: u64, trow: u64) -> u8 {
     let p = solid[at]
     let q = solid[to]
-    if p.hit == 0u32 && q.hit == 0u32 { return false }
-    if p.hit == 0u32 || q.hit == 0u32 { return true }
-    let shade = ((p.color >> 8u32) & 255u32).to_i32() - ((q.color >> 8u32) & 255u32).to_i32()
-    if shade > 9 || shade < -9 { return true }
-    let step = (q.depth - p.depth).abs()
-    let fold = (q.depth - p.depth * 2.0 + solid[opposite].depth).abs()
-    if parallel { step > 30.0 && fold > 20.0 } else { let size = p.depth.abs(); step > size * 0.004 && fold > size * 0.003 }
+    if p.hit == 0u32 && q.hit == 0u32 { return 0u8 }
+    if p.hit == q.hit && p.color == q.color {
+        let bent = (q.depth + solid[opposite].depth - p.depth * 2.0).abs()
+        if bent <= if shot.camera.ortho { 4.0 } else { p.depth.abs() * 0.002 } { return 0u8 }
+    }
+    if p.hit == 0u32 || q.hit == 0u32 {
+        let kind = lit_kind(model, p.hit | q.hit)
+        return if kind == KIND_GROUND || kind == KIND_LEAF { 0u8 } else if kind == KIND_STEM { 1u8 } else if kind == KIND_CAP { 4u8 } else { 3u8 }
+    }
+    let first = model.solid.places[(p.hit - 1u32).to_u64()]
+    let second = model.solid.places[(q.hit - 1u32).to_u64()]
+    let a = first.level & 255u32
+    let b = second.level & 255u32
+    if a == KIND_CAP || b == KIND_CAP {
+        return if a != b { 4u8 } else if first.color == second.color && first.level == second.level { 0u8 } else { 2u8 }
+    }
+    if a == KIND_LEAF || b == KIND_LEAF { return 0u8 }
+    if a == KIND_STEM || b == KIND_STEM { return if a == b { 0u8 } else { 1u8 } }
+    if a == KIND_GROUND && b == KIND_GROUND { return 0u8 }
+    let from = lit_point(shot, p.depth, col, row)
+    let there = lit_point(shot, q.depth, tcol, trow)
+    let np = ref_normal(p.color)
+    let nq = ref_normal(q.color)
+    let foot = lit_footprint(shot, p.depth)
+    let step = r_add(there, r_scale(from, -1.0))
+    let tolerance = foot * 2.5 + 8.0
+    let found: u8 = if r_dot(np, step).abs() > tolerance && r_dot(nq, step).abs() > tolerance {
+        if (lit_away(shot, q.depth) - lit_away(shot, p.depth)).abs() > std.f32.max(foot * 24.0, 900.0) { 3u8 } else { 2u8 }
+    } else if r_dot(np, nq) < 0.9 { 2u8 } else if first.color != second.color { 1u8 } else { 0u8 }
+    if found == 0u8 { return 0u8 }
+    if a == KIND_FINE && b == KIND_FINE { return if found == 3u8 { 2u8 } else { 1u8 } }
+    if found != 3u8 && (a == KIND_FINE || b == KIND_FINE) { return std.num.min(found, 2u8) }
+    found
 }
 
-priv fn lit_creases(solid: [RefPixel], glass: [RefPixel], width: u64, height: u64, parallel: bool, wide: bool, row: u64, mut out: [u8]) {
+priv fn lit_creases(model: LightModel, shot: LitShot, solid: [RefPixel], glass: [RefPixel], row: u64, mut out: [u8]) {
+    let width = shot.width
+    let wide = shot.grain == 2
     for col in 0..width {
         let at = row * width + col
         let left = if col > 0 { at - 1 } else { at }
         let right = if col + 1 < width { at + 1 } else { at }
         let up = if row > 0 { at - width } else { at }
-        let down = if row + 1 < height { at + width } else { at }
-        let found = lit_broke(solid, at, right, left, parallel) || lit_broke(solid, at, down, up, parallel)
-            || wide && (lit_broke(solid, at, left, right, parallel) || lit_broke(solid, at, up, down, parallel))
-            || !glass.is_empty() && glass[at].depth > solid[at].depth && (glass[at].hit != 0u32) != (glass[right].hit != 0u32 && glass[down].hit != 0u32)
-        out[col] = if found { 1u8 } else { 0u8 }
+        let down = if row + 1 < shot.height { at + width } else { at }
+        let east = if col + 1 < width { col + 1 } else { col }
+        let west = if col > 0 { col - 1 } else { col }
+        let south = if row + 1 < shot.height { row + 1 } else { row }
+        let north = if row > 0 { row - 1 } else { row }
+        let found = std.num.max(lit_bend(model, shot, solid, at, right, left, col, row, east, row), lit_bend(model, shot, solid, at, down, up, col, row, col, south))
+        let back = std.num.max(lit_bend(model, shot, solid, at, left, right, col, row, west, row), lit_bend(model, shot, solid, at, up, down, col, row, col, north))
+        if wide { found = std.num.max(found, back) }
+        if !glass.is_empty() && lit_paned(solid, glass, at) != (lit_paned(solid, glass, right) && lit_paned(solid, glass, down)) { found = std.num.max(found, 2u8) }
+        out[col] = found
     }
 }
 
-priv fn lit_thinned(edges: [u8], solid: [RefPixel], width: u64, height: u64, parallel: bool, reference: f32, grain: u64, strength: f32, mut counts: Vec<u32>, mut ink: Vec<u8>) needs { std.tasks.Tasks } {
-    let side = LINE_CELL * grain
-    let across = width / side + 1
-    let down = height / side + 1
+priv fn lit_paned(solid: [RefPixel], glass: [RefPixel], at: u64) -> bool {
+    glass[at].hit != 0u32 && (solid[at].hit == 0u32 || glass[at].depth > solid[at].depth)
+}
+
+priv fn lit_thickness(shot: LitShot, class: u8) -> u64 {
+    if class == 4u8 { return shot.grain }
+    if class == 3u8 && shot.style == .Hidden && shot.grain == 2 { 1 } else { 0 }
+}
+
+priv fn lit_spread_across(shot: LitShot, mask: [u8], row: u64, mut out: [u8]) {
+    let width = shot.width
+    let reach = shot.grain
+    for col in 0..width {
+        let best = 0u8
+        for k in 0..reach * 2 + 1 {
+            if col + k < reach || col + k - reach >= width { continue }
+            let value = mask[row * width + col + k - reach]
+            let off = if k > reach { k - reach } else { reach - k }
+            if value > best && lit_thickness(shot, value) >= off { best = value }
+        }
+        out[col] = best
+    }
+}
+
+priv fn lit_spread_down(shot: LitShot, mask: [u8], row: u64, mut out: [u8]) {
+    let width = shot.width
+    let reach = shot.grain
+    for col in 0..width {
+        let best = 0u8
+        for k in 0..reach * 2 + 1 {
+            if row + k < reach || row + k - reach >= shot.height { continue }
+            let value = mask[(row + k - reach) * width + col]
+            let off = if k > reach { k - reach } else { reach - k }
+            if value > best && lit_thickness(shot, value) >= off { best = value }
+        }
+        out[col] = best
+    }
+}
+
+priv fn lit_inked(shot: LitShot, mask: [u8], cells: [u32], solid: [RefPixel], col: u64, row: u64) -> u32 {
+    let at = row * shot.width + col
+    let class = mask[at]
+    if class == 0u8 { return 0u32 }
+    let strength: f32 = match shot.style {
+        .Shaded => if class == 1u8 { 0.11 } else if class == 2u8 { 0.4 } else if class == 3u8 { 0.7 } else { 0.95 },
+        .Hidden => if class == 1u8 { 0.26 } else if class == 2u8 { 0.82 } else { 1.0 },
+        .Xray => if class == 1u8 { 0.08 } else if class == 2u8 { 0.3 } else if class == 3u8 { 0.55 } else { 0.9 },
+        .Wire => if class == 4u8 { 1.0 } else { 0.0 },
+    }
+    if class < 4u8 {
+        let pixel = solid[at]
+        let z = if pixel.hit == 0u32 { shot.reference } else { lit_away(shot, pixel.depth) }
+        let fade = lit_receding(z, shot.reference)
+        if class == 3u8 { strength *= std.f32.max(fade, 0.7) }
+        else {
+            let across = shot.width / (LINE_CELL * shot.grain) + 1
+            let down = shot.height / (LINE_CELL * shot.grain) + 1
+            strength *= fade * lit_crowding(cells, across, down, (col / shot.grain).to_f32(), (row / shot.grain).to_f32(), 18.0 * (shot.grain * shot.grain).to_f32())
+        }
+    }
+    (std.num.clamp(strength, 0.0, 1.0) * 255.0).to_u64().to_u32()
+}
+
+priv fn lit_counted_edges(shot: LitShot, mask: [u8], mut counts: Vec<u32>) needs { std.tasks.Tasks } {
+    let side = LINE_CELL * shot.grain
+    let across = shot.width / side + 1
+    let down = shot.height / side + 1
     if counts.len() != across * down { counts = Vec.filled(across * down, 0u32) }
     lanes_chunks(mut counts.items.slice_mut(0, across * down), across, |cell, mut out| {
         for i in 0..out.len() { out[i] = 0u32 }
-        for row in cell * side..std.num.min(height, (cell + 1) * side) {
-            for col in 0..width { if edges[row * width + col] != 0u8 { out[col / side] += 1u32 } }
-        }
-    })
-    if ink.len() != width * height { ink = Vec.filled(width * height, 0u8) }
-    let cells = counts.view_of()
-    lanes_chunks(mut ink.items.slice_mut(0, width * height), width, |row, mut out| {
-        for col in 0..width {
-            let at = row * width + col
-            out[col] = 0u8
-            if edges[at] == 0u8 { continue }
-            let pixel = solid[at]
-            let z = if pixel.hit == 0u32 { reference } else if parallel { -pixel.depth } else { 1.0 / pixel.depth }
-            let crowd = lit_crowding(cells, across, down, (col / grain).to_f32(), (row / grain).to_f32(), (18 * grain * grain).to_f32())
-            out[col] = (std.num.clamp(strength * lit_receding(z, reference) * crowd, 0.0, 1.0) * 255.0).to_u64().to_u8()
+        for row in cell * side..std.num.min(shot.height, (cell + 1) * side) {
+            for col in 0..shot.width { if mask[row * shot.width + col] != 0u8 { out[col / side] += 1u32 } }
         }
     })
 }
