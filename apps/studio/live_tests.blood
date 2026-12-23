@@ -1,0 +1,156 @@
+namespace studio
+
+priv struct LiveSeat { id: u64, token: u64 = 0, seen: u64 = 0, model: str = "" }
+
+priv fn live_test_studio() -> Studio needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, hemaform.BuildingError } {
+    let s = load_model("house", std.sys.Fs.read_text("examples/courtyard.json")?)?
+    s.programs.document = 1
+    for id in [1u64, 2u64] {
+        let _ = live_answer(mut s, id, 0, "{\"op\":\"hello\",\"name\":\"agent\"}")
+        s.programs.agents[id - 1].asked = false
+        s.programs.agents[id - 1].allowed = true
+    }
+    s
+}
+
+priv fn live_test_read(mut s: Studio, mut seat: LiveSeat) -> LiveReply fails { std.json.Bad } {
+    s.programs.serial += 1
+    let token = 1000 + s.programs.serial
+    let reply = std.json.decode<LiveReply>(live_answer(mut s, seat.id, token, "{\"op\":\"state\",\"epoch\":${seat.seen}}"))?
+    seat.token = token
+    seat.model = reply.model.clone()
+    reply
+}
+
+priv fn live_test_run(mut s: Studio, seat: LiveSeat, code: str) -> LiveReply fails { std.json.Bad, hemaform.ProgramError } {
+    let run = std.json.decode<hemaform.Building>(seat.model)?.run_script(code, [])?
+    let hemaform.ScriptRun { model, .. } = move run
+    let offer = std.json.encode(LiveRequest { op: "propose", epoch: seat.token, model: std.json.encode(model) })
+    std.json.decode<LiveReply>(live_answer(mut s, seat.id, 0, offer))?
+}
+
+priv fn live_test_accept(mut s: Studio, id: u64) -> () fails { hemaform.BuildingError } {
+    let .Some(at) = live_at(s, id) else { return }
+    let .Some(offer) = s.programs.agents[at].offer else { return }
+    let serial = offer.serial
+    if live_present(mut s, at) { live_decide(mut s, id, serial, true)? }
+}
+
+priv fn live_test_width(b: hemaform.Building, id: u64) -> i64 {
+    for o in b.openings { if o.id == id { return o.width } }
+    0
+}
+
+test "two clients keep private proposals and separate accepted edits, each one undo step" {
+    provide { std.sys.Host } {
+        let s = live_test_studio()?
+        assert s.programs.agents[0].name == "agent" && s.programs.agents[1].name == "agent 2"
+        let start = std.json.encode(s.doc.building)
+        let (a, b) = (LiveSeat { id: 1 }, LiveSeat { id: 2 })
+        let _ = live_test_read(mut s, mut a)?
+        let _ = live_test_read(mut s, mut b)?
+        assert live_test_run(mut s, a, "wall 40000,100 > 44000,100 t=200\nset el(301) width=3000")?.status == "waiting"
+        assert live_shows(s, 1)
+        assert live_test_run(mut s, b, "wall 60000,100 > 64000,100 t=200\nset el(305) sill=800")?.status == "waiting"
+        assert live_shows(s, 1)
+        let mine = live_test_read(mut s, mut a)?
+        let other = live_test_read(mut s, mut b)?
+        assert live_test_width(std.json.decode<hemaform.Building>(mine.model)?, 301) == 3000
+        assert live_test_width(std.json.decode<hemaform.Building>(other.model)?, 301) == 3600
+        programs_discard(mut s)
+        assert std.json.encode(s.doc.building) == start && s.doc.history.is_empty()
+        live_test_accept(mut s, 1)?
+        assert s.doc.history.len() == 1 && live_test_width(s.doc.building, 301) == 3000
+        live_settle(mut s)
+        let walls = s.doc.building.walls.len()
+        live_test_accept(mut s, 2)?
+        assert s.doc.history.len() == 2 && s.doc.building.walls.len() + (s.doc.building.angled ?? []).len() == walls + (s.doc.building.angled ?? []).len() + 1
+        assert live_test_width(s.doc.building, 301) == 3000
+        assert s.programs.agents[1].outcome.contains("renumbered")
+        travel(mut s, false)?
+        assert s.doc.building.walls.len() == walls && live_test_width(s.doc.building, 301) == 3000
+        travel(mut s, false)?
+        assert std.json.encode(s.doc.building) == start
+    }
+}
+
+test "a change to something another client moved since the last read is a conflict until it reads again" {
+    provide { std.sys.Host } {
+        let s = live_test_studio()?
+        let (a, b) = (LiveSeat { id: 1 }, LiveSeat { id: 2 })
+        b.seen = { let first = live_test_read(mut s, mut b)?; first.epoch }
+        let _ = live_test_read(mut s, mut a)?
+        let _ = live_test_run(mut s, a, "set el(301) width=3000")?
+        live_test_accept(mut s, 1)?
+        let late = live_test_read(mut s, mut b)?
+        assert late.changes.contains("301")
+        let refused = live_test_run(mut s, b, "set el(301) width=2800")?
+        assert refused.status == "conflict" && refused.outcome == "#301" && refused.changes.contains("301")
+        assert live_test_width(s.doc.building, 301) == 3000 && s.programs.agents[1].offer is .None
+        let _ = live_test_read(mut s, mut b)?
+        assert live_test_run(mut s, b, "set el(301) width=2800")?.status == "waiting"
+        adjust(mut s, 305, "sill", 800)?
+        assert live_test_run(mut s, b, "set el(301) width=2700")?.status == "stale"
+    }
+}
+
+test "an edit to the same element withdraws a waiting proposal and a refusal closes only that client" {
+    provide { std.sys.Host } {
+        let s = live_test_studio()?
+        let (a, b) = (LiveSeat { id: 1 }, LiveSeat { id: 2 })
+        let _ = live_test_read(mut s, mut a)?
+        let _ = live_test_read(mut s, mut b)?
+        let _ = live_test_run(mut s, a, "set el(301) width=3000")?
+        let _ = live_test_run(mut s, b, "set el(305) sill=800")?
+        programs_discard(mut s)
+        adjust(mut s, 301, "width", 3200)?
+        live_settle(mut s)
+        assert s.programs.agents[0].offer is .None && s.programs.agents[0].outcome.contains("#301")
+        assert s.programs.agents[1].offer is .Some(_)
+        live_revoke(mut s, 1)
+        assert live_answer(mut s, 1, 5, "{\"op\":\"state\"}") == live_reply("refused")
+        live_test_accept(mut s, 2)?
+        assert s.doc.history.len() == 2 && live_test_width(s.doc.building, 301) == 3200
+    }
+}
+
+test "live clients never replace another preview and automatic changes wait for it" {
+    provide { std.sys.Host } {
+        let s = live_test_studio()?
+        let run = s.doc.building.run_script("wall 40000,100 > 44000,100 t=200", [])?
+        let hemaform.ScriptRun { model, .. } = move run
+        assert programs_propose(mut s, move model, "Assistant", false)
+        let shown = s.doc.epoch
+        s.programs.agents[0].auto = true
+        let a = LiveSeat { id: 1 }
+        let _ = live_test_read(mut s, mut a)?
+        assert live_test_run(mut s, a, "set el(301) width=3000")?.status == "waiting"
+        live_settle(mut s)
+        assert s.doc.epoch == shown && s.programs.preview is .Some(p) && p.label == "Assistant"
+        programs_discard(mut s)
+        live_settle(mut s)
+        assert s.doc.history.len() == 1 && live_test_width(s.doc.building, 301) == 3000
+    }
+}
+
+test "a new document asks again even when its content and history match" {
+    provide { std.sys.Host } {
+        let live = live_none()
+        defer live_close(move live)
+        let (fd, far) = std.sys.Unix.pair()?
+        defer std.sys.Fs.close_quiet(move far)
+        live.clients.push_linear(LiveClient { fd: move fd, id: 1, name: "agent", path: "other", allowed: true })
+        live.documents = 1
+        let s = live_test_studio()?
+        let a = LiveSeat { id: 1 }
+        let _ = live_test_read(mut s, mut a)?
+        s = live_test_studio()?
+        s.programs.agents = []
+        s.programs.document = 0
+        live_remember(mut live, mut s)
+        assert s.programs.document == 2 && s.programs.agents[0].asked && !s.programs.agents[0].allowed
+        assert live_test_run(mut s, a, "set el(301) width=3000")?.status == "asking"
+        s.programs.agents[0].allowed = true
+        assert live_test_run(mut s, a, "set el(301) width=3000")?.status == "stale"
+    }
+}

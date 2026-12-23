@@ -2,23 +2,31 @@ namespace hf
 
 priv const LIVE_WAIT_NS: i64 = 500000000
 priv const LIVE_TRIES: u64 = 120
+priv const LIVE_LOST: u64 = u64.MAX
 
 @derive(std.Json)
 priv struct LiveRequest { op: str, name: str = "", epoch: u64 = 0, model: str = "" }
 
 @derive(std.Json)
-priv struct LiveReply { status: str, model: str = "", epoch: u64 = 0, selection: Vec<u64> = [], view: str = "", outcome: str = "", auto: bool = false }
+priv struct LiveReply {
+    status: str, model: str = "", epoch: u64 = 0, document: u64 = 0, selection: Vec<u64> = [],
+    view: str = "", outcome: str = "", changes: str = "", auto: bool = false,
+}
 
 priv struct LiveLink {
     fd: Option<std.os.Fd> = .None,
     pending: std.bytes.Bytes = std.bytes.Bytes.new(),
     name: str = "An agent",
     refused: bool = false,
+    document: u64 = 0,
+    seen: u64 = 0,
 }
 
 priv fn live_drop(mut link: LiveLink) needs { std.sys.Fs } {
     if link.fd.take() is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
     link.pending.clear()
+    if link.document != 0 { link.document = LIVE_LOST }
+    link.seen = 0
 }
 
 priv fn live_end(move link: LiveLink) needs { std.sys.Fs } {
@@ -62,7 +70,7 @@ priv fn live_path() -> str needs { std.sys.Env } {
 }
 
 priv fn live_state(mut link: LiveLink) -> LiveReply needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } fails { Refusal } {
-    if link.refused { fail refuse("Error: the user refused this session.") }
+    if link.refused { fail refuse("Error: the user refused or ended this session. Ask them before starting another one.") }
     if link.fd is .None {
         let opened = try { Option<std.os.Fd>.Some(std.sys.Unix.connect(live_path())?) } catch { std.sys.IoError { .. } => .None }
         let .Some(fd) = move opened else { fail refuse("Error: no Studio is open for this user. Start studio and try again.") }
@@ -71,12 +79,12 @@ priv fn live_state(mut link: LiveLink) -> LiveReply needs { std.sys.Env, std.sys
         let _ = live_ask(mut link, LiveRequest { op: "hello", name: link.name.clone() })?
     }
     for _ in 0..LIVE_TRIES {
-        let reply = live_ask(mut link, LiveRequest { op: "state" })?
+        let reply = live_ask(mut link, LiveRequest { op: "state", epoch: link.seen })?
         if reply.status == "ok" { return move reply }
         if reply.status != "asking" {
             link.refused = true
             live_drop(mut link)
-            fail refuse("Error: the user refused this session.")
+            fail refuse("Error: the user refused or ended this session. Ask them before starting another one.")
         }
         std.sys.Clock.sleep(std.time.Duration { ns: LIVE_WAIT_NS })
     }
@@ -89,22 +97,44 @@ priv fn live_note(state: LiveReply) -> str {
     "studio: ${state.view}, $picked, ${if state.auto { "auto accept" } else { "changes wait for the user" }}$outcome"
 }
 
+priv fn live_changes(changes: str) -> str { if changes == "" { "" } else { "\nChanged since your last call:\n$changes" } }
+
+priv fn live_verdict(reply: LiveReply, text: str) -> str {
+    let changes = live_changes(reply.changes)
+    match reply.status {
+        "applied" | "waiting" => "${reply.outcome}\n$text$changes",
+        "unchanged" => "nothing waits in Studio: the document already matches this result$changes",
+        "conflict" => "Conflict, nothing was applied: ${reply.outcome}. Someone else changed this after you read it. Check it, then run again if the edit still makes sense.$changes",
+        "stale" => "Nothing was applied: Studio moved on while this ran. Read the model and run again.",
+        "asking" => "Nothing was applied: Studio is asking the user to allow this session again.",
+        _ => "Nothing was applied: ${reply.status}.",
+    }
+}
+
 priv fn live_picture(source: str, request: RenderArguments) -> Vec<u8> needs { std.tasks.Tasks } fails { std.Malformed, std.json.Bad, hemaform.BuildingError } {
     let b = std.json.decode<hemaform.Building>(source)?
     let scene = design_scene(b)?
     design_render(b, mut scene, request)?
 }
 
-priv fn live_tool(mut link: LiveLink, line: str, mut history: Vec<Snapshot>, again: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+priv fn live_tool(mut link: LiveLink, line: str, mut history: Vec<Snapshot>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let found = try live_state(mut link)
     let state = match move found {
         .Ok(reply) => move reply,
         .Err(refusal) => return mcp_text(live_request_id(line), refusal.message, true),
     }
+    let moved = link.document != 0 && link.document != state.document
+    link.document = state.document
+    if moved {
+        history.clear()
+        if live_tool_name(line) == "run" {
+            return mcp_text(live_request_id(line), "Nothing was applied: Studio opened or reloaded a document after your last call. Read the model and run again.", true)
+        }
+    }
     mcp_remember(mut history, state.model)
     let defaults = agent_rules()
     let outcome = mcp_handle(.Some(state.model.clone()), line, history.view_of(), state.selection.view_of(), defaults.view_of())
-    let McpOutcome { response, text, write, view, id: answered, .. } = move outcome
+    let McpOutcome { response, text, write, look, view, id: answered } = move outcome
     if view is .Some(request) {
         let drawn = try { live_picture(state.model, request)? } catch {
             std.Malformed {} | std.json.Bad { .. } | hemaform.BuildingError.Version
@@ -114,22 +144,22 @@ priv fn live_tool(mut link: LiveLink, line: str, mut history: Vec<Snapshot>, aga
         }
         return mcp_image(answered, drawn.view_of())
     }
+    let weather = if look is .Some(_) { "\nThe weather and light of the scene were not changed: a live session edits the model only." } else { "" }
     if write is .Some(document) {
         let proposed = try live_ask(mut link, LiveRequest { op: "propose", epoch: state.epoch, model: document.clone() })
-        let status = match move proposed {
-            .Ok(reply) => reply.status.clone(),
-            .Err(refusal) => return mcp_text(answered, refusal.message, true),
+        return match move proposed {
+            .Ok(reply) => mcp_text(answered, "${live_verdict(reply, text)}$weather", !(["applied", "waiting", "unchanged"].any({ s => s == reply.status }))),
+            .Err(refusal) => mcp_text(answered, refusal.message, true),
         }
-        if status == "stale" && !again { return live_tool(mut link, line, mut history, true) }
-        let said = match status {
-            "applied" => "applied in Studio as one undo step",
-            "waiting" => "shown in Studio, waiting for the user to accept; read reports what they decide",
-            _ => "not shown: $status",
-        }
-        return mcp_text(answered, "$said\n$text", status != "applied" && status != "waiting")
     }
     if text.is_empty() { return response }
-    mcp_text(answered, "$text\n${live_note(state)}", false)
+    link.seen = state.epoch
+    mcp_text(answered, "$text\n${live_note(state)}${live_changes(state.changes)}$weather", false)
+}
+
+priv fn live_tool_name(line: str) -> str {
+    let request = std.json.decode<std.json.Value>(line) ?? { return "" }
+    if request.get_view("params") is .Some(params) { mcp_string(params, "name") ?? "" } else { "" }
 }
 
 priv fn live_request_id(line: str) -> str {
@@ -157,7 +187,7 @@ priv fn live_serve(mut link: LiveLink, line: [u8], mut history: Vec<Snapshot>) n
         if request.is_empty() { return }
         let (method, name) = live_method(request)
         if method == "initialize" && !name.is_empty() { link.name = move name }
-        if method == "tools/call" { live_tool(mut link, request, mut history, false) } else { mcp_handle(.None, request, [], [], []).response.clone() }
+        if method == "tools/call" { live_tool(mut link, request, mut history) } else { mcp_handle(.None, request, [], [], []).response.clone() }
     } catch {
         std.Malformed {} => mcp_error("null", -32700, "Parse error"),
     }

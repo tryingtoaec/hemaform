@@ -2,18 +2,37 @@ namespace studio
 
 priv const LIVE_LINE_MAX: u64 = 67108864
 priv const LIVE_WAIT_MS: u64 = 30
+priv const LIVE_CLIENTS: u64 = 8
 
 @derive(std.Json)
 priv struct LiveRequest { op: str, name: str = "", epoch: u64 = 0, model: str = "" }
 
 @derive(std.Json)
-priv struct LiveReply { status: str, model: str = "", epoch: u64 = 0, selection: Vec<u64> = [], view: str = "", outcome: str = "", auto: bool = false }
+priv struct LiveReply {
+    status: str, model: str = "", epoch: u64 = 0, document: u64 = 0, selection: Vec<u64> = [],
+    view: str = "", outcome: str = "", changes: str = "", auto: bool = false,
+}
+
+priv struct LiveClient {
+    fd: std.os.Fd,
+    id: u64,
+    name: str = "",
+    path: str = "",
+    allowed: bool = false,
+    refused: bool = false,
+    ending: bool = false,
+    scanned: u64 = 0,
+    input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    output: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+}
 
 priv struct Live {
     listener: Option<std.os.Fd> = .None,
-    client: Option<std.os.Fd> = .None,
+    clients: Vec<LiveClient>,
     path: str = "",
-    input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    serial: u64 = 0,
+    documents: u64 = 0,
 }
 
 priv fn live_path() -> str needs { std.sys.Env } {
@@ -22,121 +41,352 @@ priv fn live_path() -> str needs { std.sys.Env } {
     "$dir/hemaform/live.sock"
 }
 
+priv fn live_none() -> Live { Live { clients: Vec.new_linear<LiveClient>() } }
+
 priv fn live_open() -> Live needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } {
     let path = live_path()
-    if path == "" { return Live {} }
+    if path == "" { return live_none() }
     let other = try { Option<std.os.Fd>.Some(std.sys.Unix.connect(path)?) } catch { std.sys.IoError { .. } => .None }
-    if move other is .Some(fd) { std.sys.Fs.close_quiet(move fd); return Live {} }
-    try { std.sys.Fs.make_dir_all(std.path.parent(path) catch { std.NotFound {} => "" })? } catch { std.sys.IoError { .. } => return Live {} }
+    if move other is .Some(fd) { std.sys.Fs.close_quiet(move fd); return live_none() }
+    try { std.sys.Fs.make_dir_all(std.path.parent(path) catch { std.NotFound {} => "" })? } catch { std.sys.IoError { .. } => return live_none() }
     let listener = remote_listen(path)
-    Live { listener: move listener, path: move path }
+    Live { listener: move listener, clients: Vec.new_linear<LiveClient>(), path: move path }
+}
+
+priv fn live_hang_up(move client: LiveClient) needs { std.sys.Fs } {
+    let LiveClient { fd, .. } = move client
+    std.sys.Fs.close_quiet(move fd)
 }
 
 priv fn live_close(move live: Live) needs { std.sys.Fs } {
-    let Live { listener, client, path, .. } = move live
-    if move client is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    let Live { listener, clients, path, .. } = move live
+    clients.drain_with { move client => live_hang_up(move client) }
     if move listener is .Some(fd) {
         std.sys.Fs.close_quiet(move fd)
         try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
     }
 }
 
-priv fn live_reply(status: str) -> str { std.json.encode(LiveReply { status: status.clone() }) }
+priv fn live_waits(live: Live) -> bool { live.clients.len_linear() > 0 }
 
-priv fn live_name(name: str) -> str {
+priv fn live_reply(status: str, outcome: str = "", changes: str = "") -> str {
+    std.json.encode(LiveReply { status: status.clone(), outcome: outcome.clone(), changes: changes.clone() })
+}
+
+priv fn live_name(s: Studio, id: u64, name: str) -> str {
     let out = ""
     for c in name.chars() {
         let code: u32 = c
         if code >= 32 && code != 127 && out.len() < 32 { out.push_char(c) }
     }
-    if out.trim() == "" { "An agent" } else { out }
+    if out.trim() == "" { out = "An agent" }
+    let next = out.clone()
+    let copy: u64 = 2
+    while s.programs.agents.any({ a => a.id != id && a.name == next }) { next = "$out $copy"; copy += 1 }
+    next
 }
 
-priv fn live_answer(mut s: Studio, line: str) -> str {
+priv fn live_at(s: Studio, id: u64) -> Option<u64> { s.programs.agents.find_index { a => a.id == id } }
+
+priv fn live_document(s: Studio) -> hemaform.Building {
+    if s.programs.preview is .Some(shown) { shown.building.clone() } else { s.doc.building.clone() }
+}
+
+priv fn live_quiet(s: Studio) -> bool {
+    s.programs.preview is .None && s.programs.held is .None && !s.chat.busy && !pane_dragging(s) && s.chrome.editing == "" && s.draw.anchor is .None
+}
+
+priv fn live_shows(s: Studio, id: u64) -> bool { if s.programs.preview is .Some(shown) { shown.client == id } else { false } }
+
+priv fn live_renumbered(list: [(u64, u64)]) -> str {
+    if list.is_empty() { return "" }
+    "; new elements were renumbered: ${std.text.join(["#$was is now #$now" for (was, now) in list], ", ")}"
+}
+
+priv fn live_changes(before: hemaform.Building, now: hemaform.Building) -> str {
+    let labels = hemaform.changed_records(before, now)
+    if labels.is_empty() { return "" }
+    let text = now.changes_since(before)
+    if text == "" { std.text.join(labels, ", ") } else { text }
+}
+
+priv fn live_rebase(mut s: Studio, at: u64) {
+    let epoch = s.doc.epoch
+    let .Some(offer) = s.programs.agents[at].offer.take() else { return }
+    if offer.epoch == epoch { s.programs.agents[at].offer = .Some(move offer); return }
+    let document = live_document(s)
+    let merge = hemaform.merge_models(offer.root, offer.model, document)
+    if !merge.conflicts.is_empty() {
+        let labels = std.text.join(merge.conflicts, ", ")
+        s.programs.agents[at].outcome = "your waiting proposal was withdrawn because it no longer fits: $labels; read and run it again"
+        s.notices.text = "${s.programs.agents[at].name}: proposal withdrawn, $labels changed"
+        return
+    }
+    if hemaform.changed_records(document, merge.model).is_empty() {
+        s.programs.agents[at].outcome = "the document already has everything in your last proposal"
+        return
+    }
+    offer.note.push(live_renumbered(merge.renumbered.view_of()))
+    let difference = merge.model.difference(document)
+    let hemaform.Merge { model, .. } = move merge
+    offer.model = move model
+    offer.root = move document
+    offer.epoch = epoch
+    offer.added = difference.added.len()
+    offer.changed = difference.changed.len()
+    offer.removed = difference.removed.len()
+    s.programs.agents[at].offer = .Some(move offer)
+}
+
+priv fn live_present(mut s: Studio, at: u64) -> bool {
+    let id = s.programs.agents[at].id
+    if live_shows(s, id) { return true }
+    programs_discard(mut s)
+    live_rebase(mut s, at)
+    let .Some(offer) = s.programs.agents[at].offer else { return false }
+    let model = offer.model.clone()
+    let name = s.programs.agents[at].name.clone()
+    if programs_propose(mut s, move model, name, true, id) { return true }
+    s.programs.agents[at].offer = .None
+    s.programs.agents[at].outcome = "your proposal cannot be drawn and was withdrawn"
+    false
+}
+
+priv fn live_accepted(mut s: Studio, id: u64) {
+    let .Some(at) = live_at(s, id) else { return }
+    let note = if s.programs.agents[at].offer is .Some(offer) { offer.note.clone() } else { "" }
+    s.programs.agents[at].offer = .None
+    s.programs.agents[at].outcome = "the user accepted the last proposal$note"
+}
+
+priv fn live_decide(mut s: Studio, id: u64, serial: u64, yes: bool) -> () fails { hemaform.BuildingError } {
+    let .Some(at) = live_at(s, id) else { return }
+    let current = if s.programs.agents[at].offer is .Some(offer) { offer.serial } else { 0u64 }
+    if current != serial || current == 0 || (yes && !live_shows(s, id)) {
+        s.notices.text = "This proposal changed. Look at it again."
+        return
+    }
+    if yes { programs_accept(mut s)?; return }
+    if live_shows(s, id) { programs_discard(mut s) }
+    s.programs.agents[at].offer = .None
+    s.programs.agents[at].outcome = "the user discarded the last proposal"
+}
+
+priv fn live_revoke(mut s: Studio, id: u64) {
+    if live_shows(s, id) { programs_discard(mut s) }
+    let .Some(at) = live_at(s, id) else { return }
+    let name = s.programs.agents[at].name.clone()
+    s.programs.agents[at] = Agent { id, name: move name, drop: true }
+}
+
+priv fn live_settle(mut s: Studio) {
+    if s.programs.preview is .Some(_) || pane_dragging(s) || s.programs.held is .Some(_) { return }
+    for at in 0..s.programs.agents.len() { live_rebase(mut s, at) }
+    if !live_quiet(s) { return }
+    for at in 0..s.programs.agents.len() {
+        let agent: view Agent = s.programs.agents[at]
+        if !agent.auto || !(agent.offer is .Some(offer) && offer.auto) { continue }
+        if live_present(mut s, at) { programs_accept(mut s) catch { _ => s.notices.text = "The proposal does not fit this model." } }
+        return
+    }
+}
+
+priv fn live_state(mut s: Studio, at: u64, token: u64, seen: u64) -> str {
+    live_rebase(mut s, at)
+    let document = live_document(s)
+    let waiting = s.programs.agents[at].offer is .Some(_)
+    let view = if s.programs.agents[at].offer is .Some(offer) { offer.model.clone() } else { document.clone() }
+    let title = document.level_title(s.cam.level)
+    let picked = [id for id in selection(s) if document.element(id).is_some() && view.element(id).is_some()]
+    let shown = "${remote_mode(s.cam.mode)} view, level $title"
+    let serial = s.programs.document
+    let agent = std.mem.replace(mut s.programs.agents[at], Agent {})
+    if seen != 0 && seen == agent.token { agent.known = agent.view.clone() }
+    if agent.view is .Some(before) {
+        if !hemaform.changed_records(before, view).is_empty() { agent.revision += 1 }
+    } else { agent.revision = document.revision }
+    view.revision = agent.revision
+    let changes = if agent.known is .Some(known) { live_changes(known, view) } else { "" }
+    let outcome = if waiting { "your proposal is waiting for the user and is included here" } else { agent.outcome.clone() }
+    let reply = LiveReply { status: "ok", model: std.json.encode(view), epoch: token, document: serial, selection: move picked, view: move shown, outcome: move outcome, changes: move changes, auto: agent.auto }
+    agent.token = token
+    agent.root = .Some(move document)
+    agent.view = .Some(move view)
+    s.programs.agents[at] = move agent
+    std.json.encode(reply)
+}
+
+priv fn live_refuse_edit(mut agent: Agent, labels: [str]) -> str {
+    let changes = if agent.known is .Some(known) && agent.view is .Some(view) { live_changes(known, view) } else { "" }
+    agent.known = agent.view.clone()
+    live_reply("conflict", std.text.join([label.clone() for label in labels], ", "), changes)
+}
+
+priv fn live_propose(mut s: Studio, at: u64, request: LiveRequest) -> str {
+    let id = s.programs.agents[at].id
+    if request.epoch == 0 || request.epoch != s.programs.agents[at].token { return live_reply("stale") }
+    let decoded = try std.json.decode<hemaform.Building>(request.model)
+    let .Ok(model) = move decoded else { return live_reply("bad request") }
+    let .Some(view) = s.programs.agents[at].view else { return live_reply("stale") }
+    let .Some(root) = s.programs.agents[at].root else { return live_reply("stale") }
+    if s.programs.agents[at].known is .Some(known) {
+        let moved = hemaform.changed_records(known, view)
+        let clash = [label.clone() for label in hemaform.changed_records(view, model) if moved.contains(label)]
+        if !clash.is_empty() { return live_refuse_edit(mut s.programs.agents[at], clash.view_of()) }
+    }
+    let document = live_document(s)
+    let merge = hemaform.merge_models(root, model, document)
+    if !merge.conflicts.is_empty() { return live_refuse_edit(mut s.programs.agents[at], merge.conflicts.view_of()) }
+    let drawn = try modeled(merge.model)
+    if drawn.is_err() { return live_reply("the model cannot be drawn") }
+    let changes = if s.programs.agents[at].known is .Some(known) { live_changes(known, view) } else { "" }
+    let note = live_renumbered(merge.renumbered.view_of())
+    let empty = hemaform.changed_records(document, merge.model).is_empty()
+    let hemaform.Merge { model: next, .. } = move merge
+    let difference = next.difference(document)
+    let visible = live_shows(s, id)
+    if visible { programs_discard(mut s) }
+    s.programs.serial += 1
+    let agent = std.mem.replace(mut s.programs.agents[at], Agent {})
+    agent.token = 0
+    agent.revision += 1
+    agent.outcome = ""
+    next.revision = agent.revision
+    agent.view = .Some(next.clone())
+    agent.known = .Some(next.clone())
+    let auto = agent.auto
+    agent.offer = if empty { .None } else { .Some(Offer {
+        serial: s.programs.serial, root: move document, model: move next, epoch: s.doc.epoch, auto, note: note.clone(),
+        added: difference.added.len(), changed: difference.changed.len(), removed: difference.removed.len(),
+    }) }
+    s.programs.agents[at] = move agent
+    if empty { return live_reply("unchanged", "", changes) }
+    let free = live_quiet(s)
+    if !free && !visible { return live_reply("waiting", "queued in Studio until the user opens it$note", changes) }
+    if !live_present(mut s, at) { return live_reply("the model cannot be drawn") }
+    if !auto || !free { return live_reply("waiting", "shown in Studio, waiting for the user to accept$note", changes) }
+    let accepted = try programs_accept(mut s)
+    if accepted.is_err() { return live_reply("the model cannot be drawn") }
+    live_reply("applied", "applied in Studio as one undo step$note", changes)
+}
+
+priv fn live_answer(mut s: Studio, id: u64, token: u64, line: str) -> str {
     let decoded = try std.json.decode<LiveRequest>(line)
     let .Ok(request) = move decoded else { return live_reply("bad request") }
-    if request.op == "hello" {
-        if !s.programs.agent.allowed {
-            s.programs.agent.name = live_name(request.name)
-            s.programs.agent.asked = true
-            return live_reply("asking")
-        }
-        return live_reply("ok")
+    if request.op == "hello" && live_at(s, id) is .None {
+        let name = live_name(s, id, request.name)
+        s.programs.agents.push(Agent { id, name: move name, asked: true })
+        return live_reply("asking")
     }
-    if s.programs.agent.drop { return live_reply("refused") }
-    if !s.programs.agent.allowed { return live_reply(if s.programs.agent.asked { "asking" } else { "refused" }) }
-    if request.op == "state" {
-        let preview = s.programs.preview is .Some(_)
-        let building = if s.programs.preview is .Some(shown) && !shown.agent { std.json.encode(shown.building) } else { std.json.encode(s.doc.building) }
-        let view = "${remote_mode(s.cam.mode)} view, level ${s.doc.building.level_title(s.cam.level)}"
-        let outcome = if preview { "a proposal is waiting for the user" } else { s.programs.agent.outcome.clone() }
-        return std.json.encode(LiveReply { status: "ok", model: building, epoch: s.doc.epoch, selection: selection(s), view, outcome, auto: s.programs.agent.auto })
+    let .Some(at) = live_at(s, id) else { return live_reply("bad request") }
+    if s.programs.agents[at].drop { return live_reply("refused") }
+    if !s.programs.agents[at].allowed { return live_reply("asking") }
+    match request.op {
+        "hello" => live_reply("ok"),
+        "state" => live_state(mut s, at, token, request.epoch),
+        "propose" => live_propose(mut s, at, request),
+        _ => live_reply("bad request"),
     }
-    if request.op == "propose" {
-        if request.epoch != s.doc.epoch { return live_reply("stale") }
-        programs_discard(mut s)
-        let decoded = try std.json.decode<hemaform.Building>(request.model)
-        let .Ok(model) = move decoded else { return live_reply("bad request") }
-        if !programs_propose(mut s, move model, s.programs.agent.name, true) { return live_reply("the model cannot be drawn") }
-        if !s.programs.agent.auto {
-            s.programs.agent.outcome = ""
-            return live_reply("waiting")
-        }
-        let accepted = try programs_accept(mut s)
-        return live_reply(if accepted.is_ok() { "applied" } else { "the model cannot be drawn" })
-    }
-    live_reply("bad request")
 }
 
-priv fn live_gone(mut live: Live, mut s: Studio) needs { std.sys.Fs } {
-    if live.client.take() is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
-    live.input.clear()
-    if s.programs.preview is .Some(shown) && shown.agent { programs_discard(mut s) }
-    s.programs.agent = Agent {}
+priv fn live_remember(mut live: Live, mut s: Studio) {
+    let fresh = s.programs.document == 0
+    if fresh { live.documents += 1; s.programs.document = live.documents }
+    for i in 0..live.clients.len_linear() {
+        let client: view LiveClient = live.clients[i]
+        if live_at(s, client.id) is .Some(at) {
+            let allowed = s.programs.agents[at].allowed
+            if live.clients[i].allowed != allowed { live.clients[i].allowed = allowed }
+            if s.programs.agents[at].drop { live.clients[i].refused = true }
+            if live.clients[i].path != s.doc.path { live.clients[i].path = s.doc.path.clone() }
+            continue
+        }
+        if !fresh || client.name == "" { continue }
+        let same = client.allowed && client.path != "" && client.path == s.doc.path
+        s.programs.agents.push(Agent {
+            id: client.id, name: client.name.clone(), asked: !same && !client.refused, allowed: same && !client.refused, drop: client.refused,
+            outcome: "Studio opened or reloaded the document; a proposal that was waiting is gone",
+        })
+    }
 }
 
-priv fn live_accept(mut live: Live) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
-    let .Some(listener) = live.listener else { return }
+priv fn live_accept(mut live: Live) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    let .Some(listener) = live.listener else { return false }
     try {
         let fd = std.sys.Unix.accept(listener)?
         let theirs = try { Option<u32>.Some(std.sys.Unix.peer(fd)?.uid()) } catch { std.sys.IoError { .. } => .None }
-        if live.client.is_none() && theirs.is_some() && theirs == remote_uid() {
-            try { std.sys.Net.set_nonblocking(fd, true)? } catch { std.sys.IoError { .. } => () }
-            live.input.clear()
-            let old = std.mem.replace(mut live.client, .Some(move fd))
-            if move old is .Some(stale) { std.sys.Fs.close_quiet(move stale) }
+        let ready = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+        if ready && live.clients.len_linear() < LIVE_CLIENTS && theirs.is_some() && theirs == remote_uid() {
+            live.serial += 1
+            live.clients.push_linear(LiveClient { fd: move fd, id: live.serial })
         } else { std.sys.Fs.close_quiet(move fd) }
-    } catch { std.sys.IoError { .. } => () }
+        true
+    } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn live_read(mut live: Live) -> (Option<str>, bool) needs { std.sys.Net } {
+priv fn live_read(mut client: LiveClient) -> (Option<str>, bool) needs { std.sys.Net } {
     let gone = false
-    if live.client is .Some(fd) {
-        try {
-            if std.sys.Net.recv_upto(fd, mut live.input, 1048576)? == 0 { gone = true }
-        } catch { std.sys.IoError { kind: .WouldBlock, .. } => (), std.sys.IoError { .. } => gone = true }
-    }
-    if live.input.len() > LIVE_LINE_MAX { gone = true }
-    let bytes = live.input.view_of()
-    for i in 0..bytes.len() {
+    let from = client.scanned
+    try {
+        if std.sys.Net.recv_upto(client.fd, mut client.input, 1048576)? == 0 { gone = true }
+    } catch { std.sys.IoError { kind: .WouldBlock, .. } => (), std.sys.IoError { .. } => gone = true }
+    if client.input.len() > LIVE_LINE_MAX { return (.None, true) }
+    let bytes = client.input.view_of()
+    for i in from..bytes.len() {
         if bytes[i] != 10u8 { continue }
         let line = remote_text(bytes[..i])
         let rest = std.bytes.Bytes.new()
         rest.push_bytes(bytes[i + 1..bytes.len()])
-        live.input = move rest
+        client.input = move rest
+        client.scanned = 0
         return (.Some(move line), false)
     }
+    client.scanned = client.input.len()
     (.None, gone)
 }
 
-priv fn live_send(live: Live, text: str) needs { std.sys.Net } {
-    let .Some(fd) = live.client else { return }
-    let out = std.bytes.Bytes.new()
-    out.push_str(text)
-    out.push_str("\n")
-    try {
-        std.sys.Net.set_nonblocking(fd, false)?
-        std.sys.Net.send(fd, out.view_of())?
-        std.sys.Net.set_nonblocking(fd, true)?
-    } catch { std.sys.IoError { .. } => () }
+priv fn live_flush(mut client: LiveClient) -> bool needs { std.sys.Net } {
+    while client.sent < client.output.len() {
+        try { client.sent += std.sys.Net.send_from(client.fd, client.output, client.sent)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return true,
+            std.sys.IoError { .. } => return false,
+        }
+    }
+    client.output.clear()
+    client.sent = 0
+    !client.ending
+}
+
+priv fn live_leave(mut s: Studio, id: u64) {
+    if live_shows(s, id) { programs_discard(mut s) }
+    s.programs.agents.retain { a => a.id != id }
+}
+
+priv fn live_turn(mut live: Live, mut s: Studio, mut job: ChatJob) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix } {
+    while live_accept(mut live) {}
+    live_remember(mut live, mut s)
+    let moved = false
+    let i: u64 = 0
+    while i < live.clients.len_linear() {
+        let id = live.clients[i].id
+        let (request, gone) = if live.clients[i].output.len() > 0 { (Option<str>.None, false) } else { live_read(mut live.clients[i]) }
+        if request is .Some(line) {
+            live.serial += 1
+            let cmds = ui.Cmds.new<Msg>()
+            handle(mut s, mut cmds, mut job, .Programs { event: .Live { client: id, token: live.serial, line } })
+            if live_at(s, id) is .Some(at) {
+                live.clients[i].name = s.programs.agents[at].name.clone()
+                if s.programs.agents[at].drop { live.clients[i].ending = true }
+            }
+            live.clients[i].output.push_str(std.mem.replace(mut s.programs.reply, ""))
+            live.clients[i].output.push_str("\n")
+            moved = true
+        }
+        let open = live_flush(mut live.clients[i])
+        if open && !gone { i += 1; continue }
+        live_leave(mut s, id)
+        live_hang_up(live.clients.swap_remove(i) catch { std.NotFound {} => return true })
+        moved = true
+    }
+    moved
 }
