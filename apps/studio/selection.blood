@@ -305,26 +305,27 @@ priv fn edge_touches(p: ui.canvas.Pt, q: ui.canvas.Pt, box: [f32; 4]) -> bool {
     from <= to
 }
 
-priv fn model_prisms(b: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], keep: Set<u64>) -> Vec<Prism> {
+priv fn span_prism(id: u64, r: Bounds) -> Prism {
+    let ring: Vec<hemaform.P2> = [hemaform.P2 { x: r.lx, y: r.ly }, hemaform.P2 { x: r.hx, y: r.ly }, hemaform.P2 { x: r.hx, y: r.hy }, hemaform.P2 { x: r.lx, y: r.hy }]
+    Prism { id, ring: move ring, low: hemaform.flat_slope(r.lz), high: hemaform.flat_slope(r.hz) }
+}
+
+priv fn model_prisms(b: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], keep: Set<u64>, exact: bool) -> Vec<Prism> {
     let at: Map<u64, u64> = Map.new()
     let hosts: Vec<u64> = []
     let spans: Vec<Bounds> = []
+    let out: Vec<Prism> = []
     for k in blocks {
         if !keep.contains(k.host) { continue }
-        let i = at.lookup(k.host) ?? hosts.len()
+        let i = if exact { hosts.len() } else { at.lookup(k.host) ?? hosts.len() }
         if i == hosts.len() {
-            at.insert(k.host, i)
+            if !exact { at.insert(k.host, i) }
             hosts.push(k.host)
             spans.push(bounds_none())
         }
         bounds_add(mut spans[i], k.x.to_f64(), k.y.to_f64(), k.z.to_f64(), (k.x + k.dx).to_f64(), (k.y + k.dy).to_f64(), (k.z + k.dz).to_f64())
     }
-    let out: Vec<Prism> = []
-    for i in 0..hosts.len() {
-        let r = spans[i]
-        let ring: Vec<hemaform.P2> = [hemaform.P2 { x: r.lx, y: r.ly }, hemaform.P2 { x: r.hx, y: r.ly }, hemaform.P2 { x: r.hx, y: r.hy }, hemaform.P2 { x: r.lx, y: r.hy }]
-        out.push(Prism { id: hosts[i], ring: move ring, low: hemaform.flat_slope(r.lz), high: hemaform.flat_slope(r.hz) })
-    }
+    for i in 0..hosts.len() { out.push(span_prism(hosts[i], spans[i])) }
     for solid in solids {
         if keep.contains(solid.host) { out.push(Prism { id: solid.host, ring: solid.base.clone(), low: solid.low, high: solid.high }) }
     }
@@ -339,6 +340,12 @@ priv fn model_prisms(b: hemaform.Building, blocks: [hemaform.Block], solids: [he
         for item in items {
             if !keep.contains(item.id) { continue }
             let .Some(level) = sheet_level(b, item.level) else { continue }
+            if exact {
+                for part in b.item_solids(item, level.elevation) {
+                    out.push(Prism { id: item.id, ring: part.solid.base.clone(), low: part.solid.low, high: part.solid.high })
+                }
+                continue
+            }
             let low = (level.elevation + item.z).to_f64()
             out.push(Prism { id: item.id, ring: hemaform.item_footprint(item), low: hemaform.flat_slope(low), high: hemaform.flat_slope(low + item.height.to_f64()) })
         }
@@ -362,6 +369,40 @@ priv fn eye_at(eye: ModelEye, p: SculptPoint) -> Option<ui.canvas.Pt> {
 
 priv fn prism_corner(p: hemaform.P2, slope: hemaform.Slope) -> SculptPoint { spot(p.x, p.y, slope.at(p)) }
 
+priv fn face_crosses(eye: ModelEye, face: [SculptPoint], box: [f32; 4]) -> bool {
+    if face.is_empty() { return false }
+    let .Some(from) = eye_at(eye, face[face.len() - 1]) else { return false }
+    let inside = false
+    for p in face {
+        let .Some(to) = eye_at(eye, p) else { return false }
+        if edge_touches(from, to, box) { return true }
+        if (from.y <= box[1]) != (to.y <= box[1]) && from.x + (to.x - from.x) * (box[1] - from.y) / (to.y - from.y) > box[0] { inside = !inside }
+        from = to
+    }
+    inside
+}
+
+priv fn prism_crosses(eye: ModelEye, prism: Prism, box: [f32; 4]) -> bool {
+    match eye {
+        .Rig { rig } if !rig.parallel => ring_crosses(eye, hemaform.clip_base(prism.ring.view_of(), rig.forward.x, rig.forward.y, -(rig.eye.x * rig.forward.x + rig.eye.y * rig.forward.y) - SCULPT_NEAR).view_of(), prism.low, prism.high, box),
+        _ => ring_crosses(eye, prism.ring.view_of(), prism.low, prism.high, box),
+    }
+}
+
+priv fn ring_crosses(eye: ModelEye, ring: [hemaform.P2], low: hemaform.Slope, high: hemaform.Slope, box: [f32; 4]) -> bool {
+    for slope in [low, high] {
+        let cap: Vec<SculptPoint> = [prism_corner(p, slope) for p in ring]
+        if face_crosses(eye, cap.view_of(), box) { return true }
+    }
+    for i in 0..ring.len() {
+        let p = ring[i]
+        let q = ring[(i + 1) % ring.len()]
+        let side: [SculptPoint; 4] = [prism_corner(p, low), prism_corner(q, low), prism_corner(q, high), prism_corner(p, high)]
+        if face_crosses(eye, side, box) { return true }
+    }
+    false
+}
+
 priv fn model_marquee(s: Studio, cam: Camera, w: f32, h: f32, box: [f32; 4], window: bool) -> Vec<u64> {
     let cut = s.browser.cut
     let model = if cut is .Some(c) { c.building } else { s.doc.building }
@@ -379,21 +420,16 @@ priv fn model_marquee(s: Studio, cam: Camera, w: f32, h: f32, box: [f32; 4], win
     let seen: Set<u64> = Set.new()
     let outside: Set<u64> = Set.new()
     let touched: Set<u64> = Set.new()
-    for prism in model_prisms(model, blocks, solids, keep) {
+    for prism in model_prisms(model, blocks, solids, keep, !window) {
+        if !window {
+            if !touched.contains(prism.id) && prism_crosses(eye, prism, box) { touched.insert(prism.id) }
+            continue
+        }
         seen.insert(prism.id)
-        let count = prism.ring.len()
-        for i in 0..count {
-            let p = prism.ring[i]
-            let q = prism.ring[(i + 1) % count]
-            let low = eye_at(eye, prism_corner(p, prism.low))
-            let high = eye_at(eye, prism_corner(p, prism.high))
-            for at in [low, high] {
+        for p in prism.ring {
+            for at in [eye_at(eye, prism_corner(p, prism.low)), eye_at(eye, prism_corner(p, prism.high))] {
                 let within = at is .Some(c) && c.x >= box[0] && c.x <= box[2] && c.y >= box[1] && c.y <= box[3]
                 if !within { outside.insert(prism.id) }
-            }
-            let ends = [(low, high), (low, eye_at(eye, prism_corner(q, prism.low))), (high, eye_at(eye, prism_corner(q, prism.high)))]
-            for (from, to) in ends {
-                if from is .Some(a) && to is .Some(b) && edge_touches(a, b, box) { touched.insert(prism.id) }
             }
         }
     }
@@ -413,7 +449,7 @@ priv fn model_outlines(s: Studio, mut mesh: Vec<ui.engine.TriInst>, cam: Camera,
     }
     let ink = sculpt_ink(0xff4354, 1.0)
     let drawn: u64 = 0
-    for prism in model_prisms(model, blocks, solids, keep) {
+    for prism in model_prisms(model, blocks, solids, keep, false) {
         let count = prism.ring.len()
         for i in 0..count {
             if drawn >= PICK_EDGES { return }
