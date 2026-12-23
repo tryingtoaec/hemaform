@@ -18,6 +18,7 @@ The first release, for Linux on x86-64.
 ### Agents and scripts
 
 - Save, replace or remove your DeepSeek key in AI chat. Studio, `ask` and `design` share the key. Exporting settings leaves it out.
+- See changes on the canvas while the assistant works. Stop discards the preview. If a request stalls after making changes, review the partial proposal.
 - Every change can be made from the command line or over MCP, and reviewed before it is saved.
 
 ### On your computer
