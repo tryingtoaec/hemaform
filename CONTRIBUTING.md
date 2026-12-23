@@ -80,7 +80,65 @@ Studio opens IFC files over 50 MB, or any IFC as `./studio model.ifc reference`,
 
 ## Connect an agent
 
-`./hemaform mcp house.json` serves the model over MCP on stdio. Agents can lay out and furnish rooms, define parametric components, place them and set their values, add stairs and roofs, check a design, render a view, and inspect, preview, apply, create and delete. Writes require the current revision and are refused if the file has changed.
+`./hemaform mcp house.json` serves the model over MCP on stdio with five tools: `read`, `run`, `render`, `check` and `export`. An agent changes the model by sending a program to `run`, which is atomic and answers with what changed; `preview` writes nothing. The language is also the resource `hemaform://language`. Pass `revision` to have a write refused if the file has changed.
+
+`bench agent OLD_BINARY NEW_BINARY` runs ten editing tasks against two `hemaform` builds and reports tokens, calls, time and whether each result is right.
+
+## Program the model
+
+The same programs run from the command line. Without `--apply` they only show what would change.
+
+```sh
+./hemaform run house.json -e 'set windows("bed") width+=200'
+./hemaform run house.json design.hfp --apply
+cp examples/umbral.json house.json
+./hemaform run house.json examples/procedures/fins.hfp face=123.north sun=300deg --keep fins --apply
+./hemaform run house.json fins spacing=900 --apply
+./hemaform run house.json --list
+```
+
+Lengths are millimetres or carry a unit, `x` is east and `y` north, and `#` starts a comment. This builds two storeys:
+
+```
+level 3000
+let ground = rect 10000 8000
+slab
+wall ground.south@6000 ground.north@6000
+room "Living" 2000,4000
+room "Kitchen" 8000,4000
+door "Living" "Kitchen"
+door ground.south at=2000 w=1000
+window ground.north n=3 w=1500
+level 3000
+rect 10000 8000
+slab
+window south n=2 w=1600
+roof gable
+on 1
+stair 6500,500 w=900 shape=straight
+```
+
+A command is a name followed by values and `key=value` pairs. A wall is named by a variable, by `name`, or by the side it faces. Queries take a level number, a room pattern, a side or a wall, and can be edited as a whole:
+
+```
+set walls(1) finish="stone"
+set doors("bath") width=800 finish="wood"
+del windows(south, 2)
+for r in rooms() { if r.area < 6m2 { print(r.name, r.area) } }
+```
+
+A stored procedure declares typed inputs and only creates. It reruns when an input or something it reads changes, keeping the id of every key (the command and its loop indices, or `key=`). A hand edit of a generated element stays as an exception, listed by `--list`; the command `rerun` changes inputs and `drop` removes a procedure.
+
+```
+input spacing: length = 1200 in 300..4000
+input face: face = "south"
+let f = face
+for i in 0..floor(f.length / spacing) {
+    box f.x+i*spacing,f.y-300,0 60 300 f.height level=f.level finish="wood"
+}
+```
+
+Input types are `length`, `angle`, `count`, `number`, `flag`, `text`, `choice ... of "a" "b"`, `element` and `face`. A run stops after two million steps, 400 000 list and text cells or 20 000 elements. There are no files, clock, network or recursion. The full command list is in `read q=help`; [examples/procedures](examples/procedures) has facade fins, a stair and bedroom furniture.
 
 ## Start from a layout
 
@@ -135,6 +193,7 @@ Settings has keyboard presets (Hemaform, Revit, Archicad, AutoCAD, SketchUp, Ble
 - A curtain wall drawn along a solid wall opens it and moves the opening with itself; Keep the wall in the notice closes it again.
 - Drag a wall's height arrow to change that wall, not the storey. Right-click a wall in plan to curve it through the clicked point or draw a room separator. Curved walls have a bulge handle; arcs are drawn with chords within 2 mm.
 - Double-click inside closed walls with Slab or Roof to cover the whole outline.
+- Grid (Ctrl+K "Grid axes") draws straight and arc axes, a rectangular grid from typed spacings such as `3x6000, 4500`, or a radial grid. Axes are numbered and lettered automatically, skipping I and O. Columns, walls and beams drawn near an axis or crossing stay on it: drag the axis, or type its distance to a neighbour, and they follow in one undo step. Select axes and choose Columns at crossings to fill a grid.
 - "Types and components" holds parametric components: furniture, parts and building elements. Each has typed parameters with limits and rules; placed instances follow the definition unless you give one its own value in Properties (or drag its edge), and Reset takes it back. Lengths are millimetres or carry a unit (`1.2 m`); expressions are unit checked and evaluate in micrometres, while stored sizes stay whole millimetres.
 - R turns a stair, F mirrors it and Tab changes its shape. A hole cut for a stair moves, resizes, copies and goes away with it. Tab also changes the door type.
 - With Push and pull, drag a wall face to move the wall. Joined walls, slabs and roofs follow. Hold Ctrl to change its thickness. Digits set the distance while dragging.
@@ -222,5 +281,5 @@ Build the tool once with `blood pkg fetch` and `blood build dev.main --release -
 - `./dev gate start DIR` copies the tree. Edit there, then `./dev gate submit PATHS... --message TEXT` checks the change and writes it back, or reports a conflict. See also `gate rebase`, `gate log` and `gate undo ID`.
 - `./dev drive [SCRIPT...]` runs Studio headless from `apps/dev/scripts`. `--update` records new golden images.
 - `./dev watch` rebuilds on save and restarts a Studio started with `--control`.
-- `./dev perf [--base REV]` prints only the benchmarks that moved, then measures Studio's frame times with `apps/dev/scripts/frames.drive` and fails when they are over budget. `-k frames` runs only the frame times. A running Studio answers `measure pan|zoom|hover|select|drag|orbit|type` on its control socket, and `HEMAFORM_FRAMES=report.txt` writes a frame time histogram of a real session on exit.
+- `./dev perf [--base REV]` prints only the benchmarks that moved, then measures Studio's frame times with `apps/dev/scripts/frames.drive` and fails when they are over budget. `-k frames` runs only the frame times. A running Studio answers `measure pan|zoom|hover|select|drag|orbit|type|switch|split|undo` on its control socket, and `HEMAFORM_FRAMES=report.txt` writes a frame time histogram of a real session on exit.
 - `./dev status` shows tree health and recent results.

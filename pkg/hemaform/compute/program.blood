@@ -1,0 +1,701 @@
+namespace hemaform
+
+priv const PROGRAM_SOURCE: u64 = 32768
+priv const PROGRAM_NEST: u64 = 40
+priv const PROGRAM_HEIGHT: u64 = 160
+
+pub const PROGRAM_NONE: u64 = 18446744073709551615
+
+@derive(Eq)
+pub struct ProgramError { line: u64, message: str }
+
+pub fn program_error(line: u64, message: str) -> ProgramError { ProgramError { line, message: message.clone() } }
+
+pub fn ProgramError.text(e: ProgramError) -> str {
+    if e.line == 0 { return e.message.clone() }
+    "line ${e.line}: ${e.message}"
+}
+
+pub fn program_closest(wanted: str, known: [str]) -> str {
+    let best = ""
+    let score: u64 = 3
+    for name in known {
+        if name == wanted || (name.len() > wanted.len() + 2) || (wanted.len() > name.len() + 2) { continue }
+        let found = program_distance(wanted, name)
+        if found < score && found < name.len() {
+            score = found
+            best = name.clone()
+        }
+    }
+    best
+}
+
+priv fn program_distance(a: str, b: str) -> u64 {
+    if a.len() > 40 || b.len() > 40 { return 40 }
+    let row: Vec<u64> = [i for i in 0..b.len() + 1]
+    for i in 0..a.len() {
+        let across = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let kept = across + if a.byte(i) == b.byte(j) { 0u64 } else { 1u64 }
+            across = row[j + 1]
+            row[j + 1] = std.num.min(kept, std.num.min(row[j] + 1, across + 1))
+        }
+    }
+    row[b.len()]
+}
+
+pub fn program_has(list: [str], wanted: str) -> bool {
+    for name in list { if name == wanted { return true } }
+    false
+}
+
+pub fn program_hint(wanted: str, known: [str]) -> str {
+    let near = program_closest(wanted, known)
+    if near.is_empty() { "" } else { "; did you mean '$near'?" }
+}
+
+@derive(Copy, Eq)
+priv enum ProgramTokenKind { Amount, Word, Text, Symbol, Newline, End }
+
+priv struct ProgramToken {
+    kind: ProgramTokenKind,
+    text: str,
+    line: u64,
+    before: bool,
+    after: bool = false,
+    amount: Quantity = .Number(0),
+}
+
+priv fn program_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+priv fn program_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn program_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+priv fn program_amount(value: f64, unit: str, line: u64) -> Quantity fails { ProgramError } {
+    if !(value.abs() < 1000000000.0) { fail program_error(line, "number too large; lengths are in millimetres") }
+    match unit {
+        "" => .Number((value * 1000000.0).round().to_i64()),
+        "mm" => .Distance(Length { um: (value * 1000.0).round().to_i64() }),
+        "cm" => .Distance(Length { um: (value * 10000.0).round().to_i64() }),
+        "m" => .Distance(Length { um: (value * 1000000.0).round().to_i64() }),
+        "m2" => .Surface(Area { um2: (value * 1000000000000.0).round().to_i64() }),
+        "deg" => .Angle((value * 100.0).round().to_i64()),
+        _ => fail program_error(line, "unknown unit '$unit'; use mm, cm, m, m2 or deg"),
+    }
+}
+
+priv fn program_lex(source: str) -> Vec<ProgramToken> fails { ProgramError } {
+    let out: Vec<ProgramToken> = []
+    let at: u64 = 0
+    let line: u64 = 1
+    let open: u64 = 0
+    let gap = true
+    let count = source.len()
+    while at < count {
+        let c = source.byte(at)
+        let from = at
+        if c == '#' {
+            while at < count && source.byte(at) != '\n' { at += 1 }
+            gap = true
+        } else if c == '\n' {
+            if open == 0 { out.push(ProgramToken { kind: .Newline, text: "end of line", line, before: gap }) }
+            line += 1
+            at += 1
+            gap = true
+        } else if program_space(c) {
+            at += 1
+            gap = true
+        } else {
+            let token = ProgramToken { kind: .Symbol, text: "", line, before: gap }
+            if program_digit(c) {
+                let value: f64 = 0.0
+                let scale: f64 = 1.0
+                let dotted = false
+                while at < count {
+                    let d = source.byte(at)
+                    if program_digit(d) {
+                        value = value * 10.0 + (d - '0').to_f64()
+                        if dotted { scale *= 10.0 }
+                    } else if d == '.' && !dotted && at + 1 < count && program_digit(source.byte(at + 1)) {
+                        dotted = true
+                    } else {
+                        break
+                    }
+                    at += 1
+                }
+                let unit_from = at
+                while at < count && (program_letter(source.byte(at)) || program_digit(source.byte(at))) { at += 1 }
+                token.kind = .Amount
+                token.amount = program_amount(value / scale, source[unit_from..at].clone(), line)?
+                token.text = source[from..at].clone()
+            } else if program_letter(c) {
+                while at < count && (program_letter(source.byte(at)) || program_digit(source.byte(at))) { at += 1 }
+                token.kind = .Word
+                token.text = source[from..at].clone()
+            } else if c == '"' {
+                at += 1
+                while at < count && source.byte(at) != '"' {
+                    if source.byte(at) == '\n' { line += 1 }
+                    at += 1
+                }
+                if at >= count { fail program_error(line, "text is missing its closing quote") }
+                token.kind = .Text
+                token.text = source[from + 1..at].clone()
+                at += 1
+            } else {
+                let pair = if at + 1 < count {
+                    let n = source.byte(at + 1)
+                    (c == '.' && n == '.') || (n == '=' && (c == '=' || c == '!' || c == '<' || c == '>' || c == '+' || c == '-'))
+                } else { false }
+                if !pair && c != '+' && c != '-' && c != '*' && c != '/' && c != '%' && c != '=' && c != '<' && c != '>' && c != '(' && c != ')'
+                    && c != '[' && c != ']' && c != '{' && c != '}' && c != ',' && c != '.' && c != ':' && c != '@' && c != ';' {
+                    fail program_error(line, "unexpected character; comments start with #")
+                }
+                at += if pair { 2u64 } else { 1u64 }
+                token.text = source[from..at].clone()
+                if c == '(' || c == '[' { open += 1 }
+                if (c == ')' || c == ']') && open > 0 { open -= 1 }
+            }
+            token.after = at < count && program_space(source.byte(at))
+            out.push(move token)
+            gap = false
+        }
+    }
+    out.push(ProgramToken { kind: .Newline, text: "end of line", line, before: true })
+    out.push(ProgramToken { kind: .End, text: "end of program", line, before: true })
+    out
+}
+
+@derive(Copy, Eq)
+pub enum ProgramOp { Or, And, Equal, Differ, Less, LessEqual, Greater, GreaterEqual, Range, Add, Sub, Mul, Div, Rest }
+
+@derive(Copy, Eq)
+pub enum ProgramAssign { Set, Add, Sub }
+
+@derive(Copy)
+pub enum ProgramNode {
+    Amount { q: Quantity },
+    Text { sym: u64 },
+    Truth { value: bool },
+    Nothing,
+    Name { sym: u64 },
+    Word { sym: u64 },
+    List { from: u64, count: u64 },
+    Record { from: u64, count: u64 },
+    Not { a: u64 },
+    Negate { a: u64 },
+    Binary { op: ProgramOp, a: u64, b: u64 },
+    Field { a: u64, sym: u64 },
+    Index { a: u64, b: u64 },
+    Offset { a: u64, b: u64 },
+    Call { sym: u64, from: u64, count: u64 },
+}
+
+@derive(Copy)
+pub struct ProgramArg { name: u64, op: ProgramAssign, node: u64 }
+
+@derive(Copy)
+pub struct ProgramBlock { from: u64 = 0, count: u64 = 0 }
+
+@derive(Copy)
+pub enum ProgramStatement {
+    Bind { sym: u64, value: u64, fresh: bool },
+    Update { sym: u64, op: ProgramAssign, value: u64 },
+    Put { target: u64, sym: u64, op: ProgramAssign, value: u64 },
+    For { sym: u64, over: u64, body: ProgramBlock },
+    While { when: u64, body: ProgramBlock },
+    If { when: u64, then: ProgramBlock, other: ProgramBlock },
+    Return { value: u64 },
+    Run { node: u64 },
+}
+
+pub struct ProgramFunction { sym: u64, params: Vec<u64>, body: ProgramBlock = ProgramBlock {} }
+
+pub struct ProgramInput {
+    name: str,
+    kind: str,
+    value: u64,
+    low: u64 = PROGRAM_NONE,
+    high: u64 = PROGRAM_NONE,
+    options: Vec<str> = [],
+    line: u64,
+}
+
+pub struct Program {
+    syms: Vec<str> = [],
+    nodes: Vec<ProgramNode> = [],
+    heights: Vec<u64> = [],
+    lines: Vec<u64> = [],
+    args: Vec<ProgramArg> = [],
+    statements: Vec<ProgramStatement> = [],
+    statement_lines: Vec<u64> = [],
+    order: Vec<u64> = [],
+    body: ProgramBlock = ProgramBlock {},
+    functions: Vec<ProgramFunction> = [],
+    inputs: Vec<ProgramInput> = [],
+}
+
+priv struct ProgramParser { tokens: Vec<ProgramToken>, at: u64 = 0, nest: u64 = 0, symbols: Map<str, u64>, out: Program = Program {} }
+
+priv fn ProgramParser.line(p: ProgramParser) -> u64 { p.tokens[p.at].line }
+
+priv fn ProgramParser.kind(p: ProgramParser) -> ProgramTokenKind { p.tokens[p.at].kind }
+
+priv fn ProgramParser.is(p: ProgramParser, word: str) -> bool {
+    let kind = p.tokens[p.at].kind
+    (kind == .Symbol || kind == .Word) && p.tokens[p.at].text == word
+}
+
+priv fn ProgramParser.next_is(p: ProgramParser, word: str) -> bool {
+    if p.at + 1 >= p.tokens.len() { return false }
+    let kind = p.tokens[p.at + 1].kind
+    (kind == .Symbol || kind == .Word) && p.tokens[p.at + 1].text == word
+}
+
+priv fn ProgramParser.take(mut p: ProgramParser, word: str) -> bool {
+    if !p.is(word) { return false }
+    p.at += 1
+    true
+}
+
+priv fn ProgramParser.fault(p: ProgramParser, message: str) -> ProgramError {
+    program_error(p.line(), message)
+}
+
+priv fn ProgramParser.expect(mut p: ProgramParser, word: str) -> () fails { ProgramError } {
+    if !p.take(word) { fail p.fault("expected '$word' before '${p.tokens[p.at].text}'") }
+}
+
+priv fn ProgramParser.intern(mut p: ProgramParser, name: str) -> u64 {
+    if p.symbols.lookup(name) is .Some(found) { return found }
+    let at = p.out.syms.len()
+    p.out.syms.push(name.clone())
+    p.symbols.insert(name.clone(), at)
+    at
+}
+
+priv fn ProgramParser.ident(mut p: ProgramParser, what: str) -> u64 fails { ProgramError } {
+    if p.kind() != .Word { fail p.fault("expected $what before '${p.tokens[p.at].text}'") }
+    let name = p.tokens[p.at].text.clone()
+    p.at += 1
+    p.intern(name)
+}
+
+priv fn ProgramParser.push(mut p: ProgramParser, node: ProgramNode, line: u64, below: u64) -> u64 fails { ProgramError } {
+    if below >= PROGRAM_HEIGHT { fail program_error(line, "expression is too long; split it with let") }
+    let id = p.out.nodes.len()
+    p.out.nodes.push(node)
+    p.out.lines.push(line)
+    p.out.heights.push(below + 1)
+    id
+}
+
+priv fn ProgramParser.tallest(p: ProgramParser, args: [ProgramArg]) -> u64 {
+    let top: u64 = 0
+    for a in args { top = std.num.max(top, p.out.heights[a.node]) }
+    top
+}
+
+priv fn ProgramParser.gather(mut p: ProgramParser, move args: Vec<ProgramArg>) -> (u64, u64) {
+    let from = p.out.args.len()
+    let count = args.len()
+    for a in args { p.out.args.push(a) }
+    (from, count)
+}
+
+priv fn ProgramParser.skip_lines(mut p: ProgramParser) {
+    while p.kind() == .Newline || p.is(";") { p.at += 1 }
+}
+
+priv fn ProgramParser.infix(p: ProgramParser, tight: bool) -> Option<(ProgramOp, u64)> {
+    let token = p.tokens[p.at].kind
+    if token != .Symbol && token != .Word { return .None }
+    let found: (ProgramOp, u64) = match p.tokens[p.at].text {
+        "or" => (.Or, 1),
+        "and" => (.And, 2),
+        "==" => (.Equal, 4),
+        "!=" => (.Differ, 4),
+        "<" => (.Less, 4),
+        "<=" => (.LessEqual, 4),
+        ">" => (.Greater, 4),
+        ">=" => (.GreaterEqual, 4),
+        ".." => (.Range, 5),
+        "+" => (.Add, 6),
+        "-" => (.Sub, 6),
+        "*" => (.Mul, 7),
+        "/" => (.Div, 7),
+        "%" => (.Rest, 7),
+        _ => return .None,
+    }
+    if tight {
+        if found.0 == .Greater || found.0 == .Less || found.0 == .LessEqual || found.0 == .GreaterEqual { return .None }
+        if p.tokens[p.at].before && !p.tokens[p.at].after { return .None }
+    }
+    .Some(found)
+}
+
+priv fn ProgramParser.expression(mut p: ProgramParser, floor: u64, tight: bool) -> u64 fails { ProgramError } {
+    p.nest += 1
+    if p.nest > PROGRAM_NEST { fail p.fault("expression nests too deeply; split it with let") }
+    let line = p.line()
+    let value = if p.take("not") {
+        let a = p.expression(4, tight)?
+        p.push(.Not { a }, line, p.out.heights[a])?
+    } else if p.take("-") {
+        let a = p.expression(8, tight)?
+        p.push(.Negate { a }, line, p.out.heights[a])?
+    } else {
+        p.postfix(tight)?
+    }
+    while p.infix(tight) is .Some((op, rank)) {
+        if rank < floor { break }
+        let at = p.line()
+        p.at += 1
+        let other = p.expression(rank + 1, tight)?
+        value = p.push(.Binary { op, a: value, b: other }, at, std.num.max(p.out.heights[value], p.out.heights[other]))?
+    }
+    p.nest -= 1
+    value
+}
+
+priv fn ProgramParser.postfix(mut p: ProgramParser, tight: bool) -> u64 fails { ProgramError } {
+    let value = p.primary(tight)?
+    loop {
+        if tight && p.tokens[p.at].before { break }
+        let line = p.line()
+        if p.take(".") {
+            let sym = p.ident("a field name")?
+            value = p.push(.Field { a: value, sym }, line, p.out.heights[value])?
+        } else if p.take("@") {
+            let other = if p.take("-") {
+                let a = p.primary(tight)?
+                p.push(.Negate { a }, line, p.out.heights[a])?
+            } else { p.primary(tight)? }
+            value = p.push(.Offset { a: value, b: other }, line, std.num.max(p.out.heights[value], p.out.heights[other]))?
+        } else if !p.tokens[p.at].before && p.take("[") {
+            let other = p.expression(0, false)?
+            p.expect("]")?
+            value = p.push(.Index { a: value, b: other }, line, std.num.max(p.out.heights[value], p.out.heights[other]))?
+        } else {
+            break
+        }
+    }
+    value
+}
+
+priv fn ProgramParser.primary(mut p: ProgramParser, tight: bool) -> u64 fails { ProgramError } {
+    let line = p.line()
+    let kind = p.kind()
+    if kind == .Amount {
+        let q = p.tokens[p.at].amount
+        p.at += 1
+        return p.push(.Amount { q }, line, 0)?
+    }
+    if kind == .Text {
+        let sym = p.intern(p.tokens[p.at].text.clone())
+        p.at += 1
+        return p.push(.Text { sym }, line, 0)?
+    }
+    if p.take("(") {
+        let inner = p.expression(0, false)?
+        p.expect(")")?
+        return inner
+    }
+    if p.take("[") {
+        let items: Vec<ProgramArg> = []
+        while !p.is("]") {
+            items.push(ProgramArg { name: PROGRAM_NONE, op: .Set, node: p.expression(0, false)? })
+            if !p.take(",") { break }
+        }
+        p.expect("]")?
+        let top = p.tallest(items.view_of())
+        let (from, count) = p.gather(move items)
+        return p.push(.List { from, count }, line, top)?
+    }
+    if p.take("{") { return p.record(line)? }
+    if kind != .Word { fail p.fault("expected a value before '${p.tokens[p.at].text}'") }
+    if p.take("true") { return p.push(.Truth { value: true }, line, 0)? }
+    if p.take("false") { return p.push(.Truth { value: false }, line, 0)? }
+    if p.take("none") { return p.push(.Nothing, line, 0)? }
+    let sym = p.ident("a name")?
+    if !p.tokens[p.at].before && p.take("(") {
+        let args: Vec<ProgramArg> = []
+        while !p.is(")") {
+            let name = PROGRAM_NONE
+            if p.kind() == .Word && p.next_is("=") {
+                name = p.ident("a name")?
+                p.at += 1
+            }
+            args.push(ProgramArg { name, op: .Set, node: p.expression(0, false)? })
+            if !p.take(",") { break }
+        }
+        p.expect(")")?
+        let top = p.tallest(args.view_of())
+        let (from, count) = p.gather(move args)
+        return p.push(.Call { sym, from, count }, line, top)?
+    }
+    p.push(if tight { ProgramNode.Word { sym } } else { ProgramNode.Name { sym } }, line, 0)?
+}
+
+priv fn ProgramParser.record(mut p: ProgramParser, line: u64) -> u64 fails { ProgramError } {
+    p.nest += 1
+    if p.nest > PROGRAM_NEST { fail p.fault("record nests too deeply") }
+    let fields: Vec<ProgramArg> = []
+    p.skip_lines()
+    while !p.is("}") {
+        if p.kind() != .Word && p.kind() != .Text { fail p.fault("expected a field name before '${p.tokens[p.at].text}'") }
+        let name = p.intern(p.tokens[p.at].text.clone())
+        p.at += 1
+        if !p.take(":") { p.expect("=")? }
+        p.skip_lines()
+        fields.push(ProgramArg { name, op: .Set, node: p.expression(0, false)? })
+        p.skip_lines()
+        if !p.take(",") { break }
+        p.skip_lines()
+    }
+    p.expect("}")?
+    p.nest -= 1
+    let top = p.tallest(fields.view_of())
+    let (from, count) = p.gather(move fields)
+    p.push(.Record { from, count }, line, top)?
+}
+
+priv fn ProgramParser.point(mut p: ProgramParser) -> u64 fails { ProgramError } {
+    let line = p.line()
+    let first = p.expression(0, true)?
+    if !p.is(",") { return first }
+    let items: Vec<ProgramArg> = [ProgramArg { name: PROGRAM_NONE, op: .Set, node: first }]
+    while p.take(",") { items.push(ProgramArg { name: PROGRAM_NONE, op: .Set, node: p.expression(0, true)? }) }
+    let top = p.tallest(items.view_of())
+    let (from, count) = p.gather(move items)
+    p.push(.List { from, count }, line, top)?
+}
+
+priv fn ProgramParser.command(mut p: ProgramParser) -> u64 fails { ProgramError } {
+    let line = p.line()
+    let sym = p.ident("a command")?
+    let args: Vec<ProgramArg> = []
+    loop {
+        if p.kind() == .Newline || p.kind() == .End || p.is(";") || p.is("}") { break }
+        if p.take(">") { continue }
+        let name = PROGRAM_NONE
+        let op: ProgramAssign = .Set
+        if p.kind() == .Word && (p.next_is("=") || p.next_is("+=") || p.next_is("-=")) {
+            name = p.ident("a name")?
+            if p.is("+=") { op = .Add }
+            if p.is("-=") { op = .Sub }
+            p.at += 1
+        }
+        args.push(ProgramArg { name, op, node: p.point()? })
+    }
+    let top = p.tallest(args.view_of())
+    let (from, count) = p.gather(move args)
+    p.push(.Call { sym, from, count }, line, top)?
+}
+
+priv fn program_keyword(word: str) -> bool {
+    for k in ["let", "for", "in", "if", "else", "while", "fn", "return", "input", "and", "or", "not", "true", "false", "none"] {
+        if k == word { return true }
+    }
+    false
+}
+
+priv fn ProgramParser.commands_here(p: ProgramParser) -> bool {
+    if p.kind() != .Word || program_keyword(p.tokens[p.at].text) || p.at + 1 >= p.tokens.len() { return false }
+    let kind = p.tokens[p.at + 1].kind
+    if !p.tokens[p.at + 1].before { return false }
+    if kind == .Amount || kind == .Text { return true }
+    if kind == .Word { return p.tokens[p.at + 1].text != "and" && p.tokens[p.at + 1].text != "or" }
+    if p.next_is("[") || p.next_is("{") { return true }
+    p.next_is("-") && !p.tokens[p.at + 1].after
+}
+
+priv fn ProgramParser.value_side(mut p: ProgramParser) -> u64 fails { ProgramError } {
+    if p.commands_here() { return p.command()? }
+    let line = p.line()
+    let first = p.expression(0, false)?
+    if !p.is(",") { return first }
+    let items: Vec<ProgramArg> = [ProgramArg { name: PROGRAM_NONE, op: .Set, node: first }]
+    while p.take(",") { items.push(ProgramArg { name: PROGRAM_NONE, op: .Set, node: p.expression(0, false)? }) }
+    let top = p.tallest(items.view_of())
+    let (from, count) = p.gather(move items)
+    p.push(.List { from, count }, line, top)?
+}
+
+priv fn ProgramParser.block(mut p: ProgramParser) -> ProgramBlock fails { ProgramError } {
+    p.nest += 1
+    if p.nest > PROGRAM_NEST { fail p.fault("blocks nest too deeply") }
+    p.expect("{")?
+    let held: Vec<u64> = []
+    p.skip_lines()
+    while !p.is("}") {
+        if p.kind() == .End { fail p.fault("missing '}'") }
+        held.push(p.statement()?)
+        p.skip_lines()
+    }
+    p.expect("}")?
+    p.nest -= 1
+    p.close(move held)
+}
+
+priv fn ProgramParser.close(mut p: ProgramParser, move held: Vec<u64>) -> ProgramBlock {
+    let from = p.out.order.len()
+    let count = held.len()
+    for s in held { p.out.order.push(s) }
+    ProgramBlock { from, count }
+}
+
+priv fn ProgramParser.add(mut p: ProgramParser, statement: ProgramStatement, line: u64) -> u64 {
+    let id = p.out.statements.len()
+    p.out.statements.push(statement)
+    p.out.statement_lines.push(line)
+    id
+}
+
+priv fn ProgramParser.branch(mut p: ProgramParser, line: u64) -> u64 fails { ProgramError } {
+    p.nest += 1
+    if p.nest > PROGRAM_NEST { fail p.fault("too many else if branches") }
+    let when = p.expression(0, false)?
+    let then = p.block()?
+    let other = ProgramBlock {}
+    let mark = p.at
+    p.skip_lines()
+    if p.take("else") {
+        if p.is("if") {
+            let nested = p.line()
+            p.at += 1
+            let held: Vec<u64> = [p.branch(nested)?]
+            other = p.close(move held)
+        } else {
+            other = p.block()?
+        }
+    } else {
+        p.at = mark
+    }
+    p.nest -= 1
+    p.add(.If { when, then, other }, line)
+}
+
+priv fn ProgramParser.statement(mut p: ProgramParser) -> u64 fails { ProgramError } {
+    let line = p.line()
+    if p.take("let") {
+        let sym = p.ident("a name")?
+        p.expect("=")?
+        let value = p.value_side()?
+        return p.add(.Bind { sym, value, fresh: true }, line)
+    }
+    if p.take("for") {
+        let sym = p.ident("a loop variable")?
+        p.expect("in")?
+        let over = p.expression(0, false)?
+        let body = p.block()?
+        return p.add(.For { sym, over, body }, line)
+    }
+    if p.take("while") {
+        let when = p.expression(0, false)?
+        let body = p.block()?
+        return p.add(.While { when, body }, line)
+    }
+    if p.take("if") { return p.branch(line)? }
+    if p.take("return") {
+        let value = if p.kind() == .Newline || p.is(";") || p.is("}") { p.push(.Nothing, line, 0)? } else { p.value_side()? }
+        return p.add(.Return { value }, line)
+    }
+    if p.is("fn") || p.is("input") { fail p.fault("'${p.tokens[p.at].text}' belongs at the top level") }
+    if p.kind() == .Word && (p.next_is("=") || p.next_is("+=") || p.next_is("-=")) {
+        let sym = p.ident("a name")?
+        let op: ProgramAssign = if p.is("+=") { .Add } else if p.is("-=") { .Sub } else { .Set }
+        p.at += 1
+        let value = p.value_side()?
+        if op == .Set { return p.add(.Bind { sym, value, fresh: false }, line) }
+        return p.add(.Update { sym, op, value }, line)
+    }
+    if p.kind() == .Word && !program_keyword(p.tokens[p.at].text) && p.at + 1 < p.tokens.len()
+        && !(!p.tokens[p.at + 1].before && (p.next_is("(") || p.next_is(".") || p.next_is("["))) {
+        let node = p.command()?
+        return p.add(.Run { node }, line)
+    }
+    let node = p.expression(0, false)?
+    if p.is("=") || p.is("+=") || p.is("-=") {
+        let op: ProgramAssign = if p.is("+=") { .Add } else if p.is("-=") { .Sub } else { .Set }
+        p.at += 1
+        let value = p.value_side()?
+        let .Field { a, sym } = p.out.nodes[node] else { fail program_error(line, "only names and fields can be assigned") }
+        return p.add(.Put { target: a, sym, op, value }, line)
+    }
+    p.add(.Run { node }, line)
+}
+
+priv fn ProgramParser.declaration(mut p: ProgramParser) -> () fails { ProgramError } {
+    let line = p.line()
+    let sym = p.ident("an input name")?
+    let name = p.out.syms[sym].clone()
+    for known in p.out.inputs {
+        if known.name == name { fail program_error(line, "input '$name' is declared twice") }
+    }
+    p.expect(":")?
+    if p.kind() != .Word { fail p.fault("expected an input type") }
+    let kind = p.tokens[p.at].text.clone()
+    let kinds: [str; 9] = ["length", "angle", "count", "number", "flag", "text", "choice", "element", "face"]
+    if !program_has(kinds, kind) {
+        fail p.fault("unknown input type '$kind'; use length, angle, count, number, flag, text, choice, element or face")
+    }
+    p.at += 1
+    p.expect("=")?
+    let input = ProgramInput { name: move name, kind, value: p.expression(6, false)?, line }
+    if p.is("in") || p.is("from") {
+        p.at += 1
+        input.low = p.expression(6, false)?
+        if !p.take("..") { p.expect("to")? }
+        input.high = p.expression(6, false)?
+    }
+    if p.take("of") {
+        while p.kind() == .Text || p.kind() == .Word {
+            input.options.push(p.tokens[p.at].text.clone())
+            p.at += 1
+            let _ = p.take(",")
+        }
+    }
+    if input.kind == "choice" && input.options.is_empty() { fail program_error(line, "a choice needs its options: of \"a\" \"b\"") }
+    p.out.inputs.push(move input)
+}
+
+priv fn ProgramParser.function(mut p: ProgramParser) -> () fails { ProgramError } {
+    let sym = p.ident("a function name")?
+    let params: Vec<u64> = []
+    let bracketed = p.take("(")
+    while p.kind() == .Word {
+        params.push(p.ident("a parameter")?)
+        let _ = p.take(",")
+    }
+    if bracketed { p.expect(")")? }
+    let at = p.out.functions.len()
+    p.out.functions.push(ProgramFunction { sym, params: move params })
+    p.out.functions[at].body = p.block()?
+}
+
+pub fn program_parse(source: str) -> Program fails { ProgramError } {
+    if source.len() > PROGRAM_SOURCE { fail program_error(0, "program is longer than $PROGRAM_SOURCE bytes") }
+    let parser = ProgramParser { tokens: program_lex(source)?, symbols: Map.new() }
+    let held: Vec<u64> = []
+    parser.skip_lines()
+    while parser.kind() != .End {
+        if parser.take("input") {
+            parser.declaration()?
+        } else if parser.take("fn") {
+            parser.function()?
+        } else {
+            held.push(parser.statement()?)
+        }
+        if parser.kind() != .Newline && !parser.is(";") && parser.kind() != .End {
+            fail parser.fault("unexpected '${parser.tokens[parser.at].text}'")
+        }
+        parser.skip_lines()
+    }
+    let body = parser.close(move held)
+    let ProgramParser { out, .. } = move parser
+    out.body = body
+    move out
+}

@@ -1,0 +1,391 @@
+namespace hemaform
+
+const PROCEDURE_PASSES: u64 = 4
+const PROCEDURE_LIMIT: u64 = 64
+
+@derive(std.Json, Eq)
+pub struct Procedure {
+    id: u64,
+    name: str,
+    source: str,
+    @std.Json(omit_empty)
+    values: Vec<Setting> = [],
+    @std.Json(omit_empty)
+    made: Vec<Made> = [],
+    @std.Json(omit_empty)
+    reads: Vec<str> = [],
+    seen: str = "",
+}
+
+pub struct ScriptRun {
+    model: Building,
+    printed: Vec<str> = [],
+    warnings: Vec<str> = [],
+    steps: u64 = 0,
+}
+
+pub fn Building.procedure_index(b: Building, name: str) -> Option<u64> {
+    for i in 0..b.procedures.len() {
+        if b.procedures[i].name == name || "${b.procedures[i].id}" == name { return .Some(i) }
+    }
+    .None
+}
+
+fn settings_copy(list: [Setting]) -> Vec<Setting> { [Setting { name: s.name.clone(), text: s.text.clone() } for s in list] }
+
+fn procedure_copy(p: Procedure) -> Procedure {
+    Procedure {
+        id: p.id, name: p.name.clone(), source: p.source.clone(), values: settings_copy(p.values.view_of()),
+        made: [Made { key: m.key.clone(), id: m.id, was: [v for v in m.was], finish: m.finish.clone(), own: settings_copy(m.own.view_of()) } for m in p.made],
+        reads: [r.clone() for r in p.reads], seen: p.seen.clone(),
+    }
+}
+
+fn procedure_digest(b: Building, p: Procedure, reads: [str]) -> str {
+    let without: Set<u64> = Set.new()
+    for m in p.made { without.insert(m.id) }
+    let parts: Vec<str> = []
+    for read in reads { parts.push("${b.read_digest(without, read)}") }
+    for m in p.made { parts.push(procedure_state(b, m)) }
+    "${b.read_digest_text(std.text.join(parts, ","))}"
+}
+
+fn Building.read_digest_text(b: Building, text: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    script_hash(h, text)
+}
+
+fn procedure_state(b: Building, m: Made) -> str {
+    if b.element(m.id).is_some() { "" } else { "-${m.id}" }
+}
+
+fn Building.replace_element(mut b: Building, element: Element) -> bool {
+    let id = Element.id(element)
+    let .Some(now) = b.element(id) else { return false }
+    if !Element.same_kind(now, element) { return false }
+    match element {
+        .Level(v) => { for x in mut b.levels { if x.id == id { x = v } } },
+        .Axis(v) => if move b.axes.take() is .Some(list) {
+            for x in mut list { if x.id == id { x = v.clone() } }
+            b.axes = .Some(move list)
+        },
+        .Wall(v) => { for x in mut b.walls { if x.id == id { x = v } } },
+        .Opening(v) => { for x in mut b.openings { if x.id == id { x = v } } },
+        .Plate(v) => { for x in mut b.plates { if x.id == id { x = v } } },
+        .Angled(v) => if move b.angled.take() is .Some(list) {
+            for x in mut list { if x.id == id { x = v } }
+            b.angled = .Some(move list)
+        },
+        .Stair(v) => if move b.stairs.take() is .Some(list) {
+            for x in mut list { if x.id == id { x = v } }
+            b.stairs = .Some(move list)
+        },
+        .Member(v) => if move b.members.take() is .Some(list) {
+            for x in mut list { if x.id == id { x = v.clone() } }
+            b.members = .Some(move list)
+        },
+        .Pitched(v) => if move b.pitched.take() is .Some(list) {
+            for x in mut list { if x.id == id { x = v.clone() } }
+            b.pitched = .Some(move list)
+        },
+        .Outline(v) => if move b.outlines.take() is .Some(list) {
+            for x in mut list { if x.id == id { x = v.clone() } }
+            b.outlines = .Some(move list)
+        },
+        .Item(v) => if move b.objects.take() is .Some(list) {
+            for x in mut list { if x.id == id { x = v.clone() } }
+            b.objects = .Some(move list)
+        },
+    }
+    true
+}
+
+fn procedure_overrides(b: Building, mut p: Procedure) {
+    for k in 0..p.made.len() {
+        procedure_override(b, mut p.made[k])
+    }
+}
+
+priv fn procedure_override(b: Building, mut m: Made) {
+        let .Some(element) = b.element(m.id) else {
+            if m.own.find_index({ o => o.name == "removed" }).is_none() { m.own.push(Setting { name: "removed", text: "true" }) }
+            return
+        }
+        let held = settings_copy(m.own.view_of())
+        held.retain { o => o.name != "removed" }
+        m.own = move held
+        let numbers = element_numbers(element)
+        for i in 0..std.num.min(numbers.len(), m.was.len()) {
+            let (name, value) = (numbers[i].0.clone(), numbers[i].1)
+            let at = m.own.find_index({ o => o.name == name })
+            let expected = if at is .Some(k) { std.num.parse_i64(m.own[k].text) ?? m.was[i] } else { m.was[i] }
+            if value == expected { continue }
+            if at is .Some(k) { m.own[k].text = "$value" } else { m.own.push(Setting { name: move name, text: "$value" }) }
+        }
+        let finish = b.finish_of(m.id)
+        let at = m.own.find_index({ o => o.name == "finish" })
+        let expected = if at is .Some(k) { m.own[k].text.clone() } else { m.finish.clone() }
+        if finish != expected {
+            if at is .Some(k) { m.own[k].text = move finish } else { m.own.push(Setting { name: "finish", text: move finish }) }
+        }
+}
+
+fn Building.run_procedure(mut b: Building, at: u64) -> ScriptRun fails { ProgramError } {
+    let p = procedure_copy(b.procedures[at])
+    procedure_overrides(b, mut p)
+    let program = program_parse(p.source)?
+    let base = b.clone()
+    let own: Vec<u64> = [m.id for m in p.made]
+    let mine: Set<u64> = Set.new()
+    for id in own { mine.insert(id) }
+    let kept: Vec<Aperture> = [o for o in base.openings if mine.contains(o.host) && !mine.contains(o.id)]
+    let high = base.high_id()
+    base.erase(own.view_of())
+    let host = script_host(move base)
+    host.procedure = true
+    host.next = std.num.max(high, b.high_id())
+    host.settings = settings_copy(p.values.view_of())
+    for i in 0..p.made.len() { host.old_at.insert(p.made[i].key.clone(), i) }
+    host.old = [Made { key: m.key.clone(), id: m.id, was: [v for v in m.was], finish: m.finish.clone(), own: settings_copy(m.own.view_of()) } for m in p.made]
+    let outcome = program_run(program, program_heap(), mut host)?
+    let produced: Set<u64> = Set.new()
+    for m in host.made { if m.own.find_index({ o => o.name == "removed" }) is .None { produced.insert(m.id) } }
+    let gone: Vec<u64> = [id for id in own if !produced.contains(id) && b.element(id).is_some()]
+    let lost: u64 = 0
+    for o in kept {
+        if gone.contains(o.host) { lost += 1 }
+    }
+    b.erase(gone.view_of())
+    for m in host.made {
+        if !produced.contains(m.id) { continue }
+        let .Some(element) = host.model.element(m.id) else { continue }
+        if !b.replace_element(element) {
+            if b.element(m.id).is_some() { b.erase([m.id]) }
+            b.put(element, 1000000000, [])
+        }
+        let finish = host.model.finish_of(m.id)
+        if finish != b.finish_of(m.id) { paint_on(mut b, m.id, finish) }
+        let name = host.model.name_of(m.id)
+        if !name.is_empty() && name != b.name_of(m.id) { name_on(mut b, m.id, name) }
+    }
+    b.retire(host.next)
+    let warnings: Vec<str> = [n.clone() for n in host.notes]
+    if lost > 0 { warnings.push("$lost openings added by hand were on walls ${p.name} no longer makes, and are gone") }
+    let ScriptHost { made, reads, .. } = move host
+    p.made = move made
+    p.reads = move reads
+    p.seen = procedure_digest(b, p, p.reads.view_of())
+    b.procedures[at] = move p
+    let ProgramOutcome { printed, steps, .. } = move outcome
+    ScriptRun { model: b.clone(), printed: move printed, warnings: move warnings, steps }
+}
+
+fn paint_on(mut b: Building, id: u64, finish: str) {
+    let coats: Vec<ElementFinish> = b.finishes.take().unwrap_or([])
+    if b.element(id) is .Some(.Item(_)) {
+        if !coats.is_empty() { b.finishes = .Some(move coats) }
+        return
+    }
+    coats.retain { c => c.host != id }
+    if !finish.is_empty() { coats.push(ElementFinish { host: id, finish: finish.clone() }) }
+    if !coats.is_empty() { b.finishes = .Some(move coats) }
+}
+
+fn name_on(mut b: Building, id: u64, name: str) {
+    let names: Vec<ElementName> = b.names.take().unwrap_or([])
+    names.retain { n => n.host != id }
+    names.push(ElementName { host: id, name: name.clone() })
+    b.names = .Some(move names)
+}
+
+pub fn Building.settle_procedures(mut b: Building) -> Vec<str> fails { ProgramError } {
+    let report: Vec<str> = []
+    if b.procedures.is_empty() { return move report }
+    for _ in 0..PROCEDURE_PASSES {
+        let again = false
+        for i in 0..b.procedures.len() {
+            let now = procedure_digest(b, b.procedures[i], b.procedures[i].reads.view_of())
+            if now == b.procedures[i].seen { continue }
+            let name = b.procedures[i].name.clone()
+            let ran = try b.run_procedure(i)
+            match move ran {
+                .Ok(run) => {
+                    report.push("reran $name")
+                    for w in run.warnings { report.push(w.clone()) }
+                    again = true
+                },
+                .Err(e) => fail program_error(0, "procedure $name, ${e.text()}"),
+            }
+        }
+        if !again { return move report }
+    }
+    report.push("procedures still change each other after $PROCEDURE_PASSES passes")
+    move report
+}
+
+pub fn Building.define_procedure(mut b: Building, name: str, source: str, values: [Setting]) -> ScriptRun fails { ProgramError } {
+    if name.is_empty() || name.len() > 60 { fail program_error(0, "a procedure needs a name of 1 to 60 characters") }
+    let program = program_parse(source)?
+    for v in values {
+        let known: Vec<str> = [input.name.clone() for input in program.inputs]
+        if !known.contains(v.name) { fail program_error(0, "$name has no input '${v.name}'${program_hint(v.name, known.view_of())}") }
+    }
+    let at: u64 = 0
+    if b.procedure_index(name) is .Some(found) {
+        at = found
+        b.procedures[at].source = source.clone()
+        b.procedures[at].values = merged_settings(b.procedures[at].values.view_of(), values)
+        let known: Vec<str> = [input.name.clone() for input in program.inputs]
+        let held = settings_copy(b.procedures[at].values.view_of())
+        held.retain { v => known.contains(v.name) }
+        b.procedures[at].values = move held
+    } else {
+        if b.procedures.len() >= PROCEDURE_LIMIT { fail program_error(0, "a document holds at most $PROCEDURE_LIMIT procedures") }
+        let id: u64 = 0
+        for p in b.procedures { id = std.num.max(id, p.id) }
+        at = b.procedures.len()
+        b.procedures.push(Procedure { id: id + 1, name: name.clone(), source: source.clone(), values: settings_copy(values) })
+    }
+    b.run_procedure(at)?
+}
+
+fn merged_settings(old: [Setting], next: [Setting]) -> Vec<Setting> {
+    let out = settings_copy(old)
+    for v in next {
+        out.retain { s => s.name != v.name }
+        if !v.text.is_empty() { out.push(Setting { name: v.name.clone(), text: v.text.clone() }) }
+    }
+    out
+}
+
+pub fn Building.set_procedure_inputs(mut b: Building, name: str, values: [Setting]) -> ScriptRun fails { ProgramError } {
+    let .Some(at) = b.procedure_index(name) else {
+        let known: Vec<str> = [p.name.clone() for p in b.procedures]
+        fail program_error(0, "no procedure '$name'${program_hint(name, known.view_of())}")
+    }
+    let source = b.procedures[at].source.clone()
+    let title = b.procedures[at].name.clone()
+    b.define_procedure(title, source, values)?
+}
+
+pub fn Building.drop_procedure(mut b: Building, name: str, keep: bool) -> bool {
+    let .Some(at) = b.procedure_index(name) else { return false }
+    let ids: Vec<u64> = [m.id for m in b.procedures[at].made]
+    let _ = b.procedures.remove(at) catch { std.NotFound {} => { assert false } }
+    if !keep { b.erase(ids.view_of()) }
+    true
+}
+
+pub fn Building.release_exceptions(mut b: Building, name: str) -> ScriptRun fails { ProgramError } {
+    let .Some(at) = b.procedure_index(name) else { fail program_error(0, "no procedure '$name'") }
+    for k in 0..b.procedures[at].made.len() {
+        let id = b.procedures[at].made[k].id
+        let found = b.element(id)
+        let finish = b.finish_of(id)
+        b.procedures[at].made[k].own.clear()
+        let .Some(element) = move found else {
+            b.procedures[at].made[k].key = ""
+            continue
+        }
+        b.procedures[at].made[k].was = [v for (_, v) in element_numbers(element)]
+        b.procedures[at].made[k].finish = move finish
+    }
+    let kept = procedure_copy(b.procedures[at]).made
+    kept.retain { m => !m.key.is_empty() }
+    b.procedures[at].made = move kept
+    b.run_procedure(at)?
+}
+
+pub fn Building.procedure_report(b: Building) -> str {
+    let out = ""
+    let live = b.clone()
+    for i in 0..live.procedures.len() {
+        let p = procedure_copy(live.procedures[i])
+        procedure_overrides(live, mut p)
+        out.push("procedure \"${p.name}\": ${p.made.len()} elements")
+        let parsed = try program_parse(p.source)
+        if parsed.ok() is .Some(program) {
+            for input in program.inputs {
+                let given = p.values.find_index({ v => v.name == input.name })
+                let shown = if given is .Some(k) { "=${p.values[k].text}" } else { "" }
+                out.push(", ${input.name}:${input.kind}$shown")
+            }
+        }
+        out.push("\n")
+        let listed: u64 = 0
+        for m in p.made {
+            if m.own.is_empty() { continue }
+            listed += 1
+            if listed > 20 { continue }
+            out.push("  exception #${m.id} (${m.key}):")
+            for o in m.own { out.push(" ${o.name}=${o.text}") }
+            out.push("\n")
+        }
+        if listed > 20 { out.push("  ${listed - 20} more exceptions\n") }
+    }
+    out
+}
+
+pub fn Building.script_check(b: Building, touched: [(u64, u64)]) -> () fails { ProgramError } {
+    let done = try b.geometry()
+    let .Err(cause) = move done else { return }
+    let why = building_refusal(cause)
+    let low: u64 = 0
+    let high = touched.len()
+    if b.builds_without(touched, 0) {
+        while high - low > 1 {
+            let middle = (low + high) / 2
+            if b.builds_without(touched, middle) { low = middle } else { high = middle }
+        }
+        let (id, line) = touched[low]
+        if b.element(id) is .Some(element) { fail program_error(line, "${element_word(element)} #$id is rejected: $why") }
+    }
+    fail program_error(0, "the result is rejected: $why")
+}
+
+fn Building.builds_without(b: Building, touched: [(u64, u64)], keep: u64) -> bool {
+    let trial = b.clone()
+    let gone: Vec<u64> = [touched[i].0 for i in keep..touched.len() if trial.element(touched[i].0).is_some()]
+    trial.erase(gone.view_of())
+    let built = try trial.geometry()
+    built.is_ok()
+}
+
+fn building_refusal(e: BuildingError) -> str {
+    match e {
+        .Version => "unsupported document version",
+        .Duplicate => "duplicate id",
+        .MissingLevel => "it needs a level; write: level 3000",
+        .MissingWall => "its wall is missing",
+        .Dimensions => "a size or position is out of range",
+        .Opening => "an opening does not fit its wall",
+        .Stranded { opening } => "opening #$opening no longer fits its wall",
+        .Collision => "it overlaps another element; move it or connect walls end to end",
+        .UnknownField => "it has an unknown kind",
+        .Conflict => "it conflicts with another change",
+    }
+}
+
+pub fn ScriptHost.seal(move host: ScriptHost) -> (Building, Vec<str>) fails { ProgramError } {
+    let ScriptHost { model, touched, notes, stamp, .. } = move host
+    if stamp == 0 { return (move model, move notes) }
+    if model.parametric is .Some(table) {
+        if table.pruned(model) is .Some(kept) { model.set_parametric(move kept) }
+        let _ = model.drive()
+    }
+    let reran = model.settle_procedures()?
+    model.script_check(touched.view_of())?
+    let warnings: Vec<str> = move notes
+    for line in reran { warnings.push(line.clone()) }
+    (move model, move warnings)
+}
+
+pub fn Building.run_script(b: Building, source: str, values: [Setting]) -> ScriptRun fails { ProgramError } {
+    let program = program_parse(source)?
+    let host = script_host(b.clone())
+    host.settings = settings_copy(values)
+    let outcome = program_run(program, program_heap(), mut host)?
+    let (model, warnings) = host.seal()?
+    let ProgramOutcome { printed, steps, .. } = move outcome
+    ScriptRun { model: move model, printed: move printed, warnings: move warnings, steps }
+}

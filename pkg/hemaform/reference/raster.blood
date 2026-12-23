@@ -5,7 +5,11 @@ priv const REF_BAND: u64 = 32
 priv const REF_FAR_AWAY: f32 = -3.0e38
 
 @derive(Copy)
-pub struct RefCamera { eye: R3, right: R3, up: R3, forward: R3, focal: f32, ortho: bool = false, near: f32 = 100.0, sun: R3 = R3 { x: 0.0, y: 0.0, z: 0.0 } }
+pub struct RefCamera { eye: R3, right: R3, up: R3, forward: R3, focal: f32, ortho: bool = false, near: f32 = 100.0, sun: R3 = R3 { x: 0.0, y: 0.0, z: 0.0 }, clip: Option<[f32; 4]> = .None }
+
+priv const REF_CLIP_SLACK: f32 = 0.6
+
+const REF_SHOWN: [u32; 0] = []
 
 @derive(Copy)
 pub struct RefPixel { depth: f32, color: u32, hit: u32 }
@@ -47,7 +51,18 @@ priv fn ref_view(c: RefCamera, x: f32, y: f32, z: f32) -> R3 {
     rgb3(ref_dot(d, c.right), ref_dot(d, c.up), ref_dot(d, c.forward))
 }
 
-priv fn ref_cull(model: RefModel, camera: RefCamera, width: u64, height: u64, smallest: f32, level: Option<u32>, from: u64, to: u64) -> Vec<RefSeenPlace> {
+priv fn ref_side(plane: [f32; 4], lo: R3, hi: R3) -> (f32, f32) {
+    let near = std.f32.min(plane[0] * lo.x, plane[0] * hi.x) + std.f32.min(plane[1] * lo.y, plane[1] * hi.y) + std.f32.min(plane[2] * lo.z, plane[2] * hi.z) - plane[3]
+    let far = std.f32.max(plane[0] * lo.x, plane[0] * hi.x) + std.f32.max(plane[1] * lo.y, plane[1] * hi.y) + std.f32.max(plane[2] * lo.z, plane[2] * hi.z) - plane[3]
+    (near, far)
+}
+
+priv fn ref_listed(list: [u32], id: u32) -> bool {
+    for held in list { if held == id { return true } }
+    false
+}
+
+priv fn ref_cull(model: RefModel, camera: RefCamera, width: u64, height: u64, smallest: f32, level: Option<u32>, hidden: [u32], from: u64, to: u64) -> Vec<RefSeenPlace> {
     let out: Vec<RefSeenPlace> = []
     let half_w = width.to_f32() / 2.0
     let half_h = height.to_f32() / 2.0
@@ -55,6 +70,8 @@ priv fn ref_cull(model: RefModel, camera: RefCamera, width: u64, height: u64, sm
     for i in from..to {
         let p = model.places[i]
         if level is .Some(only) && p.level != only { continue }
+        if camera.clip is .Some(plane) { let (near, _) = ref_side(plane, p.lo, p.hi); if near > REF_CLIP_SLACK { continue } }
+        if ref_listed(hidden, p.product) { continue }
         let center = ref_view(camera, (p.lo.x + p.hi.x) * 0.5, (p.lo.y + p.hi.y) * 0.5, (p.lo.z + p.hi.z) * 0.5)
         let dx = p.hi.x - p.lo.x
         let dy = p.hi.y - p.lo.y
@@ -231,6 +248,9 @@ priv fn ref_band(model: RefModel, camera: RefCamera, places: [RefSeenPlace], mut
     let half_h = height.to_f32() / 2.0
     let view: Vec<R3> = []
     let screen: Vec<R3> = []
+    let side: Vec<f32> = []
+    let poly: Vec<R3> = []
+    let kept: Vec<R3> = []
     for seen in places {
         let index = seen.place
         let closest = if camera.ortho { -seen.near } else if seen.near > camera.near { 1.0 / seen.near } else { 3.0e38 }
@@ -258,6 +278,18 @@ priv fn ref_band(model: RefModel, camera: RefCamera, places: [RefSeenPlace], mut
         let zo = az.x * ox + az.y * oy + az.z * oz
         view.clear()
         screen.clear()
+        side.clear()
+        let plane: [f32; 4] = camera.clip ?? [0.0, 0.0, 0.0, 0.0]
+        let sliced = if camera.clip is .Some(_) { let (_, far) = ref_side(plane, place.lo, place.hi); far > REF_CLIP_SLACK } else { false }
+        if sliced {
+            for k in mesh.from.to_u64()..mesh.to.to_u64() {
+                let p = model.points[k]
+                let wx = m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3]
+                let wy = m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7]
+                let wz = m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11]
+                side.push(plane[0] * wx + plane[1] * wy + plane[2] * wz - plane[3] - REF_CLIP_SLACK)
+            }
+        }
         for k in mesh.from.to_u64()..mesh.to.to_u64() {
             let p = model.points[k]
             let v = rgb3(xx * p.x + xy * p.y + xz * p.z + xo, yx * p.x + yy * p.y + yz * p.z + yo, zx * p.x + zy * p.y + zz * p.z + zo)
@@ -274,7 +306,8 @@ priv fn ref_band(model: RefModel, camera: RefCamera, places: [RefSeenPlace], mut
             let a = view[i]
             let b = view[j]
             let c = view[k]
-            if a.z >= camera.near && b.z >= camera.near && c.z >= camera.near {
+            let whole = !sliced || side[i] <= 0.0 && side[j] <= 0.0 && side[k] <= 0.0
+            if whole && a.z >= camera.near && b.z >= camera.near && c.z >= camera.near {
                 let p = screen[i]
                 let q = screen[j]
                 let s = screen[k]
@@ -282,12 +315,31 @@ priv fn ref_band(model: RefModel, camera: RefCamera, places: [RefSeenPlace], mut
                 ref_fill(camera, mut band, width, top, rows, p, q, s, a, b, c, place.color, hit)
                 continue
             }
-            if a.z < camera.near && b.z < camera.near && c.z < camera.near { continue }
-            let corners: [R3; 3] = [a, b, c]
-            let kept: Vec<R3> = []
-            for e in 0..3u64 {
-                let u = corners[e]
-                let v = corners[(e + 1) % 3]
+            poly.clear()
+            if whole {
+                poly.push(a)
+                poly.push(b)
+                poly.push(c)
+            } else {
+                if side[i] > 0.0 && side[j] > 0.0 && side[k] > 0.0 { continue }
+                let corners: [R3; 3] = [a, b, c]
+                let far: [f32; 3] = [side[i], side[j], side[k]]
+                for e in 0..3u64 {
+                    let u = corners[e]
+                    let v = corners[(e + 1) % 3]
+                    let du = far[e]
+                    let dv = far[(e + 1) % 3]
+                    if du <= 0.0 { poly.push(u) }
+                    if (du <= 0.0) != (dv <= 0.0) {
+                        let s = du / (du - dv)
+                        poly.push(rgb3(u.x + (v.x - u.x) * s, u.y + (v.y - u.y) * s, u.z + (v.z - u.z) * s))
+                    }
+                }
+            }
+            kept.clear()
+            for e in 0..poly.len() {
+                let u = poly[e]
+                let v = poly[(e + 1) % poly.len()]
                 if u.z >= camera.near { kept.push(ref_project(camera, half_w, half_h, u)) }
                 if (u.z >= camera.near) != (v.z >= camera.near) {
                     let s = (camera.near - u.z) / (v.z - u.z)
@@ -300,7 +352,7 @@ priv fn ref_band(model: RefModel, camera: RefCamera, places: [RefSeenPlace], mut
     }
 }
 
-pub fn ref_draw(model: RefModel, camera: RefCamera, width: u64, height: u64, mut pixels: Vec<RefPixel>, smallest: f32, level: Option<u32>) -> () needs { std.tasks.Tasks } {
+pub fn ref_draw(model: RefModel, camera: RefCamera, width: u64, height: u64, mut pixels: Vec<RefPixel>, smallest: f32, level: Option<u32>, hidden: [u32] = REF_SHOWN) -> () needs { std.tasks.Tasks } {
     let size = width * height
     let clear = RefPixel { depth: REF_FAR_AWAY, color: 0x1b1d22u32, hit: 0u32 }
     if pixels.len() != size {
@@ -313,7 +365,7 @@ pub fn ref_draw(model: RefModel, camera: RefCamera, width: u64, height: u64, mut
         ranges.push(at)
         at += 4096
     }
-    let seen = lanes_map_tiles(ranges.view_of(), 1, |from| ref_cull(model, camera, width, height, smallest, level, from, std.num.min(model.places.len(), from + 4096)))
+    let seen = lanes_map_tiles(ranges.view_of(), 1, |from| ref_cull(model, camera, width, height, smallest, level, hidden, from, std.num.min(model.places.len(), from + 4096)))
     let found: Vec<RefSeenPlace> = []
     for part in seen { for s in part { found.push(s) } }
     let keys: Vec<u64> = []

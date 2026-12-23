@@ -1,0 +1,244 @@
+namespace hf
+
+priv const AGENT_LANGUAGE: str = """
+Hemaform program language. Lengths are mm (also 2.4m, 90deg). x east, y north. Newline or ; ends a statement; # comment.
+Command: name args key=value, separated by spaces. Points x,y. Inside args write no spaces around operators, or both.
+`let v = command`, `v = expr`, `for x in list|0..n { }`, `if c { } else { }`, `while c { }`, `fn f a b { return .. }`, `print(..)`.
+
+Create (on the current level):
+level 3000            adds a storey on top (height), becomes current
+on 2                  go to the second storey
+rect 10000 8000       4 outer walls (outer size) at=x,y t=250 -> {south,east,north,west}
+wall 0,0 > 8000,0 > n 6000 > close     centrelines; e n w s steps; t= h=
+wall south@4000 north@4000 t=100       partition: wall@distance is a point
+door south at=2000 w=900 h=2100        at = centre along wall; mid, end, negative from end
+door "Living" "Kitchen"                 door in the shared wall
+window south n=3 w=1500 h=1400 sill=900   or every=2500; window "Bed" side=east
+room "Living" 2000,2000                 names the enclosed space at the point
+slab                  floor under the walls;  roof [flat|gable|hip|shed] overhang=400 rise=
+stair in="Hall"       or stair x,y  w=1000 shape=u|l|straight turn=0..3 (risers automatic)
+item sofa "Living" south      kind against a room side; or item desk 3000,2000 angle=90deg
+column x,y size=200; beam x,y x2,y2; box x,y,z dx dy dz kind=finish
+component "Table"; place "Table" x,y leg=60; component {name:"x", width:.., depth:.., height:.., parts:[..]}
+furnish all; layout {width:8400, height:2800, rows:[{depth:3600, cuts:[]}]}; copy 1
+grid x="3x6000" y="4500,3000" columns=true ; axes() -> {name x y x2 y2}
+site 60000; survey csv "x,y,z.."; grade 1500; path 0,0 5000,0; look weather=rain hour=18
+
+Select (level number, "room" pattern, side, or wall as arguments):
+walls() doors() windows() openings() items() rooms() levels() slabs() roofs() stairs() boxes() el(id)
+windows("bed")  walls(south, 1)  items("sofa")  doors(wall)
+Fields: .id .x .y .width .height .length .area .sill .at .level .kind .name; a list maps: windows().width
+Wall refs: an element, a name, or south|north|east|west (outermost on this level).
+
+Edit:
+set windows("bed") width+=200          also = and -=; w h d t at are short names
+set walls(south) t=300 finish="stone"
+x.width = 900 ; del windows("bath") ; finish walls() stone ; name x "front"
+param bay 3000 ; drive 101 span "bay*2" ; rule "Doors" door_width min=800
+relate align [101,102] x ; variant "wide" save=true (without save: apply)
+
+Procedures (run keep="name" stores the program; it reruns when inputs or what it reads change):
+input spacing: length = 600 in 200..2000      types: length angle count number flag text choice element face
+input side: choice = "u" of "u" "l"           face = "south" or "104.south"; element = 104
+Stored programs only create. Keys come from loop indices (or key=[..]), so ids and hand edits survive reruns.
+rerun "fins" spacing=500 ; drop "fins" keep=true ; procedures
+face(wall,"south") -> {x y ux uy nx ny length height z azimuth level}; room_at(level,x,y)
+min max abs floor ceil round sqrt sin cos atan2 len sum push contains
+"""
+
+priv struct AgentRun {
+    model: hemaform.Building,
+    report: str,
+    changed: bool,
+    look: Option<hemaform.RenderAtmosphere> = .None,
+}
+
+priv struct AgentHost { core: hemaform.ScriptHost, look: Option<hemaform.RenderAtmosphere> = .None }
+
+priv const AGENT_WORDS: [str; 11] = ["grid", "furnish", "layout", "copy", "site", "survey", "grade", "path", "look", "relate", "variant"]
+
+priv fn agent_fail(heap: hemaform.ProgramHeap, message: str) -> hemaform.ProgramError {
+    heap.fault(std.text.strip_prefix(message, "Error: ") ?? message)
+}
+
+priv fn agent_json(heap: hemaform.ProgramHeap, args: [hemaform.ProgramArgument], positional: [str]) -> str fails { hemaform.ProgramError } {
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    for a in args {
+        let name = a.name.clone()
+        if name.is_empty() {
+            if at >= positional.len() { fail heap.fault("too many values") }
+            name = positional[at].clone()
+            at += 1
+        }
+        parts.push("${std.json.encode(name)}:${hemaform.program_json(heap, a.value, 0)?}")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn AgentHost.word(mut host: AgentHost, mut heap: hemaform.ProgramHeap, name: str, args: [hemaform.ProgramArgument]) -> () fails { hemaform.ProgramError } {
+    if host.core.procedure { fail heap.fault("$name belongs in a one-off program") }
+    try { host.tool(mut heap, name, args)? } catch {
+        Refusal { message } => fail agent_fail(heap, message),
+        std.json.Bad { field, expected, .. } => fail heap.fault("$name field ${field ?? "?"}: expected $expected"),
+        hemaform.ProgramError { line, message } => fail hemaform.ProgramError { line, message: message.clone() },
+        _ => fail heap.fault("$name was rejected by the model"),
+    }
+    host.core.next = std.num.max(host.core.next, host.core.model.high_id())
+    host.core.stamp += 1
+}
+
+priv fn AgentHost.tool(mut host: AgentHost, mut heap: hemaform.ProgramHeap, name: str, args: [hemaform.ProgramArgument]) -> () fails {
+    Refusal, std.json.Bad, hemaform.BuildingError, hemaform.ProgramError, std.Overflow,
+} {
+        match name {
+            "furnish" => {
+                let room = "all"
+                let level = ""
+                for a in args {
+                    if a.name == "level" { level = ",\"level\":${host.core.level_id(heap, a.value)?}" }
+                    else if heap.string(a.value) is .Some(t) { room = t }
+                }
+                let report = design_furnish(mut host.core.model, "{\"room\":${std.json.encode(room)}$level}")?
+                if report.contains("no space") { host.core.notes.push(report) }
+            },
+            "layout" => {
+                if args.len() != 1 { fail heap.fault("layout takes one record {width:, height:, rows:[..]}") }
+                let report = design_layout(mut host.core.model, hemaform.program_json(heap, args[0].value, 0)?)?
+                host.core.notes.push(report)
+                if host.core.model.levels.len() > 0 { host.core.level = host.core.model.levels_up()[0].id }
+            },
+            "copy" => {
+                if args.len() != 1 { fail heap.fault("copy takes a level number: copy 1") }
+                let id = host.core.level_id(heap, args[0].value)?
+                let _ = design_copy_level(mut host.core.model, "{\"level\":$id}")?
+            },
+            "grid" => { let _ = grid_tool(mut host.core.model, agent_json(heap, args, ["x", "y"])?)? },
+            "relate" => { let _ = parameter_relation(mut host.core.model, agent_json(heap, args, ["kind", "items", "axis", "value"])?)? },
+            "variant" => { let _ = parameter_variant(mut host.core.model, agent_json(heap, args, ["name"])?)? },
+            "site" => { let _ = site_tool(mut host.core.model, "create_site", agent_json(heap, args, ["width"])?)? },
+            "survey" => { let _ = site_tool(mut host.core.model, "import_survey", agent_json(heap, args, ["format", "text"])?)? },
+            "grade" => { host.core.notes.push(site_tool(mut host.core.model, "grade_pad", agent_json(heap, args, ["side_slope"])?)?) },
+            "path" => {
+                let points: Vec<str> = []
+                let rest: Vec<str> = []
+                for a in args {
+                    if a.name.is_empty() {
+                        let pair = heap.items(a.value)
+                        if pair.len() != 2 { fail heap.fault("path takes points x,y") }
+                        points.push("{\"x\":${heap.mm(pair[0])?},\"y\":${heap.mm(pair[1])?}}")
+                    } else {
+                        rest.push(",${std.json.encode(a.name.clone())}:${hemaform.program_json(heap, a.value, 0)?}")
+                    }
+                }
+                let _ = site_tool(mut host.core.model, "add_path", "{\"points\":[${std.text.join(points, ",")}]${std.text.join(rest, "")}}")?
+            },
+            _ => { let _ = design_look(mut host.look, agent_json(heap, args, ["weather"])?)? },
+        }
+}
+
+impl hemaform.ProgramHost for AgentHost {
+    fn command(mut host: AgentHost, mut heap: hemaform.ProgramHeap, name: str, args: [hemaform.ProgramArgument]) -> hemaform.ProgramValue fails { hemaform.ProgramError } {
+        for known in AGENT_WORDS {
+            if known != name { continue }
+            host.word(mut heap, name, args)?
+            return .Nothing
+        }
+        host.core.run_word(mut heap, name, args)?
+    }
+
+    fn read(mut host: AgentHost, mut heap: hemaform.ProgramHeap, target: hemaform.ProgramValue, name: str) -> hemaform.ProgramValue fails { hemaform.ProgramError } {
+        host.core.read(mut heap, target, name)?
+    }
+
+    fn write(mut host: AgentHost, mut heap: hemaform.ProgramHeap, target: hemaform.ProgramValue, name: str, op: hemaform.ProgramAssign, value: hemaform.ProgramValue) fails { hemaform.ProgramError } {
+        host.core.write(mut heap, target, name, op, value)?
+    }
+
+    fn input(mut host: AgentHost, mut heap: hemaform.ProgramHeap, name: str, kind: str, fallback: hemaform.ProgramValue) -> hemaform.ProgramValue fails { hemaform.ProgramError } {
+        host.core.input(mut heap, name, kind, fallback)?
+    }
+
+    fn words(host: AgentHost) -> Vec<str> { host.core.words() }
+}
+
+priv fn agent_inputs(text: str) -> Vec<hemaform.Setting> fails { Refusal } {
+    let out: Vec<hemaform.Setting> = []
+    for part in text.split(" ") {
+        if part.is_empty() { continue }
+        let sides = part.split("=")
+        if sides.len() != 2 { fail refuse("Error: inputs are name=value pairs separated by spaces.") }
+        out.push(hemaform.Setting { name: sides[0].clone(), text: sides[1].clone() })
+    }
+    out
+}
+
+priv fn agent_advice(line: str) -> str {
+    let text = std.text.strip_prefix(line, "- ") ?? line.clone()
+    text.replace("call set_roof.", "write: roof").replace("place it with add_stair in", "use stair in= with").replace("create a note {level, kind: \"room\", points: [{x, y}], text}.", "write: room \"Name\" x,y")
+}
+
+priv fn agent_problems(b: hemaform.Building) -> Vec<str> {
+    if b.walls.is_empty() { return [] }
+    let report = design_check(b)
+    [line.clone() for line in report.split("\n") if line.starts_with("- ")]
+}
+
+priv fn agent_run(b: hemaform.Building, code: str, keep: str, values: [hemaform.Setting]) -> AgentRun fails { hemaform.ProgramError } {
+    let model: hemaform.Building = b.clone()
+    let printed: Vec<str> = []
+    let warnings: Vec<str> = []
+    let look: Option<hemaform.RenderAtmosphere> = .None
+    if keep.is_empty() {
+        let program = hemaform.program_parse(code)?
+        let host = AgentHost { core: hemaform.script_host(b.clone()) }
+        host.core.settings = [hemaform.Setting { name: v.name.clone(), text: v.text.clone() } for v in values]
+        let outcome = hemaform.program_run(program, hemaform.program_heap(), mut host)?
+        let AgentHost { core, look: air } = move host
+        look = move air
+        let (next, notes) = core.seal()?
+        model = move next
+        warnings = move notes
+        printed = [line.clone() for line in outcome.printed]
+        if printed.is_empty() && outcome.last != .Nothing && std.json.encode(model) == std.json.encode(b) {
+            printed.push(model.table_of(outcome.heap, outcome.last))
+        }
+    } else {
+        let run = model.define_procedure(keep, code, values)?
+        let hemaform.ScriptRun { model: next, printed: lines, warnings: notes, .. } = move run
+        model = move next
+        let _ = model.settle_procedures()?
+        let at = model.procedure_index(keep) ?? 0
+        let touched: Vec<(u64, u64)> = [(m.id, 0u64) for m in model.procedures[at].made]
+        model.script_check(touched.view_of())?
+        printed = move lines
+        warnings = move notes
+    }
+    let diff = model.changes_since(b)
+    let changed = !diff.is_empty() || std.json.encode(model) != std.json.encode(b)
+    let out: Vec<str> = []
+    if !diff.is_empty() { out.push(diff) } else if !changed && look.is_none() && printed.is_empty() { out.push("no changes") }
+    for line in printed { out.push(line.clone()) }
+    for line in warnings { out.push("warning: $line") }
+    if changed {
+        let before = agent_problems(b)
+        let shown: u64 = 0
+        for line in agent_problems(model) {
+            if before.contains(line) { continue }
+            shown += 1
+            if shown <= 5 { out.push("warning: ${agent_advice(line)}") }
+        }
+        if shown > 5 { out.push("warning: ${shown - 5} more; call check") }
+    }
+    AgentRun { model: move model, report: std.text.join(out, "\n"), changed, look: move look }
+}
+
+priv fn agent_read(b: hemaform.Building, query: str) -> str fails { hemaform.ProgramError } {
+    let program = hemaform.program_parse(query)?
+    let host = AgentHost { core: hemaform.script_host(b.clone()) }
+    let outcome = hemaform.program_run(program, hemaform.program_heap(), mut host)?
+    let out: Vec<str> = [line.clone() for line in outcome.printed]
+    if outcome.last != .Nothing { out.push(host.core.model.table_of(outcome.heap, outcome.last)) }
+    if out.is_empty() { out.push("none") }
+    std.text.join(out, "\n")
+}

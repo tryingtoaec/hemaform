@@ -5,7 +5,7 @@ priv fn mcp_test_source() -> str {
 }
 
 priv fn mcp_test_call(source: str, name: str, arguments: str) -> McpOutcome {
-    mcp_handle(.Some(source.clone()), "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$arguments}}")
+    mcp_handle(.Some(source.clone()), "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$arguments}}", [])
 }
 
 priv fn mcp_test_saved(outcome: McpOutcome) -> str {
@@ -13,187 +13,124 @@ priv fn mcp_test_saved(outcome: McpOutcome) -> str {
     text
 }
 
-test "handshake answers requests and stays silent on notifications" {
-    let hello = mcp_handle(.None, "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}")
-    assert hello.response.starts_with("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}}")
-    let newer = mcp_handle(.None, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-01-01\"}}")
-    assert newer.response.contains("\"protocolVersion\":\"2025-06-18\"")
-    assert mcp_handle(.None, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").response.is_empty()
-    assert mcp_handle(.None, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}").response == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
+priv fn mcp_test_ask(line: str) -> str {
+    mcp_handle(.None, line, []).response.clone()
 }
 
-test "the tool list is one line of valid JSON naming every tool" {
-    let listed = mcp_handle(.None, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}").response.clone()
+priv fn mcp_test_run(source: str, code: str) -> McpOutcome {
+    mcp_test_call(source, "run", "{\"code\":${std.json.encode(code.clone())}}")
+}
+
+test "handshake answers requests and stays silent on notifications" {
+    let hello = mcp_test_ask("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}")
+    assert hello.starts_with("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{},\"resources\":{}}")
+    assert mcp_test_ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-01-01\"}}").contains("\"protocolVersion\":\"2025-06-18\"")
+    assert mcp_test_ask("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").is_empty()
+    assert mcp_test_ask("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}") == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
+}
+
+test "five tools are listed once each in one line of JSON and the language is a short resource" {
+    let listed = mcp_test_ask("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}")
     assert !listed.contains("\n")
     std.json.decode<std.json.Value>(listed)?
-    for name in ["summary", "inspect", "preview", "apply", "create", "delete", "rooms", "schedule"] {
-        assert listed.contains("{\"name\":\"$name\"")
+    for name in ["read", "run", "render", "check", "export"] {
+        assert listed.split("{\"name\":\"$name\"").len() == 2
     }
+    assert listed.split("\"inputSchema\"").len() == 6
+    assert listed.len() < 2400
+    let text = mcp_test_ask("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"hemaform://language\"}}")
+    assert text.contains("window south n=3")
+    assert AGENT_LANGUAGE.len() <= 4800
 }
 
-test "preview reports the diff or the refusal and writes nothing" {
+test "run writes once, preview writes nothing and a stale revision is refused" {
     let source = mcp_test_source()
-    let fine = mcp_test_call(source, "preview", "{\"changes\":[{\"id\":101,\"field\":\"span\",\"value\":5000}]}")
-    assert fine.write is .None
-    assert fine.response.contains("101 span: 4000 -> 5000 mm") && fine.response.contains("\"isError\":false")
-    let refused = mcp_test_call(source, "preview", "{\"changes\":[{\"id\":301,\"field\":\"width\",\"value\":2000}]}")
-    assert refused.write is .None
-    assert refused.response.contains("overlap") && refused.response.contains("\"isError\":true")
+    let looked = mcp_test_call(source, "run", "{\"code\":\"set windows() width+=100\",\"preview\":true}")
+    assert looked.write is .None && looked.response.contains("preview, not saved") && looked.response.contains("window width +100")
+    let done = mcp_test_run(source, "set windows() width+=100")
+    let next = std.json.decode<hemaform.Building>(mcp_test_saved(done))?
+    assert next.revision == 8 && done.response.contains("rev 8")
+    let stale = mcp_test_call(mcp_test_saved(done), "run", "{\"revision\":7,\"code\":\"roof\"}")
+    assert stale.write is .None && stale.response.contains("Stale revision 7: the model is at 8")
 }
 
-test "apply bumps the revision and a stale apply is refused" {
-    let change = "{\"revision\":7,\"changes\":[{\"id\":101,\"field\":\"span\",\"value\":5000}]}"
-    let applied = mcp_test_call(mcp_test_source(), "apply", change)
-    let saved = mcp_test_saved(applied)
-    let next = std.json.decode<hemaform.Building>(saved)?
-    assert next.revision == 8 && next.walls[0].span == 5000 && saved.ends_with("}\n")
-    assert applied.response.contains("Revision is now 8")
-    let stale = mcp_test_call(saved, "apply", change)
-    assert stale.write is .None
-    assert stale.response.contains("Stale revision 7: the model is at 8") && stale.response.contains("\"isError\":true")
+test "a failing program leaves the file alone and names the line and the fix" {
+    let failed = mcp_test_run(mcp_test_source(), "set walls() thickness+=10\nwindow 101 w=90000")
+    assert failed.write is .None && failed.response.contains("\"isError\":true")
+    assert failed.response.contains("line 2: window w=90000 is wider than wall #101")
 }
 
-test "create assigns ids, hosts openings on new walls and is atomic" {
-    let made = mcp_test_call(mcp_test_source(), "create", "{\"revision\":7,\"walls\":[{\"id\":900,\"level\":1,\"x\":0,\"y\":2800,\"vertical\":false,\"span\":4000,\"thickness\":200}],\"openings\":[{\"host\":900,\"offset\":200,\"width\":900,\"sill\":0,\"height\":2100}],\"members\":[{\"level\":1,\"kind\":\"column\",\"x\":6000,\"y\":0,\"z\":0,\"dx\":200,\"dy\":200,\"dz\":2700}],\"stairs\":[],\"levels\":[{\"elevation\":3000,\"height\":2700}]}")
-    let next = std.json.decode<hemaform.Building>(mcp_test_saved(made))?
-    assert next.revision == 8 && next.walls[1].id == 900 && next.openings[2].host == 900
-    assert next.levels[1].id == 901 && next.openings[2].id == 902
-    assert next.stairs is .None
-    assert made.response.contains("Created levels 901 walls 900 openings 902 members 903")
-    let bad = mcp_test_call(mcp_test_source(), "create", "{\"revision\":7,\"levels\":[{\"elevation\":3000,\"height\":2700}],\"openings\":[{\"host\":101,\"offset\":500,\"width\":900,\"sill\":0,\"height\":2100}]}")
-    assert bad.write is .None && bad.response.contains("overlap")
-    let typo = mcp_test_call(mcp_test_source(), "create", "{\"revision\":7,\"walls\":[{\"level\":1}]}")
-    assert typo.write is .None && typo.response.contains("walls entry, field")
-    let unknown = mcp_test_call(mcp_test_source(), "create", "{\"revision\":7,\"doors\":[]}")
-    assert unknown.write is .None && unknown.response.contains("unknown key doors")
-}
-
-test "delete takes hosted openings and refuses what would break the model" {
-    let cut = mcp_test_call(mcp_test_source(), "delete", "{\"revision\":7,\"ids\":[101,301]}")
-    let next = std.json.decode<hemaform.Building>(mcp_test_saved(cut))?
-    assert next.walls.is_empty() && next.openings.is_empty() && next.plates.len() == 1 && next.revision == 8
-    for ids in ["[1]", "[999]", "[101,401]", "[]"] {
-        let refused = mcp_test_call(mcp_test_source(), "delete", "{\"revision\":7,\"ids\":$ids}")
-        assert refused.write is .None && refused.response.contains("\"isError\":true")
-    }
-}
-
-test "read tools answer in text" {
+test "read answers with an outline, a table or the refusal" {
     let source = mcp_test_source()
-    assert mcp_test_call(source, "summary", "{}").response.contains("revision 7;")
-    assert mcp_test_call(source, "inspect", "{\"id\":101}").response.contains("wall 101:")
-    assert mcp_test_call(source, "inspect", "{\"id\":999}").response.contains("\"isError\":true")
-    assert mcp_test_call(source, "rooms", "{}").response.contains("area_mm2")
-    assert mcp_test_call(source, "schedule", "{}").response.contains("\"isError\":false")
-    assert mcp_test_call("not a model", "summary", "{}").response.contains("not a building document")
-    assert mcp_handle(.None, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"summary\"}}").response.contains("cannot read")
+    assert mcp_test_call(source, "read", "{}").response.contains("rev 7")
+    let table = mcp_test_call(source, "read", "{\"q\":\"walls()\"}")
+    assert table.response.contains("wall ") && table.response.contains("101 ")
+    assert table.write is .None
+    assert mcp_test_call(source, "read", "{\"q\":\"wals()\"}").response.contains("did you mean 'walls'")
+    assert mcp_test_call(source, "export", "{\"format\":\"rooms\"}").response.contains("area_mm2")
+    assert mcp_test_call("not a model", "read", "{}").response.contains("not a building document")
+    assert mcp_test_ask("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"read\"}}").contains("cannot read")
 }
 
 test "malformed requests get JSON-RPC errors" {
     for line in ["{", "nonsense", "{\"id\":1}x"] {
-        assert mcp_handle(.None, line).response.contains("\"id\":null,\"error\":{\"code\":-32700")
+        assert mcp_test_ask(line).contains("\"id\":null,\"error\":{\"code\":-32700")
     }
     for line in ["5", "[]", "{}", "{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ping\"}", "{\"id\":1,\"method\":\"ping\"}"] {
-        assert mcp_handle(.None, line).response.contains("\"code\":-32600")
+        assert mcp_test_ask(line).contains("\"code\":-32600")
     }
-    assert mcp_handle(.None, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}").response.contains("-32601")
-    assert mcp_handle(.None, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}").response.contains("-32602")
-    assert mcp_handle(.None, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"format\"}}").response.contains("Unknown tool: format")
-    assert mcp_test_call(mcp_test_source(), "apply", "{\"revision\":\"7\"}").response.contains("invalid arguments")
+    assert mcp_test_ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/list\"}").contains("-32601")
+    assert mcp_test_ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}").contains("-32602")
+    assert mcp_test_ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"create\"}}").contains("Unknown tool: create")
+    assert mcp_test_call(mcp_test_source(), "run", "{\"code\":7}").response.contains("invalid arguments")
 }
 
-priv fn mcp_test_empty() -> str {
-    std.json.encode(hemaform.Building {
-        version: 2, revision: 0,
-        levels: [hemaform.Level { id: 1, elevation: 0, height: 3000 }],
-        walls: [], openings: [], plates: [],
-    })
+priv fn design_test_call(source: str, name: str, arguments: str) -> (str, str) {
+    let b = std.json.decode<hemaform.Building>(source) ?? model_test_building()
+    let (report, next, _) = design_run(Design { model: b }, name, arguments)
+    if move next is .Some(found) {
+        let Design { model, .. } = move found
+        return (move report, std.json.encode(model))
+    }
+    (move report, "")
 }
 
-priv fn mcp_test_room() -> str {
-    "{\"revision\":0,\"angled\":[{\"id\":2,\"level\":1,\"x\":0,\"y\":0,\"x2\":4000,\"y2\":3000,\"thickness\":200},{\"id\":3,\"level\":1,\"x\":4000,\"y\":3000,\"x2\":2200,\"y2\":5400,\"thickness\":200},{\"id\":4,\"level\":1,\"x\":2200,\"y\":5400,\"x2\":-1800,\"y2\":2400,\"thickness\":200},{\"id\":5,\"level\":1,\"x\":-1800,\"y\":2400,\"x2\":0,\"y2\":0,\"thickness\":200}],\"openings\":[{\"host\":2,\"offset\":1000,\"width\":900,\"sill\":0,\"height\":2100},{\"host\":4,\"offset\":1750,\"width\":1500,\"sill\":900,\"height\":1200}],\"pitched\":[{\"level\":1,\"kind\":\"gable\",\"x\":-100,\"y\":-700,\"width\":6000,\"depth\":4000,\"angle\":3687,\"thickness\":200,\"rise\":1600,\"overhang\":400,\"gable\":200,\"along_y\":false}]}"
+test "create assigns ids, hosts openings on new walls and is atomic" {
+    let (report, saved) = design_test_call(mcp_test_source(), "create", "{\"walls\":[{\"id\":900,\"level\":1,\"x\":0,\"y\":2800,\"vertical\":false,\"span\":4000,\"thickness\":200}],\"openings\":[{\"host\":900,\"offset\":200,\"width\":900,\"sill\":0,\"height\":2100}],\"members\":[{\"level\":1,\"kind\":\"column\",\"x\":6000,\"y\":0,\"z\":0,\"dx\":200,\"dy\":200,\"dz\":2700}],\"stairs\":[],\"levels\":[{\"elevation\":3000,\"height\":2700}]}")
+    let next = std.json.decode<hemaform.Building>(saved)?
+    assert next.walls[1].id == 900 && next.openings[2].host == 900
+    assert next.levels[1].id == 901 && next.openings[2].id == 902 && next.stairs is .None
+    assert report.contains("Created levels 901 walls 900 openings 902 members 903")
+    let (overlap, none) = design_test_call(mcp_test_source(), "create", "{\"openings\":[{\"host\":101,\"offset\":500,\"width\":900,\"sill\":0,\"height\":2100}]}")
+    assert none.is_empty() && overlap.contains("overlap")
+    assert design_test_call(mcp_test_source(), "create", "{\"walls\":[{\"level\":1}]}").0.contains("walls entry, field")
+    assert design_test_call(mcp_test_source(), "create", "{\"doors\":[]}").0.contains("unknown key doors")
 }
 
-priv fn mcp_test_volume(b: hemaform.Building, host: u64) -> f64 fails { hemaform.BuildingError } {
-    let sum: f64 = 0.0
-    for s in b.solids(b.blocks()?.view_of())? { if s.host == host { sum += s.volume() } }
-    sum
-}
-
-test "one call creates a closed angled room with a door, a window and a gable roof" {
-    let made = mcp_test_call(mcp_test_empty(), "create", mcp_test_room())
-    assert made.response.contains("Created angled 2 3 4 5 openings 6 7 pitched 8. Revision is now 1.")
-    let saved = mcp_test_saved(made)
-    let b = std.json.decode<hemaform.Building>(saved)?
-    let walls: f64 = 0.0
-    for id in [2u64, 3, 4, 5] { walls += mcp_test_volume(b, id)? }
-    let net = 200.0 * (16000.0 * 3000.0 - 900.0 * 2100.0 - 1500.0 * 1200.0)
-    assert (walls - net).abs() < net * 0.000001
-    let roof = 6000.0 * 4000.0 * 200.0 * 1.4142135623730951 + 3200.0 * 1600.0 * 0.5 * 200.0 * 2.0
-    assert (mcp_test_volume(b, 8)? - roof).abs() < roof * 0.0001
-
-    assert mcp_test_call(saved, "inspect", "{\"id\":4}").response == mcp_text("9", "angled wall 4: level 1, x 2200, y 5400, x2 -1800, y2 2400, thickness 200, length 5000, angle 216.87 deg\non level 1: elevation 0, height 3000\nhosts window 7: wall 4, offset 1750, width 1500, sill 900, height 1200", false)
-    assert mcp_test_call(saved, "inspect", "{\"id\":8}").response == mcp_text("9", "gable roof 8: level 1, x -100, y -700, width 6000, depth 4000, angle 3687, thickness 200, rise 1600, overhang 400, gable 200, ridge x, pitch 45.00 deg\non level 1: elevation 0, height 3000", false)
-
-    let stale = mcp_test_call(saved, "create", mcp_test_room())
-    assert stale.write is .None && stale.response.contains("Stale revision 0: the model is at 1")
-    let crossing = mcp_test_call(saved, "create", "{\"revision\":1,\"angled\":[{\"level\":1,\"x\":-2000,\"y\":-1000,\"x2\":3000,\"y2\":4000,\"thickness\":200}]}")
-    assert crossing.write is .None && crossing.response.contains("elements overlap") && crossing.response.contains("identical endpoints") && crossing.response.contains("\"isError\":true")
-    let wide = mcp_test_call(saved, "create", "{\"revision\":1,\"openings\":[{\"host\":3,\"offset\":2500,\"width\":900,\"sill\":0,\"height\":2100}]}")
-    assert wide.write is .None && wide.response.contains("does not fit")
-
-    let change = "{\"revision\":1,\"changes\":[{\"id\":8,\"field\":\"rise\",\"value\":2000},{\"id\":6,\"field\":\"width\",\"value\":1000}]}"
-    let applied = mcp_test_call(saved, "apply", change)
-    assert applied.response.contains("Applied 2 changes. Revision is now 2.")
-    let next = std.json.decode<hemaform.Building>(mcp_test_saved(applied))?
-    let .Some(roofs) = next.pitched else { assert false; return }
-    assert roofs[0].rise == 2000 && next.openings[0].width == 1000
-    assert mcp_test_call(saved, "preview", "{\"changes\":[{\"id\":8,\"field\":\"rise\",\"value\":2000}]}").response.contains("8 rise: 1600 -> 2000")
-}
-
-test "new elements are deleted with their openings and outlines are created" {
-    let saved = mcp_test_saved(mcp_test_call(mcp_test_empty(), "create", mcp_test_room()))
-    let cut = mcp_test_call(saved, "delete", "{\"revision\":1,\"ids\":[2,8]}")
-    assert cut.response.contains("Deleted 2 8 6. Revision is now 2.")
-    let next = std.json.decode<hemaform.Building>(mcp_test_saved(cut))?
-    let .Some(walls) = next.angled else { assert false; return }
-    assert walls.len() == 3 && next.openings.len() == 1 && next.pitched is .None
-    let all = mcp_test_call(saved, "delete", "{\"revision\":1,\"ids\":[2,3,4,5,8]}")
-    assert all.write is .None && all.response.contains("empty model")
-    let slab = mcp_test_call(mcp_test_empty(), "create", "{\"revision\":0,\"outlines\":[{\"level\":1,\"roof\":false,\"points\":[{\"x\":0,\"y\":0},{\"x\":4000,\"y\":0},{\"x\":0,\"y\":3000}],\"thickness\":200}]}")
-    assert slab.response.contains("Created outlines 2. Revision is now 1.")
-    let made = mcp_test_saved(slab)
-    assert mcp_test_call(made, "inspect", "{\"id\":2}").response.contains("area 6000000 mm2")
-    let moved = mcp_test_call(made, "apply", "{\"revision\":1,\"changes\":[{\"id\":2,\"field\":\"x1\",\"value\":5000}]}")
-    assert moved.response.contains("Applied 1 changes. Revision is now 2.")
-}
-
-test "the create schema declares the new element arrays" {
-    let listed = std.bytes.of_str(mcp_handle(.None, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}").response.clone())
-    let tools = std.json.Cursor.new(listed.view_of()).field("result")?.field("tools")?
-    let create = tools.index(4)?
-    assert create.field("name")?.as_str()? == "create"
-    let properties = create.field("inputSchema")?.field("properties")?
-    for key in ["angled", "pitched", "outlines"] {
-        assert properties.field(key)?.field("type")?.as_str()? == "array"
+test "delete takes hosted openings and refuses what would break the model" {
+    let (_, saved) = design_test_call(mcp_test_source(), "delete", "{\"ids\":[101,301]}")
+    let next = std.json.decode<hemaform.Building>(saved)?
+    assert next.walls.is_empty() && next.openings.is_empty() && next.plates.len() == 1
+    for ids in ["[1]", "[999]", "[101,401]", "[]"] {
+        assert design_test_call(mcp_test_source(), "delete", "{\"ids\":$ids}").1.is_empty()
     }
 }
 
-test "an mcp edit keeps sheets and element names, and deleting drops the name" {
+test "an agent edit keeps sheets and element names, and deleting drops the name" {
     let b = model_test_building()
     b.sheets = .Some([hemaform.Sheet { name: "Plans", paper: "A3", landscape: true, frames: [] }])
     b.names = .Some([hemaform.ElementName { host: 101, name: "North wall" }, hemaform.ElementName { host: 401, name: "Floor" }])
     b.notes = .Some([hemaform.Note { id: 1000000000001, level: 1, kind: "text", points: [hemaform.NotePoint { x: 100, y: 100 }], text: .Some("Keep") }])
-    let made = mcp_test_call(std.json.encode(b), "create", "{\"revision\":7,\"members\":[{\"level\":1,\"kind\":\"column\",\"x\":6000,\"y\":0,\"z\":0,\"dx\":200,\"dy\":200,\"dz\":2700}],\"notes\":[{\"level\":1,\"kind\":\"text\",\"points\":[{\"x\":0,\"y\":0}],\"text\":\"New\"}]}")
-    let next = std.json.decode<hemaform.Building>(mcp_test_saved(made))?
+    let (_, saved) = design_test_call(std.json.encode(b), "create", "{\"members\":[{\"level\":1,\"kind\":\"column\",\"x\":6000,\"y\":0,\"z\":0,\"dx\":200,\"dy\":200,\"dz\":2700}],\"notes\":[{\"level\":1,\"kind\":\"text\",\"points\":[{\"x\":0,\"y\":0}],\"text\":\"New\"}]}")
+    let next = std.json.decode<hemaform.Building>(saved)?
     let .Some(sheets) = next.sheets else { assert false; return }
     let .Some(names) = next.names else { assert false; return }
     let .Some(parts) = next.members else { assert false; return }
     let .Some(notes) = next.notes else { assert false; return }
     assert sheets.len() == 1 && names.len() == 2
     assert parts[0].id == 402 && notes[1].id == 1000000000002
-    let removed = mcp_test_call(mcp_test_saved(made), "delete", "{\"revision\":8,\"ids\":[101]}")
-    let left = std.json.decode<hemaform.Building>(mcp_test_saved(removed))?
+    let (_, removed) = design_test_call(saved, "delete", "{\"ids\":[101]}")
+    let left = std.json.decode<hemaform.Building>(removed)?
     let .Some(kept) = left.names else { assert false; return }
     assert left.walls.is_empty() && left.openings.is_empty() && kept.len() == 1 && kept[0].host == 401
     assert left.sheets is .Some(_)

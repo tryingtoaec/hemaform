@@ -1,0 +1,191 @@
+namespace hemaform
+
+priv fn ifc_grid_point(mut f: IfcFile, p: P2) -> u64 {
+    f.add("IFCCARTESIANPOINT((${p.x.round().to_i64()}.,${p.y.round().to_i64()}.))")
+}
+
+priv fn ifc_grid_curve(mut f: IfcFile, g: GridAxis) -> u64 {
+    let start = ifc_grid_point(mut f, P2 { x: g.x.to_f64(), y: g.y.to_f64() })
+    if g.straight() {
+        let end = ifc_grid_point(mut f, P2 { x: g.x2.to_f64(), y: g.y2.to_f64() })
+        return f.add("IFCPOLYLINE((#$start,#$end))")
+    }
+    let frame = grid_frame(g)
+    let centre = ifc_grid_point(mut f, frame.centre)
+    let place = f.add("IFCAXIS2PLACEMENT2D(#$centre,$$)")
+    let circle = f.add("IFCCIRCLE(#$place,${frame.radius.round().to_i64()}.)")
+    if g.circle() { return circle }
+    let end = ifc_grid_point(mut f, P2 { x: g.x2.to_f64(), y: g.y2.to_f64() })
+    let sense = if frame.turn > 0.0 { ".T." } else { ".F." }
+    f.add("IFCTRIMMEDCURVE(#$circle,(#$start),(#$end),$sense,.CARTESIAN.)")
+}
+
+priv fn ifc_grids(mut f: IfcFile, b: Building, placement: u64, building: u64) {
+    let .Some(axes) = b.axes else { return }
+    if axes.len() < 2 { return }
+    let numbers: Vec<u64> = []
+    let letters: Vec<u64> = []
+    let curves = ""
+    for g in axes {
+        let curve = ifc_grid_curve(mut f, g)
+        ifc_append(mut curves, curve)
+        let axis = f.add("IFCGRIDAXIS('${ifc_string(g.name)}',#$curve,.T.)")
+        if grid_rank(g.name) is .Some(rank) && rank.letters { letters.push(axis) } else { numbers.push(axis) }
+    }
+    if numbers.is_empty() { numbers = [letters[letters.len() - 1]]; letters.truncate(letters.len() - 1) }
+    if letters.is_empty() { letters = [numbers[numbers.len() - 1]]; numbers.truncate(numbers.len() - 1) }
+    let u = ""
+    for id in numbers { ifc_append(mut u, id) }
+    let v = ""
+    for id in letters { ifc_append(mut v, id) }
+    let low: i64 = 0
+    for i in 0..b.levels.len() { if i == 0 || b.levels[i].elevation < low { low = b.levels[i].elevation } }
+    let set = f.add("IFCGEOMETRICCURVESET(($curves))")
+    let context = f.context
+    let shown = f.add("IFCSHAPEREPRESENTATION(#$context,'FootPrint','GeometricCurveSet',(#$set))")
+    let shape = f.add("IFCPRODUCTDEFINITIONSHAPE($$,$$,(#$shown))")
+    let pos = ifc_place(mut f, placement, 0, 0, low, false)
+    let grid = f.add("IFCGRID('${f.guid("grid", 0)}',$$,'Grid',$$,$$,#$pos,#$shape,($u),($v),$$,.NOTDEFINED.)")
+    let relation = f.guid("grid-contents", 0)
+    let _ = f.add("IFCRELCONTAINEDINSPATIALSTRUCTURE('$relation',$$,$$,$$,(#$grid),#$building)")
+}
+
+priv fn ifc_grid_mm(value: i64) -> f64 { value.to_f64() / IFC_MM.to_f64() }
+
+fn IfcFrame.flat(frame: IfcFrame, p: IfcVec) -> P2 {
+    let q = frame.apply(p)
+    P2 { x: ifc_grid_mm(q.x), y: ifc_grid_mm(q.y) }
+}
+
+fn IfcSource.grid_axis(s: IfcSource, frame: IfcFrame, id: u64) -> GridAxis fails { IfcSkip } {
+    let record = s.expect(id, "IFCGRIDAXIS")?
+    let name = record.text_at(0)
+    let curve = s.follow(record, 1)?
+    if curve.kind == "IFCPOLYLINE" || curve.kind == "IFCINDEXEDPOLYCURVE" {
+        let points: Vec<IfcVec> = []
+        if curve.kind == "IFCPOLYLINE" { for at in curve.refs_at(0) { points.push(s.point(at)?) } }
+        else { points = s.indexed_points(curve)? }
+        if points.len() < 2 { fail .Why { reason: "grid axis without two points" } }
+        let first = frame.flat(points[0])
+        let last = frame.flat(points[points.len() - 1])
+        for p in points {
+            let at = frame.flat(p)
+            let dx = last.x - first.x
+            let dy = last.y - first.y
+            let span = (dx * dx + dy * dy).sqrt()
+            if span < 1.0 || ((at.x - first.x) * dy - (at.y - first.y) * dx).abs() / span > 1.0 { fail .Why { reason: "bent grid axis" } }
+        }
+        return grid_line(first.x, first.y, last.x, last.y)
+    }
+    let based = if curve.kind == "IFCTRIMMEDCURVE" { curve.ref_at(0) } else { record.ref_at(1) }
+    let .Some(basis) = based else { fail .Why { reason: "trimmed curve without a basis" } }
+    let circle = s.file.record(basis)
+    if circle.kind != "IFCCIRCLE" { fail .Why { reason: "unsupported grid axis curve ${circle.kind}" } }
+    let .Some(place) = circle.ref_at(0) else { fail .Why { reason: "circle without a centre" } }
+    let centre = frame.flat(s.axis(place)?.o)
+    let radius = ifc_grid_mm(s.length_at(circle, 1)?)
+    if curve.kind == "IFCCIRCLE" {
+        let x = grid_mm(centre.x + radius)
+        let y = grid_mm(centre.y)
+        return GridAxis { id: 0, name: move name, x, y, x2: x, y2: y, bulge: .Some(grid_mm(radius)) }
+    }
+    let ends: Vec<P2> = []
+    for side in [1u64, 2] {
+        for at in curve.refs_at(side) {
+            if s.file.record(at).kind == "IFCCARTESIANPOINT" { ends.push(frame.flat(s.point(at)?)) }
+        }
+    }
+    if ends.len() != 2 { fail .Why { reason: "arc axis trimmed by angle" } }
+    let ccw = !curve.word_at(3).contains("F")
+    let from = (ends[0].y - centre.y).atan2(ends[0].x - centre.x)
+    let to = (ends[1].y - centre.y).atan2(ends[1].x - centre.x)
+    let sweep = if ccw { to - from } else { from - to }
+    while sweep <= 0.0 { sweep += 2.0 * GRID_PI }
+    let sag = grid_mm(radius * (1.0 - (sweep * 0.5).cos()))
+    let axis = grid_line(ends[0].x, ends[0].y, ends[1].x, ends[1].y)
+    axis.name = move name
+    axis.bulge = .Some(if ccw { -sag } else { sag })
+    axis
+}
+
+fn IfcSource.grid_offset_axis(s: IfcSource, id: u64, offset: i64) -> GridAxis fails { IfcSkip } {
+    let g = s.grid_axis(ifc_identity(), id)?
+    if offset == 0 { return g }
+    if !g.straight() { fail .Why { reason: "offset from a curved grid axis" } }
+    let way = g.tangent(0.0)
+    let dx = grid_mm(-way.y * ifc_grid_mm(offset))
+    let dy = grid_mm(way.x * ifc_grid_mm(offset))
+    g.x += dx
+    g.x2 += dx
+    g.y += dy
+    g.y2 += dy
+    g
+}
+
+fn IfcSource.grid_placement(s: IfcSource, place: StepRecord) -> IfcFrame fails { IfcSkip } {
+    let location = s.follow(place, 0)?
+    if location.kind != "IFCVIRTUALGRIDINTERSECTION" || location.args.len() < 2 { fail .Why { reason: "unsupported grid location" } }
+    let axes = location.refs_at(0)
+    if axes.len() != 2 { fail .Why { reason: "grid intersection needs two axes" } }
+    let offsets: [i64; 3] = [0, 0, 0]
+    if location.args[1] is .List(values) {
+        for i in 0..std.num.min(values.len(), 3) {
+            let .Some(v) = values[i].number() else { fail .Why { reason: "malformed grid offset" } }
+            offsets[i] = s.length_nm(v)?
+        }
+    }
+    let first = s.grid_offset_axis(axes[0], offsets[0])?
+    let second = s.grid_offset_axis(axes[1], offsets[1])?
+    let .Some(at) = first.cross(second) else { fail .Why { reason: "grid axes do not cross" } }
+    let way = first.tangent(first.distance(at).0)
+    let (_, foot) = first.distance(at)
+    let tangent = if first.straight() { way } else {
+        let frame = grid_frame(first)
+        let (_, _, held) = axis_locate(frame, foot)
+        held
+    }
+    let turned: (i64, i64) = if tangent.x > 0.999 { (1, 0) } else if tangent.x < -0.999 { (-1, 0) } else if tangent.y > 0.999 { (0, 1) }
+        else if tangent.y < -0.999 { (0, -1) } else { fail .Why { reason: "grid placement at an angle" } }
+    let local = IfcFrame {
+        o: IfcVec { x: (at.x * IFC_MM.to_f64()).round().to_i64(), y: (at.y * IFC_MM.to_f64()).round().to_i64(), z: offsets[2] },
+        x: IfcVec { x: turned.0, y: turned.1, z: 0 },
+        y: IfcVec { x: -turned.1, y: turned.0, z: 0 },
+        z: IfcVec { x: 0, y: 0, z: 1 },
+    }
+    for record in s.file.records {
+        if record.kind != "IFCGRID" { continue }
+        for side in [7u64, 8, 9] {
+            if record.refs_at(side).contains(axes[0]) { return s.placement(record)?.compose(local) }
+        }
+    }
+    fail .Why { reason: "grid axis outside any grid" }
+}
+
+fn ifc_read_grids(s: IfcSource, mut d: IfcDraft, mut b: Building) {
+    let axes: Vec<GridAxis> = []
+    let next = b.high_id() + 1
+    for record in s.file.records {
+        if record.kind != "IFCGRID" { continue }
+        d.got.insert(record.id)
+        let placed = try s.placement(record)
+        let frame = match move placed {
+            .Ok(found) => found,
+            .Err(_) => { d.lose("IFCGRID", "unsupported grid placement"); continue },
+        }
+        for side in [7u64, 8, 9] {
+            for id in record.refs_at(side) {
+                let read = try s.grid_axis(frame, id)
+                match move read {
+                    .Ok(g) => {
+                        g.id = next
+                        if g.name.is_empty() || g.name.len() > 12 || grid_used(axes.view_of(), g.name) { g.name = grid_next(axes.view_of(), side != 7) }
+                        if !g.valid() || axes.len() >= GRID_LIMIT { d.lose("IFCGRIDAXIS", "out of range") }
+                        else { axes.push(move g); next += 1 }
+                    },
+                    .Err(_) => d.lose("IFCGRIDAXIS", "unsupported curve"),
+                }
+            }
+        }
+    }
+    if !axes.is_empty() { b.add_axes(move axes) }
+}

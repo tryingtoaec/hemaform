@@ -1,0 +1,288 @@
+namespace studio
+
+priv const HISTORY_SHOWN: u64 = 8
+priv const HISTORY_LINES: u64 = 220
+priv const HISTORY_WALLS: u64 = 400
+priv const SHOT_W: f32 = 84.0
+priv const SHOT_H: f32 = 52.0
+priv const HISTORY_NS: i64 = 2200000000
+
+pub struct Shot { lines: Vec<[f32; 4]> = [], marks: Vec<[f32; 4]> = [], title: str = "" }
+
+pub struct History {
+    shots: Vec<Shot> = [],
+    cursor: u64 = 0,
+    serial: u64 = 0,
+    open: bool = false,
+    epoch: u64 = 0,
+    fresh: u64 = 0,
+    dismissed: str = "",
+}
+
+pub enum IdeaKind { DoorHere { wall: u64 }, CloseRoom { from: MeasurePoint, to: MeasurePoint }, AlignWindows }
+
+pub struct Idea { key: str, title: str, kind: IdeaKind, at: MeasurePoint }
+
+priv fn history_shot(s: Studio) -> Shot {
+    let shot = Shot { title: if s.doc.cursor == 0 { "Start" } else { s.notices.text.clone() } }
+    let b = s.doc.building
+    for w in b.walls {
+        if w.level != s.cam.level || shot.lines.len() >= HISTORY_LINES { continue }
+        let half = w.thickness.to_f32() * 0.5
+        let line: [f32; 4] = if w.vertical {
+            [w.x.to_f32() + half, w.y.to_f32(), w.x.to_f32() + half, (w.y + w.span).to_f32()]
+        } else {
+            [w.x.to_f32(), w.y.to_f32() + half, (w.x + w.span).to_f32(), w.y.to_f32() + half]
+        }
+        shot.lines.push(line)
+    }
+    if s.cam.selected != 0 && hemaform.element_footprint(b, s.cam.selected) is .Some(found) {
+        let ring = found.points[..found.ring]
+        for i in 0..ring.len() {
+            let p = ring[i]
+            let q = ring[(i + 1) % ring.len()]
+            shot.marks.push([p.x.to_f32(), p.y.to_f32(), q.x.to_f32(), q.y.to_f32()])
+        }
+    }
+    move shot
+}
+
+priv fn history_seed(mut s: Studio) {
+    if !s.chrome.history.shots.is_empty() { return }
+    for _ in 0..s.doc.cursor { s.chrome.history.shots.push(Shot {}) }
+    let shot = history_shot(s)
+    s.chrome.history.shots.push(move shot)
+    s.chrome.history.cursor = s.doc.cursor
+    s.chrome.history.fresh = s.doc.building.next_id() catch { _ => 0u64 }
+}
+
+priv fn history_watch(mut s: Studio, mut cmds: ui.Cmds<Msg>, travelled: bool, hovered: bool) {
+    if travelled || hovered {
+        s.chrome.history.serial += 1
+        s.chrome.history.open = s.doc.history.len() > 0
+        let serial = s.chrome.history.serial
+        cmds.after(std.time.Duration { ns: HISTORY_NS }, .Coach(.HistoryFade { serial }))
+    }
+    let cursor = s.doc.cursor
+    if cursor == s.chrome.history.cursor { return }
+    s.chrome.history.cursor = cursor
+    if travelled && cursor < s.chrome.history.shots.len() && !s.chrome.history.shots[cursor].lines.is_empty() { return }
+    let shot = history_shot(s)
+    if travelled {
+        while s.chrome.history.shots.len() <= cursor { s.chrome.history.shots.push(Shot {}) }
+        s.chrome.history.shots[cursor] = move shot
+        return
+    }
+    s.chrome.history.shots.truncate(cursor)
+    while s.chrome.history.shots.len() < cursor { s.chrome.history.shots.push(Shot {}) }
+    s.chrome.history.shots.push(move shot)
+}
+
+priv fn history_thumb(mut v: ui.View<Msg>, shot: Shot, light: bool) {
+    let left = f32.MAX
+    let low = f32.MAX
+    let right = -f32.MAX
+    let high = -f32.MAX
+    for line in shot.lines {
+        left = std.num.min(left, std.num.min(line[0], line[2]))
+        low = std.num.min(low, std.num.min(line[1], line[3]))
+        right = std.num.max(right, std.num.max(line[0], line[2]))
+        high = std.num.max(high, std.num.max(line[1], line[3]))
+    }
+    if shot.lines.is_empty() { return }
+    let scale = std.num.min((SHOT_W - 8.0) / std.num.max(right - left, 1.0), (SHOT_H - 8.0) / std.num.max(high - low, 1.0))
+    let dx = (SHOT_W - (right - left) * scale) * 0.5
+    let dy = (SHOT_H - (high - low) * scale) * 0.5
+    let ink = ui.Color.from_rgb(if light { INK_FAINT } else { INK_SOFT }, 1.0)
+    let red = ui.Color.from_rgb(ACCENT_INK, 1.0)
+    v.canvas_static("plan", ui.Size { w: SHOT_W, h: SHOT_H }) { mut c =>
+        for (lines, stroke) in [(shot.lines.view_of(), ui.canvas.StrokeStyle { width: 1.0, ink }), (shot.marks.view_of(), ui.canvas.StrokeStyle { width: 1.5, ink: red })] {
+            for line in lines {
+                c.line(ui.canvas.Pt.new(dx + (line[0] - left) * scale, SHOT_H - dy - (line[1] - low) * scale),
+                    ui.canvas.Pt.new(dx + (line[2] - left) * scale, SHOT_H - dy - (line[3] - low) * scale), stroke)
+            }
+        }
+    }
+}
+
+priv fn history_strip(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32) {
+    if !s.chrome.history.open { return }
+    let total = std.num.min(s.chrome.history.shots.len(), s.doc.history.len() + 1)
+    if total < 2 { return }
+    let room = std.num.max(2.0, ((w - 2.0 * EDGE_GAP - 16.0) / (SHOT_W + 6.0)).floor()).to_u64()
+    let shown = std.num.min(total, std.num.min(HISTORY_SHOWN, room))
+    let first = std.num.min(std.num.max(s.doc.cursor, shown / 2) - shown / 2, total - shown)
+    let wide = shown.to_f32() * (SHOT_W + 6.0) + 10.0
+    let tall = SHOT_H + 30.0
+    v.stack("history", coach_place((w - wide) * 0.5, h - tall - STATUS_PILL - 2.0 * EDGE_GAP)) { mut v =>
+        let style = theme_float(mut v)
+        v.row("card", ui.Box { w: .Fixed(wide), h: .Fixed(tall), gap: 6.0, align: .Center, style }.with_pad_xy(8.0, 0.0)) { mut v =>
+            for i in first..first + shown {
+                let now = i == s.doc.cursor
+                let shot = s.chrome.history.shots[i]
+                let title = if now { "Now" } else if shot.title == "" || shot.title == "Ready" { "Change" } else { shot.title.clone() }
+                v.stack_at("step", i, ui.Box { w: .Fixed(SHOT_W), h: .Fixed(SHOT_H + 18.0) }) { mut v =>
+                    let frame = v.style(ui.Style {
+                        radius: RADIUS_S, bg: .Some(paint(if now { PAINT_ACTIVE } else { PAINT_BASE })), hover_bg: .Some(paint(PAINT_HOVER)),
+                        color: .Some(ui.Color.clear()), hover_color: .Some(ui.Color.clear()), pressed_color: .Some(ui.Color.clear()),
+                    })
+                    v.button_box("hit", "Go to step $i", .Fixed(SHOT_W), .Fixed(SHOT_H + 18.0), frame, .Rewind { to: i })
+                    let name = theme_text(mut v, TYPE_CAPTION, if now { ui.FACE_BOLD } else { ui.FACE_REGULAR }, if now { INK } else { INK_SOFT })
+                    v.col("art", ui.Box { w: .Fixed(SHOT_W), h: .Fixed(SHOT_H + 18.0), align: .Center, justify: .Center }) { mut v =>
+                        history_thumb(mut v, shot, s.chrome.look.light)
+                        v.text_box("title", title, .Fixed(SHOT_W - 8.0), .Fixed(16.0), name)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn rewind(mut s: Studio, to: u64) -> () fails { hemaform.BuildingError } {
+    let goal = std.num.min(to, s.doc.history.len())
+    while s.doc.cursor > goal { travel(mut s, false)? }
+    while s.doc.cursor < goal { travel(mut s, true)? }
+}
+
+priv fn idea_windows(s: Studio) -> Option<Idea> {
+    let ids = selection(s)
+    if ids.len() < 2 || ids.len() > 64 { return .None }
+    let found: Vec<hemaform.Aperture> = []
+    for o in s.doc.building.openings { if ids.contains(o.id) && o.sill > 0 { found.push(o) } }
+    if found.len() != ids.len() { return .None }
+    let uneven = false
+    for o in found { if o.sill != found[0].sill || o.height != found[0].height { uneven = true } }
+    if !uneven { return .None }
+    .Some(Idea { key: "windows-${found[0].id}", title: "Align these windows", kind: .AlignWindows, at: MeasurePoint { u: 0, v: 0 } })
+}
+
+priv fn idea_door(s: Studio) -> Option<Idea> {
+    let ids = selection(s)
+    if ids.len() != 1 { return .None }
+    let id = ids[0]
+    let b = s.doc.building
+    for w in b.walls {
+        if w.id != id { continue }
+        if w.span < 1500 { return .None }
+        for o in b.openings {
+            if o.host == id { return .None }
+            if o.sill != 0 { continue }
+            for other in b.walls { if other.id == o.host && other.level == w.level { return .None } }
+        }
+        return .Some(Idea { key: "door-$id", title: "Add a door here", kind: .DoorHere { wall: id }, at: MeasurePoint { u: 0, v: 0 } })
+    }
+    .None
+}
+
+priv fn idea_room(s: Studio) -> Option<Idea> {
+    if s.cam.mode != .Plan || !selection(s).is_empty() || s.tool != .Navigate { return .None }
+    let walls = s.doc.building.walls.view_of()
+    let here = 0u64
+    for w in walls { if w.level == s.cam.level { here += 1 } }
+    if here < 3 || here > HISTORY_WALLS { return .None }
+    let free: Vec<MeasurePoint> = []
+    let drawn: Vec<bool> = []
+    for i in 0..walls.len() {
+        let w = walls[i]
+        if w.level != s.cam.level { continue }
+        for last in [false, true] {
+            if joint_at(walls, i, last) is .Some(_) { continue }
+            let at = logical_tip(walls, i, last)
+            drawn.push(s.chrome.history.fresh != 0 && w.id >= s.chrome.history.fresh)
+            free.push(if w.vertical { MeasurePoint { u: wall_mid(w), v: at } } else { MeasurePoint { u: at, v: wall_mid(w) } })
+        }
+    }
+    let best: Option<(i64, MeasurePoint, MeasurePoint)> = .None
+    for i in 0..free.len() {
+        for j in i + 1..free.len() {
+            let a = free[i]
+            let b = free[j]
+            if !drawn[i] && !drawn[j] { continue }
+            let du = (a.u - b.u).abs()
+            let dv = (a.v - b.v).abs()
+            if std.num.min(du, dv) > 1 { continue }
+            let gap = std.num.max(du, dv)
+            if gap < 400 || gap > 4000 { continue }
+            if best is .Some(held) && held.0 <= gap { continue }
+            best = .Some((gap, a, b))
+        }
+    }
+    let .Some((_, a, b)) = best else { return .None }
+    let at = MeasurePoint { u: (a.u + b.u) / 2, v: (a.v + b.v) / 2 }
+    .Some(Idea { key: "room-${a.u}-${a.v}-${b.u}-${b.v}", title: "Close this room", kind: .CloseRoom { from: a, to: b }, at })
+}
+
+priv fn idea_refresh(mut s: Studio) {
+    let found = idea_windows(s)
+    if found is .None { found = idea_door(s) }
+    if found is .None { found = idea_room(s) }
+    if found is .Some(idea) && idea.key == s.chrome.history.dismissed { found = .None }
+    s.chrome.idea = move found
+}
+
+priv fn idea_accept(mut s: Studio) -> () fails { hemaform.BuildingError } {
+    let .Some(idea) = s.chrome.idea.take() else { return }
+    match idea.kind {
+        .DoorHere { wall } => {
+            let .Some(element) = s.doc.building.element(wall) else { return }
+            s.draw.kit.point = .None
+            add_opening_at(mut s, wall, element, true)?
+        },
+        .CloseRoom { from, to } => {
+            let thickness = wall_thickness(s)
+            draw_wall(mut s, from, to, thickness)?
+            s.notices.text = "Room closed"
+        },
+        .AlignWindows => {
+            let ids = selection(s)
+            let before: Vec<hemaform.Placed> = []
+            let after: Vec<hemaform.Placed> = []
+            let lead: Option<hemaform.Aperture> = .None
+            for i in 0..s.doc.building.openings.len() {
+                let o = s.doc.building.openings[i]
+                if !ids.contains(o.id) { continue }
+                if lead is .Some(first) {
+                    let moved = o
+                    moved.sill = first.sill
+                    moved.height = first.height
+                    before.push(hemaform.Placed { element: .Opening(o), index: i })
+                    after.push(hemaform.Placed { element: .Opening(moved), index: i })
+                } else { lead = .Some(o) }
+            }
+            if !before.is_empty() { replace_elements(mut s, move before, move after, [], move ids, "Windows aligned")? }
+        },
+    }
+}
+
+priv fn idea_chip(s: Studio, mut v: ui.View<Msg>, pane: u64, size: ui.Size) {
+    let .Some(idea) = s.chrome.idea else { return }
+    if pane != s.panes.focus || s.tool != .Navigate || s.chrome.menu != "" || dialog_open(s) || s.chrome.context is .Some(_) || s.chrome.editing != "" || context_busy(s) || !chrome_shown(s) { return }
+    let wide = theme_width(mut v, idea.title, TYPE_BODY, ui.FACE_SEMIBOLD) + 24.0 + HIT + 18.0
+    let cam = pane_camera(s, pane)
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    match idea.kind {
+        .CloseRoom { .. } => {
+            if cam.mode != .Plan { return }
+            let .Some(f) = sheet_fit(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, size.w, size.h) else { return }
+            let at = precise_screen(f, idea.at)
+            x = at.x - wide * 0.5
+            y = at.y - HIT - 16.0
+        },
+        _ => {
+            let .Some(box) = selection_bounds(s, cam, size.w, size.h) else { return }
+            x = (box[0] + box[2]) * 0.5 - wide * 0.5
+            y = box[1] - HIT - 18.0
+        },
+    }
+    if size.w < wide + 16.0 || size.h < 80.0 { return }
+    let left = std.num.clamp(x, 8.0, size.w - wide - 8.0)
+    let top = std.num.clamp(y, TOP_BAND, size.h - HIT - 8.0)
+    v.stack("idea", coach_place(left, top)) { mut v =>
+        let style = theme_float(mut v)
+        v.row("card", ui.Box { w: .Fixed(wide), h: .Fixed(HIT + 4.0), align: .Center, gap: 2.0, style }.with_pad_xy(4.0, 0.0)) { mut v =>
+            word_button(mut v, "accept", idea.title, idea.title, wide - HIT - 10.0, false, .Coach { event: .IdeaAccept })
+            icon_button(mut v, "dismiss", .Close, "Dismiss suggestion", "", false, true, .Coach { event: .IdeaDismiss })
+        }
+    }
+}

@@ -1,0 +1,730 @@
+namespace hemaform
+
+priv const GRID_PI: f64 = 3.141592653589793
+priv const GRID_OVERHANG: i64 = 1500
+priv const GRID_LIMIT: u64 = 400
+priv const GRID_REACH: f64 = 1.5
+priv const GRID_LETTERS: str = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+priv const GRID_SUFFIXES: str = "abcdefghjklmnpqrstuvwxyz"
+
+@derive(std.Json, Eq)
+pub struct GridAxis {
+    id: u64,
+    name: str,
+    x: i64, y: i64, x2: i64, y2: i64,
+    @std.Json(omit_empty)
+    bulge: Option<i64> = .None,
+    @std.Json(omit_empty)
+    bubbles: str = "",
+    @std.Json(omit_empty)
+    from: Option<u64> = .None,
+    @std.Json(omit_empty)
+    to: Option<u64> = .None,
+}
+
+pub struct AxisDraft { axis: GridAxis, letters: bool }
+
+@derive(Copy)
+pub struct GridPoint { at: P2, a: u64, b: u64 }
+
+@derive(Copy)
+pub struct AxisGap { other: u64, distance: i64, from: P2, to: P2, away: P2 }
+
+pub fn GridAxis.circle(g: GridAxis) -> bool { g.bulge is .Some(_) && g.x == g.x2 && g.y == g.y2 }
+
+pub fn GridAxis.straight(g: GridAxis) -> bool { g.bulge is .None }
+
+pub fn GridAxis.upright(g: GridAxis) -> bool { g.straight() && g.x == g.x2 }
+
+pub fn GridAxis.level_line(g: GridAxis) -> bool { g.straight() && g.y == g.y2 }
+
+pub fn GridAxis.start_bubble(g: GridAxis) -> bool { g.bubbles == "" || g.bubbles == "start" }
+
+pub fn GridAxis.end_bubble(g: GridAxis) -> bool { g.bubbles == "" || g.bubbles == "end" }
+
+pub fn GridAxis.valid(g: GridAxis) -> bool {
+    let limit: i64 = 1000000000
+    for v in [g.x, g.y, g.x2, g.y2] { if v.abs() > limit { return false } }
+    if g.name.is_empty() || g.name.len() > 12 { return false }
+    if g.bubbles != "" && g.bubbles != "start" && g.bubbles != "end" && g.bubbles != "none" { return false }
+    if g.circle() { return g.bulge is .Some(r) && r > 0 && r <= limit }
+    if g.x == g.x2 && g.y == g.y2 { return false }
+    let .Some(sag) = g.bulge else { return true }
+    let dx = (g.x2 - g.x).to_f64()
+    let dy = (g.y2 - g.y).to_f64()
+    sag != 0 && sag.abs() <= limit && sag.abs().to_f64() <= (dx * dx + dy * dy).sqrt() * 8.0
+}
+
+priv fn grid_frame(g: GridAxis) -> WallAxis {
+    let from = P2 { x: g.x.to_f64(), y: g.y.to_f64() }
+    if g.circle() {
+        let radius = (g.bulge ?? 0).to_f64()
+        let u = arc_tangent(0.0, 1.0)
+        return WallAxis {
+            from, to: from, u, tail: u, length: 2.0 * GRID_PI * radius, half: 0.0,
+            turn: 2.0 * GRID_PI, radius, centre: P2 { x: from.x - radius, y: from.y },
+        }
+    }
+    wall_axis(AngledWall { id: g.id, level: 0, x: g.x, y: g.y, x2: g.x2, y2: g.y2, thickness: 0, bulge: g.bulge })
+}
+
+pub fn GridAxis.length(g: GridAxis) -> f64 { grid_frame(g).length }
+
+pub fn GridAxis.point(g: GridAxis, station: f64) -> P2 { axis_point(grid_frame(g), station, 0.0) }
+
+pub fn GridAxis.tangent(g: GridAxis, station: f64) -> P2 {
+    let f = grid_frame(g)
+    let (_, _, way) = axis_locate(f, axis_point(f, station, 0.0))
+    way
+}
+
+pub fn GridAxis.distance(g: GridAxis, p: P2) -> (f64, P2) {
+    let f = grid_frame(g)
+    let (station, _, _) = axis_locate(f, p)
+    let foot = axis_point(f, std.num.clamp(station, 0.0, f.length), 0.0)
+    (((foot.x - p.x) * (foot.x - p.x) + (foot.y - p.y) * (foot.y - p.y)).sqrt(), foot)
+}
+
+pub fn GridAxis.points(g: GridAxis) -> Vec<P2> {
+    let f = grid_frame(g)
+    [axis_point(f, s, 0.0) for s in arc_stations(f, 0.0, f.length)]
+}
+
+priv fn grid_solutions(a: WallAxis, b: WallAxis) -> Vec<P2> {
+    if a.radius == 0.0 && b.radius == 0.0 {
+        let turn = a.u.x * b.u.y - a.u.y * b.u.x
+        if turn.abs() < 0.0001 { return [] }
+        let t = ((b.from.x - a.from.x) * b.u.y - (b.from.y - a.from.y) * b.u.x) / turn
+        return [P2 { x: a.from.x + a.u.x * t, y: a.from.y + a.u.y * t }]
+    }
+    if a.radius == 0.0 || b.radius == 0.0 {
+        let line = if a.radius == 0.0 { a } else { b }
+        let round = if a.radius == 0.0 { b } else { a }
+        let wx = line.from.x - round.centre.x
+        let wy = line.from.y - round.centre.y
+        let along = wx * line.u.x + wy * line.u.y
+        let spread = along * along - (wx * wx + wy * wy - round.radius * round.radius)
+        if spread < -1.0 { return [] }
+        let root = spread.max(0.0).sqrt()
+        return [P2 { x: line.from.x + line.u.x * t, y: line.from.y + line.u.y * t } for t in [-along - root, -along + root]]
+    }
+    let dx = b.centre.x - a.centre.x
+    let dy = b.centre.y - a.centre.y
+    let span = (dx * dx + dy * dy).sqrt()
+    if span < 0.001 { return [] }
+    let along = (a.radius * a.radius - b.radius * b.radius + span * span) / (2.0 * span)
+    let height = a.radius * a.radius - along * along
+    if height < -1.0 { return [] }
+    let h = height.max(0.0).sqrt() / span
+    let mx = a.centre.x + dx * along / span
+    let my = a.centre.y + dy * along / span
+    [P2 { x: mx - dy * h, y: my + dx * h }, P2 { x: mx + dy * h, y: my - dx * h }]
+}
+
+priv fn grid_beyond(f: WallAxis, p: P2) -> (f64, f64) {
+    let (station, _, _) = axis_locate(f, p)
+    ((-station).max(station - f.length).max(0.0), station)
+}
+
+priv struct GridMet { at: P2, beyond: f64 }
+
+priv fn grid_meet(a: WallAxis, b: WallAxis) -> Option<GridMet> {
+    let best: Option<GridMet> = .None
+    let first: f64 = 0.0
+    for p in grid_solutions(a, b) {
+        let (off_a, station) = grid_beyond(a, p)
+        let (off_b, _) = grid_beyond(b, p)
+        let beyond = off_a + off_b
+        if best is .Some(held) && (held.beyond < beyond - 1.0 || (held.beyond <= beyond + 1.0 && first <= station)) { continue }
+        best = .Some(GridMet { at: p, beyond })
+        first = station
+    }
+    best
+}
+
+pub fn GridAxis.cross(a: GridAxis, b: GridAxis) -> Option<P2> {
+    let met = grid_meet(grid_frame(a), grid_frame(b))?
+    .Some(met.at)
+}
+
+pub fn Building.axis(b: Building, id: u64) -> Option<GridAxis> {
+    let .Some(axes) = b.axes else { return .None }
+    for g in axes { if g.id == id { return .Some(g.clone()) } }
+    .None
+}
+
+priv fn grid_elevation(b: Building, level: Option<u64>, other: i64) -> i64 {
+    if level is .Some(id) { for held in b.levels { if held.id == id { return held.elevation } } }
+    other
+}
+
+pub fn Building.axes_between(b: Building, low: i64, high: i64) -> Vec<GridAxis> {
+    let .Some(axes) = b.axes else { return [] }
+    [g.clone() for g in axes if grid_elevation(b, g.from, i64.MIN) <= high && grid_elevation(b, g.to, i64.MAX) >= low]
+}
+
+pub fn Building.axes_on(b: Building, level: u64) -> Vec<GridAxis> {
+    for held in b.levels { if held.id == level { return b.axes_between(held.elevation, held.elevation) } }
+    b.axes_between(i64.MIN, i64.MAX)
+}
+
+priv fn grid_crossings(axes: [GridAxis]) -> Vec<GridPoint> {
+    let frames: Vec<WallAxis> = [grid_frame(g) for g in axes]
+    let out: Vec<GridPoint> = []
+    for i in 0..axes.len() {
+        for j in i + 1..axes.len() {
+            let .Some(met) = grid_meet(frames[i], frames[j]) else { continue }
+            if met.beyond > 1.0 { continue }
+            let seen = false
+            for held in out { if (held.at.x - met.at.x).abs() < 1.0 && (held.at.y - met.at.y).abs() < 1.0 { seen = true } }
+            if !seen { out.push(GridPoint { at: met.at, a: axes[i].id, b: axes[j].id }) }
+        }
+    }
+    out
+}
+
+pub fn Building.grid_points(b: Building, level: u64) -> Vec<GridPoint> { grid_crossings(b.axes_on(level).view_of()) }
+
+priv fn grid_near(points: [GridPoint], at: P2, reach: f64) -> Option<GridPoint> {
+    let best: Option<GridPoint> = .None
+    let held = reach * reach
+    for point in points {
+        let d = (point.at.x - at.x) * (point.at.x - at.x) + (point.at.y - at.y) * (point.at.y - at.y)
+        if d > held { continue }
+        held = d
+        best = .Some(point)
+    }
+    best
+}
+
+pub fn Building.grid_snap(b: Building, level: u64, at: P2, reach: f64) -> Option<GridPoint> {
+    if b.axes is .None { return .None }
+    let axes = b.axes_on(level)
+    if grid_near(grid_crossings(axes.view_of()).view_of(), at, reach) is .Some(found) { return .Some(found) }
+    let best: Option<GridPoint> = .None
+    let held = reach
+    for g in axes {
+        let (d, foot) = g.distance(at)
+        if d > held { continue }
+        held = d
+        best = .Some(GridPoint { at: foot, a: g.id, b: 0 })
+    }
+    best
+}
+
+priv fn grid_letter_text(index: u64) -> str {
+    let count = GRID_LETTERS.len()
+    let out: str = GRID_LETTERS[index % count..index % count + 1].clone()
+    let rest = index / count
+    while rest > 0 {
+        rest -= 1
+        out = "${GRID_LETTERS[rest % count..rest % count + 1]}$out"
+        rest /= count
+    }
+    out
+}
+
+@derive(Copy)
+priv struct GridRank { letters: bool, base: u64, suffix: u64 }
+
+priv fn grid_rank(name: str) -> Option<GridRank> {
+    if name.is_empty() { return .None }
+    let at: u64 = 0
+    let base: u64 = 0
+    let letters = name.byte(0) >= 'A' && name.byte(0) <= 'Z'
+    while at < name.len() {
+        let c = name.byte(at)
+        if letters {
+            let found: u64 = 0
+            for i in 0..GRID_LETTERS.len() { if GRID_LETTERS.byte(i) == c { found = i + 1 } }
+            if found == 0 { break }
+            base = base * GRID_LETTERS.len() + found
+        } else {
+            if c < '0' || c > '9' { break }
+            base = base * 10 + (c - '0').to_u64()
+        }
+        if base > 100000 { return .None }
+        at += 1
+    }
+    if at == 0 { return .None }
+    let suffix: u64 = 0
+    while at < name.len() {
+        let c = name.byte(at)
+        if c < 'a' || c > 'z' { return .None }
+        suffix = suffix * 27 + (c - 'a').to_u64() + 1
+        if suffix > 100000 { return .None }
+        at += 1
+    }
+    .Some(GridRank { letters, base, suffix })
+}
+
+priv fn grid_base_text(letters: bool, base: u64) -> str {
+    if letters { grid_letter_text(base - 1) } else { "$base" }
+}
+
+priv fn grid_used(axes: [GridAxis], name: str) -> bool {
+    for g in axes { if g.name == name { return true } }
+    false
+}
+
+priv fn grid_next(axes: [GridAxis], letters: bool) -> str {
+    let top: u64 = 0
+    for g in axes {
+        if grid_rank(g.name) is .Some(rank) && rank.letters == letters { top = std.num.max(top, rank.base) }
+    }
+    let at = top + 1
+    let name = grid_base_text(letters, at)
+    while grid_used(axes, name) {
+        at += 1
+        name = grid_base_text(letters, at)
+    }
+    name
+}
+
+pub fn grid_offset(a: GridAxis, b: GridAxis) -> Option<f64> {
+    let p = grid_frame(a)
+    let q = grid_frame(b)
+    if (p.radius == 0.0) != (q.radius == 0.0) { return .None }
+    if p.radius != 0.0 {
+        if (p.centre.x - q.centre.x).abs() > 2.0 || (p.centre.y - q.centre.y).abs() > 2.0 { return .None }
+        return .Some(q.radius - p.radius)
+    }
+    if (p.u.x * q.u.y - p.u.y * q.u.x).abs() > 0.001 { return .None }
+    .Some((q.from.y - p.from.y) * p.u.x - (q.from.x - p.from.x) * p.u.y)
+}
+
+priv fn grid_name(axes: [GridAxis], g: GridAxis, letters: bool) -> str {
+    let below: Option<(f64, GridRank)> = .None
+    let above: Option<(f64, GridRank)> = .None
+    for other in axes {
+        if other.id == g.id { continue }
+        let .Some(rank) = grid_rank(other.name) else { continue }
+        if rank.letters != letters { continue }
+        let .Some(offset) = grid_offset(g, other) else { continue }
+        if offset < -0.5 && (below is .None || (below is .Some(held) && offset > held.0)) { below = .Some((offset, rank)) }
+        if offset > 0.5 && (above is .None || (above is .Some(held) && offset < held.0)) { above = .Some((offset, rank)) }
+    }
+    if below is .Some(low) && above is .Some(high) {
+        let first = if low.1.base < high.1.base || (low.1.base == high.1.base && low.1.suffix < high.1.suffix) { low.1 } else { high.1 }
+        let stem = grid_base_text(letters, first.base)
+        for i in 0..GRID_SUFFIXES.len() {
+            let name = "$stem${GRID_SUFFIXES[i..i + 1]}"
+            if !grid_used(axes, name) { return name }
+        }
+    }
+    grid_next(axes, letters)
+}
+
+pub fn Building.axis_letters(b: Building, g: GridAxis) -> bool {
+    if !g.straight() { return true }
+    if b.axes is .Some(axes) {
+        for other in axes {
+            if other.id == g.id || !other.straight() || grid_offset(g, other) is .None { continue }
+            if grid_rank(other.name) is .Some(rank) { return rank.letters }
+        }
+    }
+    (g.y2 - g.y).abs() >= (g.x2 - g.x).abs()
+}
+
+pub fn Building.draft_axes(b: Building, drafts: [AxisDraft]) -> Vec<GridAxis> fails { BuildingError } {
+    let held: Vec<GridAxis> = if b.axes is .Some(axes) { axes.clone() } else { [] }
+    let start = held.len()
+    if start + drafts.len() > GRID_LIMIT { fail .Dimensions }
+    let id = b.next_id()?
+    for draft in drafts {
+        let next = draft.axis.clone()
+        next.id = id
+        id += 1
+        if next.name.is_empty() { next.name = grid_name(held.view_of(), next, draft.letters) }
+        if !next.valid() { fail .Dimensions }
+        held.push(move next)
+    }
+    [held[i].clone() for i in start..held.len()]
+}
+
+pub fn Building.draft_axis(b: Building, move axis: GridAxis) -> GridAxis fails { BuildingError } {
+    let letters = b.axis_letters(axis)
+    let made = b.draft_axes([AxisDraft { axis: move axis, letters }])?
+    made[0].clone()
+}
+
+pub fn Building.add_axes(mut b: Building, move axes: Vec<GridAxis>) {
+    let held: Vec<GridAxis> = b.axes.take().unwrap_or([])
+    for g in axes { held.push(g.clone()) }
+    b.axes = if held.is_empty() { .None } else { .Some(move held) }
+}
+
+pub fn Building.check_axes(b: Building) -> () fails { BuildingError } {
+    let .Some(axes) = b.axes else { return }
+    if axes.len() > GRID_LIMIT { fail .Dimensions }
+    for g in axes { if !g.valid() { fail .Dimensions } }
+}
+
+priv fn grid_mm(value: f64) -> i64 { value.round().to_i64() }
+
+priv fn grid_line(x: f64, y: f64, x2: f64, y2: f64) -> GridAxis {
+    GridAxis { id: 0, name: "", x: grid_mm(x), y: grid_mm(y), x2: grid_mm(x2), y2: grid_mm(y2) }
+}
+
+priv fn grid_sum(values: [i64]) -> i64 {
+    let total: i64 = 0
+    for v in values { total += v }
+    total
+}
+
+pub fn grid_rectangle(across: [i64], up: [i64], origin: P2, angle: i64) -> Vec<AxisDraft> {
+    let turn = angle.to_f64() * GRID_PI / 18000.0
+    let c = turn.cos()
+    let n = turn.sin()
+    let wide = grid_sum(across).to_f64()
+    let tall = grid_sum(up).to_f64()
+    let over = GRID_OVERHANG.to_f64()
+    let out: Vec<AxisDraft> = []
+    let u: f64 = 0.0
+    for i in 0..=across.len() {
+        out.push(AxisDraft { axis: grid_line(origin.x + c * u + n * over, origin.y + n * u - c * over, origin.x + c * u - n * (tall + over), origin.y + n * u + c * (tall + over)), letters: true })
+        if i < across.len() { u += across[i].to_f64() }
+    }
+    let v: f64 = 0.0
+    for i in 0..=up.len() {
+        out.push(AxisDraft { axis: grid_line(origin.x - n * v - c * over, origin.y + c * v - n * over, origin.x - n * v + c * (wide + over), origin.y + c * v + n * (wide + over)), letters: false })
+        if i < up.len() { v += up[i].to_f64() }
+    }
+    out
+}
+
+pub fn grid_radial(centre: P2, start: i64, angles: [i64], radii: [i64]) -> Vec<AxisDraft> {
+    let out: Vec<AxisDraft> = []
+    let total = grid_sum(angles)
+    let outer = grid_sum(radii) + GRID_OVERHANG
+    let inner = if radii.is_empty() { 0 } else { std.num.max(radii[0] - GRID_OVERHANG, 0) }
+    let at = start
+    for i in 0..=angles.len() {
+        if i < angles.len() || total != 36000 {
+            let turn = at.to_f64() * GRID_PI / 18000.0
+            out.push(AxisDraft { axis: grid_line(centre.x + turn.cos() * inner.to_f64(), centre.y + turn.sin() * inner.to_f64(), centre.x + turn.cos() * outer.to_f64(), centre.y + turn.sin() * outer.to_f64()), letters: false })
+        }
+        if i < angles.len() { at += angles[i] }
+    }
+    let radius: i64 = 0
+    for step in radii {
+        radius += step
+        let r = radius.to_f64()
+        if total == 36000 || total == 0 || total > 34000 {
+            let x = grid_mm(centre.x + r)
+            let y = grid_mm(centre.y)
+            out.push(AxisDraft { axis: GridAxis { id: 0, name: "", x, y, x2: x, y2: y, bulge: .Some(radius) }, letters: true })
+            continue
+        }
+        let from = (start - 500).to_f64() * GRID_PI / 18000.0
+        let to = (start + total + 500).to_f64() * GRID_PI / 18000.0
+        let axis = grid_line(centre.x + r * from.cos(), centre.y + r * from.sin(), centre.x + r * to.cos(), centre.y + r * to.sin())
+        axis.bulge = .Some(-grid_mm(r * (1.0 - ((to - from) * 0.5).cos())))
+        out.push(AxisDraft { axis: move axis, letters: true })
+    }
+    out
+}
+
+pub fn grid_spacings(text: str, angles: bool = false) -> Vec<i64> fails { ParamError } {
+    let out: Vec<i64> = []
+    for chunk in text.split(",") {
+        for part in chunk.split(";") {
+            let token = part.trim()
+            if token.is_empty() { continue }
+            let count: u64 = 1
+            let rest: str = token.clone()
+            for i in 0..token.len() {
+                let c = token.byte(i)
+                if c != 'x' && c != 'X' && c != '*' { continue }
+                count = std.num.parse_u64(token[0..i].trim()) catch { _ => fail .Syntax { message: "$token: write a count, x and a spacing" } }
+                rest = token[i + 1..token.len()].trim()
+                break
+            }
+            let value = param_parse(rest)?.value([], [])?
+            let .Some(size) = param_field_integer(value, if angles { "angle" } else { "x" }) else { fail .Syntax { message: "$rest is not a ${if angles { "angle" } else { "length" }}" } }
+            if size <= 0 || size > 1000000 { fail .Syntax { message: "$token is out of range" } }
+            if count == 0 || count > GRID_LIMIT || out.len() + count > GRID_LIMIT { fail .Syntax { message: "$token repeats too often" } }
+            for _ in 0..count { out.push(size) }
+        }
+    }
+    out
+}
+
+pub fn Building.axis_gaps(b: Building, id: u64) -> Vec<AxisGap> {
+    let .Some(g) = b.axis(id) else { return [] }
+    let .Some(axes) = b.axes else { return [] }
+    let below: Option<(f64, u64)> = .None
+    let above: Option<(f64, u64)> = .None
+    for i in 0..axes.len() {
+        if axes[i].id == id { continue }
+        let .Some(offset) = grid_offset(g, axes[i]) else { continue }
+        if offset < -0.5 && (below is .None || (below is .Some(held) && offset > held.0)) { below = .Some((offset, i)) }
+        if offset > 0.5 && (above is .None || (above is .Some(held) && offset < held.0)) { above = .Some((offset, i)) }
+    }
+    let out: Vec<AxisGap> = []
+    let frame = grid_frame(g)
+    for side in [below, above] {
+        let .Some((offset, i)) = side else { continue }
+        let from = axis_point(frame, frame.length * 0.5, 0.0)
+        let (_, to) = axes[i].distance(from)
+        let span = ((from.x - to.x) * (from.x - to.x) + (from.y - to.y) * (from.y - to.y)).sqrt()
+        if span < 0.5 { continue }
+        out.push(AxisGap { other: axes[i].id, distance: grid_mm(offset.abs()), from, to, away: P2 { x: (from.x - to.x) / span, y: (from.y - to.y) / span } })
+    }
+    out
+}
+
+priv fn grid_point_at(points: [GridPoint], x: f64, y: f64) -> Option<GridPoint> {
+    grid_near(points, P2 { x, y }, GRID_REACH)
+}
+
+priv fn grid_aligned(axes: [GridAxis], upright: bool, at: f64, reach: f64) -> Option<(u64, i64)> {
+    let best: Option<(u64, i64)> = .None
+    let held = reach
+    for g in axes {
+        if upright && !g.upright() { continue }
+        if !upright && !g.level_line() { continue }
+        let line = if upright { g.x } else { g.y }
+        let d = (at - line.to_f64()).abs()
+        if d > held { continue }
+        held = d
+        best = .Some((g.id, grid_mm(at - line.to_f64())))
+    }
+    best
+}
+
+priv fn grid_relation(element: u64, a: u64, b: u64, side: str, offset: i64) -> Relation {
+    let items: Vec<u64> = [element, a]
+    if b != 0 { items.push(b) }
+    Relation { kind: "grid", items: move items, axis: side.clone(), value: if offset == 0 { "" } else { "$offset" } }
+}
+
+priv fn grid_run(axes: [GridAxis], id: u64, upright: bool, centre: f64, low: i64, high: i64, width: i64, mut out: Vec<Relation>) {
+    let along: u64 = 0
+    if grid_aligned(axes, upright, centre, 1.0) is .Some(found) {
+        along = found.0
+        out.push(grid_relation(id, along, 0, "", 0))
+    }
+    let reach = (width / 2).to_f64() + 1.0
+    if grid_aligned(axes, !upright, low.to_f64(), reach) is .Some(found) { out.push(grid_relation(id, found.0, along, "start", found.1)) }
+    if grid_aligned(axes, !upright, high.to_f64(), reach) is .Some(found) { out.push(grid_relation(id, found.0, along, "end", found.1)) }
+}
+
+priv fn grid_attached(axes: [GridAxis], points: [GridPoint], element: Element, mut out: Vec<Relation>) {
+    match element {
+        .Member(m) => {
+            if m.kind == "beam" {
+                if m.dx >= m.dy { grid_run(axes, m.id, false, m.y.to_f64() + m.dy.to_f64() * 0.5, m.x, m.x + m.dx, m.dy, mut out) }
+                else { grid_run(axes, m.id, true, m.x.to_f64() + m.dx.to_f64() * 0.5, m.y, m.y + m.dy, m.dx, mut out) }
+                return
+            }
+            let x = m.x.to_f64() + m.dx.to_f64() * 0.5
+            let y = m.y.to_f64() + m.dy.to_f64() * 0.5
+            if grid_point_at(points, x, y) is .Some(found) {
+                out.push(grid_relation(m.id, found.a, found.b, "", 0))
+                return
+            }
+            for upright in [true, false] {
+                if grid_aligned(axes, upright, if upright { x } else { y }, 1.0) is .Some(found) { out.push(grid_relation(m.id, found.0, 0, "", 0)) }
+            }
+        },
+        .Item(item) => {
+            if grid_point_at(points, item.x.to_f64(), item.y.to_f64()) is .Some(found) { out.push(grid_relation(item.id, found.a, found.b, "", 0)) }
+        },
+        .Wall(w) => {
+            let centre = (if w.vertical { w.x } else { w.y }).to_f64() + w.thickness.to_f64() * 0.5
+            let head = if w.vertical { w.y } else { w.x }
+            grid_run(axes, w.id, w.vertical, centre, head, head + w.span, w.thickness, mut out)
+        },
+        .Angled(w) => {
+            let ends: Vec<u64> = []
+            for (side, x, y) in [("start", w.x, w.y), ("end", w.x2, w.y2)] {
+                if grid_point_at(points, x.to_f64(), y.to_f64()) is .Some(found) {
+                    out.push(grid_relation(w.id, found.a, found.b, side, 0))
+                    ends.push(found.a)
+                }
+            }
+            if w.bulge is .None || ends.len() != 2 { return }
+            for g in axes {
+                if g.straight() { continue }
+                let (first, _) = g.distance(P2 { x: w.x.to_f64(), y: w.y.to_f64() })
+                let (last, _) = g.distance(P2 { x: w.x2.to_f64(), y: w.y2.to_f64() })
+                if first > GRID_REACH || last > GRID_REACH { continue }
+                if grid_sagitta(g, w) is .Some(sag) && (sag - (w.bulge ?? 0)).abs() <= 2 {
+                    out.push(grid_relation(w.id, g.id, 0, "arc", 0))
+                    return
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+pub fn Building.grid_relations(b: Building, ids: [u64]) -> Vec<Relation> {
+    let out: Vec<Relation> = []
+    if b.axes is .None { return out }
+    for id in ids {
+        let .Some(element) = b.element(id) else { continue }
+        let level = element.level() ?? 0
+        let axes = b.axes_on(level)
+        grid_attached(axes.view_of(), grid_crossings(axes.view_of()).view_of(), element, mut out)
+    }
+    out
+}
+
+pub fn Building.attach_relations(mut b: Building, relations: [Relation]) {
+    if relations.is_empty() { return }
+    let table = b.table()
+    for r in relations {
+        table.relations.retain { held => held.kind != "grid" || held.items.is_empty() || held.items[0] != r.items[0] || held.axis != r.axis || grid_axis_side(held) != grid_axis_side(r) }
+        table.relations.push(Relation { kind: r.kind.clone(), items: r.items.clone(), axis: r.axis.clone(), value: r.value.clone() })
+    }
+    b.set_parametric(move table)
+}
+
+priv fn grid_axis_side(r: Relation) -> u64 {
+    if r.axis == "" && r.items.len() == 2 { r.items[1] } else { 0 }
+}
+
+priv fn grid_fail(message: str) -> () fails { ParamError } { fail .Invalid { message: message.clone() } }
+
+priv fn grid_plus(text: str, offset: i64) -> str {
+    if offset == 0 { text.clone() } else if offset < 0 { "$text - ${-offset}" } else { "$text + $offset" }
+}
+
+pub fn Building.grid_bindings(b: Building, r: Relation) -> Vec<FieldBinding> fails { ParamError } {
+    if r.items.len() < 2 || r.items.len() > 3 { grid_fail("a grid relation takes an element and one or two axes")? }
+    let id = r.items[0]
+    let .Some(element) = b.element(id) else { fail .Invalid { message: "element $id is gone" } }
+    let axes: Vec<GridAxis> = []
+    for i in 1..r.items.len() {
+        let .Some(found) = b.axis(r.items[i]) else { fail .Invalid { message: "element ${r.items[i]} is not a grid axis" } }
+        axes.push(move found)
+    }
+    let offset: i64 = 0
+    if r.value != "" {
+        offset = std.num.parse_i64(r.value) catch { _ => fail .Invalid { message: "grid offset must be whole millimetres" } }
+    }
+    let first = r.items[1]
+    let out: Vec<FieldBinding> = []
+    if r.axis == "arc" {
+        if !(element is .Angled(_)) { grid_fail("only curved walls follow an arc axis")? }
+        out.push(FieldBinding { id, field: "bulge", text: "#$first.sag$id" })
+        return out
+    }
+    if r.axis == "" && r.items.len() == 3 {
+        let other = r.items[2]
+        let x = "#$first.px$other"
+        let y = "#$first.py$other"
+        match element {
+            .Member(_) => {
+                out.push(FieldBinding { id, field: "x", text: "$x - #$id.dx / 2" })
+                out.push(FieldBinding { id, field: "y", text: "$y - #$id.dy / 2" })
+            },
+            .Item(_) => {
+                out.push(FieldBinding { id, field: "x", text: move x })
+                out.push(FieldBinding { id, field: "y", text: move y })
+            },
+            _ => grid_fail("only columns and objects sit on a crossing")?,
+        }
+        return out
+    }
+    if r.axis == "" {
+        let upright = axes[0].upright()
+        if !upright && !axes[0].level_line() { grid_fail("this element follows a slanted axis only at a crossing")? }
+        let pos = if upright { "x" } else { "y" }
+        let line = "#$first.$pos"
+        match element {
+            .Member(_) => out.push(FieldBinding { id, field: pos.clone(), text: "$line - #$id.d$pos / 2" }),
+            .Item(_) => out.push(FieldBinding { id, field: pos.clone(), text: move line }),
+            .Wall(w) => {
+                if w.vertical != upright { grid_fail("a wall follows the axis it runs along")? }
+                out.push(FieldBinding { id, field: pos.clone(), text: "$line - #$id.thickness / 2" })
+            },
+            .Angled(_) => {
+                out.push(FieldBinding { id, field: pos.clone(), text: line.clone() })
+                out.push(FieldBinding { id, field: "${pos}2", text: move line })
+            },
+            _ => grid_fail("this element cannot follow a grid axis")?,
+        }
+        return out
+    }
+    let end = r.axis == "end"
+    if !end && r.axis != "start" { grid_fail("unknown grid relation")? }
+    if element is .Angled(_) {
+        if r.items.len() != 3 { grid_fail("a wall end needs a crossing")? }
+        let other = r.items[2]
+        out.push(FieldBinding { id, field: if end { "x2" } else { "x" }, text: "#$first.px$other" })
+        out.push(FieldBinding { id, field: if end { "y2" } else { "y" }, text: "#$first.py$other" })
+        return out
+    }
+    let upright = if element is .Wall(w) { w.vertical } else if element is .Member(m) { m.dy > m.dx } else { fail .Invalid { message: "only walls and beams have ends" } }
+    let pos = if upright { "y" } else { "x" }
+    let line = if r.items.len() == 3 {
+        "#$first.p$pos${r.items[2]}"
+    } else {
+        if (upright && !axes[0].level_line()) || (!upright && !axes[0].upright()) { grid_fail("the end axis must cross the element squarely")? }
+        "#$first.$pos"
+    }
+    let size = if element is .Wall(_) { "span" } else { "d$pos" }
+    if end {
+        out.push(FieldBinding { id, field: size.clone(), text: "${grid_plus(line, offset)} - #$id.$pos" })
+    } else {
+        out.push(FieldBinding { id, field: pos.clone(), text: grid_plus(line, offset) })
+    }
+    out
+}
+
+priv fn grid_sagitta(g: GridAxis, w: AngledWall) -> Option<i64> {
+    let f = grid_frame(g)
+    let held = w.bulge ?? 0
+    if f.radius == 0.0 || held == 0 { return .None }
+    let dx = (w.x2 - w.x).to_f64()
+    let dy = (w.y2 - w.y).to_f64()
+    let half = (dx * dx + dy * dy).sqrt() * 0.5
+    let room = f.radius * f.radius - half * half
+    if room < -1.0 { return .None }
+    let rise = room.max(0.0).sqrt()
+    let major = held.abs().to_f64() > f.radius
+    let sag = if major { f.radius + rise } else { f.radius - rise }
+    .Some(grid_mm(if held < 0 { -sag } else { sag }))
+}
+
+priv fn grid_field(b: Building, g: GridAxis, field: str) -> Option<i64> {
+    let x = field.starts_with("px")
+    if x || field.starts_with("py") {
+        let id = std.num.parse_u64(field[2..field.len()].clone()) catch { _ => return .None }
+        let other = b.axis(id)?
+        let at = g.cross(other)?
+        return .Some(grid_mm(if x { at.x } else { at.y }))
+    }
+    if !field.starts_with("sag") { return .None }
+    let id = std.num.parse_u64(field[3..field.len()].clone()) catch { _ => return .None }
+    let .Some(walls) = b.angled else { return .None }
+    for w in walls { if w.id == id { return grid_sagitta(g, w) } }
+    .None
+}
+
+pub fn Building.grid_columns(b: Building, chosen: [u64], level: u64, width: i64, depth: i64, z: i64, height: i64) -> (Vec<Member>, Vec<Relation>) fails { BuildingError } {
+    let axes = b.axes_on(level)
+    let held: Map<u64, bool> = Map.new()
+    for id in chosen { held.insert(id, true) }
+    let columns: Vec<Member> = []
+    let relations: Vec<Relation> = []
+    let id = b.next_id()?
+    for point in grid_crossings(axes.view_of()) {
+        if !chosen.is_empty() && !(held.contains(point.a) && held.contains(point.b)) { continue }
+        let taken = false
+        if b.members is .Some(parts) {
+            for m in parts {
+                if m.level == level && m.kind == "column" && (m.x.to_f64() + m.dx.to_f64() * 0.5 - point.at.x).abs() <= GRID_REACH
+                    && (m.y.to_f64() + m.dy.to_f64() * 0.5 - point.at.y).abs() <= GRID_REACH { taken = true }
+            }
+        }
+        if taken { continue }
+        columns.push(Member { id, level, kind: "column", x: grid_mm(point.at.x - width.to_f64() * 0.5), y: grid_mm(point.at.y - depth.to_f64() * 0.5), z, dx: width, dy: depth, dz: height })
+        relations.push(grid_relation(id, point.a, point.b, "", 0))
+        id += 1
+    }
+    (move columns, move relations)
+}

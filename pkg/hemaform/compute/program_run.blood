@@ -1,0 +1,689 @@
+namespace hemaform
+
+priv const PROGRAM_STEPS: u64 = 2000000
+priv const PROGRAM_CELLS: u64 = 400000
+priv const PROGRAM_CALLS: u64 = 16
+priv const PROGRAM_CONSTANTS: [str; 9] = ["south", "north", "east", "west", "mid", "start", "end", "all", "close"]
+
+@derive(Copy, Eq)
+pub enum ProgramValue {
+    Nothing,
+    Amount { q: Quantity },
+    Text { at: u64 },
+    Word { at: u64 },
+    List { at: u64 },
+    Record { at: u64 },
+    Element { id: u64 },
+    Span { from: i64, to: i64 },
+}
+
+@derive(Copy)
+pub struct ProgramField { name: u64, value: ProgramValue }
+
+pub struct ProgramHeap {
+    texts: Vec<str> = [],
+    lists: Vec<Vec<ProgramValue>> = [],
+    records: Vec<Vec<ProgramField>> = [],
+    names: Vec<str> = [],
+    known: Map<str, u64>,
+    cells: u64 = 0,
+    steps: u64 = 0,
+    line: u64 = 0,
+    trail: Vec<i64> = [],
+}
+
+pub fn ProgramHeap.fault(h: ProgramHeap, message: str) -> ProgramError { program_error(h.line, message) }
+
+pub fn ProgramHeap.spend(mut h: ProgramHeap, steps: u64) -> () fails { ProgramError } {
+    h.steps += steps
+    if h.steps > PROGRAM_STEPS { fail h.fault("step budget of $PROGRAM_STEPS exhausted; a loop does not end or does too much") }
+}
+
+pub fn ProgramHeap.take_cells(mut h: ProgramHeap, cells: u64) -> () fails { ProgramError } {
+    h.cells += cells
+    if h.cells > PROGRAM_CELLS { fail h.fault("memory budget exhausted; build smaller lists and texts") }
+}
+
+pub fn ProgramHeap.text(mut h: ProgramHeap, value: str) -> ProgramValue fails { ProgramError } {
+    h.take_cells(1 + value.len() / 16)?
+    let at = h.texts.len()
+    h.texts.push(value.clone())
+    .Text { at }
+}
+
+pub fn ProgramHeap.list(mut h: ProgramHeap, move items: Vec<ProgramValue>) -> ProgramValue fails { ProgramError } {
+    h.take_cells(1 + items.len())?
+    let at = h.lists.len()
+    h.lists.push(move items)
+    .List { at }
+}
+
+pub fn ProgramHeap.name(mut h: ProgramHeap, name: str) -> u64 {
+    if h.known.lookup(name) is .Some(found) { return found }
+    let at = h.names.len()
+    h.names.push(name.clone())
+    h.known.insert(name.clone(), at)
+    at
+}
+
+pub fn ProgramHeap.record(mut h: ProgramHeap, fields: [(str, ProgramValue)]) -> ProgramValue fails { ProgramError } {
+    h.take_cells(1 + fields.len())?
+    let held: Vec<ProgramField> = Vec.with_capacity(fields.len())
+    for (name, value) in fields {
+        let key = h.name(name)
+        held.push(ProgramField { name: key, value })
+    }
+    let at = h.records.len()
+    h.records.push(move held)
+    .Record { at }
+}
+
+pub fn ProgramHeap.member(h: ProgramHeap, value: ProgramValue, name: str) -> Option<ProgramValue> {
+    let .Record(at) = value else { return .None }
+    for f in h.records[at] { if h.names[f.name] == name { return .Some(f.value) } }
+    .None
+}
+
+pub fn ProgramHeap.items(h: ProgramHeap, value: ProgramValue) -> Vec<ProgramValue> {
+    if value is .List(at) { return [v for v in h.lists[at]] }
+    [value]
+}
+
+pub fn ProgramHeap.string(h: ProgramHeap, value: ProgramValue) -> Option<str> {
+    match value {
+        .Text(at) | .Word(at) => .Some(h.texts[at].clone()),
+        _ => .None,
+    }
+}
+
+pub fn ProgramHeap.show(h: ProgramHeap, value: ProgramValue) -> str {
+    h.shown(value, 0)
+}
+
+priv fn ProgramHeap.shown(h: ProgramHeap, value: ProgramValue, depth: u64) -> str {
+    match value {
+        .Nothing => "none",
+        .Amount(q) => param_quantity_text(q),
+        .Text(at) | .Word(at) => h.texts[at].clone(),
+        .Element(id) => "#$id",
+        .Span { from, to } => "$from..$to",
+        .List(at) => {
+            if depth > 2 || h.lists[at].len() > 40 { return "[${h.lists[at].len()} items]" }
+            let parts: Vec<str> = [h.shown(v, depth + 1) for v in h.lists[at]]
+            "[${std.text.join(parts, ", ")}]"
+        },
+        .Record(at) => {
+            if depth > 2 { return "{..}" }
+            let parts: Vec<str> = ["${h.names[f.name]}: ${h.shown(f.value, depth + 1)}" for f in h.records[at]]
+            "{${std.text.join(parts, ", ")}}"
+        },
+    }
+}
+
+pub fn ProgramHeap.kind_of(h: ProgramHeap, value: ProgramValue) -> str {
+    match value {
+        .Nothing => "none",
+        .Amount(q) => match q {
+            .Distance(_) => "a length",
+            .Surface(_) => "an area",
+            .Angle(_) => "an angle",
+            .Number(_) => "a number",
+            .Flag(_) => "a flag",
+        },
+        .Text(_) | .Word(_) => "text",
+        .List(_) | .Span { .. } => "a list",
+        .Record(_) => "a record",
+        .Element(_) => "an element",
+    }
+}
+
+pub fn ProgramHeap.quantity(h: ProgramHeap, value: ProgramValue) -> Quantity fails { ProgramError } {
+    if value is .Amount(q) { return q }
+    if value is .Word(at) { fail h.fault("unknown name '${h.texts[at]}'") }
+    fail h.fault("expected a quantity, got ${h.kind_of(value)} (${h.show(value)})")
+}
+
+pub fn ProgramHeap.whole(h: ProgramHeap, value: ProgramValue) -> i64 fails { ProgramError } {
+    let q = h.quantity(value)?
+    if q is .Number(v) && v % 1000000 == 0 { return v / 1000000 }
+    fail h.fault("expected a whole number, got ${param_quantity_text(q)}; use floor, ceil or round")
+}
+
+pub fn ProgramHeap.flag(h: ProgramHeap, value: ProgramValue) -> bool fails { ProgramError } {
+    if value is .Amount(q) && q is .Flag(v) { return v }
+    fail h.fault("expected true or false, got ${h.kind_of(value)} (${h.show(value)})")
+}
+
+pub fn program_number(value: i64) -> ProgramValue { .Amount(.Number(value * 1000000)) }
+
+pub fn program_length(mm: i64) -> ProgramValue { .Amount(.Distance(Length { um: mm * 1000 })) }
+
+pub fn program_truth(value: bool) -> ProgramValue { .Amount(.Flag(value)) }
+
+pub struct ProgramArgument { name: str, op: ProgramAssign, value: ProgramValue }
+
+pub trait ProgramHost {
+    fn command(mut host: Self, mut heap: ProgramHeap, name: str, args: [ProgramArgument]) -> ProgramValue fails { ProgramError }
+    fn read(mut host: Self, mut heap: ProgramHeap, target: ProgramValue, name: str) -> ProgramValue fails { ProgramError }
+    fn write(mut host: Self, mut heap: ProgramHeap, target: ProgramValue, name: str, op: ProgramAssign, value: ProgramValue) fails { ProgramError }
+    fn input(mut host: Self, mut heap: ProgramHeap, name: str, kind: str, fallback: ProgramValue) -> ProgramValue fails { ProgramError }
+    fn words(host: Self) -> Vec<str>
+}
+
+priv struct ProgramSlot { sym: u64, value: ProgramValue }
+
+priv struct ProgramMachine {
+    heap: ProgramHeap,
+    stack: Vec<ProgramSlot> = [],
+    globals: u64 = 0,
+    frame: u64 = 0,
+    calls: u64 = 0,
+    function: u64 = PROGRAM_NONE,
+    returned: ProgramValue = .Nothing,
+    last: ProgramValue = .Nothing,
+    printed: Vec<str> = [],
+    keys: Vec<u64> = [],
+}
+
+pub struct ProgramOutcome { printed: Vec<str>, steps: u64, heap: ProgramHeap, last: ProgramValue }
+
+priv fn ProgramMachine.find(m: ProgramMachine, sym: u64) -> Option<u64> {
+    let at = m.stack.len()
+    while at > m.frame {
+        at -= 1
+        if m.stack[at].sym == sym { return .Some(at) }
+    }
+    at = std.num.min(m.globals, m.stack.len())
+    while at > 0 {
+        at -= 1
+        if m.stack[at].sym == sym { return .Some(at) }
+    }
+    .None
+}
+
+priv fn ProgramMachine.unknown(m: ProgramMachine, program: Program, sym: u64) -> ProgramError {
+    let name = program.syms[sym].clone()
+    let known: Vec<str> = []
+    for slot in m.stack { known.push(program.syms[slot.sym].clone()) }
+    m.heap.fault("unknown name '$name'${program_hint(name, known.view_of())}")
+}
+
+priv fn ProgramMachine.arithmetic(m: ProgramMachine, program: Program, op: ProgramOp, a: ProgramValue, b: ProgramValue) -> ProgramValue fails { ProgramError } {
+    let x = m.heap.quantity(a)?
+    let y = m.heap.quantity(b)?
+    if op == .Rest {
+        let (left, right): (i64, i64) = match (x, y) {
+            (.Number(l), .Number(r)) | (.Angle(l), .Angle(r)) => (l, r),
+            (.Distance(l), .Distance(r)) => (l.um, r.um),
+            (.Distance(l), .Number(r)) => (l.um, r / 1000),
+            _ => fail m.heap.fault("cannot take ${param_quantity_text(x)} % ${param_quantity_text(y)}"),
+        }
+        if right == 0 { fail m.heap.fault("remainder by zero") }
+        let rest = if right == -1 { 0 } else { left % right }
+        return .Amount(match x {
+            .Distance(_) => .Distance(Length { um: rest }),
+            .Angle(_) => .Angle(rest),
+            _ => .Number(rest),
+        })
+    }
+    let expr: Expr = match op {
+        .Add => .Add { a: 0, b: 1 },
+        .Sub => .Sub { a: 0, b: 1 },
+        .Mul => .Mul { a: 0, b: 1 },
+        .Div => .Binary { op: .Div, a: 0, b: 1 },
+        .Less => .Binary { op: .Less, a: 0, b: 1 },
+        .LessEqual => .Binary { op: .LessEqual, a: 0, b: 1 },
+        .Greater => .Binary { op: .Greater, a: 0, b: 1 },
+        .GreaterEqual => .Binary { op: .GreaterEqual, a: 0, b: 1 },
+        _ => .Binary { op: .Equal, a: 0, b: 1 },
+    }
+    let values: [Quantity; 2] = [x, y]
+    match (Node { id: 0, expr }).apply(values[0..2]) {
+        .Ok(found) => .Amount(found),
+        .Err(.Unit { .. }) | .Err(.Unset { .. }) => fail m.heap.fault("units do not match: ${param_quantity_text(x)} and ${param_quantity_text(y)}"),
+        .Err(.Undefined { .. }) => fail m.heap.fault("division by zero: ${param_quantity_text(x)} / ${param_quantity_text(y)}"),
+        .Err(.Range { .. }) => fail m.heap.fault("result out of range: ${param_quantity_text(x)} and ${param_quantity_text(y)}"),
+    }
+}
+
+priv fn ProgramMachine.same(m: ProgramMachine, program: Program, a: ProgramValue, b: ProgramValue) -> bool fails { ProgramError } {
+    if m.heap.string(a) is .Some(x) && m.heap.string(b) is .Some(y) { return x == y }
+    if a is .Amount(_) && b is .Amount(_) { return m.heap.flag(m.arithmetic(program, .Equal, a, b)?)? }
+    a == b
+}
+
+priv fn ProgramMachine.combine(mut m: ProgramMachine, program: Program, op: ProgramOp, a: ProgramValue, b: ProgramValue) -> ProgramValue fails { ProgramError } {
+    if op == .Equal { return program_truth(m.same(program, a, b)?) }
+    if op == .Differ { return program_truth(!m.same(program, a, b)?) }
+    if op == .Range {
+        let from = m.heap.whole(a)?
+        let to = m.heap.whole(b)?
+        return .Span { from, to }
+    }
+    if op == .Add {
+        if a is .Text(_) || b is .Text(_) {
+            let joined = m.heap.show(a)
+            joined.push(m.heap.show(b))
+            return m.heap.text(joined)?
+        }
+        if a is .List(x) && b is .List(y) {
+            let joined: Vec<ProgramValue> = [v for v in m.heap.lists[x]]
+            for v in m.heap.lists[y] { joined.push(v) }
+            return m.heap.list(move joined)?
+        }
+    }
+    m.arithmetic(program, op, a, b)?
+}
+
+priv fn ProgramMachine.unit(mut m: ProgramMachine, step: Step, a: ProgramValue) -> ProgramValue fails { ProgramError } {
+    let x = m.heap.quantity(a)?
+    let values: [Quantity; 1] = [x]
+    match (Node { id: 0, expr: .Unary { step, a: 0 } }).apply(values[0..1]) {
+        .Ok(found) => .Amount(found),
+        _ => fail m.heap.fault("cannot apply that to ${param_quantity_text(x)}"),
+    }
+}
+
+priv fn program_real(q: Quantity) -> f64 {
+    match q {
+        .Distance(v) => v.um.to_f64() / 1000.0,
+        .Surface(v) => v.um2.to_f64() / 1000000.0,
+        .Angle(v) => v.to_f64() / 100.0,
+        .Number(v) => v.to_f64() / 1000000.0,
+        .Flag(v) => if v { 1.0 } else { 0.0 },
+    }
+}
+
+priv const PROGRAM_BUILTINS: [str; 18] = [
+    "min", "max", "abs", "floor", "ceil", "round", "sqrt", "sin", "cos", "atan2", "len", "sum", "push", "print", "contains", "lower", "number", "range",
+]
+
+priv fn ProgramMachine.scaled(m: ProgramMachine, value: f64) -> i64 fails { ProgramError } {
+    if !(value.abs() < 9.0e18) { fail m.heap.fault("result out of range") }
+    value.round().to_i64()
+}
+
+priv fn ProgramMachine.builtin(mut m: ProgramMachine, program: Program, name: str, args: [ProgramArgument]) -> Option<ProgramValue> fails { ProgramError } {
+    if !program_has(PROGRAM_BUILTINS, name) { return .None }
+    for a in args { if !a.name.is_empty() { fail m.heap.fault("$name takes no named values") } }
+    let given: Vec<ProgramValue> = [a.value for a in args]
+    if (name == "min" || name == "max" || name == "sum") && given.len() == 1 {
+        if given[0] is .List(at) { given = [v for v in m.heap.lists[at]] }
+    }
+    if name == "print" {
+        let parts: Vec<str> = [m.heap.show(v) for v in given]
+        let line = std.text.join(parts, " ")
+        m.heap.take_cells(1 + line.len() / 16)?
+        if m.printed.len() < 200 { m.printed.push(move line) }
+        return .Some(.Nothing)
+    }
+    let wanted: u64 = match name { "atan2" | "push" | "contains" | "range" => 2, "sum" => given.len(), "min" | "max" => std.num.max(1, given.len()), _ => 1 }
+    if given.len() != wanted { fail m.heap.fault("$name takes $wanted values, got ${given.len()}") }
+    let out: ProgramValue = match name {
+        "min" | "max" => {
+            let best = given[0]
+            for i in 1..given.len() {
+                let better = m.heap.flag(m.arithmetic(program, if name == "min" { .Less } else { .Greater }, given[i], best)?)?
+                if better { best = given[i] }
+            }
+            best
+        },
+        "sum" => {
+            let total = program_number(0)
+            for i in 0..given.len() { total = if i == 0 { given[0] } else { m.arithmetic(program, .Add, total, given[i])? } }
+            total
+        },
+        "abs" => m.unit(.Absolute, given[0])?,
+        "floor" => m.unit(.Floor, given[0])?,
+        "ceil" => m.unit(.Ceil, given[0])?,
+        "round" => m.unit(.Round, given[0])?,
+        "sqrt" => {
+            let x = m.heap.quantity(given[0])?
+            if program_real(x) < 0.0 { fail m.heap.fault("square root of ${param_quantity_text(x)}") }
+            match x {
+                .Surface(v) => .Amount(.Distance(Length { um: m.scaled(v.um2.to_f64().sqrt())? })),
+                .Number(_) => .Amount(.Number(m.scaled(program_real(x).sqrt() * 1000000.0)?)),
+                _ => fail m.heap.fault("sqrt takes a number or an area, got ${param_quantity_text(x)}"),
+            }
+        },
+        "sin" | "cos" => {
+            let x = m.heap.quantity(given[0])?
+            if !(x is .Angle(_) || x is .Number(_)) { fail m.heap.fault("$name takes an angle, got ${param_quantity_text(x)}") }
+            let turn = program_real(x) * 3.141592653589793 / 180.0
+            .Amount(.Number(m.scaled((if name == "sin" { turn.sin() } else { turn.cos() }) * 1000000.0)?))
+        },
+        "atan2" => {
+            let y = program_real(m.heap.quantity(given[0])?)
+            let x = program_real(m.heap.quantity(given[1])?)
+            .Amount(.Angle(m.scaled(y.atan2(x) * 18000.0 / 3.141592653589793)?))
+        },
+        "len" => match given[0] {
+            .List(at) => program_number(m.heap.lists[at].len().to_i64()),
+            .Text(at) | .Word(at) => program_number(m.heap.texts[at].len().to_i64()),
+            _ => fail m.heap.fault("len takes a list or text, got ${m.heap.kind_of(given[0])}"),
+        },
+        "push" => {
+            let .List(at) = given[0] else { fail m.heap.fault("push takes a list first") }
+            m.heap.take_cells(1)?
+            m.heap.lists[at].push(given[1])
+            .Nothing
+        },
+        "contains" => {
+            let text = m.heap.show(given[0])
+            program_truth(std.text.ascii_lower_str(text).contains(std.text.ascii_lower_str(m.heap.show(given[1]))))
+        },
+        "lower" => {
+            let text = std.text.ascii_lower_str(m.heap.show(given[0]))
+            m.heap.text(text)?
+        },
+        "number" => {
+            let x = m.heap.quantity(given[0])?
+            .Amount(.Number(m.scaled(program_real(x) * 1000000.0)?))
+        },
+        _ => .Span { from: m.heap.whole(given[0])?, to: m.heap.whole(given[1])? },
+    }
+    .Some(out)
+}
+
+priv fn ProgramMachine.evaluate<H: ProgramHost>(mut m: ProgramMachine, program: Program, mut host: H, id: u64) -> ProgramValue fails { ProgramError } {
+    m.heap.line = program.lines[id]
+    m.heap.spend(1)?
+    match program.nodes[id] {
+        .Amount(q) => .Amount(q),
+        .Truth(value) => program_truth(value),
+        .Nothing => .Nothing,
+        .Text(sym) => m.heap.text(program.syms[sym])?,
+        .Name(sym) => {
+            if m.find(sym) is .Some(at) { return m.stack[at].value }
+            if !program_has(PROGRAM_CONSTANTS, program.syms[sym]) { fail m.unknown(program, sym) }
+            let made = m.heap.text(program.syms[sym])?
+            let .Text(at) = made else { return made }
+            .Word(at)
+        },
+        .Word(sym) => {
+            if m.find(sym) is .Some(at) { return m.stack[at].value }
+            let made = m.heap.text(program.syms[sym])?
+            let .Text(at) = made else { return made }
+            .Word(at)
+        },
+        .List { from, count } => {
+            let items: Vec<ProgramValue> = Vec.with_capacity(count)
+            for i in from..from + count { items.push(m.evaluate(program, mut host, program.args[i].node)?) }
+            m.heap.list(move items)?
+        },
+        .Record { from, count } => {
+            let fields: Vec<(str, ProgramValue)> = []
+            for i in from..from + count {
+                let value = m.evaluate(program, mut host, program.args[i].node)?
+                fields.push((program.syms[program.args[i].name].clone(), value))
+            }
+            m.heap.record(fields.view_of())?
+        },
+        .Not { a } => {
+            let value = m.evaluate(program, mut host, a)?
+            program_truth(!m.heap.flag(value)?)
+        },
+        .Negate { a } => {
+            let value = m.evaluate(program, mut host, a)?
+            m.heap.line = program.lines[id]
+            m.unit(.Negate, value)?
+        },
+        .Binary { op, a, b } => {
+            let left = m.evaluate(program, mut host, a)?
+            if op == .And || op == .Or {
+                let first = m.heap.flag(left)?
+                if first == (op == .Or) { return program_truth(first) }
+                let right = m.evaluate(program, mut host, b)?
+                return program_truth(m.heap.flag(right)?)
+            }
+            let right = m.evaluate(program, mut host, b)?
+            m.heap.line = program.lines[id]
+            m.combine(program, op, left, right)?
+        },
+        .Field { a, sym } => {
+            let target = m.evaluate(program, mut host, a)?
+            m.heap.line = program.lines[id]
+            if target is .Record(at) {
+                if m.heap.member(target, program.syms[sym]) is .Some(found) { return found }
+                let known: Vec<str> = [m.heap.names[f.name].clone() for f in m.heap.records[at]]
+                fail m.heap.fault("no field '${program.syms[sym]}'${program_hint(program.syms[sym], known.view_of())} (has ${std.text.join(known, ", ")})")
+            }
+            host.read(mut m.heap, target, program.syms[sym])?
+        },
+        .Index { a, b } => {
+            let target = m.evaluate(program, mut host, a)?
+            let index = m.evaluate(program, mut host, b)?
+            m.heap.line = program.lines[id]
+            let at = m.heap.whole(index)?
+            let .List(list) = target else { fail m.heap.fault("only lists can be indexed, got ${m.heap.kind_of(target)}") }
+            let count = m.heap.lists[list].len()
+            if at >= count.to_i64() || at < -(count.to_i64()) { fail m.heap.fault("index $at is outside a list of $count") }
+            let from = if at < 0 { count.to_i64() + at } else { at }
+            m.heap.lists[list][from.to_u64()]
+        },
+        .Offset { a, b } => {
+            let target = m.evaluate(program, mut host, a)?
+            let along = m.evaluate(program, mut host, b)?
+            m.heap.line = program.lines[id]
+            let given: Vec<ProgramArgument> = [ProgramArgument { name: "", op: .Set, value: target }, ProgramArgument { name: "", op: .Set, value: along }]
+            host.command(mut m.heap, "@", given.view_of())?
+        },
+        .Call { sym, from, count } => m.call(program, mut host, sym, from, count, program.lines[id])?,
+    }
+}
+
+priv fn ProgramMachine.call<H: ProgramHost>(mut m: ProgramMachine, program: Program, mut host: H, sym: u64, from: u64, count: u64, line: u64) -> ProgramValue fails { ProgramError } {
+    let args: Vec<ProgramArgument> = Vec.with_capacity(count)
+    for i in from..from + count {
+        let a = program.args[i]
+        let value = m.evaluate(program, mut host, a.node)?
+        args.push(ProgramArgument { name: if a.name == PROGRAM_NONE { "" } else { program.syms[a.name].clone() }, op: a.op, value })
+    }
+    m.heap.line = line
+    let name = program.syms[sym].clone()
+    let target = PROGRAM_NONE
+    let limit = std.num.min(m.function, program.functions.len())
+    for i in 0..limit { if program.functions[i].sym == sym { target = i } }
+    if target != PROGRAM_NONE {
+        let function: view ProgramFunction = program.functions[target]
+        if args.len() != function.params.len() { fail m.heap.fault("$name takes ${function.params.len()} values, got ${args.len()}") }
+        if m.calls >= PROGRAM_CALLS { fail m.heap.fault("functions call each other too deeply") }
+        let mark = m.stack.len()
+        for i in 0..args.len() { m.stack.push(ProgramSlot { sym: function.params[i], value: args[i].value }) }
+        let frame = m.frame
+        let outer = m.function
+        m.frame = mark
+        m.function = target
+        m.calls += 1
+        let body = function.body
+        let _ = m.block(program, mut host, body)?
+        let result = m.returned
+        m.returned = .Nothing
+        m.calls -= 1
+        m.function = outer
+        m.frame = frame
+        m.stack.truncate(mark)
+        return result
+    }
+    for i in 0..program.functions.len() {
+        if program.functions[i].sym == sym { fail m.heap.fault("'$name' can only be called after it is defined; functions cannot recurse") }
+    }
+    if m.builtin(program, name, args.view_of())? is .Some(found) { return found }
+    host.command(mut m.heap, name, args.view_of())?
+}
+
+priv fn ProgramMachine.block<H: ProgramHost>(mut m: ProgramMachine, program: Program, mut host: H, block: ProgramBlock) -> bool fails { ProgramError } {
+    let mark = m.stack.len()
+    let done = false
+    for i in block.from..block.from + block.count {
+        if m.statement(program, mut host, program.order[i])? {
+            done = true
+            break
+        }
+    }
+    m.stack.truncate(mark)
+    done
+}
+
+priv fn ProgramMachine.updated(mut m: ProgramMachine, program: Program, op: ProgramAssign, old: ProgramValue, value: ProgramValue) -> ProgramValue fails { ProgramError } {
+    match op {
+        .Set => value,
+        .Add => m.combine(program, .Add, old, value)?,
+        .Sub => m.combine(program, .Sub, old, value)?,
+    }
+}
+
+priv fn ProgramMachine.statement<H: ProgramHost>(mut m: ProgramMachine, program: Program, mut host: H, id: u64) -> bool fails { ProgramError } {
+    m.heap.line = program.statement_lines[id]
+    m.heap.spend(1)?
+    match program.statements[id] {
+        .Bind { sym, value, fresh } => {
+            let found = m.evaluate(program, mut host, value)?
+            if !fresh && m.find(sym) is .Some(at) {
+                m.stack[at].value = found
+            } else {
+                m.heap.take_cells(1)?
+                m.stack.push(ProgramSlot { sym, value: found })
+            }
+        },
+        .Update { sym, op, value } => {
+            let found = m.evaluate(program, mut host, value)?
+            m.heap.line = program.statement_lines[id]
+            let .Some(at) = m.find(sym) else { fail m.unknown(program, sym) }
+            m.stack[at].value = m.updated(program, op, m.stack[at].value, found)?
+        },
+        .Put { target, sym, op, value } => {
+            let held = m.evaluate(program, mut host, target)?
+            let found = m.evaluate(program, mut host, value)?
+            m.heap.line = program.statement_lines[id]
+            if held is .Record(at) {
+                let name = m.heap.name(program.syms[sym])
+                for i in 0..m.heap.records[at].len() {
+                    if m.heap.records[at][i].name != name { continue }
+                    m.heap.records[at][i].value = m.updated(program, op, m.heap.records[at][i].value, found)?
+                    return false
+                }
+                m.heap.take_cells(1)?
+                m.heap.records[at].push(ProgramField { name, value: found })
+            } else {
+                host.write(mut m.heap, held, program.syms[sym], op, found)?
+            }
+        },
+        .For { sym, over, body } => {
+            let source = m.evaluate(program, mut host, over)?
+            m.heap.line = program.statement_lines[id]
+            let (from, to): (i64, i64) = match source {
+                .Span { from, to } => (from, to),
+                .List(at) => (0, m.heap.lists[at].len().to_i64()),
+                .Nothing => (0, 0),
+                _ => fail m.heap.fault("for needs a list or a range like 0..n, got ${m.heap.kind_of(source)}"),
+            }
+            let i = from
+            while i < to {
+                m.heap.spend(1)?
+                let item: ProgramValue = if source is .List(at) { m.heap.lists[at][i.to_u64()] } else { program_number(i) }
+                if i > 9000000000000 || i < -9000000000000 { fail m.heap.fault("range is too large") }
+                m.heap.trail.push(i - from)
+                let mark = m.stack.len()
+                m.stack.push(ProgramSlot { sym, value: item })
+                let done = m.block(program, mut host, body)?
+                m.heap.trail.truncate(m.heap.trail.len() - 1)
+                m.stack.truncate(mark)
+                if done { return true }
+                i += 1
+            }
+        },
+        .While { when, body } => {
+            let turn: i64 = 0
+            loop {
+                let value = m.evaluate(program, mut host, when)?
+                if !m.heap.flag(value)? { break }
+                m.heap.trail.push(turn)
+                let done = m.block(program, mut host, body)?
+                m.heap.trail.truncate(m.heap.trail.len() - 1)
+                if done { return true }
+                turn += 1
+                m.heap.spend(1)?
+            }
+        },
+        .If { when, then, other } => {
+            let value = m.evaluate(program, mut host, when)?
+            let chosen = if m.heap.flag(value)? { then } else { other }
+            return m.block(program, mut host, chosen)?
+        },
+        .Return { value } => {
+            m.returned = m.evaluate(program, mut host, value)?
+            return true
+        },
+        .Run { node } => {
+            let value = m.evaluate(program, mut host, node)?
+            if value != .Nothing { m.last = value }
+        },
+    }
+    false
+}
+
+priv fn ProgramMachine.declare<H: ProgramHost>(mut m: ProgramMachine, program: Program, mut host: H, at: u64) -> () fails { ProgramError } {
+    let input: view ProgramInput = program.inputs[at]
+    m.heap.line = input.line
+    let fallback = if program.nodes[input.value] is .Word(sym) {
+        m.heap.text(program.syms[sym])?
+    } else {
+        m.evaluate(program, mut host, input.value)?
+    }
+    m.heap.line = input.line
+    let value = host.input(mut m.heap, input.name, input.kind, fallback)?
+    let name: str = input.name.clone()
+    match input.kind {
+        "length" | "angle" | "count" | "number" => {
+            let measure: Measure = match input.kind {
+                "length" => .Length,
+                "angle" => .Angle,
+                "count" => .Count,
+                _ => .Number,
+            }
+            let given = m.heap.quantity(value)?
+            let .Some(sized) = given.as_measure(measure) else {
+                fail m.heap.fault("input $name is a ${input.kind}, got ${param_quantity_text(given)}")
+            }
+            value = .Amount(sized)
+            if input.kind == "count" && m.heap.flag(m.arithmetic(program, .Equal, value, .Amount(given))?)? == false {
+                fail m.heap.fault("input $name = ${param_quantity_text(given)} must be a whole number")
+            }
+            for (bound, op, word) in [(input.low, ProgramOp.Less, "below its minimum"), (input.high, ProgramOp.Greater, "above its maximum")] {
+                if bound == PROGRAM_NONE { continue }
+                let limit = m.evaluate(program, mut host, bound)?
+                m.heap.line = input.line
+                if m.heap.flag(m.arithmetic(program, op, value, limit)?)? {
+                    fail m.heap.fault("input $name = ${m.heap.show(value)} is $word ${m.heap.show(limit)}")
+                }
+            }
+        },
+        "flag" => { let _ = m.heap.flag(value)? },
+        "choice" => {
+            let chosen = m.heap.show(value)
+            if !input.options.contains(chosen) {
+                fail m.heap.fault("input $name = $chosen is not one of ${std.text.join([o.clone() for o in input.options], ", ")}${program_hint(chosen, input.options.view_of())}")
+            }
+        },
+        _ => {},
+    }
+    let found = PROGRAM_NONE
+    for i in 0..program.syms.len() { if program.syms[i] == name { found = i } }
+    m.stack.push(ProgramSlot { sym: found, value })
+}
+
+pub fn program_run<H: ProgramHost>(program: Program, move heap: ProgramHeap, mut host: H) -> ProgramOutcome fails { ProgramError } {
+    let machine = ProgramMachine { heap: move heap }
+    for i in 0..program.inputs.len() { machine.declare(program, mut host, i)? }
+    machine.globals = machine.stack.len()
+    for i in program.body.from..program.body.from + program.body.count {
+        if machine.statement(program, mut host, program.order[i])? { break }
+        machine.globals = machine.stack.len()
+    }
+    let ProgramMachine { printed, heap: used, last, .. } = move machine
+    let steps = used.steps
+    ProgramOutcome { printed: move printed, steps, heap: move used, last }
+}
+
+pub fn program_heap() -> ProgramHeap { ProgramHeap { known: Map.new() } }
