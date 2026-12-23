@@ -14,7 +14,15 @@ written in blood btw
 
 ![Pulling a wall in 3D while the plan, dimensions and room areas follow](assets/studio.png)
 
-![Plan, section and elevations of the pavilion at 1:100, exported by Hemaform](assets/barcelona-drawings.png)
+![Umbral House: a perspective section with the cut in red over three furnished plans](assets/plate-house.png)
+
+![The Barcelona Pavilion: plan with cast shadows above a section aligned to it](assets/plate-pavilion.png)
+
+![Umbral House taken apart: roof, upper floors, structure, ground floor and site](assets/plate-axon.png)
+
+![The Burj Khalifa with plans at six heights and the Barcelona Pavilion at its foot, at the same scale](assets/plate-tower.png)
+
+![All 163 floors of the Burj Khalifa cut open](assets/burj-section.jpg)
 
 ## One model, no copies
 
