@@ -63,7 +63,12 @@ pub struct SculptDrag {
     typed: str = "",
     heading: f64 = 1.0,
     done: bool = false,
+    keyed: bool = false,
+    refused: bool = false,
 }
+
+@derive(Copy)
+pub struct SculptFace { hit: WorldHit, rig: SculptRig, command: bool }
 
 @derive(Copy)
 pub struct SculptBound { lx: f64 = 1.0e18, ly: f64 = 1.0e18, lz: f64 = 1.0e18, hx: f64 = -1.0e18, hy: f64 = -1.0e18, hz: f64 = -1.0e18 }
@@ -86,6 +91,7 @@ pub struct Sculpt {
     hit: Option<WorldHit> = .None,
     scene: Option<SculptRig> = .None,
     drag: Option<SculptDrag> = .None,
+    face: Option<SculptFace> = .None,
     last: f64 = 0.0,
     alt: bool = false,
     shift: bool = false,
@@ -886,7 +892,61 @@ priv fn sculpt_distance(mut s: Studio, mut drag: SculptDrag, distance: f64) {
     }
 }
 
+priv fn sculpt_outward(b: hemaform.Building, hit: WorldHit, axis: SculptPoint) -> f64 {
+    if sculpt_opening(b, hit.host) is .Some(_) {
+        if sculpt_frame_zone(b, hit) is .Some((_, _, high, _)) && !high { return -1.0 }
+        return 1.0
+    }
+    if spot_dot(axis, hit.normal) < -0.5 { -1.0 } else { 1.0 }
+}
+
+priv fn sculpt_select(mut s: Studio, hit: WorldHit, rig: SculptRig, command: bool) {
+    clear_selection(mut s)
+    clear_input(mut s)
+    s.sculpt.face = .Some(SculptFace { hit, rig, command })
+    let (name, what) = sculpt_title(s, hit, command)
+    s.notices.text = "$name face selected. Type a distance to $what, then Enter"
+}
+
+priv fn sculpt_finish(mut s: Studio, drag: SculptDrag) {
+    sculpt_commit(mut s, drag)
+    if drag.gesture != .Pull && drag.gesture != .Slide { return }
+    clear_selection(mut s)
+    s.sculpt.face = if sculpt_carried(s, drag.hit, spot_scale(drag.axis, drag.du)) is .Some((hit, _)) {
+        .Some(SculptFace { hit, rig: drag.rig, command: drag.gesture == .Pull })
+    } else { .None }
+}
+
+priv fn sculpt_type_distance(mut s: Studio, mut drag: SculptDrag, mm: i64) {
+    let sized = drag.gesture == .Pull || drag.gesture == .Slide
+    let along = if sized { drag.heading * mm.to_f64() } else { mm.to_f64() }
+    drag.moved = true
+    drag.aligned = false
+    sculpt_distance(mut s, mut drag, along)
+    drag.refused = sized && drag.du != along
+    if drag.refused {
+        let why = s.notices.text.clone()
+        sculpt_revert(mut s, mut drag)
+        drag.du = 0.0
+        s.notices.text = move why
+    }
+}
+
 priv fn sculpt_typed(mut s: Studio, event: PreciseEvent) -> bool {
+    if s.sculpt.drag is .None {
+        let .Some((face, _)) = sculpt_chosen(s) else { return false }
+        if event is .Cancel {
+            s.sculpt.face = .None
+            s.notices.text = "Face deselected"
+            return true
+        }
+        if !(event is .Type { .. }) { return false }
+        let .Some(drag) = sculpt_hold(mut s, face.rig, face.hit, face.command) else { return false }
+        drag.keyed = true
+        drag.heading = sculpt_outward(s.doc.building, drag.hit, drag.axis)
+        s.sculpt.hit = .None
+        s.sculpt.drag = .Some(move drag)
+    }
     let slot = s.sculpt.drag.take()
     let .Some(drag) = move slot else { return false }
     if drag.done {
@@ -894,39 +954,53 @@ priv fn sculpt_typed(mut s: Studio, event: PreciseEvent) -> bool {
         return true
     }
     match event {
-        .Type { ch } => if ch >= 32 && ch <= 126 && drag.typed.len() < 16 { drag.typed.push(std.text.from_scalar(ch)) },
-        .Back => if drag.typed != "" { drag.typed = drag.typed[0..drag.typed.len() - 1].clone() },
+        .Type { ch } => if ch >= 32 && ch <= 126 && drag.typed.len() < 16 {
+            drag.typed.push(std.text.from_scalar(ch))
+            drag.refused = false
+        },
+        .Back => if drag.typed != "" {
+            drag.typed = drag.typed[0..drag.typed.len() - 1].clone()
+            drag.refused = false
+        },
         .Cancel => {
             sculpt_revert(mut s, mut drag)
             drag.done = true
             s.notices.text = "Cancelled"
         },
         .Tab => {},
-        .Commit => if drag.moved || drag.typed != "" {
-            sculpt_commit(mut s, drag)
-            drag.done = true
+        .Commit => {
+            if drag.typed != "" && precise_length(drag.typed) is .None {
+                s.notices.text = "Not a length: ${drag.typed}"
+            } else if (drag.moved || drag.typed != "") && !drag.refused {
+                sculpt_finish(mut s, drag)
+                drag.done = true
+            }
+            s.sculpt.drag = if drag.done && drag.keyed { .None } else { .Some(move drag) }
+            return true
         },
     }
-    if !drag.done && precise_length(drag.typed) is .Some(mm) {
-        let along = if drag.gesture == .Pull || drag.gesture == .Slide { drag.heading * mm.to_f64() } else { mm.to_f64() }
-        drag.moved = true
-        sculpt_distance(mut s, mut drag, along)
+    if drag.keyed && (drag.done || drag.typed == "") {
+        if !drag.done { sculpt_revert(mut s, mut drag) }
+        return true
     }
+    if !drag.done && precise_length(drag.typed) is .Some(mm) { sculpt_type_distance(mut s, mut drag, mm) }
     s.sculpt.drag = .Some(move drag)
     true
 }
 
 priv fn sculpt_keys(s: Studio, mut v: ui.View<Msg>) {
-    let .Some(drag) = s.sculpt.drag else { return }
-    if drag.done { return }
-    let typed = "0123456789.,-'\"mcftin"
+    let typed = "0123456789.,-"
+    if s.sculpt.drag is .Some(drag) {
+        if drag.done { return }
+        if !drag.keyed || drag.typed != "" { typed = "0123456789.,-'\"mcftin" }
+        v.key(.Backspace, ui.Mods {}, .Precise { event: .Back })
+        v.key(.Enter, ui.Mods {}, .Precise { event: .Commit })
+    } else if sculpt_chosen(s) is .None { return }
     for i in 0..typed.len() {
         let ch = typed.byte(i).to_u32()
         v.key(.Char(ch), ui.Mods {}, .Precise { event: .Type { ch } })
         v.key(.Char(ch), ui.Mods { shift: true }, .Precise { event: .Type { ch } })
     }
-    v.key(.Backspace, ui.Mods {}, .Precise { event: .Back })
-    v.key(.Enter, ui.Mods {}, .Precise { event: .Commit })
     v.key(.Escape, ui.Mods {}, .Precise { event: .Cancel })
 }
 
@@ -936,49 +1010,49 @@ priv fn sculpt_repeat(mut s: Studio, scene: hemaform.RenderScene, w: f32, h: f32
     let .Some(drag) = move slot else { return false }
     drag.moved = true
     sculpt_distance(mut s, mut drag, s.sculpt.last)
-    sculpt_commit(mut s, drag)
+    sculpt_finish(mut s, drag)
     true
 }
 
-priv fn sculpt_verb(s: Studio, hit: WorldHit) -> str {
+priv fn sculpt_title(s: Studio, hit: WorldHit, command: bool) -> (str, str) {
     let n = hit.normal
     if sculpt_opening(s.doc.building, hit.host) is .Some(a) {
         let name = if a.sill == 0 { "Door" } else { "Window" }
         let what = if sculpt_frame_zone(s.doc.building, hit) is .Some(_) { "resize" } else { "slide" }
-        return "$name ${a.id} - drag to $what"
+        return ("$name ${a.id}", what.clone())
     }
     if sculpt_frame(s.doc.building, hit.host) is .Some(f) {
         let what = if n.z > 0.99 {
             "change storey height"
         } else if (n.x * f.ux + n.y * f.uy).abs() > 0.99 {
             "change length"
-        } else if s.sculpt.command {
+        } else if command {
             "change thickness"
         } else {
             "move"
         }
-        return "Wall ${hit.host} - drag to $what"
+        return ("Wall ${hit.host}", what.clone())
     }
     if sheet_plate(s.doc.building, hit.host) is .Some(plate) {
         let name = if plate.roof { "Roof" } else { "Slab" }
         let what = if n.z.abs() > 0.99 { "change thickness" } else { "resize" }
-        return "$name ${plate.id} - drag to $what"
+        return ("$name ${plate.id}", what.clone())
     }
     if s.doc.building.pitched is .Some(roofs) {
         for r in roofs {
             if r.id != hit.host { continue }
             let what = if n.z > 0.3 { "change rise" } else { "resize" }
-            return "Roof ${r.id} - drag to $what"
+            return ("Roof ${r.id}", what.clone())
         }
     }
     if s.doc.building.stairs is .Some(flights) {
         for stair in flights {
             if stair.id != hit.host { continue }
             let what = if n.z > 0.99 { "change risers" } else { "resize" }
-            return "Stair ${stair.id} - drag to $what"
+            return ("Stair ${stair.id}", what.clone())
         }
     }
-    "Element ${hit.host} - drag to resize"
+    ("Element ${hit.host}", "resize")
 }
 
 priv fn sculpt_grab(mut s: Studio, scene: hemaform.RenderScene, w: f32, h: f32, x: f32, y: f32) -> Option<SculptDrag> {
@@ -991,22 +1065,24 @@ priv fn sculpt_grab(mut s: Studio, scene: hemaform.RenderScene, w: f32, h: f32, 
     let hit = WorldHit { point: spot_add(o, spot_scale(d, cast.t)), normal: cast.normal, ..found }
     let chosen = selection(s)
     let carried = chosen.contains(hit.id)
-    if s.tool == .Sculpt {
-        if !s.sculpt.command && hit.normal.z.abs() < 0.01 && sculpt_frame(s.doc.building, hit.host) is .Some(f) && (hit.normal.x * f.ux + hit.normal.y * f.uy).abs() < 0.01 {
-            let axis = spot(hit.normal.x, hit.normal.y, 0.0)
-            let planes = sculpt_planes(s, axis, [], hit.host, hit.point)
-            return .Some(SculptDrag { gesture: .Slide, title: "Move wall", id: hit.host, hit, axis, face: spot_dot(hit.point, axis), rig, terms: [], planes: move planes })
-        }
-        let .Some(pull) = sculpt_pull(mut s, hit) else { return .None }
-        let SculptPull { id, title, axis, terms, face } = move pull
-        if terms.is_empty() { return .None }
-        let planes = sculpt_planes(s, axis, terms.view_of(), hit.host, hit.point)
-        return .Some(SculptDrag { gesture: .Pull, title: move title, id, hit, axis, face: face ?? spot_dot(hit.point, axis), rig, terms: move terms, planes: move planes })
-    }
+    if s.tool == .Sculpt { return sculpt_hold(mut s, rig, hit, s.sculpt.command) }
     if !carried { pick_only(mut s, hit.id) }
     let copies = s.sculpt.alt || s.tool == .Copy
     let gesture: SculptGesture = if copies { .Copy } else { .Move }
     .Some(SculptDrag { gesture, title: if copies { "Copy" } else { "Move" }, id: hit.id, hit, axis: spot(0.0, 0.0, 0.0), face: 0.0, rig, terms: [], planes: [] })
+}
+
+priv fn sculpt_hold(mut s: Studio, rig: SculptRig, hit: WorldHit, command: bool) -> Option<SculptDrag> {
+    if !command && hit.normal.z.abs() < 0.01 && sculpt_frame(s.doc.building, hit.host) is .Some(f) && (hit.normal.x * f.ux + hit.normal.y * f.uy).abs() < 0.01 {
+        let axis = spot(hit.normal.x, hit.normal.y, 0.0)
+        let planes = sculpt_planes(s, axis, [], hit.host, hit.point)
+        return .Some(SculptDrag { gesture: .Slide, title: "Move wall", id: hit.host, hit, axis, face: spot_dot(hit.point, axis), rig, terms: [], planes: move planes })
+    }
+    let .Some(pull) = sculpt_pull(mut s, hit) else { return .None }
+    let SculptPull { id, title, axis, terms, face } = move pull
+    if terms.is_empty() { return .None }
+    let planes = sculpt_planes(s, axis, terms.view_of(), hit.host, hit.point)
+    .Some(SculptDrag { gesture: .Pull, title: move title, id, hit, axis, face: face ?? spot_dot(hit.point, axis), rig, terms: move terms, planes: move planes })
 }
 
 priv fn sculpt_motion(mut s: Studio, mut drag: SculptDrag, from_x: f32, from_y: f32, x: f32, y: f32) {
@@ -1056,7 +1132,10 @@ priv fn sculpt_drag(mut s: Studio, scene: hemaform.RenderScene, event: ui.DragEv
     let from_x = event.start_x - event.rect.x
     let from_y = event.start_y - event.rect.y
     if event.kind is .Start {
-        s.sculpt.drag = .None
+        let pending = s.sculpt.drag.take()
+        if move pending is .Some(held) {
+            if held.keyed { sculpt_revert(mut s, mut held) }
+        }
         if (s.tool != .Sculpt && s.tool != .Move && s.tool != .Copy) || s.sculpt.shift { return false }
         let found = sculpt_grab(mut s, scene, event.rect.w, event.rect.h, x, y)
         if found is .None { return false }
@@ -1066,15 +1145,24 @@ priv fn sculpt_drag(mut s: Studio, scene: hemaform.RenderScene, event: ui.DragEv
         return true
     }
     let slot = s.sculpt.drag.take()
-    let .Some(drag) = move slot else { return false }
+    let .Some(drag) = move slot else {
+        let dx = event.x - event.start_x
+        let dy = event.y - event.start_y
+        if s.tool == .Sculpt && event.kind is .End && !s.photo.nav.dragging && dx * dx + dy * dy < SCULPT_DRAG * SCULPT_DRAG { s.sculpt.face = .None }
+        return false
+    }
     if drag.done {
         if !(event.kind is .End) && !(event.kind is .Cancel) { s.sculpt.drag = .Some(move drag) }
         return true
     }
     match event.kind {
         .End => {
-            if !drag.moved { return drag.gesture == .Item }
-            sculpt_commit(mut s, drag)
+            if !drag.moved {
+                if s.tool != .Sculpt { return drag.gesture == .Item }
+                sculpt_select(mut s, drag.hit, drag.rig, drag.gesture == .Pull)
+                return true
+            }
+            sculpt_finish(mut s, drag)
         },
         .Cancel => sculpt_revert(mut s, mut drag),
         _ => {
