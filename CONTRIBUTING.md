@@ -226,7 +226,9 @@ Settings has keyboard presets (Hemaform, Revit, Archicad, AutoCAD, SketchUp, Ble
 
 - Switching between 3D, plan, section and elevation animates the camera and the cut into the drawing. "Animate view changes" turns it off; a GTK setting `gtk-enable-animations=false` does too.
 - Cut: press Cut or Shift+K, then drag across the 3D view, starting anywhere or at an edge. Sideways cuts a wall plane, downwards a floor. The dot moves it; the bar opens it as a section or plan, or marks the section on the plan.
-- Hold Shift+X over the 3D view to see through what is in front of the pointer. The wheel looks deeper and a click picks inside.
+- Selecting an element opens a small card with its name and the values changed most; "All properties" expands it and is remembered. The card stays off the selection, its handles, the view tools and other panes: it takes a free side, or where you drag its top strip (double-click the strip to return it). The strip's button docks it in its own column and narrows the drawing. When a view has no free room for it, the status bar offers to dock it.
+- The toolbar beside a selection shows icons; hover one for its name. It hides while you drag or orbit.
+- Hold Shift+X over the 3D view to see through the wall, window or roof under the pointer and everything in front of it; floors and the ground stay. The wheel goes one layer deeper and a click picks inside.
 - Drag the sun button, or press Shift+S and move: sideways changes the hour, up and down the date. Escape puts it back.
 - The floor stack at the bottom left previews a floor on hover, goes there on click, reorders heights by dragging, isolates on Shift+click and copies a floor upwards.
 - Space opens a command line at the pointer: commands, `window 120x150`, `muro 4 m`, `copy up 3`, `sol 18:00`, `select all windows level 2`, and one line programs such as `set windows() width+=200`. Anything else goes to the assistant.
@@ -272,7 +274,7 @@ AI chat runs `hemaform ask` from the same directory as Studio. Set `DEEPSEEK_API
 
 ## Build Studio on Linux x86-64
 
-Blood 0.0.19 rejects the Linux UI host's inline assembly in external packages. Build the pinned SDK as local workspace members in a temporary directory. The recipe also fixes the keyboard on niri ([blood#745](https://github.com/anomalyco/blood/issues/745)) and Shift+click ([blood#561](https://github.com/anomalyco/blood/issues/561)). Install Clang, Vulkan, Wayland, XKB, XCB, FreeType, HarfBuzz and Fontconfig development files first.
+Blood 0.0.19 rejects the Linux UI host's inline assembly in external packages. Build the pinned SDK as local workspace members in a temporary directory. The recipe also fixes the keyboard on niri ([blood#745](https://github.com/anomalyco/blood/issues/745)) and Shift+click ([blood#561](https://github.com/anomalyco/blood/issues/561)). `./dev build` also makes the Linux host send key releases, which Blood 0.0.19 omits; without them holding Shift+X never lets go. The recipe below does not include that change. Install Clang, Vulkan, Wayland, XKB, XCB, FreeType, HarfBuzz and Fontconfig development files first.
 
 ```sh
 set -e

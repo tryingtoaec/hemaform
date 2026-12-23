@@ -6,6 +6,23 @@ priv const METER_BUCKETS: [u64; 8] = [2000000, 4000000, 5600000, 7000000, 830000
 priv const METER_REFRESH_NS: u64 = 5555555
 priv const METER_STALL_NS: u64 = 33000000
 priv const METER_KEPT: u64 = 100000
+priv const METER_INPUT_NS: u64 = 16666667
+priv const SYNC_STEPS: u64 = 60
+
+@derive(Copy)
+priv struct SyncInput { at: u64, epoch: u64 }
+
+@derive(Copy)
+priv struct SyncSeen { pane: u64, at: u64, content: u64 }
+
+priv struct SyncPane { pane: u64, name: str }
+
+priv struct Sync {
+    sent: u64 = 0,
+    panes: Vec<SyncPane> = [],
+    inputs: Vec<SyncInput> = [],
+    seen: Vec<SyncSeen> = [],
+}
 
 @derive(Copy)
 priv struct MeterFrame { total: u64 = 0, events: u64 = 0, picture: u64 = 0, lists: u64 = 0, view: u64 = 0, present: u64 = 0, gpu: u64 = 0, trace: u64 = 0 }
@@ -19,6 +36,7 @@ priv struct Meter {
     frames: Vec<MeterFrame> = [],
     what: str = "",
     within: u64 = 0,
+    sync: Sync = Sync {},
 }
 
 priv fn meter_open() -> Meter needs { std.sys.Env } {
@@ -69,7 +87,60 @@ priv fn meter_at(sorted: [u64], percent: u64) -> u64 {
     sorted[std.num.min(sorted.len() - 1, sorted.len() * percent / 100)]
 }
 
+priv fn meter_paced(m: Meter) -> bool needs { std.sys.Clock } { m.what != "sync" || std.sys.Clock.now() - m.sync.sent >= METER_INPUT_NS }
+
+priv fn meter_sent(mut m: Meter) needs { std.sys.Clock } {
+    if m.what == "sync" { m.sync.sent = std.sys.Clock.now() }
+}
+
+priv fn meter_edited(mut m: Meter, epoch: u64) {
+    if m.what != "sync" { return }
+    if m.sync.inputs.len() > 0 && m.sync.inputs[m.sync.inputs.len() - 1].epoch == epoch { return }
+    m.sync.inputs.push(SyncInput { at: m.sync.sent, epoch })
+}
+
+priv fn meter_presented(mut m: Meter, s: Studio, cache: PhotoCache) needs { std.sys.Clock } {
+    if m.what != "sync" || m.sync.seen.len() >= METER_KEPT { return }
+    let now = std.sys.Clock.now()
+    for pane in panes_visible(s) { m.sync.seen.push(SyncSeen { pane, at: now, content: pane_content(s, cache, pane) }) }
+}
+
+priv fn meter_sync_report(m: Meter) -> (str, bool) {
+    let inputs = m.sync.inputs.view_of()
+    let out = "sync: ${inputs.len()} edits"
+    let failed = false
+    if inputs.len() > 1 {
+        out.push(" every ${meter_ms((inputs[inputs.len() - 1].at - inputs[0].at) / (inputs.len() - 1))} ms")
+    }
+    out.push("\n")
+    for pane in m.sync.panes {
+        let lags: Vec<u64> = []
+        let missed: u64 = 0
+        let next: u64 = 0
+        let updates: u64 = 0
+        let held: u64 = 0
+        for seen in m.sync.seen {
+            if seen.pane != pane.pane { continue }
+            if seen.content != held && inputs.len() > 0 && seen.at <= inputs[inputs.len() - 1].at { updates += 1 }
+            held = seen.content
+            while next < inputs.len() && seen.content >= inputs[next].epoch && seen.at >= inputs[next].at {
+                lags.push(seen.at - inputs[next].at)
+                next += 1
+            }
+        }
+        missed = inputs.len() - next
+        lags.sort()
+        let p95 = meter_at(lags.view_of(), 95)
+        if missed > 0 || m.within != 0 && p95 > m.within { failed = true }
+        out.push("  ${pane.name}: median ${meter_ms(meter_at(lags.view_of(), 50))} p95 ${meter_ms(p95)} worst ${meter_ms(meter_at(lags.view_of(), 100))} ms, ${updates} updates while dragging")
+        if missed > 0 { out.push(", $missed edits never shown") }
+        out.push("\n")
+    }
+    (move out, failed)
+}
+
 priv fn meter_report(m: Meter) -> (str, bool) {
+    if m.what == "sync" { return meter_sync_report(m) }
     let out = "${if m.what == "" { "session" } else { m.what.clone() }}: ${m.frames.len()} frames\n"
     let failed = false
     for stage in 0..METER_STAGES {
@@ -191,7 +262,7 @@ priv fn meter_gesture(mut queue: Vec<RemoteEvent>, s: Studio, r: ui.Rect, what: 
 }
 
 priv fn meter_start(mut m: Meter, mut queue: Vec<RemoteEvent>, s: Studio, scene: ui.Scene<Msg>, words: [str]) -> Result<(), str> {
-    if words.len() < 2 { return .Err("measure pan|zoom|hover|select|drag|orbit|type|switch|split|undo [wall] [within MS]") }
+    if words.len() < 2 { return .Err("measure pan|zoom|hover|select|drag|orbit|type|switch|split|undo [wall] [within MS], or measure sync FROM TO [within MS]") }
     let what = words[1].clone()
     let within = 0u64
     for i in 2..words.len() {
@@ -200,7 +271,14 @@ priv fn meter_start(mut m: Meter, mut queue: Vec<RemoteEvent>, s: Studio, scene:
         }
     }
     let .Some(r) = remote_rect(s, scene, "view") else { return .Err("no view") }
-    if !meter_gesture(mut queue, s, r, what) { return .Err("cannot measure $what here") }
+    m.sync = Sync {}
+    if what == "sync" {
+        let at = 2u64
+        let .Some((x0, y0)) = remote_point(s, scene, words, mut at) else { return .Err("no start target") }
+        let .Some((x1, y1)) = remote_point(s, scene, words, mut at) else { return .Err("no end target") }
+        meter_path(mut queue, [ui.canvas.Pt.new(x0 + (x1 - x0) * i.to_f32() / SYNC_STEPS.to_f32(), y0 + (y1 - y0) * i.to_f32() / SYNC_STEPS.to_f32()) for i in 0..SYNC_STEPS + 1].view_of())
+        m.sync.panes = [SyncPane { pane, name: pane_label(s, pane) } for pane in panes_visible(s)]
+    } else if !meter_gesture(mut queue, s, r, what) { return .Err("cannot measure $what here") }
     m.on = true
     m.what = move what
     m.within = within

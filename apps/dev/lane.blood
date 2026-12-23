@@ -1,6 +1,6 @@
 namespace dev
 
-priv const RECIPE: str = "6"
+priv const RECIPE: str = "9"
 priv const WGPU_URL: str = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip"
 priv const WGPU_SHA: str = "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
 priv const MOUSE_URL: str = "https://github.com/anomalyco/blood/compare/021e3302e3bb1f4f415061eff9b15635bac7048b...1a83d96128ae1e6af56cc71faaab805f63843c99.diff"
@@ -164,6 +164,46 @@ priv fn adjust_compose(dir: str) needs { std.sys.Fs } fails { Stop, std.sys.IoEr
     edit_file(shell, "s->focused = on;", "s->focused = on;\n    if (!on) compose_reset(s);")?
 }
 
+priv const KEY_RELEASE: str = "
+static bool key_modifier(xkb_keysym_t sym) {
+    return (sym >= XKB_KEY_Shift_L && sym <= XKB_KEY_Hyper_R) || sym == XKB_KEY_ISO_Level3_Shift || sym == XKB_KEY_Num_Lock;
+}
+
+UI_LINUX_INTERNAL void key_hold(LinuxShell *s, uint32_t key) {
+    if (s->xkb_st && !key_modifier(xkb_state_key_get_one_sym(s->xkb_st, key))) s->held_key = key;
+}
+
+UI_LINUX_INTERNAL void key_up(LinuxShell *s, uint32_t key) {
+    if (!s->xkb_st) return;
+    xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
+    if (key_modifier(sym)) return;
+    if (s->held_key == key) s->held_key = 0u;
+    int32_t named = named_key_code(sym);
+    uint32_t code = named > 0 ? (uint32_t)named : xkb_keysym_to_utf32(sym);
+    push(s, (HostEvent){ .kind = UI_EV_KEY_UP, .mods = xkb_mods(s->xkb_st), .a = code ? (int32_t)code : 65535, .t_ns = mono_ns() });
+}
+"
+
+priv fn adjust_release(dir: str) needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let linux = "$dir/pkg/ui/linux"
+    let header = "$linux/shell_linux.h"
+    edit_file(header, "    bool          focused;\n", "    bool          focused;\n    uint32_t      held_key;\n")?
+    let declared = "UI_LINUX_INTERNAL void     key_down(LinuxShell *s, uint32_t key);"
+    edit_file(header, declared, "$declared\nUI_LINUX_INTERNAL void     key_hold(LinuxShell *s, uint32_t key);\nUI_LINUX_INTERNAL void     key_up(LinuxShell *s, uint32_t key);")?
+    let shell = "$linux/shell_linux.c"
+    let pressed = "UI_LINUX_INTERNAL void key_down(LinuxShell *s, uint32_t key) {\n    key_down_repeat(s, key, false);\n}\n"
+    edit_file(shell, pressed, "$pressed$KEY_RELEASE")?
+    edit_file(shell, "if (s->focused == on) return;", "if (!on && s->held_key) key_up(s, s->held_key);\n    if (s->focused == on) return;")?
+    let x11 = "$linux/x11_linux.c"
+    let updated = "xkb_state_update_mask(s->xkb_st, xkb_in_mods, 0, 0, 0, 0, eff_group);"
+    edit_file(x11, updated, "$updated\n                key_hold(s, kp->detail);")?
+    let released = "s->no_key, synthetic, (uint8_t)kr->detail, (uint32_t)kr->time, (uint32_t)XCB_CURRENT_TIME);"
+    edit_file(x11, released, "$released\n            if (!s->no_key) {\n                xcb_query_keymap_reply_t *down = xcb_query_keymap_reply(s->xcb, xcb_query_keymap(s->xcb), NULL);\n                if (!down || !(down->keys[kr->detail >> 3] & (1u << (kr->detail & 7u)))) key_up(s, kr->detail);\n                free(down);\n            }")?
+    let wayland = "$linux/wayland_linux.c"
+    edit_file(wayland, "wl_clip_set_serial(s, ser);\n        key_down(s, kc);", "wl_clip_set_serial(s, ser);\n        key_hold(s, kc);\n        key_down(s, kc);")?
+    edit_file(wayland, "} else if (s->rep_active && s->rep_key == kc) {\n        s->rep_active = false;\n    }", "} else {\n        if (s->rep_active && s->rep_key == kc) s->rep_active = false;\n        key_up(s, kc);\n    }")?
+}
+
 priv fn adjust_sdk(p: Paths, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
     let ui_dir = "$dir/pkg/ui"
     let patch = download(p, MOUSE_URL, MOUSE_SHA, "blood-299.diff")?
@@ -239,6 +279,7 @@ priv fn fill(p: Paths, source: str, dir: str) needs { std.sys.Fs, std.sys.Proces
         for i in 0..packages.len() { copy_tree(stores[i], "$dir/${packages[i].path}")? }
         adjust_sdk(p, dir)?
         adjust_compose(dir)?
+        adjust_release(dir)?
         write_string("$dir/package.lock", lock_text)?
     }
     let done = mirror(source, dir, generated.view_of())?
