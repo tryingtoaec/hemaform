@@ -41,6 +41,8 @@ The first release, for Linux on x86-64.
 
 - Place furnished homes and tower groups at exact site coordinates. Towers share levels but have their own walls, stairs and roofs.
 - Read `check` to inspect rule findings on the current proposal before accepting it.
+- The assistant keeps working until the job is done: it can inspect the model freely, fixes blocked doors, overlaps and missing kitchen or bathroom fixtures before saying it has finished, and lists what it could not fix.
+- Furnishing gives a combined living and kitchen room a kitchen along one wall and a dining table, and keeps bathtubs out of public toilets.
 - Follow-up requests include recent answers and outcomes. The assistant can check its work against the model and retry unfinished steps without repeating earlier edits.
 - Accepting a proposal reuses its preview. Saving after Undo or Redo keeps the file revision moving forward.
 

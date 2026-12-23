@@ -27,8 +27,10 @@ priv struct Session {
     replanned: bool = false,
     turns: u64 = 0,
     idle: u64 = 0,
-    repeats: u64 = 0,
-    inspecting: bool = false,
+    seen: Vec<str> = [],
+    faults: Vec<str> = [],
+    held: Option<Vec<hemaform.Finding>> = .None,
+    repairs: u64 = 0,
     prompted_retry: bool = false,
     shortened: bool = false,
     review: bool = false,
@@ -55,11 +57,14 @@ priv struct Step { text: str, state: StepState }
 
 priv enum Ending { Answered { text: str }, Stopped { cause: str }, Failed { cause: str } }
 
-priv const TURN_LIMIT: u64 = 12
-priv const IDLE_LIMIT: u64 = 4
-priv const REPEAT_LIMIT: u64 = 2
+priv const TURN_LIMIT: u64 = 40
+priv const IDLE_LIMIT: u64 = 6
+priv const STUCK_LIMIT: u64 = 3
+priv const REPAIR_LIMIT: u64 = 4
 priv const CALL_LIMIT: u64 = 16
 priv const FACT_LIMIT: u64 = 3
+priv const SHOWN_FAULTS: u64 = 6
+priv const SEEN_LIMIT: u64 = 3
 priv const PREVIEW_LIMIT: u64 = 1048576
 
 priv fn assistant_session(move base: hemaform.Building, move defaults: Vec<hemaform.RuleSet>) -> Session {
@@ -119,7 +124,7 @@ priv fn session_call(mut s: Session, call: Call) -> Step {
     let asked = if args is .Some(request) {
         std.json.encode(request)
     } else { "${call.name} ${call.arguments}" }
-    if args is .Some(run) && run.code.trim().is_empty() && s.missing.starts_with("Cannot verify") && s.changed {
+    if args is .Some(run) && run.code.trim().is_empty() && s.changed {
         return Step { text: "Rechecking the existing proposal.", state: .Read }
     }
     if args is .Some(batch) && batch.code.trim().starts_with("towers ") && s.buildings > 0 && s.storeys > 0 {
@@ -148,7 +153,7 @@ priv fn session_call(mut s: Session, call: Call) -> Step {
     }
     s.asked.push(move asked)
     if !failed { return Step { text, state: .Read } }
-    s.problem = session_problem(text)
+    if call.name != "read" || text.contains("with run") { s.problem = session_problem(text) }
     Step { text, state: .Failed }
 }
 
@@ -177,12 +182,33 @@ priv fn session_answer(summary: str, report: str) -> str {
     let facts: Vec<str> = []
     let more: u64 = 0
     for line in report.lines() {
-        let fact: view str = if line.starts_with("warning: ") { line[9..line.len()] } else if line.starts_with("required: ") || line.starts_with("waived: ") { line } else { continue }
+        let fact: view str = if line.starts_with("required: ") || line.starts_with("waived: ") { line } else { continue }
         if facts.len() < FACT_LIMIT { facts.push("- $fact") } else { more += 1 }
     }
     if facts.is_empty() { return answer }
     if more > 0 { facts.push("- $more more") }
     "$answer\n\nMeasured in the model:\n${std.text.join(facts, "\n")}"
+}
+
+priv fn assistant_fault_list(faults: [str]) -> str {
+    let shown = std.num.min(faults.len(), SHOWN_FAULTS)
+    let out = std.text.join(["- ${faults[i]}" for i in 0..shown], "\n")
+    if faults.len() > shown { out.push("\n- ${faults.len() - shown} more") }
+    out
+}
+
+priv fn assistant_fault_note(faults: [str]) -> str {
+    "Physical faults in what this request built. Fix them with run, then give the answer:\n${assistant_limit(assistant_fault_list(faults), 900)}\nIf the request itself demands one of them, reply BLOCKED: and why."
+}
+
+priv fn assistant_changes(report: str) -> str {
+    let parts: Vec<str> = []
+    for line in report.lines() {
+        if !line.starts_with("+") && !line.starts_with("-") || parts.len() == 4 { continue }
+        let head = line.split(" #")
+        if !head.is_empty() && head[0].len() > 1 && !head[0].starts_with("- ") { parts.push(head[0].clone()) }
+    }
+    std.text.join(parts, ", ")
 }
 
 priv fn reply_cause(fault: ReplyFault) -> str {
@@ -213,6 +239,8 @@ priv fn assistant_restart(s: Session, query: str) -> str {
     if s.buildings > 0 { brief.push(" New buildings requested: ${s.buildings}.") }
     if !s.verify.is_empty() { brief.push("\nFinal check: ${assistant_limit(s.verify, 320)}") }
     if !s.missing.is_empty() { brief.push("\nOutstanding: ${assistant_limit(s.missing, 480)}") }
+    if !s.faults.is_empty() { brief.push("\n${assistant_fault_note(s.faults.view_of())}") }
+    if !s.seen.is_empty() { brief.push("\nAlready read:\n${std.text.join([text.clone() for text in s.seen], "\n")}") }
     if !s.problem.is_empty() {
         brief.push("\nLast error: ${assistant_limit(s.problem, 300)}")
         if !query.is_empty() { brief.push(assistant_repair(s, query, s.problem)) }
@@ -221,39 +249,56 @@ priv fn assistant_restart(s: Session, query: str) -> str {
     start_chat(s.prompt, brief, s.model.walls.is_empty() && !s.model.has_solids())
 }
 
+priv fn assistant_prose(mut s: Session, mut messages: str, reply: Reply) -> Option<Ending> needs { std.sys.Stdio } {
+    let unfinished = !s.problem.is_empty() || !s.missing.is_empty() || !s.faults.is_empty()
+    if reply.text.starts_with("BLOCKED:") && (unfinished || s.edits == 0) {
+        let reason = reply.text[8..reply.text.len()].trim()
+        if !reason.is_empty() { return .Some(.Stopped { cause: move reason }) }
+    }
+    if s.problem.contains("unknown command 'answer'") && s.missing.is_empty() && s.edits == 0 {
+        return .Some(.Stopped { cause: reply.text.clone() })
+    }
+    let note = ""
+    let tried = s.steps.contains("run") || s.steps.contains("delegate")
+    if s.turns + 1 < TURN_LIMIT {
+        if !s.faults.is_empty() && s.repairs < REPAIR_LIMIT && s.missing.is_empty() {
+            s.repairs += 1
+            note = "Harness: ${assistant_fault_note(s.faults.view_of())}"
+        } else if !s.prompted_retry {
+            let gap = if !s.missing.is_empty() { s.missing.clone() }
+                else if !s.problem.is_empty() && tried { "The failed edit is NOT in the model. ${s.problem}" }
+                else { "" }
+            if !gap.is_empty() {
+                note = "Harness: $gap Continue with a corrected run. Keep successful steps. Split work into batches if needed. If impossible, reply BLOCKED: then the specific constraint. Do not claim success."
+            } else if s.edits == 0 && !s.changed {
+                note = "Harness: nothing in the model changed. If the request asks for a change, make it now with run, choosing sensible defaults instead of asking. If it is only a question, answer it again. If impossible, reply BLOCKED: then the constraint."
+            }
+            if !note.is_empty() { s.prompted_retry = true }
+        }
+    }
+    if !note.is_empty() {
+        s.turns += 1
+        messages = extend_chat(continue_chat(messages, reply, []), ChatMessage { role: "user", content: .Some(move note) })
+        if s.studio { std.sys.Stdio.eprintln("> work Checking unfinished work · step ${s.turns + 1}") }
+        return .None
+    }
+    if !s.missing.is_empty() { return .Some(.Stopped { cause: s.missing.clone() }) }
+    .Some(.Answered { text: reply.text.clone() })
+}
+
 priv fn assistant_turn(mut s: Session, mut messages: str, reply: Reply, team: Option<Step> = .None) -> Option<Ending> needs { std.sys.Stdio } {
     assistant_usage(s.studio, reply)
-    if reply.calls.is_empty() {
-        if !s.problem.is_empty() || !s.missing.is_empty() {
-            if reply.text.starts_with("BLOCKED:") {
-                let reason = reply.text[8..reply.text.len()].trim()
-                if !reason.is_empty() { return .Some(.Stopped { cause: move reason }) }
-            }
-            if s.problem.contains("unknown command 'answer'") && s.missing.is_empty() && s.edits == 0 {
-                return .Some(.Stopped { cause: reply.text.clone() })
-            }
-            if (s.steps.contains("run") || s.steps.contains("delegate")) && !s.prompted_retry && s.turns + 1 < TURN_LIMIT {
-                s.prompted_retry = true
-                s.turns += 1
-                let history = continue_chat(messages, reply, [])
-                let gap = if s.missing == "" { "The failed edit is NOT in the model. ${s.problem}" } else { s.missing.clone() }
-                messages = extend_chat(history, ChatMessage { role: "user", content: .Some("Harness: $gap Continue with a corrected run. Keep successful steps. Split work into batches if needed. If impossible, reply BLOCKED: then the specific constraint. Do not claim success.") })
-                if s.studio { std.sys.Stdio.eprintln("> work Checking unfinished work · response ${s.turns + 1}/$TURN_LIMIT") }
-                return .None
-            }
-        }
-        if !s.missing.is_empty() { return .Some(.Stopped { cause: s.missing.clone() }) }
-        return .Some(.Answered { text: reply.text.clone() })
-    }
+    if reply.calls.is_empty() { return assistant_prose(mut s, mut messages, reply) }
     let progress = false
     let recheck = false
-    let inspected = false
+    let learned = false
     let attempted = false
     let rejected = false
     let failed_edit = ""
     let clean = true
     let repeated = true
     let answer = ""
+    let changes = ""
     let results: Vec<str> = []
     for i in 0..reply.calls.len() {
         if i >= CALL_LIMIT {
@@ -273,21 +318,30 @@ priv fn assistant_turn(mut s: Session, mut messages: str, reply: Reply, team: Op
                 s.problem = "Use integer storeys and buildings, and a string for verify and answer."
                 Step { state: .Failed, text: s.problem.clone() }
             } else { session_call(mut s, call) }
-        if step.state == .Applied { progress = true }
+        if step.state == .Applied {
+            progress = true
+            changes = assistant_changes(step.text)
+            s.seen = []
+        }
         if step.state == .Failed && call.name == "delegate" { s.problem = session_problem(step.text) }
-        if step.state == .Read && call.name == "read" { inspected = true }
-        if step.state == .Failed || step.state == .Repeated { clean = false }
+        if step.state == .Read && step.text != "Rechecking the existing proposal." {
+            learned = true
+            if call.name == "read" {
+                if s.seen.len() == SEEN_LIMIT { s.seen = [s.seen[i].clone() for i in 1..s.seen.len()] }
+                s.seen.push("${assistant_query(call)}: ${assistant_limit(step.text, 600)}")
+            }
+        }
+        if step.state == .Repeated || step.state == .Failed && call.name != "read" { clean = false }
         if step.state != .Repeated { repeated = false }
         answer = ""
         if call.name == "run" || call.name == "delegate" { attempted = true }
         if intent is .Some(goal) {
             if s.storeys == 0 { s.storeys = goal.storeys }
             if s.buildings == 0 { s.buildings = goal.buildings }
-            if !goal.verify.is_empty() && (s.verify.is_empty() || s.missing.starts_with("Cannot verify")) {
-                recheck = step.state == .Read && s.changed && s.missing.starts_with("Cannot verify")
-                s.verify = goal.verify.clone()
-            }
-            if step.state == .Applied || recheck && step.state == .Read { answer = session_answer(goal.answer, step.text) }
+            if !goal.verify.is_empty() && goal.verify != s.verify { s.verify = goal.verify.clone() }
+            let again = step.state == .Read && call.name == "run" && s.changed
+            if again { recheck = true }
+            if step.state == .Applied || again { answer = session_answer(goal.answer, step.text) }
         }
         let budget = if call.name == "read" { 4800u64 } else { 2000u64 }
         let result = assistant_limit(step.text, budget / std.num.min(reply.calls.len(), CALL_LIMIT))
@@ -310,57 +364,61 @@ priv fn assistant_turn(mut s: Session, mut messages: str, reply: Reply, team: Op
     if progress || recheck {
         if !clean { s.review = true }
         s.missing = assistant_unfinished(s)
+        s.faults = goal_faults(mut s)
     }
+    let done = clean && !answer.is_empty() && s.missing.is_empty()
+    if done {
+        if s.faults.is_empty() || s.repairs >= REPAIR_LIMIT { return .Some(.Answered { text: move answer }) }
+        s.repairs += 1
+    }
+    let last = results.len() - 1
     if !s.missing.is_empty() {
-        results[results.len() - 1].push("\nNot finished. ${s.missing} Keep what already worked and complete the remaining work now.")
-    } else if clean && !answer.is_empty() { return .Some(.Answered { text: move answer }) }
+        results[last].push("\nNot finished. ${s.missing} Keep what already worked and complete the remaining work now.")
+    }
+    if !s.faults.is_empty() && (progress || recheck || done) { results[last].push("\n${assistant_fault_note(s.faults.view_of())}") }
     s.turns += 1
     if progress {
         s.idle = 0
         s.attempts = 0
-        s.repeats = 0
-        s.inspecting = false
         s.prompted_retry = false
         s.replanned = false
+        s.shortened = false
     } else {
-        if attempted {
-            s.attempts += 1
-            s.idle = s.attempts
-        } else if !s.inspecting || !inspected || !clean { s.idle += 1 }
-        s.inspecting = rejected && attempted
-        if repeated { s.repeats += 1 } else { s.repeats = 0 }
+        if attempted { s.attempts += 1 }
+        if learned { s.idle = 0 } else { s.idle += 1 }
     }
-    if s.repeats >= REPEAT_LIMIT { return .Some(.Stopped { cause: "The assistant kept repeating the same step." }) }
-    let stalled = s.idle >= IDLE_LIMIT - 1 || (repeated && attempted && !s.problem.is_empty())
-    if !progress && !s.replanned && s.attempts > 0 && stalled && s.turns + 1 < TURN_LIMIT {
+    let stuck = attempted && (s.attempts >= STUCK_LIMIT || repeated && !s.problem.is_empty())
+    if !progress && !s.replanned && stuck && s.idle < IDLE_LIMIT && s.turns + 1 < TURN_LIMIT {
         s.replanned = true
-        s.idle = 0
         s.attempts = 0
         s.asked.retain({ key => !key.starts_with("read ") })
         messages = assistant_restart(s, if reply.calls.len() == 1 && reply.calls[0].name == "run" { assistant_query(reply.calls[0]) } else { "" })
-        if s.studio { std.sys.Stdio.eprintln("> work Replanning from the current model · response ${s.turns + 1}/$TURN_LIMIT") }
+        if s.studio { std.sys.Stdio.eprintln("> work Replanning from the current model · step ${s.turns + 1}") }
         return .None
     }
     if s.idle >= IDLE_LIMIT {
-        let cause = if !s.steps.contains("run") { "The assistant only inspected the model and never sent an edit." }
+        let cause = if repeated { "The assistant kept repeating the same step." }
+            else if !s.steps.contains("run") { "The assistant only inspected the model and never sent an edit." }
             else if s.problem.is_empty() { "The programs produced no further changes." }
             else { "The assistant could not resolve the model error." }
         return .Some(.Stopped { cause })
     }
-    if s.idle == 2 {
-        results[results.len() - 1].push("\nFor edits, correct only the failed program. Already applied edits remain. For a question respond in plain text, not HFP.")
+    if s.attempts == 2 {
+        results[last].push("\nCorrect only the failed program. Already applied edits remain.")
     }
-    if s.turns >= TURN_LIMIT { return .Some(.Stopped { cause: "The assistant used its $TURN_LIMIT turns without finishing." }) }
-    if s.idle + 1 == IDLE_LIMIT || s.turns + 1 == TURN_LIMIT {
-        results[results.len() - 1].push("\nThis is the last turn. Send one program that completes the request, with answer, or say in text what is missing.")
+    if s.turns >= TURN_LIMIT { return .Some(.Stopped { cause: "The assistant used its $TURN_LIMIT responses without finishing." }) }
+    if s.turns + 1 == TURN_LIMIT {
+        results[last].push("\nThis is the last response allowed. Send one program that completes the request, with answer, or say in text what is missing.")
     }
     messages = continue_chat(messages, reply, results.view_of())
     if s.studio {
         if progress { assistant_preview(s) }
         let action = if !clean { "Correcting a rejected step" }
+            else if progress && !changes.is_empty() { move changes }
+            else if !s.faults.is_empty() { "Fixing what does not work yet" }
             else if s.missing != "" { "Continuing unfinished work" }
             else if s.edits > 0 { "Continuing the proposal" } else { "Inspecting the model" }
-        std.sys.Stdio.eprintln("> work $action · response ${s.turns + 1}/$TURN_LIMIT")
+        std.sys.Stdio.eprintln("> work $action · step ${s.turns + 1}")
     }
     .None
 }
@@ -397,7 +455,7 @@ priv fn assistant_receive(mut s: Session, mut messages: str, body: str) -> Optio
             s.turns += 1
             let note = "Harness: response truncated. No part of that response ran. Keep previous successful steps. Send only the next small complete program, use loops when repeating, then continue."
             messages = extend_chat(messages, ChatMessage { role: "user", content: .Some(note) })
-            if s.studio { std.sys.Stdio.eprintln("> work Retrying a smaller step · response ${s.turns + 1}/$TURN_LIMIT") }
+            if s.studio { std.sys.Stdio.eprintln("> work Retrying a smaller step · step ${s.turns + 1}") }
             return .None
         },
     }
@@ -443,6 +501,7 @@ priv fn assistant(mut s: Session) -> Ending needs { std.sys.Env, std.sys.Fs, std
 
 priv fn assistant_message(s: Session, ending: Ending, kept: bool) -> str {
     let last = if s.problem.is_empty() { "" } else { " Last problem: ${s.problem}" }
+    let open = if s.faults.is_empty() || !kept { "" } else { "\n\nStill to fix:\n${assistant_fault_list(s.faults.view_of())}" }
     match ending {
         .Answered { text } => {
             if !kept {
@@ -450,20 +509,20 @@ priv fn assistant_message(s: Session, ending: Ending, kept: bool) -> str {
                 return "Read-only reply · no changes proposed.\n$text"
             }
             if s.buildings > 0 && s.storeys > 0 && s.missing.is_empty() && s.problem.is_empty() {
-                return "Verified ${s.buildings} new shells × ${s.storeys} storeys, with floor slabs, stairs and roofs.\n$text$last"
+                return "Verified ${s.buildings} new shells × ${s.storeys} storeys, with floor slabs, stairs and roofs.\n$text$last$open"
             }
             if s.model.levels.len() > s.base.levels.len() {
                 let levels = s.model.levels_up()
                 let top = levels[levels.len() - 1]
                 let linked = s.model.stairs is .Some(flights) && flights.any({ flight => flight.upper == top.id })
                 let stair = if linked { ", stair connected" } else { "" }
-                return "Model: ${levels.len()} levels, highest at ${top.elevation} mm$stair.\n$text$last"
+                return "Model: ${levels.len()} levels, highest at ${top.elevation} mm$stair.\n$text$last$open"
             }
-            if last.is_empty() { text.clone() } else { "$text\n\nThe last program failed and is not in this proposal. ${s.problem}" }
+            if last.is_empty() { "$text$open" } else { "$text\n\nThe last program failed and is not in this proposal. ${s.problem}$open" }
         },
         .Stopped { cause } | .Failed { cause } => {
             let gap = if s.missing.is_empty() || s.missing == cause { "" } else { " ${s.missing}" }
-            if kept { return "Partial proposal: part of the request may be missing. $cause$gap$last\n\nReview what is here before accepting it, or ask for the rest." }
+            if kept { return "Partial proposal: part of the request may be missing. $cause$gap$last$open\n\nReview what is here before accepting it, or ask for the rest." }
             "No changes proposed. $cause$last"
         },
     }
@@ -481,7 +540,7 @@ priv fn assistant_finish(move s: Session, ending: Ending, create: bool) -> u8 ne
     }
     std.sys.Stdio.eprintln(std.json.encode(assistant_message(s, ending, kept)))
     if !kept { return 1 }
-    let complete = ending is .Answered { .. } && !s.review && s.problem.is_empty() && s.missing.is_empty()
+    let complete = ending is .Answered { .. } && !s.review && s.problem.is_empty() && s.missing.is_empty() && s.faults.is_empty()
     let Session { model, look, steps, code, digest, .. } = move s
     if create {
         std.sys.Stdio.write_out(std.json.encode_pretty(model))?
