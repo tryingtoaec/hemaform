@@ -1,8 +1,6 @@
 namespace studio
 
 priv const PHOTO_EYE_CLEARANCE: i64 = 300
-priv const PHOTO_LINES_MOVING: f32 = 0.75
-priv const PHOTO_LINES_SIDE: f32 = 4096.0
 priv const PHOTO_SETTLE_TICKS: u64 = 6
 priv const PHOTO_STILL_MS: f32 = 45.0
 priv const PHOTO_GPU_SAMPLES: u64 = 96
@@ -30,6 +28,7 @@ priv struct PhotoKey {
     lamp: u64 = 0,
     dark: bool = false,
     exposure: i64 = 0,
+    veil: u64 = 0,
 }
 
 priv struct PhotoCache {
@@ -62,6 +61,10 @@ priv struct PhotoCache {
     built_epoch: u64 = 0,
     built_roofs: bool = true,
     pending: bool = true,
+    veil: Veil = Veil {},
+    veil_key: PhotoKey = PhotoKey {},
+    veil_plain: Vec<u8> = [],
+    veil_behind: Vec<u8> = [],
 }
 
 priv struct PhotoSlot {
@@ -238,7 +241,7 @@ priv fn photo_close(mut cache: PhotoCache) needs { trace.Gpu } {
     if move cache.gpu.take() is .Some(tracer) { tracer.close() }
 }
 
-priv fn photo_trace(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, scene: hemaform.RenderScene, width: u64, height: u64, restart: bool) -> bool needs { ui.WindowHost, std.sys.Clock, trace.Gpu } {
+priv fn photo_trace(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, scene: hemaform.RenderScene, width: u64, height: u64, restart: bool, calm: bool) -> bool needs { ui.WindowHost, std.sys.Clock, trace.Gpu } {
     let slot = cache.gpu.take()
     let .Some(tracer) = move slot else { return false }
     if tracer.waits(scene) && !s.photo.nav.dragging {
@@ -249,7 +252,8 @@ priv fn photo_trace(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache,
     let budget = std.num.clamp(PHOTO_GPU_RAYS / (width * height), 1u64, 8u64)
     let first = if restart || cache.traced == 0 || cache.rough { 0u64 } else { cache.traced }
     let samples = if restart { 1u64 } else { budget }
-    tracer.settle(!restart)
+    tracer.settle(calm)
+    tracer.veil(cache.veil.hidden.view_of(), cache.veil.u, cache.veil.v, cache.veil.radius)
     let live = cache.alone && !s.photo.image.is_none()
     if live && tracer.busy() {
         cache.gpu = .Some(move tracer)
@@ -265,7 +269,7 @@ priv fn photo_trace(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache,
         }
         cache.gpu = .Some(move tracer)
         s.photo.refining = false
-        if move late is .Some(rgba) { photo_show(mut s, mut window, mut cache, move rgba, width, height) }
+        if move late is .Some(rgba) { photo_show(mut s, mut window, mut cache, rgba.view_of(), width, height) }
         return true
     }
     tracer.hover(s.draw.under)
@@ -291,7 +295,7 @@ priv fn photo_trace(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache,
     let took = (std.sys.Clock.now() - started).to_f32() * 0.000001
     quality_note(mut s, mut cache, std.num.max(took, tracer_us.to_f32() * 0.001), samples)
     s.photo.refining = queued || cache.traced < quality_samples(quality(s))
-    if move shown is .Some(rgba) { photo_show(mut s, mut window, mut cache, move rgba, width, height) }
+    if move shown is .Some(rgba) { photo_show(mut s, mut window, mut cache, rgba.view_of(), width, height) }
     true
 }
 
@@ -355,7 +359,7 @@ priv fn photo_fail(mut s: Studio, notice: str) {
 }
 
 priv fn photo_key(s: Studio, width: u64, height: u64, lead: bool) -> PhotoKey {
-    PhotoKey { exposure: if lead { 0 } else { s.weather.metered ?? 0 }, width, height, nav: s.photo.nav, epoch: s.doc.epoch, roofs: s.cam.roofs, selected: s.cam.selected, materials: s.photo.on, look: s.weather.edit, hover: s.draw.under, shade: s.photo.shade, grade: s.photo.grade, lamp: s.photo.lamp, dark: s.cam.sheet_paper }
+    PhotoKey { exposure: if lead { 0 } else { s.weather.metered ?? 0 }, width, height, nav: s.photo.nav, epoch: s.doc.epoch, roofs: s.cam.roofs, selected: s.cam.selected, materials: s.photo.on, look: s.weather.edit, hover: s.draw.under, shade: s.photo.shade, grade: s.photo.grade, lamp: s.photo.lamp, dark: s.cam.sheet_paper, veil: see_stamp(s, s.panes.focus) }
 }
 
 priv fn photo_ground(s: Studio, at: hemaform.RenderPoint) -> i64 {
@@ -393,10 +397,8 @@ priv fn view_scene(s: Studio, width: u64, height: u64) -> hemaform.RenderScene n
     scene
 }
 
-priv fn photo_show(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, move rgba: Vec<u8>, width: u64, height: u64) needs { ui.WindowHost } {
-    s.stage.swatch = stage_swatch(rgba.view_of(), width, height)
-    s.stage.swatch_pane = s.panes.focus
-    s.photo.image = window.replace_image(cache.image, rgba.view_of(), width, height)
+priv fn photo_show(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, rgba: [u8], width: u64, height: u64) needs { ui.WindowHost } {
+    s.photo.image = window.replace_image(cache.image, rgba, width, height)
     cache.image = s.photo.image
     if s.photo.image.is_none() { photo_fail(mut s, "Cannot upload preview") }
 }
@@ -420,16 +422,37 @@ priv fn photo_light(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache,
     }
     let slot = cache.light.take()
     let .Some(model) = move slot else { return }
-    let rgba = model.draw(scene, width, height, s.cam.selected, light_style(s.photo.shade), smooth, .None, 0.0, stage_sunning(s))?
+    let style = light_style(s.photo.shade)
+    let rgba: Vec<u8> = []
+    if cache.veil.hidden.is_empty() {
+        cache.veil_key = PhotoKey {}
+        cache.veil_plain = []
+        cache.veil_behind = []
+        rgba = model.draw(scene, width, height, s.cam.selected, style, smooth, .None, 0.0, stage_sunning(s))?
+    } else {
+        let mix: u64 = 14695981039346656037
+        for id in cache.veil.hidden { mix = stamp_mix(mix, id) }
+        let seen = PhotoKey { veil: mix, ..photo_key(s, width, height, true) }
+        if cache.veil_key != seen || cache.veil_plain.len() != width * height * 4 {
+            cache.veil_plain = model.draw(scene, width, height, s.cam.selected, style, smooth)?
+            model.hide(cache.veil.hidden.view_of())
+            cache.veil_behind = model.draw(scene, width, height, s.cam.selected, style, smooth)?
+            model.hide([])
+            cache.veil_key = seen
+        }
+        rgba = cache.veil_plain.clone()
+        see_punch(mut rgba, cache.veil_behind.view_of(), width, height, cache.veil)
+    }
     if (s.photo.shade == 2 || s.photo.shade == 3) && s.cam.sheet_paper {
         for i in 0..rgba.len() / 4 {
             for c in 0..3u64 { rgba[i * 4 + c] = 255u8 - rgba[i * 4 + c] }
         }
     }
-    cache.light = .Some(move model)
     cache.traced = 0
     cache.drew = cache.seat
-    photo_show(mut s, mut window, mut cache, move rgba, width, height)
+    photo_show(mut s, mut window, mut cache, rgba.view_of(), width, height)
+    model.reclaim(move rgba)
+    cache.light = .Some(move model)
 }
 
 priv fn photo_sketch(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, scene: hemaform.RenderScene, width: u64, height: u64) needs { ui.WindowHost, std.tasks.Tasks, std.sys.Clock } fails { std.Malformed } {
@@ -464,10 +487,16 @@ priv fn photo_preview(mut s: Studio, mut window: ui.Window, mut cache: PhotoCach
         s.photo.refining = !(s.weather.flight is .None) || s.weather.playing
         return
     }
-    if quality_traces(quality(s)) && photo_trace(mut s, mut window, mut cache, scene, width, height, true) { return }
+    if quality_traces(quality(s)) && photo_trace(mut s, mut window, mut cache, scene, width, height, true, false) { return }
     cache.quiet = 0
     cache.still = false
     s.photo.refining = true
+    if !cache.veil.hidden.is_empty() {
+        photo_light(mut s, mut window, mut cache, scene, width, height, true)?
+        cache.still = true
+        s.photo.refining = false
+        return
+    }
     photo_sketch(mut s, mut window, mut cache, scene, width, height)?
 }
 
@@ -475,7 +504,7 @@ priv fn photo_refine(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache
     if stage_sunning(s) { s.photo.refining = false; return }
     if s.photo.nav.dragging { return }
     if s.photo.shade == 0 && quality_traces(quality(s)) {
-        if !(cache.gpu is .None) && photo_trace(mut s, mut window, mut cache, scene, width, height, false) { return }
+        if !(cache.gpu is .None) && photo_trace(mut s, mut window, mut cache, scene, width, height, false, true) { return }
         if cache.warming { return }
     }
     let moving = !(s.weather.flight is .None) || s.weather.playing
@@ -632,12 +661,16 @@ priv fn photo_pane(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, 
     })
     try {
         if cache.tree is .Some(tree) { photo_select(mut s, tree, scene, width, height)? }
+        cache.veil = if cache.tree is .Some(tree) { see_veil(mut s, s.panes.focus, tree, scene, width, height, ui.Size { w, h })? } else { Veil {} }
         let key = photo_key(s, width, height, lead)
         let marks = cache.key
         marks.selected = key.selected
         marks.hover = key.hover
+        let sighted = PhotoKey { veil: key.veil, ..cache.key }
         cache.deferred = false
-        if !reload && marks == key && cache.key != key && cache.traced > 1 && photo_trace(mut s, mut window, mut cache, scene, width, height, false) {
+        if !reload && marks == key && cache.key != key && cache.traced > 1 && photo_trace(mut s, mut window, mut cache, scene, width, height, false, true) {
+            if !cache.deferred { cache.key = key }
+        } else if !reload && sighted == key && cache.key != key && s.photo.shade == 0 && quality_traces(quality(s)) && photo_trace(mut s, mut window, mut cache, scene, width, height, true, true) {
             if !cache.deferred { cache.key = key }
         } else if reload || cache.key != key {
             photo_preview(mut s, mut window, mut cache, scene, width, height)?

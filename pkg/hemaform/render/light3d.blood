@@ -20,11 +20,16 @@ pub struct LightModel {
     clip: Option<Clip> = .None,
     held: Option<[u64; 4]> = .None,
     hidden: Vec<u32> = [],
+    bared: Vec<[R3; 2]> = [],
     seen: Vec<RefPixel> = [],
     through: Vec<RefPixel> = [],
     spare: Vec<u8> = [],
+    work: LitWork = LitWork {},
+    sunward: Option<RefCamera> = .None,
     dramatic: bool = false,
 }
+
+priv struct LitWork { pixels: Vec<u8> = [], edges: Vec<u8> = [], counts: Vec<u32> = [], ink: Vec<u8> = [], strokes: LitStrokes = LitStrokes {} }
 
 priv struct LightGroup { points: Vec<R3> = [], indices: Vec<u32> = [] }
 
@@ -385,7 +390,20 @@ priv fn lit_row(model: LightModel, shot: LitShot, solid: [RefPixel], glass: [Ref
 
 pub fn LightModel.reshadow(mut m: LightModel) { m.map.clear() }
 
-pub fn LightModel.hide(mut m: LightModel, hosts: [u64]) { m.hidden = [host.to_u32() for host in hosts] }
+pub fn LightModel.hide(mut m: LightModel, hosts: [u64]) {
+    m.hidden = [host.to_u32() for host in hosts]
+    m.bared = []
+}
+
+priv fn lit_drawn_lines(mut m: LightModel) needs { std.tasks.Tasks } {
+    if m.hidden.is_empty() {
+        if m.fused.is_empty() { m.fused = lit_fuse(m.lines.view_of()) }
+    } else if m.bared.is_empty() {
+        let shown: Vec<LitEdge> = []
+        for line in m.lines { if !m.hidden.contains(line.host.to_u32()) { shown.push(line) } }
+        m.bared = lit_fuse(shown.view_of())
+    }
+}
 
 pub fn LightModel.draw(mut m: LightModel, scene: RenderScene, width: u64, height: u64, chosen: u64, style: LightStyle, smooth: bool, aim: Option<RefCamera> = .None, fade: f32 = 0.0, dramatic: bool = false) -> Vec<u8> needs { std.tasks.Tasks } fails { std.Malformed } {
     check_frame(width, height)?
@@ -402,13 +420,15 @@ pub fn LightModel.draw(mut m: LightModel, scene: RenderScene, width: u64, height
     let dim = (std.num.clamp(fade, 0.0, 1.0) * 256.0).to_u64().to_u32()
     let mood = LitMood { zenith: lit_blend(lit.zenith, LIT_PAGE, dim), horizon: lit_blend(lit.horizon, LIT_PAGE, dim), ground: lit_blend(lit.ground, LIT_PAGE, dim), ..lit }
     let shot_sun = camera.sun
-    let sunward = lit_sun_camera(m, shot_sun, dramatic)
-    if m.map.is_empty() || m.dramatic != dramatic || m.sun.x != shot_sun.x || m.sun.y != shot_sun.y || m.sun.z != shot_sun.z {
-        if m.clip is .Some(c) { sunward.clip = .Some([c.n.x, c.n.y, c.n.z, c.d]) }
-        ref_draw(m.solid, sunward, LIT_SHADOW_SIDE, LIT_SHADOW_SIDE, mut m.map, 0.3, .None)
+    if m.map.is_empty() || m.sunward is .None || m.dramatic != dramatic || m.sun.x != shot_sun.x || m.sun.y != shot_sun.y || m.sun.z != shot_sun.z {
+        let fresh = lit_sun_camera(m, shot_sun, dramatic)
+        if m.clip is .Some(c) { fresh.clip = .Some([c.n.x, c.n.y, c.n.z, c.d]) }
+        ref_draw(m.solid, fresh, LIT_SHADOW_SIDE, LIT_SHADOW_SIDE, mut m.map, 0.3, .None)
         m.sun = shot_sun
         m.dramatic = dramatic
+        m.sunward = .Some(fresh)
     }
+    let sunward = m.sunward ?? camera
     if m.clip is .Some(c) { camera.clip = .Some([c.n.x, c.n.y, c.n.z, c.d]) }
     ref_draw(m.solid, camera, w, h, mut m.seen, 0.5, .None, m.hidden.view_of())
     if m.glass.places.is_empty() { m.through.clear() }
@@ -416,49 +436,54 @@ pub fn LightModel.draw(mut m: LightModel, scene: RenderScene, width: u64, height
     let flat = (camera.forward.x * camera.forward.x + camera.forward.y * camera.forward.y).sqrt()
     let lift = if scene.tilt is .Some(true) && !camera.ortho { 0.05 - camera.forward.z / flat * camera.focal / h.to_f32() } else { 0.0 }
     let shot = LitShot { camera, sunward, width: w, height: h, chosen: chosen.to_u32(), style, mood, soft: smooth && style == .Shaded, lift, grid: if scene.tilt is .Some(true) && !camera.ortho { m.grid } else { .None }, fade: dim, dramatic }
-    let pixels = std.mem.replace(mut m.spare, [])
+    let LitWork { pixels: large, edges, counts, ink, strokes } = std.mem.replace(mut m.work, LitWork {})
+    let shown = std.mem.replace(mut m.spare, [])
+    if shown.len() != width * height * 4 { shown = Vec.filled(width * height * 4, 255u8) }
+    let pixels = if grain == 1 { std.mem.replace(mut shown, []) } else { std.mem.replace(mut large, []) }
     if pixels.len() != w * h * 4 { pixels = Vec.filled(w * h * 4, 255u8) }
     let stride = w * 4
-    let ink: Vec<u8> = []
     let (lo, hi) = lit_built(m)
     let toward = r_add(r_scale(r_add(lo, hi), 0.5), r_scale(camera.eye, -1.0))
     let reference = std.f32.max(r_dot(toward, r_unit(camera.forward)), 1000.0)
-    if style == .Hidden || style == .Xray {
-        let edges: Vec<u8> = Vec.filled(w * h, 0u8)
+    let thin = style == .Hidden || style == .Xray
+    if thin {
+        if edges.len() != w * h { edges = Vec.filled(w * h, 0u8) }
         let solid = m.seen.view_of()
         let glass = m.through.view_of()
         lanes_chunks(mut edges.items.slice_mut(0, w * h), w, |row, mut out| lit_creases(solid, glass, w, h, camera.ortho, grain == 2, row, mut out))
-        ink = lit_thinned(edges.view_of(), solid, w, h, camera.ortho, reference, grain, if style == .Hidden { 1.0 } else { 0.75 })
+        lit_thinned(edges.view_of(), solid, w, h, camera.ortho, reference, grain, if style == .Hidden { 1.0 } else { 0.75 }, mut counts, mut ink)
     }
     let solid = m.seen.view_of()
     let glass = m.through.view_of()
-    let inked = ink.view_of()
+    let inked: [u8] = if thin { ink.view_of() } else { [] }
     lanes_chunks(mut pixels.items.slice_mut(0, stride * h), stride, |row, mut out| lit_row(m, shot, solid, glass, inked, row, mut out))
-    if grain == 1 {
-        if style == .Wire || style == .Xray {
-            if m.fused.is_empty() { m.fused = lit_fuse(m.lines.view_of()) }
-            lit_strokes(camera, w, h, m.fused.view_of(), reference, if style == .Wire { 0.9 } else { 0.4 }, mut pixels)
-        }
-        return move pixels
-    }
-    let out: Vec<u8> = Vec.filled(width * height * 4, 255u8)
-    lanes_chunks(mut out.items.slice_mut(0, width * height * 4), width * 4, |row, mut line| {
-        for col in 0..width {
-            let a = (row * 2 * w + col * 2) * 4
-            let b = a + w * 4
-            for c in 0..3u64 {
-                line[col * 4 + c] = ((pixels[a + c].to_u32() + pixels[a + 4 + c].to_u32() + pixels[b + c].to_u32() + pixels[b + 4 + c].to_u32() + 2u32) / 4u32).to_u8()
+    if grain == 2 {
+        let large_view = pixels.view_of()
+        lanes_chunks(mut shown.items.slice_mut(0, width * height * 4), width * 4, |row, mut line| {
+            for col in 0..width {
+                let a = (row * 2 * w + col * 2) * 4
+                let b = a + w * 4
+                for c in 0..3u64 {
+                    line[col * 4 + c] = ((large_view[a + c].to_u32() + large_view[a + 4 + c].to_u32() + large_view[b + c].to_u32() + large_view[b + 4 + c].to_u32() + 2u32) / 4u32).to_u8()
+                }
             }
-        }
-    })
+        })
+        large = move pixels
+    } else {
+        shown = move pixels
+    }
     if style == .Wire || style == .Xray {
-        if m.fused.is_empty() { m.fused = lit_fuse(m.lines.view_of()) }
-        camera.focal = camera.focal * 0.5
-        lit_strokes(camera, width, height, m.fused.view_of(), reference, if style == .Wire { 0.9 } else { 0.4 }, mut out)
+        lit_drawn_lines(mut m)
+        if grain == 2 { camera.focal = camera.focal * 0.5 }
+        lit_strokes(camera, width, height, if m.hidden.is_empty() { m.fused.view_of() } else { m.bared.view_of() }, reference, if style == .Wire { 0.9 } else { 0.4 }, mut strokes, mut shown)
     }
     if w * h > LIT_FINEST {
         m.seen = []
         m.through = []
+        large = []
+        edges = []
+        ink = []
     }
-    move out
+    m.work = LitWork { pixels: move large, edges: move edges, counts: move counts, ink: move ink, strokes: move strokes }
+    move shown
 }

@@ -43,11 +43,35 @@ priv fn lit_marked(mut marks: Vec<LitMark>, span: LitSpan, above: i32, below: i3
     marks.push(LitMark { at: span.to, above: -above, below: -below })
 }
 
-priv fn lit_fuse(edges: [LitEdge]) -> Vec<[R3; 2]> {
-    let spans: Vec<LitSpan> = []
-    for edge in edges { if lit_span(edge) is .Some(span) { spans.push(span) } }
+priv const LINE_BUCKETS: u64 = 64
+priv const LINE_EDGES: u64 = 32768
+
+priv fn lit_bucket(hash: u64) -> u64 { (hash >> 32u32) % LINE_BUCKETS }
+
+priv fn lit_buckets<T>() -> Vec<Vec<T>> {
+    let out: Vec<Vec<T>> = []
+    for _ in 0..LINE_BUCKETS { out.push([]) }
+    move out
+}
+
+priv fn lit_spanned(edges: [LitEdge]) -> Vec<Vec<LitSpan>> {
+    let out: Vec<Vec<LitSpan>> = lit_buckets()
+    for edge in edges { if lit_span(edge) is .Some(span) { out[lit_bucket(span.group)].push(span) } }
+    move out
+}
+
+priv fn lit_joined(pieces: [Vec<Vec<LitSpan>>], bucket: u64) -> Vec<LitSpan> {
+    let total: u64 = 0
+    for i in 0..pieces.len() { total += pieces[i][bucket].len() }
+    let out: Vec<LitSpan> = Vec.with_capacity(total)
+    for i in 0..pieces.len() { for span in pieces[i][bucket] { out.push(span) } }
+    move out
+}
+
+priv fn lit_grouped(pieces: [Vec<Vec<LitSpan>>], bucket: u64) -> Vec<Vec<LitSpan>> {
+    let spans = lit_joined(pieces, bucket)
     spans.sort_by { a, b => lit_order(a.group, b.group, a.from, b.from) }
-    let parts: Vec<LitSpan> = []
+    let parts: Vec<Vec<LitSpan>> = lit_buckets()
     let marks: Vec<LitMark> = []
     let start: u64 = 0
     for k in 0..spans.len() {
@@ -65,13 +89,19 @@ priv fn lit_fuse(edges: [LitEdge]) -> Vec<[R3; 2]> {
             part.from = marks[i].at
             part.to = marks[i + 1].at
             part.above = above <= 0 || below <= 0
-            parts.push(part)
+            parts[lit_bucket(part.line)].push(part)
         }
         start = k + 1
     }
+    move parts
+}
+
+priv fn lit_merged(pieces: [Vec<Vec<LitSpan>>], bucket: u64) -> Vec<[R3; 2]> {
+    let parts = lit_joined(pieces, bucket)
     parts.sort_by { a, b => lit_order(a.line, b.line, a.from, b.from) }
+    let marks: Vec<LitMark> = []
     let out: Vec<[R3; 2]> = []
-    start = 0
+    let start: u64 = 0
     for k in 0..parts.len() {
         if k + 1 < parts.len() && parts[k + 1].line == parts[start].line { continue }
         marks.clear()
@@ -100,6 +130,24 @@ priv fn lit_fuse(edges: [LitEdge]) -> Vec<[R3; 2]> {
         if open { out.push([r_add(held.foot, r_scale(held.way, from)), r_add(held.foot, r_scale(held.way, to))]) }
         start = k + 1
     }
+    move out
+}
+
+priv fn lit_fuse(edges: [LitEdge]) -> Vec<[R3; 2]> needs { std.tasks.Tasks } {
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < edges.len() {
+        starts.push(at)
+        at += LINE_EDGES
+    }
+    let ids: Vec<u64> = [i for i in 0..LINE_BUCKETS]
+    let spans = lanes_map_tiles(starts.view_of(), 1, |from| lit_spanned(edges[from..std.num.min(edges.len(), from + LINE_EDGES)]))
+    let parts = lanes_map_tiles(ids.view_of(), 1, |bucket| lit_grouped(spans.view_of(), bucket))
+    let lines = lanes_map_tiles(ids.view_of(), 1, |bucket| lit_merged(parts.view_of(), bucket))
+    let total: u64 = 0
+    for i in 0..lines.len() { total += lines[i].len() }
+    let out: Vec<[R3; 2]> = Vec.with_capacity(total)
+    for i in 0..lines.len() { for line in lines[i] { out.push(line) } }
     move out
 }
 
@@ -142,31 +190,49 @@ priv fn lit_crowding(cells: [u32], across: u64, down: u64, x: f32, y: f32, roomy
     std.num.clamp(1.0 / (1.0 + std.f32.max(0.0, packed - roomy) / roomy), 0.2, 1.0)
 }
 
-priv fn lit_blot(mut cover: Vec<u8>, width: u64, height: u64, x: i64, y: i64, alpha: f32) {
-    if x < 0 || y < 0 || x >= width.to_i64() || y >= height.to_i64() { return }
-    let at = y.to_u64() * width + x.to_u64()
+priv const LINE_BAND: u64 = 64
+priv const LINE_CHUNK: u64 = 2048
+
+priv struct LitStrokes { drawn: Vec<Option<[f32; 6]>> = [], bins: Vec<Vec<u32>> = [], cells: Vec<u32> = [], cover: Vec<u8> = [] }
+
+priv fn lit_blot(mut band: [u8], width: u64, top: u64, x: i64, y: i64, alpha: f32) {
+    if x < 0 || x >= width.to_i64() || y < top.to_i64() { return }
+    let at = (y.to_u64() - top) * width + x.to_u64()
+    if at >= band.len() { return }
     let value = (std.num.clamp(alpha, 0.0, 1.0) * 255.0).to_u64().to_u8()
-    if value > cover[at] { cover[at] = value }
+    if value > band[at] { band[at] = value }
 }
 
-priv fn lit_strokes(camera: RefCamera, width: u64, height: u64, lines: [[R3; 2]], reference: f32, strength: f32, mut pixels: Vec<u8>) needs { std.tasks.Tasks } {
-    let across = width / LINE_CELL + 1
-    let down = height / LINE_CELL + 1
-    let cells: Vec<u32> = Vec.filled(across * down, 0u32)
-    let drawn: Vec<[f32; 6]> = []
-    for line in lines {
-        let .Some(p) = lit_projected(camera, width.to_f32(), height.to_f32(), line[0], line[1]) else { continue }
-        drawn.push(p)
+priv fn lit_reach(from: f32, step: f32, top: f32, bottom: f32, count: f32) -> (u64, u64) {
+    if step.abs() < 0.001 { return if from < top - 2.0 || from > bottom + 2.0 { (0u64, 0u64) } else { (0u64, count.to_u64()) } }
+    let a = (top - from) / step * count
+    let b = (bottom - from) / step * count
+    (std.num.clamp(std.f32.min(a, b).floor() - 2.0, 0.0, count).to_u64(), std.num.clamp(std.f32.max(a, b).ceil() + 2.0, 0.0, count).to_u64())
+}
+
+priv fn lit_counted(drawn: [Option<[f32; 6]>], held: [u32], width: f32, height: f32, across: u64, band: u64, mut cells: [u32]) {
+    for i in 0..cells.len() { cells[i] = 0u32 }
+    let top = (band * LINE_BAND).to_f32()
+    let bottom = std.f32.min(top + LINE_BAND.to_f32(), height)
+    let first_row = band * (LINE_BAND / LINE_CELL)
+    for index in held {
+        let .Some(p) = drawn[index.to_u64()] else { continue }
         let steps = (std.f32.max((p[2] - p[0]).abs(), (p[3] - p[1]).abs()) / 4.0).to_u64() + 1
-        for i in 0..steps {
+        let (low, high) = lit_reach(p[1], p[3] - p[1], top, bottom, steps.to_f32())
+        for i in low..high {
             let t = (i.to_f32() + 0.5) / steps.to_f32()
             let x = p[0] + (p[2] - p[0]) * t
             let y = p[1] + (p[3] - p[1]) * t
-            if x >= 0.0 && y >= 0.0 && x < width.to_f32() && y < height.to_f32() { cells[y.to_u64() / LINE_CELL * across + x.to_u64() / LINE_CELL] += 1u32 }
+            if x >= 0.0 && y >= top && x < width && y < bottom { cells[(y.to_u64() / LINE_CELL - first_row) * across + x.to_u64() / LINE_CELL] += 1u32 }
         }
     }
-    let cover: Vec<u8> = Vec.filled(width * height, 0u8)
-    for p in drawn {
+}
+
+priv fn lit_covered(camera: RefCamera, drawn: [Option<[f32; 6]>], held: [u32], cells: [u32], across: u64, down: u64, width: u64, height: u64, reference: f32, strength: f32, top: u64, mut band: [u8]) {
+    for i in 0..band.len() { band[i] = 0u8 }
+    let rows = band.len() / width
+    for index in held {
+        let .Some(p) = drawn[index.to_u64()] else { continue }
         let steep = (p[3] - p[1]).abs() > (p[2] - p[0]).abs()
         let u0 = if steep { p[1] } else { p[0] }
         let u1 = if steep { p[3] } else { p[2] }
@@ -178,6 +244,19 @@ priv fn lit_strokes(camera: RefCamera, width: u64, height: u64, lines: [[R3; 2]]
         let limit = (if steep { height } else { width }).to_f32()
         let low = std.num.clamp(std.f32.min(u0, u1).floor(), 0.0, limit).to_u64()
         let high = std.num.clamp(std.f32.max(u0, u1).ceil(), 0.0, limit).to_u64()
+        if steep {
+            low = std.num.max(low, top)
+            high = std.num.min(high, top + rows)
+        } else if (v1 - v0).abs() < 0.001 {
+            let y = v0.floor()
+            if y < top.to_f32() - 2.0 || y > (top + rows).to_f32() + 2.0 { continue }
+        } else {
+            let a = u0 + (top.to_f32() - 2.0 - v0) / (v1 - v0) * span
+            let b = u0 + ((top + rows).to_f32() + 2.0 - v0) / (v1 - v0) * span
+            low = std.num.max(low, std.num.clamp(std.f32.min(a, b).floor() - 1.0, 0.0, limit).to_u64())
+            high = std.num.min(high, std.num.clamp(std.f32.max(a, b).ceil() + 1.0, 0.0, limit).to_u64())
+        }
+        if low >= high { continue }
         for u in low..high {
             let t = std.num.clamp((u.to_f32() + 0.5 - u0) / span, 0.0, 1.0)
             let v = v0 + (v1 - v0) * t - 0.5
@@ -186,19 +265,54 @@ priv fn lit_strokes(camera: RefCamera, width: u64, height: u64, lines: [[R3; 2]]
             let x = if steep { v } else { u.to_f32() }
             let y = if steep { u.to_f32() } else { v }
             let z = if camera.ortho { p[4] + (p[5] - p[4]) * t } else { 1.0 / (1.0 / p[4] + (1.0 / p[5] - 1.0 / p[4]) * t) }
-            let crowd = lit_crowding(cells.view_of(), across, down, x, y, 24.0)
+            let crowd = lit_crowding(cells, across, down, x, y, 24.0)
             let weight = if crowd < 0.9 { std.num.clamp(length / 60.0, 0.35, 1.0) } else { 1.0 }
             let alpha = strength * lit_receding(z, reference) * std.f32.max(crowd, 0.4) * weight * if crowd < 0.9 && length >= 60.0 { 1.15 } else { 1.0 }
             let near = base.to_i64()
             if steep {
-                lit_blot(mut cover, width, height, near, u.to_i64(), alpha * (1.0 - part))
-                lit_blot(mut cover, width, height, near + 1, u.to_i64(), alpha * part)
+                lit_blot(mut band, width, top, near, u.to_i64(), alpha * (1.0 - part))
+                lit_blot(mut band, width, top, near + 1, u.to_i64(), alpha * part)
             } else {
-                lit_blot(mut cover, width, height, u.to_i64(), near, alpha * (1.0 - part))
-                lit_blot(mut cover, width, height, u.to_i64(), near + 1, alpha * part)
+                lit_blot(mut band, width, top, u.to_i64(), near, alpha * (1.0 - part))
+                lit_blot(mut band, width, top, u.to_i64(), near + 1, alpha * part)
             }
         }
     }
+}
+
+priv fn lit_strokes(camera: RefCamera, width: u64, height: u64, lines: [[R3; 2]], reference: f32, strength: f32, mut work: LitStrokes, mut pixels: Vec<u8>) needs { std.tasks.Tasks } {
+    let across = width / LINE_CELL + 1
+    let down = height / LINE_CELL + 1
+    let rows = LINE_BAND / LINE_CELL
+    let bands = (down + rows - 1) / rows
+    let LitStrokes { drawn, bins, cells, cover } = std.mem.replace(mut work, LitStrokes {})
+    drawn.clear()
+    for _ in 0..lines.len() { drawn.push(.None) }
+    lanes_chunks(mut drawn.items.slice_mut(0, lines.len()), LINE_CHUNK, |chunk, mut out| {
+        for i in 0..out.len() {
+            let line = lines[chunk * LINE_CHUNK + i]
+            out[i] = lit_projected(camera, width.to_f32(), height.to_f32(), line[0], line[1])
+        }
+    })
+    for i in 0..bins.len() { bins[i].clear() }
+    while bins.len() < bands { bins.push([]) }
+    for i in 0..drawn.len() {
+        let .Some(p) = drawn[i] else { continue }
+        let last = (bands - 1).to_f32()
+        let first = std.num.clamp((std.f32.min(p[1], p[3]) - 2.0) / LINE_BAND.to_f32(), 0.0, last).to_u64()
+        let past = std.num.clamp((std.f32.max(p[1], p[3]) + 2.0) / LINE_BAND.to_f32(), 0.0, last).to_u64()
+        for b in first..past + 1 { bins[b].push(i.to_u32()) }
+    }
+    if cells.len() != across * down { cells = Vec.filled(across * down, 0u32) }
+    if cover.len() != width * height { cover = Vec.filled(width * height, 0u8) }
+    let seen = drawn.view_of()
+    lanes_chunks(mut cells.items.slice_mut(0, across * down), across * rows, |band, mut out| {
+        lit_counted(seen, bins[band].view_of(), width.to_f32(), height.to_f32(), across, band, mut out)
+    })
+    let crowded = cells.view_of()
+    lanes_chunks(mut cover.items.slice_mut(0, width * height), width * LINE_BAND, |band, mut out| {
+        lit_covered(camera, seen, bins[band].view_of(), crowded, across, down, width, height, reference, strength, band * LINE_BAND, mut out)
+    })
     let covered = cover.view_of()
     lanes_chunks(mut pixels.items.slice_mut(0, width * height * 4), width * 4, |row, mut out| {
         for col in 0..width {
@@ -210,6 +324,7 @@ priv fn lit_strokes(camera: RefCamera, width: u64, height: u64, lines: [[R3; 2]]
             }
         }
     })
+    work = LitStrokes { drawn: move drawn, bins: move bins, cells: move cells, cover: move cover }
 }
 
 priv fn lit_broke(solid: [RefPixel], at: u64, to: u64, opposite: u64, parallel: bool) -> bool {
@@ -238,20 +353,23 @@ priv fn lit_creases(solid: [RefPixel], glass: [RefPixel], width: u64, height: u6
     }
 }
 
-priv fn lit_thinned(edges: [u8], solid: [RefPixel], width: u64, height: u64, parallel: bool, reference: f32, grain: u64, strength: f32) -> Vec<u8> needs { std.tasks.Tasks } {
+priv fn lit_thinned(edges: [u8], solid: [RefPixel], width: u64, height: u64, parallel: bool, reference: f32, grain: u64, strength: f32, mut counts: Vec<u32>, mut ink: Vec<u8>) needs { std.tasks.Tasks } {
     let side = LINE_CELL * grain
     let across = width / side + 1
     let down = height / side + 1
-    let counts: Vec<u32> = Vec.filled(across * down, 0u32)
-    for row in 0..height {
-        let line = row / side * across
-        for col in 0..width { if edges[row * width + col] != 0u8 { counts[line + col / side] += 1u32 } }
-    }
-    let ink: Vec<u8> = Vec.filled(width * height, 0u8)
+    if counts.len() != across * down { counts = Vec.filled(across * down, 0u32) }
+    lanes_chunks(mut counts.items.slice_mut(0, across * down), across, |cell, mut out| {
+        for i in 0..out.len() { out[i] = 0u32 }
+        for row in cell * side..std.num.min(height, (cell + 1) * side) {
+            for col in 0..width { if edges[row * width + col] != 0u8 { out[col / side] += 1u32 } }
+        }
+    })
+    if ink.len() != width * height { ink = Vec.filled(width * height, 0u8) }
     let cells = counts.view_of()
     lanes_chunks(mut ink.items.slice_mut(0, width * height), width, |row, mut out| {
         for col in 0..width {
             let at = row * width + col
+            out[col] = 0u8
             if edges[at] == 0u8 { continue }
             let pixel = solid[at]
             let z = if pixel.hit == 0u32 { reference } else if parallel { -pixel.depth } else { 1.0 / pixel.depth }
@@ -259,5 +377,4 @@ priv fn lit_thinned(edges: [u8], solid: [RefPixel], width: u64, height: u64, par
             out[col] = (std.num.clamp(strength * lit_receding(z, reference) * crowd, 0.0, 1.0) * 255.0).to_u64().to_u8()
         }
     })
-    move ink
 }
