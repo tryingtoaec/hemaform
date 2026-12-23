@@ -1,0 +1,373 @@
+namespace hemaform
+
+pub struct Merge { model: Building, conflicts: Vec<str> = [], renumbered: Vec<(u64, u64)> = [] }
+
+priv struct MergeList { path: str, key: str, label: str, element: bool = false, ordered: bool = false }
+
+priv const MERGE_LISTS: [MergeList; 30] = [
+    MergeList { path: "levels", key: "id", label: "#", element: true },
+    MergeList { path: "walls", key: "id", label: "#", element: true },
+    MergeList { path: "openings", key: "id", label: "#", element: true },
+    MergeList { path: "plates", key: "id", label: "#", element: true },
+    MergeList { path: "stairs", key: "id", label: "#", element: true },
+    MergeList { path: "members", key: "id", label: "#", element: true },
+    MergeList { path: "angled", key: "id", label: "#", element: true },
+    MergeList { path: "pitched", key: "id", label: "#", element: true },
+    MergeList { path: "outlines", key: "id", label: "#", element: true },
+    MergeList { path: "objects", key: "id", label: "#", element: true },
+    MergeList { path: "axes", key: "id", label: "#", element: true },
+    MergeList { path: "notes", key: "id", label: "#", element: true },
+    MergeList { path: "finishes", key: "host", label: "finish of #" },
+    MergeList { path: "names", key: "host", label: "name of #" },
+    MergeList { path: "groups", key: "members", label: "group of #" },
+    MergeList { path: "types", key: "id", label: "opening type " },
+    MergeList { path: "components", key: "id", label: "component " },
+    MergeList { path: "assemblies", key: "id", label: "assembly " },
+    MergeList { path: "materials", key: "name", label: "material " },
+    MergeList { path: "marks", key: "size", label: "opening mark " },
+    MergeList { path: "sheets", key: "name", label: "sheet ", ordered: true },
+    MergeList { path: "options", key: "name", label: "option ", ordered: true },
+    MergeList { path: "procedures", key: "name", label: "procedure ", ordered: true },
+    MergeList { path: "parametric.parameters", key: "name", label: "parameter ", ordered: true },
+    MergeList { path: "parametric.variants", key: "name", label: "variant ", ordered: true },
+    MergeList { path: "parametric.bindings", key: "field", label: "formula of " },
+    MergeList { path: "parametric.relations", key: "items", label: "relation " },
+    MergeList { path: "parametric.rules", key: "rule", label: "rule " },
+    MergeList { path: "parametric.codes.packs", key: "rule", label: "rule pack " },
+    MergeList { path: "parametric.codes.waivers", key: "waiver", label: "waiver of " },
+]
+
+priv const MERGE_NESTED: [str; 2] = ["parametric", "parametric.codes"]
+priv const MERGE_REFERENCES: [str; 10] = ["id", "host", "level", "upper", "upto", "attach", "from", "to", "members", "items"]
+priv const MERGE_CATALOGUES: [str; 5] = ["types", "components", "assemblies", "materials", "marks"]
+
+priv struct MergeRow { path: str, key: str, label: str, text: str, element: bool = false, bare: bool = false }
+
+priv struct MergeRows { rows: Vec<MergeRow> = [], at: Map<str, u64> = Map.new() }
+
+priv fn merge_list(path: str) -> Option<u64> {
+    for i in 0..MERGE_LISTS.len() { if MERGE_LISTS[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn merge_has(list: [str], key: str) -> bool {
+    for item in list { if item == key { return true } }
+    false
+}
+
+priv fn merge_field(v: std.json.Value, key: str) -> str {
+    let .Some(found) = v.get_view(key) else { return "" }
+    if found is .Number(n) { return n.text.clone() }
+    if found is .Str(text) { return text.clone() }
+    ""
+}
+
+priv fn merge_least(v: std.json.Value) -> str {
+    let least = u64.MAX
+    for i in 0..v.len() { if v.at_view(i) is .Some(item) && item.as_u64() is .Some(id) { least = std.num.min(least, id) } }
+    "$least"
+}
+
+priv fn merge_key(kind: str, v: std.json.Value) -> str {
+    match kind {
+        "members" => if v.get_view("members") is .Some(list) { merge_least(list) } else { "" },
+        "size" => "${merge_field(v, "kind")}:${merge_field(v, "width")}x${merge_field(v, "height")}+${merge_field(v, "sill")}",
+        "field" => "${if merge_field(v, "of") == "type" { "opening type " } else { "#" }}${merge_field(v, "id")}.${merge_field(v, "field")}",
+        "items" => {
+            let items = if v.get_view("items") is .Some(list) { std.json.encode(list.to_owned()) } else { "" }
+            "${merge_field(v, "kind")}${merge_field(v, "axis")} $items"
+        },
+        "rule" => { let id = merge_field(v, "id"); if id == "" { merge_field(v, "name") } else { id } },
+        "waiver" => {
+            let spot = if v.get_view("spot") is .Some(at) { " ${merge_field(at, "x")},${merge_field(at, "y")}" } else { "" }
+            "${merge_field(v, "rule")} #${merge_field(v, "id")} level ${merge_field(v, "level")}$spot"
+        },
+        _ => merge_field(v, kind),
+    }
+}
+
+priv fn MergeRows.push(mut out: MergeRows, move row: MergeRow) {
+    out.at.insert("${row.path}/${row.key}", out.rows.len())
+    out.rows.push(move row)
+}
+
+priv fn merge_flatten(v: std.json.Value, prefix: str, mut out: MergeRows) {
+    let .Object { keys, values } = v else { return }
+    for i in 0..keys.len() {
+        if prefix == "" && (keys[i] == "version" || keys[i] == "revision" || keys[i] == "retired") { continue }
+        let path = if prefix == "" { keys[i].clone() } else { "$prefix.${keys[i]}" }
+        let nested = merge_has(MERGE_NESTED, path)
+        if nested && values[i].len() > 0 { merge_flatten(values[i], path, mut out); continue }
+        let list = merge_list(path)
+        if list is .Some(at) && values[i] is .List { items } && items.len() > 0 {
+            let spec = MERGE_LISTS[at]
+            for k in 0..items.len() {
+                let key = merge_key(spec.key, items[k])
+                let copy: u64 = 2
+                let unique = key.clone()
+                while out.at.contains("$path/$unique") { unique = "$key ($copy)"; copy += 1 }
+                let label = "${spec.label}$unique"
+                out.push(MergeRow { path: path.clone(), key: move unique, label: move label, text: std.json.encode(items[k]), element: spec.element })
+            }
+            continue
+        }
+        out.push(MergeRow { path: path.clone(), key: "", label: keys[i].clone(), text: std.json.encode(values[i]), bare: nested || list is .Some(_) })
+    }
+}
+
+priv fn merge_rows(v: std.json.Value) -> MergeRows {
+    let out = MergeRows {}
+    merge_flatten(v, "", mut out)
+    out
+}
+
+priv fn merge_value(b: Building) -> std.json.Value { std.json.decode<std.json.Value>(std.json.encode(b)) ?? .Null }
+
+priv fn merge_changed(before: MergeRows, after: MergeRows) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in after.rows {
+        let id = "${row.path}/${row.key}"
+        if before.at.lookup(id) is .Some(at) && before.rows[at].text == row.text { continue }
+        out.push(move id)
+    }
+    for row in before.rows {
+        let id = "${row.path}/${row.key}"
+        if !after.at.contains(id) { out.push(move id) }
+    }
+    out
+}
+
+priv fn merge_row(rows: MergeRows, id: str) -> Option<view MergeRow> {
+    let .Some(at) = rows.at.lookup(id) else { return .None }
+    .Some(rows.rows[at])
+}
+
+priv fn merge_elements(rows: MergeRows) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for row in rows.rows { if row.element { out.insert(row.key.clone()) } }
+    out
+}
+
+priv fn merge_sequence(rows: MergeRows, path: str, first: MergeRows, second: MergeRows) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in rows.rows {
+        let id = "${row.path}/${row.key}"
+        if row.path == path && first.at.contains(id) && second.at.contains(id) { out.push(move id) }
+    }
+    out
+}
+
+pub fn changed_records(before: Building, after: Building) -> Vec<str> {
+    let (old, new) = (merge_rows(merge_value(before)), merge_rows(merge_value(after)))
+    let seen: Set<str> = Set.new()
+    for id in merge_changed(old, new) {
+        let row = merge_row(new, id) ?? merge_row(old, id) ?? { continue }
+        if !row.bare { seen.insert(row.label.clone()) }
+    }
+    for list in MERGE_LISTS {
+        if list.ordered && merge_sequence(old, list.path, old, new) != merge_sequence(new, list.path, old, new) { seen.insert("order of ${list.path}") }
+    }
+    [label.clone() for label in seen.items_view()]
+}
+
+priv fn merge_mentions(text: str, id: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) < '0' || text.byte(at) > '9' { at += 1; continue }
+        let from = at
+        while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+        if text[from..at] == id { return true }
+    }
+    false
+}
+
+priv struct MergeIds { next: Map<str, str>, stuck: Set<str> = Set.new() }
+
+priv fn MergeIds.write(mut ids: MergeIds, mut out: str, v: std.json.Value, key: str, coded: bool) {
+    match v {
+        .Number(n) => out.push(if merge_has(MERGE_REFERENCES, key) { ids.next.lookup(n.text) ?? n.text.clone() } else { n.text.clone() }),
+        .Str(text) => {
+            if coded { for id in ids.next.keys_view() { if merge_mentions(text, id) { ids.stuck.insert(id.clone()) } } }
+            out.push(std.json.encode(text.clone()))
+        },
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                ids.write(mut out, items[i], key, coded)
+            }
+            out.push("]")
+        },
+        .Object { keys, values } => {
+            let typed = merge_field(v, "of") == "type"
+            out.push("{")
+            for i in 0..keys.len() {
+                if i > 0 { out.push(",") }
+                out.push("${std.json.encode(keys[i].clone())}:")
+                if merge_has(MERGE_CATALOGUES, keys[i]) { out.push(std.json.encode(values[i])); continue }
+                let named = if typed && keys[i] == "id" { "" } else { keys[i].clone() }
+                ids.write(mut out, values[i], named, coded || keys[i] == "procedures" || keys[i] == "parametric")
+            }
+            out.push("}")
+        },
+        _ => out.push(std.json.encode(v)),
+    }
+}
+
+priv fn merge_references(v: std.json.Value, key: str, mut out: Set<str>) {
+    match v {
+        .Number(n) => if merge_has(MERGE_REFERENCES, key) { let _ = out.insert(n.text.clone()) },
+        .List { items } => { for i in 0..items.len() { merge_references(items[i], key, mut out) } },
+        .Object { keys, values } => {
+            let typed = merge_field(v, "of") == "type"
+            for i in 0..keys.len() {
+                if merge_has(MERGE_CATALOGUES, keys[i]) || (typed && keys[i] == "id") { continue }
+                merge_references(values[i], keys[i], mut out)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn merge_renumbered(ours: Building, theirs: Building, base: MergeRows, now: MergeRows, mine: std.json.Value, mut merge: Merge) -> std.json.Value {
+    let old = merge_elements(base)
+    let taken = merge_elements(now)
+    let next: Map<str, str> = Map.new()
+    let id = std.num.max(ours.high_id(), theirs.high_id())
+    let note = std.num.max(ours.next_note_id(), theirs.next_note_id())
+    for row in merge_rows(mine).rows {
+        if !row.element || old.contains(row.key) || !taken.contains(row.key) { continue }
+        if merge_row(now, "${row.path}/${row.key}") is .Some(same) && same.text == row.text { continue }
+        let was = std.num.parse_u64(row.key) ?? { continue }
+        let to = if row.path == "notes" { note += 1; note } else { id += 1; id }
+        next.insert(row.key.clone(), "$to")
+        merge.renumbered.push((was, to))
+    }
+    if next.is_empty() { return mine.clone() }
+    let ids = MergeIds { next: move next }
+    let text = ""
+    ids.write(mut text, mine, "", false)
+    for held in ids.stuck.items_view() { merge.conflicts.push("#$held is used in stored code") }
+    std.json.decode<std.json.Value>(text) ?? .Null
+}
+
+priv fn merge_emit(rows: [MergeRow], groups: Map<str, Vec<u64>>, prefix: str) -> str {
+    let done: Set<str> = Set.new()
+    let parts: Vec<str> = []
+    for path in groups.keys_view() {
+        if !path.starts_with(prefix) { continue }
+        let rest = path[prefix.len()..path.len()].clone()
+        let name = rest.split(".")[0].clone()
+        if !done.insert(name.clone()) { continue }
+        if name != rest { parts.push("\"$name\":{${merge_emit(rows, groups, "$prefix$name.")}}"); continue }
+        if groups.contains("$prefix$name") && merge_has(MERGE_NESTED, path) && groups.keys_view().any({ p => p.starts_with("$path.") }) { done.remove(name); continue }
+        let .Some(held) = groups.get_view(path) else { continue }
+        let items: Vec<str> = []
+        let bare = ""
+        for k in 0..held.len() { let at = held[k]; if rows[at].key == "" && merge_list(path).is_none() || rows[at].bare { bare = rows[at].text.clone() } else { items.push(rows[at].text.clone()) } }
+        if items.is_empty() && bare != "" { parts.push("\"$name\":$bare") } else { parts.push("\"$name\":[${std.text.join(items, ",")}]") }
+    }
+    std.text.join(parts, ",")
+}
+
+priv fn merge_combine(base: MergeRows, ours: MergeRows, theirs: MergeRows, mut merge: Merge) -> str {
+    let wanted = merge_changed(base, ours)
+    let moved: Set<str> = Set.new()
+    for id in merge_changed(base, theirs) { moved.insert(id.clone()) }
+    let rows: Vec<MergeRow> = []
+    let edited: Set<str> = Set.new()
+    for id in wanted {
+        let mine = merge_row(ours, id)
+        let held = merge_row(theirs, id)
+        edited.insert(id.clone())
+        if !moved.contains(id) { continue }
+        if mine is .None && held is .None { continue }
+        if mine is .Some(a) && held is .Some(b) && a.text == b.text { continue }
+        let row = mine ?? held ?? { continue }
+        if !row.bare { merge.conflicts.push(row.label.clone()) }
+    }
+    let order: Vec<str> = []
+    for list in MERGE_LISTS {
+        if !list.ordered { continue }
+        let was = merge_sequence(base, list.path, ours, theirs)
+        let mine = merge_sequence(ours, list.path, base, theirs)
+        let held = merge_sequence(theirs, list.path, base, ours)
+        if mine == was || mine == held { continue }
+        if held != was { merge.conflicts.push("order of ${list.path}"); continue }
+        for id in mine { order.push(id.clone()) }
+    }
+    for row in theirs.rows { order.push("${row.path}/${row.key}") }
+    for row in ours.rows { order.push("${row.path}/${row.key}") }
+    let placed: Set<str> = Set.new()
+    let groups: Map<str, Vec<u64>> = Map.new()
+    for path in ["levels", "walls", "openings", "plates"] { groups.insert(path.clone(), []) }
+    for id in order {
+        if !placed.insert(id.clone()) { continue }
+        let source = if edited.contains(id) { merge_row(ours, id) } else { merge_row(theirs, id) }
+        let .Some(row) = source else { continue }
+        groups.push_entry(row.path.clone(), rows.len())
+        rows.push(row.to_owned())
+    }
+    let kept: Set<str> = Set.new()
+    for row in rows { if row.element { kept.insert(row.key.clone()) } }
+    let lost: Set<str> = Set.new()
+    merge_lost(merge_changed(base, ours).view_of(), ours, kept, mut lost)
+    merge_lost(merge_changed(base, theirs).view_of(), theirs, kept, mut lost)
+    for id in lost.items_view() { merge.conflicts.push("#$id was deleted") }
+    merge_emit(rows.view_of(), groups, "")
+}
+
+priv fn merge_lost(changed: [str], side: MergeRows, kept: Set<str>, mut lost: Set<str>) {
+    let own = merge_elements(side)
+    for id in changed {
+        let .Some(row) = merge_row(side, id) else { continue }
+        let v = std.json.decode<std.json.Value>(row.text) ?? { continue }
+        let used: Set<str> = Set.new()
+        merge_references(v, if row.path == "groups" { "members" } else { "" }, mut used)
+        for ref in used.items_view() { if own.contains(ref) && !kept.contains(ref) { lost.insert(ref.clone()) } }
+    }
+}
+
+priv fn merge_settle(mut merge: Merge) {
+    let numbered: Set<u64> = Set.new()
+    for i in 0..merge.model.procedures.len() {
+        if numbered.insert(merge.model.procedures[i].id) { continue }
+        let top: u64 = 0
+        for p in merge.model.procedures { top = std.num.max(top, p.id) }
+        merge.model.procedures[i].id = top + 1
+        numbered.insert(top + 1)
+    }
+    let grouped: Set<u64> = Set.new()
+    for g in merge.model.groups { for id in g.members { if !grouped.insert(id) { merge.conflicts.push("group of #$id") } } }
+    if merge.model.marks is .Some(marks) {
+        let used: Set<str> = Set.new()
+        for m in marks { if !used.insert("${m.kind} ${m.number}") { merge.conflicts.push("opening mark ${m.kind}:${m.width}x${m.height}+${m.sill}") } }
+    }
+}
+
+pub fn merge_models(base: Building, ours: Building, theirs: Building) -> Merge {
+    let high = std.num.max(ours.high_id(), theirs.high_id())
+    let was = merge_rows(merge_value(base))
+    let now = merge_rows(merge_value(theirs))
+    if merge_changed(was, now).is_empty() {
+        let model = ours.clone()
+        model.revision = theirs.revision
+        model.retire(high)
+        return Merge { model: move model }
+    }
+    let merge = Merge { model: theirs.clone() }
+    let mine = merge_value(ours)
+    if merge_changed(was, merge_rows(mine)).is_empty() { return move merge }
+    let next = merge_renumbered(ours, theirs, was, now, mine, mut merge)
+    let body = merge_combine(was, merge_rows(next), now, mut merge)
+    if !merge.conflicts.is_empty() { return move merge }
+    let decoded = try std.json.decode<Building>("{\"version\":${theirs.version},\"revision\":${theirs.revision},$body}")
+    let .Ok(model) = move decoded else { merge.conflicts.push("the combined model cannot be read"); return move merge }
+    merge.model = move model
+    merge.model.retire(high)
+    merge_settle(mut merge)
+    let built = try merge.model.geometry()
+    if built.is_err() { merge.conflicts.push("the combined model cannot be built") }
+    if !merge.conflicts.is_empty() { merge.model = theirs.clone() }
+    merge
+}
