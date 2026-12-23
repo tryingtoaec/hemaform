@@ -8,6 +8,7 @@ The first release, for Linux on x86-64.
 
 - A docked frame: tool rail, project and library panels, a permanent properties column and a status bar with the current step. Panels never cover the drawing, and opening one keeps the plan's scale.
 - Walls, doors, windows, slabs, roofs, stairs, columns, beams, structural grids, rooms, dimensions and parametric components.
+- The move and rotate gizmo in 3D sits at the foot of the selection with a round rotate handle that reads from any angle; hold Alt to rotate a wall without its joins. In Layout the sheet list lives in the project browser.
 - The project browser lists floor plans, 3D, section and elevations, sheets and schedules above the model tree, and highlights the view you are in.
 - A Help menu, a warnings list and floor stack that open from the status bar, suggestions that never cover the drawing, and settings that are saved as you change them.
 - `slab` and `roof` follow L, U and courtyard walls instead of covering the patio; pitched roofs on them are hipped.
