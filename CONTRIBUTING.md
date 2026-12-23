@@ -274,7 +274,7 @@ An assistant can declare a final `verify` condition such as `len(windows()) == 8
 
 **Expand → Team off** enables delegation. In `ask` or `design`, add `--team`. The assistant can split one request into two independent assignments. Each agent gets its own conversation with the same model summary, active level and selection, not the chat history. Each gets up to two responses within the shared 12 calls. Each response is limited to 1,024 output tokens with reasoning off or 8,192 with it on. This can cost more than one agent. Agents can read or propose an element edit, not waive rules or delegate again.
 
-Review the combined proposal and its programs before accepting. If both agents edit the same element or their programs conflict, neither edit is applied. An accepted proposal is one undo step. **Stop** discards the preview.
+Review the combined proposal and its programs before accepting. If the agents conflict, neither edit is applied. The coordinator can propose a replacement against the unchanged model. After a conflict, even Auto waits for your review. An accepted proposal is one undo step. **Stop** discards the preview.
 
 **Expand → Rejected attempts** shows failed programs and their errors, even after a successful retry. If the assistant repeats a rejected edit or stalls, it gets a fresh summary of the current proposal, the original request, recent successful edits and the remaining checks instead of replaying the failed conversation. The response limit stays the same. Rejected attempts stay in memory, not in the project file.
 

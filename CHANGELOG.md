@@ -9,6 +9,8 @@ The first release, for Linux on x86-64.
 - Walls, doors, windows, slabs, roofs, stairs, columns, beams, structural grids, rooms, dimensions and parametric components.
 - Edit in plan, section, elevation or 3D: drag handles, push and pull faces, type exact lengths, or type commands in English or Spanish.
 - Ctrl-click or Ctrl-drag to add to a selection in plan or 3D. Shift-click toggles membership. Press U in 3D, click a face, type a signed distance and press Enter.
+- Drag right to left across part of a 3D face to select it, even if the box touches no edges. Drag left to right to select only fully enclosed elements.
+- Drag doors and windows to the nearest free stretch of wall, clear of corners, junctions and openings at the same height.
 - Filter the door and window schedule by type. Show locates an instance in plan and Next steps through matching openings in split view.
 - New views on a sheet use free space first. If none is left, Studio warns about the overlap.
 - Views, sheets and quantities follow the same model as you edit it.
@@ -48,7 +50,8 @@ The first release, for Linux on x86-64.
 - Copy a storey with its actual floor thickness. The assistant checks the declared floor count and connecting stairs before reporting success.
 - Grow either axis across floors, extend the stairs to a target floor count, add windows to available spans or place rows of furnished homes.
 - Inspect rejected programs and their model errors in expanded chat. Multiple MCP clients can work on the same file and see conflicts instead of overwriting intervening edits.
-- Ask about selected elements and edit them in place. Chat shows token usage when the API provides it.
+- Pick a face with U and ask about it in chat. The assistant receives its position, direction, owning element and floor. Element edits still affect the whole element.
+- After a rejected edit repeats, the assistant replans from the current proposal. Conflicting team edits are discarded together and any replacement needs your review.
 - Every change can be made from the command line or over MCP, and reviewed before it is saved.
 
 ### On your computer
