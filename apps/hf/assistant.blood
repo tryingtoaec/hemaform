@@ -9,6 +9,7 @@ priv struct Session {
     changed: bool = false,
     defaults: Vec<hemaform.RuleSet> = [],
     digest: str = "",
+    prompt: str = "",
     selected: Vec<u64> = [],
     level: u64 = 0,
     studio: bool = false,
@@ -106,6 +107,11 @@ priv fn assistant_route(call: Call) -> Option<Call> {
     if q.starts_with("q=") { q = q[2..q.len()].trim() }
     if q.starts_with("\"") { q = std.json.decode<str>(q) ?? return .None }
     .Some(Call { id: call.id.clone(), name: "read", arguments: std.json.encode(ReadArguments { q: move q }) })
+}
+
+priv fn routed_call(original: Call, routed: Option<Call>) -> view Call {
+    if routed is .Some(read) { return read }
+    original
 }
 
 priv fn session_call(mut s: Session, call: Call) -> Step {
@@ -212,6 +218,29 @@ priv fn assistant_usage(studio: bool, reply: Reply) needs { std.sys.Stdio } {
     if studio && reply.usage is .Some(used) { std.sys.Stdio.eprintln("> tokens ${used.prompt_tokens} ${used.completion_tokens}") }
 }
 
+priv fn assistant_restart(s: Session, query: str) -> str {
+    let brief = assistant_state(s.model, s.level, s.selected.view_of())
+    brief.push("\nReplan. This is the current proposal. Keep successful edits; do not run them again. Change approach. No rule waivers.")
+    if !s.code.is_empty() {
+        brief.push("\n${s.code.len()} kept programs. Latest first:")
+        let i = s.code.len()
+        while i > 0 && s.code.len() - i < 4 {
+            i -= 1
+            brief.push("\n${assistant_limit(s.code[i], 220)}")
+        }
+    }
+    if s.storeys > 0 { brief.push("\nTarget: ${s.storeys} storeys.") }
+    if s.buildings > 0 { brief.push(" New buildings requested: ${s.buildings}.") }
+    if !s.verify.is_empty() { brief.push("\nFinal check: ${assistant_limit(s.verify, 320)}") }
+    if !s.missing.is_empty() { brief.push("\nOutstanding: ${assistant_limit(s.missing, 480)}") }
+    if !s.problem.is_empty() {
+        brief.push("\nLast error: ${assistant_limit(s.problem, 300)}")
+        if !query.is_empty() { brief.push(assistant_repair(s, query, s.problem)) }
+    }
+    brief.push("\nRead only missing facts. Send a smaller corrected step now, then continue the remainder.")
+    start_chat(s.prompt, brief, s.model.walls.is_empty() && !s.model.has_solids())
+}
+
 priv fn assistant_turn(mut s: Session, mut messages: str, reply: Reply, team: Option<Step> = .None) -> Option<Ending> needs { std.sys.Stdio } {
     assistant_usage(s.studio, reply)
     if reply.calls.is_empty() {
@@ -241,6 +270,7 @@ priv fn assistant_turn(mut s: Session, mut messages: str, reply: Reply, team: Op
     let inspected = false
     let attempted = false
     let rejected = false
+    let failed_edit = ""
     let clean = true
     let repeated = true
     let answer = ""
@@ -252,7 +282,7 @@ priv fn assistant_turn(mut s: Session, mut messages: str, reply: Reply, team: Op
             continue
         }
         let routed = assistant_route(reply.calls[i])
-        let call: view Call = if routed is .Some(read) { read } else { reply.calls[i] }
+        let call: view Call = routed_call(reply.calls[i], routed)
         if call.name == "read" || call.name == "run" {
             std.sys.Stdio.eprintln("> ${call.name}")
             s.steps.push(call.name.clone())
@@ -288,6 +318,7 @@ priv fn assistant_turn(mut s: Session, mut messages: str, reply: Reply, team: Op
                 let attempt = "${call.name}: ${assistant_limit(query, 720)}\n${assistant_limit(step.text, 540)}"
                 std.sys.Stdio.eprintln("> rejected ${std.json.encode(attempt)}")
             }
+            if reply.calls.len() > 1 && step.state == .Failed && call.name != "read" { failed_edit = s.problem.clone() }
             if step.state == .Failed && !rejected {
                 result.push(assistant_repair(s, query, step.text))
                 rejected = true
@@ -295,6 +326,7 @@ priv fn assistant_turn(mut s: Session, mut messages: str, reply: Reply, team: Op
         }
         results.push(move result)
     }
+    if !failed_edit.is_empty() { s.problem = move failed_edit }
     if progress || recheck {
         if !clean { s.review = true }
         s.missing = assistant_unfinished(s)
@@ -319,12 +351,15 @@ priv fn assistant_turn(mut s: Session, mut messages: str, reply: Reply, team: Op
         if repeated { s.repeats += 1 } else { s.repeats = 0 }
     }
     if s.repeats >= REPEAT_LIMIT { return .Some(.Stopped { cause: "The assistant kept repeating the same step." }) }
-    if !progress && !s.replanned && s.attempts > 0 && s.idle >= IDLE_LIMIT - 1 && s.turns + 1 < TURN_LIMIT {
+    let stalled = s.idle >= IDLE_LIMIT - 1 || (repeated && attempted && !s.problem.is_empty())
+    if !progress && !s.replanned && s.attempts > 0 && stalled && s.turns + 1 < TURN_LIMIT {
         s.replanned = true
         s.idle = 0
         s.attempts = 0
-        let last = if s.code.is_empty() { "No program kept." } else { "Last kept: ${assistant_limit(s.code[s.code.len() - 1], 160)}" }
-        results[results.len() - 1].push("\nReplan. ${assistant_inventory(s.model)} $last Last error: ${assistant_limit(s.problem, 220)} Switch approach. For a size limit run a smaller valid batch now, then continue only the remainder. No extra permission needed. Do not waive rules.")
+        s.asked.retain({ key => !key.starts_with("read ") })
+        messages = assistant_restart(s, if reply.calls.len() == 1 && reply.calls[0].name == "run" { assistant_query(reply.calls[0]) } else { "" })
+        if s.studio { std.sys.Stdio.eprintln("> work Replanning from the current model · response ${s.turns + 1}/$TURN_LIMIT") }
+        return .None
     }
     if s.idle >= IDLE_LIMIT {
         let cause = if !s.steps.contains("run") { "The assistant only inspected the model and never sent an edit." }
@@ -342,7 +377,7 @@ priv fn assistant_turn(mut s: Session, mut messages: str, reply: Reply, team: Op
     messages = continue_chat(messages, reply, results.view_of())
     if s.studio {
         if progress { assistant_preview(s) }
-        let action = if !clean { if s.replanned { "Replanning" } else { "Correcting a rejected step" } }
+        let action = if !clean { "Correcting a rejected step" }
             else if s.missing != "" { "Continuing unfinished work" }
             else if s.edits > 0 { "Continuing the proposal" } else { "Inspecting the model" }
         std.sys.Stdio.eprintln("> work $action · response ${s.turns + 1}/$TURN_LIMIT")
@@ -389,11 +424,11 @@ priv fn assistant_receive(mut s: Session, mut messages: str, body: str) -> Optio
     .Some(move reply)
 }
 
-priv fn assistant(mut s: Session, prompt: str) -> Ending needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+priv fn assistant(mut s: Session) -> Ending needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let cause = try {
         let url = remote_url()
         let key = remote_key(url)?
-        let messages = start_chat(prompt, assistant_state(s.base, s.level, s.selected.view_of()), s.base.walls.is_empty() && !s.base.has_solids())
+        let messages = start_chat(s.prompt, assistant_state(s.base, s.level, s.selected.view_of()), s.base.walls.is_empty() && !s.base.has_solids())
         loop {
             let allowed = s.team && s.turns + 6 <= TURN_LIMIT
             let request = request_with(messages, if allowed { DELEGATE_TOOL } else { "" }, "", s.effort)
@@ -553,6 +588,7 @@ priv fn run_assistant(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, s
         session.level = level
         move prompt
     } else { args[count - 1].clone() }
-    let ending = assistant(mut session, prompt)
+    session.prompt = move prompt
+    let ending = assistant(mut session)
     assistant_finish(move session, ending, create)?
 }

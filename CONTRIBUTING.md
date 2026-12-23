@@ -276,7 +276,7 @@ An assistant can declare a final `verify` condition such as `len(windows()) == 8
 
 Review the combined proposal and its programs before accepting. If both agents edit the same element or their programs conflict, neither edit is applied. An accepted proposal is one undo step. **Stop** discards the preview.
 
-**Expand → Rejected attempts** shows the program and model error for failed tools, even when a later attempt succeeded. The assistant receives the failing line and syntax help to try again. Studio keeps this record in memory, not in the project file.
+**Expand → Rejected attempts** shows failed programs and their errors, even after a successful retry. If the assistant repeats a rejected edit or stalls, it gets a fresh summary of the current proposal, the original request, recent successful edits and the remaining checks instead of replaying the failed conversation. The response limit stays the same. Rejected attempts stay in memory, not in the project file.
 
 For a local preview without a key, use `./hemaform propose house.json '{"changes":[{"id":302,"field":"width","value":1000}]}' > review.json`. Use a separate output file: shell redirection truncates it before launch. Studio rejects reviews if the source file has changed. Choose Save to commit the preview or Discard to return to the original.
 
