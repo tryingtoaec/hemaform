@@ -199,7 +199,7 @@ Input types are `length`, `angle`, `count`, `number`, `flag`, `text`, `choice ..
 
 ## Start from a layout
 
-Use `layout` locally or `design` with DeepSeek. Redirect to a new file. Both produce a single-storey model you can open in Studio.
+Use `layout` for a local single-storey model or `design` with DeepSeek for a model with one or more storeys. Redirect to a new file and open it in Studio.
 
 ```sh
 ./hemaform layout '{"width":8400,"height":2800,"rows":[{"depth":3600,"cuts":[]},{"depth":3200,"cuts":[4140]}]}' > cabin.json
@@ -217,7 +217,12 @@ In **AI chat → DeepSeek key**, paste your key and choose **Save key**. Replace
 
 ```sh
 ./hemaform ask house.json "Make door 302 one metre wide" > offer.json
+./hemaform ask house.json "Have two agents work on the north windows and the south doors separately" --team > offer.json
 ```
+
+**AI → Expand → Team off** enables delegation. In `ask` or `design`, add `--team`. The assistant can split one request into two independent assignments. Each agent gets its own conversation with the same model summary, active level and selection, not the chat history. Each gets up to two responses of 1,024 output tokens each, counted within the shared 12 calls. This can cost more than one agent. Agents can read or propose an element edit, not waive rules or delegate again.
+
+Review the combined proposal and its programs before accepting. If both agents edit the same element or their programs conflict, neither edit is applied. An accepted proposal is one undo step. **Stop** discards the preview.
 
 For a local preview without a key, use `./hemaform propose house.json '{"changes":[{"id":302,"field":"width","value":1000}]}' > review.json`. Use a separate output file: shell redirection truncates it before launch. Studio rejects reviews if the source file has changed. Choose Save to commit the preview or Discard to return to the original.
 

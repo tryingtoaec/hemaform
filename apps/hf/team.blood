@@ -1,0 +1,142 @@
+namespace hf
+
+priv const DELEGATE_TOOL: str = """
+{"type":"function","function":{"name":"delegate","description":"Once, alone: split independent work across two agents on the same snapshot. Assign disjoint elements with exact scope. Both apply together. Review their reports; do not repeat edits. Use run for simple or dependent edits.","parameters":{"type":"object","properties":{"first":{"type":"string"},"second":{"type":"string"}},"required":["first","second"]}}}
+"""
+
+@derive(std.Json)
+priv struct Assignments { first: str, second: str }
+
+priv struct Worker {
+    messages: str,
+    result: str = "",
+    code: str = "",
+    proposed: Option<hemaform.Building> = .None,
+}
+
+priv fn worker_start(task: str, summary: str) -> Worker {
+    let messages: Vec<ChatMessage> = [
+        ChatMessage { role: "system", content: .Some("$SYSTEM_PROMPT\nWork only on your assignment. Two responses maximum. Use ONE read if essential, then ONE run with the entire edit. No scene, level, procedure or waiver changes. For analysis answer in text. No delegation.") },
+        ChatMessage { role: "user", content: .Some("Model summary:\n$summary\n\nAssignment:\n$task") },
+    ]
+    Worker { messages: std.json.encode(messages) }
+}
+
+priv fn worker_begin(worker: Worker, key: str, url: str) -> Option<std.sys.IoChild> needs { std.sys.Process } fails { RemoteError } {
+    if worker.proposed.is_some() || !worker.result.is_empty() { return .None }
+    .Some(remote_begin(key, url, request_with(worker.messages, "", "\"max_tokens\":1024,"))?)
+}
+
+priv fn worker_run(s: Session, base: hemaform.Building, code: str) -> AgentRun fails { Refusal } {
+    let run = agent_run(base, code, "", [], s.selected.view_of(), s.defaults.view_of(), .Hold, "", s.level) catch { e => fail refuse(e.text()) }
+    if !run.refused.is_empty() { fail refuse(run.refused) }
+    if !run.changed || run.look.is_some() || std.json.encode(run.model.levels) != std.json.encode(base.levels) {
+        fail refuse("A worker must edit elements without changing levels or scene settings.")
+    }
+    run
+}
+
+priv fn worker_call(s: Session, mut worker: Worker, call: Call) -> str fails { Refusal } {
+    if call.name == "read" {
+        let args = std.json.decode<ReadArguments>(call.arguments) ?? fail refuse("Expected read with q.")
+        if args.q == "help" || args.q.starts_with("help ") { return agent_help(args.q[4..args.q.len()].clone()) }
+        return agent_read(s.model, args.q, s.selected.view_of(), s.defaults.view_of(), s.level) catch { e => fail refuse(e.text()) }
+    }
+    if call.name != "run" { fail refuse("Only read and run are available.") }
+    let args = std.json.decode<RunArguments>(call.arguments) ?? fail refuse("Expected run with code.")
+    if args.preview || !args.waive.is_empty() || !args.keep.is_empty() || !args.inputs.is_empty() { fail refuse("Send only an element edit without a waiver, preview or procedure.") }
+    if s.applied.contains(std.json.encode(args)) { fail refuse("That edit has already been made.") }
+    let AgentRun { model, report, .. } = worker_run(s, s.model, args.code)?
+    worker.proposed = .Some(move model)
+    worker.code = move args.code
+    worker.result = assistant_limit(report, 860)
+    ""
+}
+
+priv fn worker_reply(s: Session, mut worker: Worker, reply: Reply, last: bool) -> () fails { Refusal } {
+    if reply.calls.is_empty() { worker.result = "Read only: ${assistant_limit(reply.text, 800)}"; return }
+    if reply.calls.len() != 1 { fail refuse("A worker returned multiple tools instead of one complete program.") }
+    let result = try worker_call(s, mut worker, reply.calls[0])
+    if worker.proposed.is_some() { return }
+    let text = match move result {
+        .Err(e) => { if last { fail e }; "${e.message}${assistant_repair(s, assistant_query(reply.calls[0]), e.message)}" },
+        .Ok(text) => { if last { fail refuse("A worker ran out of turns reading the model.") }; move text },
+    }
+    worker.messages = continue_chat(worker.messages, reply, [assistant_limit(text, 1800)])
+}
+
+priv fn worker_finish(s: Session, mut worker: Worker, move pending: Option<std.sys.IoChild>, last: bool) -> () needs { std.sys.Process, std.sys.Stdio } fails { Refusal, RemoteError } {
+    let .Some(child) = move pending else { return }
+    let body = remote_finish(move child)?
+    let reply = parse_reply(body) catch { fault => fail refuse(reply_cause(fault)) }
+    assistant_usage(s.studio, reply)
+    worker_reply(s, mut worker, reply, last)?
+}
+
+priv fn team_merge(s: Session, first: hemaform.Building, second: hemaform.Building, code: str) -> AgentRun fails { Refusal } {
+    let merge = hemaform.merge_models(s.model, second, first)
+    if !merge.conflicts.is_empty() { fail refuse(std.text.join(merge.conflicts, ", ")) }
+    let replay = worker_run(s, first, code)?
+    if !hemaform.changed_records(merge.model, replay.model).is_empty() {
+        fail refuse("The second program would change its effect after the first edit.")
+    }
+    replay
+}
+
+priv fn team_publish(mut s: Session, move first: Worker, move second: Worker) -> Step fails { Refusal } {
+    if first.proposed is .Some(a) && second.proposed is .Some(b) {
+        let AgentRun { model, report, .. } = team_merge(s, a, b, second.code)?
+        second.proposed = .Some(move model)
+        second.result = assistant_limit(report, 860)
+    }
+    let report = "1: ${first.result}\n2: ${second.result}"
+    let changed = first.proposed.is_some() || second.proposed.is_some()
+    if !changed { return Step { text: move report, state: .Read } }
+    if move second.proposed is .Some(b) { s.model = move b }
+    else if move first.proposed is .Some(a) { s.model = move a }
+    for code in [first.code, second.code] {
+        if code.is_empty() { continue }
+        s.applied.push(std.json.encode(RunArguments { code: code.clone() }))
+        s.code.push(code.clone())
+        s.steps.push("run")
+        s.edits += 1
+    }
+    s.changed = true
+    s.asked = []
+    s.problem = ""
+    Step { text: "Merged; do not run again. $report", state: .Applied }
+}
+
+priv fn delegate(mut s: Session, key: str, url: str, arguments: str) -> Step needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Refusal, RemoteError } {
+    let tasks = std.json.decode<Assignments>(arguments) ?? fail refuse("Delegation needs two independent assignments.")
+    if tasks.first.trim().is_empty() || tasks.second.trim().is_empty() || tasks.first.trim() == tasks.second.trim() || tasks.first.len() > 768 || tasks.second.len() > 768 {
+        fail refuse("Delegation requires two distinct assignments of at most 768 bytes each.")
+    }
+    s.team = false
+    s.steps.push("delegate")
+    std.sys.Stdio.eprintln("> delegate")
+    let summary = assistant_state(s.model, s.level, s.selected.view_of())
+    let first = worker_start(tasks.first, summary)
+    let second = worker_start(tasks.second, summary)
+    for round in 0..2 {
+        let start = std.sys.Clock.now()
+        let a = worker_begin(first, key, url)?
+        let b = worker_begin(second, key, url) catch { e => { if move a is .Some(child) { child.abort() }; fail e } }
+        let calls: u64 = if a.is_some() && b.is_some() { 2 } else { 1 }
+        s.turns += calls
+        try { worker_finish(s, mut first, move a, round == 1)? } catch {
+            e => { if move b is .Some(child) { child.abort() }; fail e },
+        }
+        worker_finish(s, mut second, move b, round == 1)?
+        if s.studio {
+            let metric = if calls == 2 { "parallel" } else { "remote" }
+            std.sys.Stdio.eprintln("> $metric ${(std.sys.Clock.now() - start) / 1000000}")
+        }
+        if (first.proposed.is_some() || !first.result.is_empty()) && (second.proposed.is_some() || !second.result.is_empty()) { break }
+    }
+    let merged = try team_publish(mut s, move first, move second)
+    match move merged {
+        .Ok(step) => move step,
+        .Err(reason) => fail refuse("Team conflict. Neither agent's changes were applied. ${reason.message}"),
+    }
+}

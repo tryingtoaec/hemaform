@@ -12,6 +12,7 @@ priv struct Session {
     selected: Vec<u64> = [],
     level: u64 = 0,
     studio: bool = false,
+    team: bool = false,
     edits: u64 = 0,
     asked: Vec<str> = [],
     applied: Vec<str> = [],
@@ -21,6 +22,7 @@ priv struct Session {
     turns: u64 = 0,
     idle: u64 = 0,
     repeats: u64 = 0,
+    inspecting: bool = false,
 }
 
 @derive(std.Json)
@@ -112,6 +114,17 @@ priv fn session_call(mut s: Session, call: Call) -> Step {
     Step { text, state: .Failed }
 }
 
+priv fn assistant_query(call: Call) -> str {
+    if call.name == "run" {
+        let args: Option<RunArguments> = try std.json.decode<RunArguments>(call.arguments)
+        if args is .Some(req) { return req.code.clone() }
+    } else if call.name == "read" {
+        let args: Option<ReadArguments> = try std.json.decode<ReadArguments>(call.arguments)
+        if args is .Some(req) { return req.q.clone() }
+    }
+    call.arguments.clone()
+}
+
 priv fn session_problem(text: str) -> str {
     let lines = text.lines()
     if lines.is_empty() { return "" }
@@ -163,18 +176,19 @@ priv fn assistant_missing(b: hemaform.Building, goal: u64) -> str {
     ""
 }
 
-priv fn assistant_turn(mut s: Session, mut messages: str, body: str) -> Option<Ending> needs { std.sys.Stdio } {
-    let parsed = try parse_reply(body)
-    let reply = match move parsed {
-        .Ok(found) => move found,
-        .Err(fault) => return .Some(.Failed { cause: reply_cause(fault) }),
-    }
-    if s.studio && reply.usage is .Some(used) { std.sys.Stdio.eprintln("> tokens ${used.prompt_tokens} ${used.completion_tokens}") }
+priv fn assistant_usage(studio: bool, reply: Reply) needs { std.sys.Stdio } {
+    if studio && reply.usage is .Some(used) { std.sys.Stdio.eprintln("> tokens ${used.prompt_tokens} ${used.completion_tokens}") }
+}
+
+priv fn assistant_turn(mut s: Session, mut messages: str, reply: Reply, team: Option<Step> = .None) -> Option<Ending> needs { std.sys.Stdio } {
+    assistant_usage(s.studio, reply)
     if reply.calls.is_empty() {
         if !s.missing.is_empty() { return .Some(.Stopped { cause: s.missing.clone() }) }
         return .Some(.Answered { text: reply.text.clone() })
     }
-    let before = s.edits
+    let progress = false
+    let inspected = false
+    let rejected = false
     let clean = true
     let repeated = true
     let answer = ""
@@ -190,7 +204,9 @@ priv fn assistant_turn(mut s: Session, mut messages: str, body: str) -> Option<E
             std.sys.Stdio.eprintln("> ${call.name}")
             s.steps.push(call.name.clone())
         }
-        let step = session_call(mut s, call)
+        let step = if team is .Some(batch) { Step { state: batch.state, text: batch.text.clone() } } else { session_call(mut s, call) }
+        if step.state == .Applied { progress = true }
+        if step.state == .Read && call.name == "read" { inspected = true }
         if step.state == .Failed || step.state == .Repeated { clean = false }
         if step.state != .Repeated { repeated = false }
         answer = ""
@@ -200,9 +216,21 @@ priv fn assistant_turn(mut s: Session, mut messages: str, body: str) -> Option<E
             if step.state == .Applied { answer = session_answer(intent.answer, step.text) }
         }
         let budget = if call.name == "read" { 4800u64 } else { 2000u64 }
-        results.push(assistant_limit(step.text, budget / std.num.min(reply.calls.len(), CALL_LIMIT)))
+        let result = assistant_limit(step.text, budget / std.num.min(reply.calls.len(), CALL_LIMIT))
+        if step.state == .Failed || step.state == .Repeated {
+            let query = assistant_query(call)
+            if s.studio {
+                let attempt = "${call.name}: ${assistant_limit(query, 720)}\n${assistant_limit(step.text, 540)}"
+                std.sys.Stdio.eprintln("> rejected ${std.json.encode(attempt)}")
+            }
+            if step.state == .Failed && !rejected {
+                result.push(assistant_repair(s, query, step.text))
+                rejected = true
+            }
+        }
+        results.push(move result)
     }
-    if s.edits > before {
+    if progress {
         let goal = s.storeys
         if s.model.levels.len() > s.base.levels.len() {
             let count: u64 = 0
@@ -216,12 +244,14 @@ priv fn assistant_turn(mut s: Session, mut messages: str, body: str) -> Option<E
         results[results.len() - 1].push("\nNot finished. ${s.missing} Keep what already worked and complete the remaining work now.")
     } else if clean && !answer.is_empty() { return .Some(.Answered { text: move answer }) }
     s.turns += 1
-    if s.edits > before {
+    if progress {
         s.idle = 0
         s.repeats = 0
+        s.inspecting = false
     } else {
-        s.idle += 1
-        if repeated { s.repeats += 1 }
+        if !s.inspecting || !inspected || !clean { s.idle += 1 }
+        s.inspecting = rejected && s.steps.contains("run")
+        if repeated { s.repeats += 1 } else { s.repeats = 0 }
     }
     if s.repeats >= REPEAT_LIMIT { return .Some(.Stopped { cause: "The assistant kept repeating the same step." }) }
     if s.idle >= IDLE_LIMIT {
@@ -231,14 +261,14 @@ priv fn assistant_turn(mut s: Session, mut messages: str, body: str) -> Option<E
         return .Some(.Stopped { cause })
     }
     if s.idle == 2 {
-        results[results.len() - 1].push("\nNo edit yet. For a change, run one complete program now. For a question, answer using the facts you have.")
+        results[results.len() - 1].push("\nFor edits, correct only the failed program. Already applied edits remain. For a question respond in plain text, not HFP.")
     }
     if s.turns >= TURN_LIMIT { return .Some(.Stopped { cause: "The assistant used its $TURN_LIMIT turns without finishing." }) }
     if s.idle + 1 == IDLE_LIMIT || s.turns + 1 == TURN_LIMIT {
         results[results.len() - 1].push("\nThis is the last turn. Send one program that completes the request, with answer, or say in text what is missing.")
     }
     messages = continue_chat(messages, reply, results.view_of())
-    if s.studio && s.edits > before { assistant_preview(s) }
+    if s.studio && progress { assistant_preview(s) }
     .None
 }
 
@@ -270,11 +300,21 @@ priv fn assistant(mut s: Session, prompt: str) -> Ending needs { std.sys.Env, st
         let key = remote_key(url)?
         let messages = start_chat(prompt, assistant_state(s.base, s.level, s.selected.view_of()), s.base.walls.is_empty() && !s.base.has_solids())
         loop {
-            let request = chat_request(messages)
+            let allowed = s.team && s.turns + 6 <= TURN_LIMIT
+            let request = if allowed { request_with(messages, DELEGATE_TOOL, "") } else { chat_request(messages) }
             let start = std.sys.Clock.now()
             let body = completion(key, url, request)?
             if s.studio { std.sys.Stdio.eprintln("> remote ${(std.sys.Clock.now() - start) / 1000000}") }
-            let ending = assistant_turn(mut s, mut messages, body)
+            let reply = parse_reply(body) catch { fault => return .Failed { cause: reply_cause(fault) } }
+            let team: Option<Step> = .None
+            if allowed && reply.calls.len() == 1 && reply.calls[0].name == "delegate" {
+                let work = delegate(mut s, key, url, reply.calls[0].arguments) catch {
+                    Refusal { message } => return .Stopped { cause: message.clone() },
+                    _ => ?,
+                }
+                team = .Some(move work)
+            }
+            let ending = assistant_turn(mut s, mut messages, reply, team)
             if move ending is .Some(found) { return found }
         }
     } catch {
@@ -357,9 +397,11 @@ priv fn run_assistant(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, s
     let create = args[0] == "design" || args[0] == "layout"
     let defaults = agent_rules()
     let count: u64 = if create { 2 } else { 3 }
-    let studio = args[0] == "ask" && args.len() == 4 && args[3] == "--studio"
-    if (args.len() != count && !studio) || args[count - 1].is_empty() {
-        std.sys.Stdio.eprintln("Usage: hemaform design PROMPT | layout JSON | ask FILE PROMPT | propose FILE JSON")
+    let team = (args[0] == "ask" || args[0] == "design") && args.len() > count && args[args.len() - 1] == "--team"
+    let size = if team { args.len() - 1 } else { args.len() }
+    let studio = args[0] == "ask" && size == 4 && args[3] == "--studio"
+    if (size != count && !studio) || args[count - 1].is_empty() {
+        std.sys.Stdio.eprintln("Usage: hemaform design PROMPT [--team] | layout JSON | ask FILE PROMPT [--team] | propose FILE JSON")
         return 2
     }
     if args[0] == "layout" { return run_layout(args[1])? }
@@ -379,6 +421,7 @@ priv fn run_assistant(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, s
     let session = assistant_session(move base, move defaults)
     session.digest = hemaform.review_key(source)
     session.studio = studio
+    session.team = team
     let prompt = if studio && args[2] == "-" {
         let input = std.bytes.Bytes.new()
         while std.sys.Stdio.read_in(mut input)? > 0 {}

@@ -20,6 +20,7 @@ The first release, for Linux on x86-64.
 - Save, replace or remove your DeepSeek key in AI chat. Studio, `ask` and `design` share the key. Exporting settings leaves it out.
 - See changes on the canvas while the assistant works. Stop discards the preview. If a request stalls after making changes, review the partial proposal.
 - Ask for edits at the bottom of the canvas. Expand the latest reply to see the project conversation, program, API response count and wait time.
+- Turn on Team in the expanded chat or use `--team` to let two agents work on separate elements in parallel. Review and undo their combined proposal as one edit.
 - Copy a storey with its actual floor thickness. The assistant checks the declared floor count and connecting stairs before reporting success.
 - Grow an existing single-storey plan with `expand`, or add a connected storey with `upper`. Jump to the highest connected plan from chat.
 - Ask about selected elements and edit them in place. Chat shows token usage when the API provides it.
