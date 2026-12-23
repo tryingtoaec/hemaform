@@ -29,7 +29,7 @@ cp examples/courtyard.json house.json
 ./hemaform building house.json step 40 > part.step
 ```
 
-`pdf Y` starts with an index (G-01), draws one plan per populated level and cuts a section at Y. Print on A3 landscape at actual size. Each sheet lists its scale, project and revision.
+`pdf Y` starts with an index (G-01), then draws the site plan, one plan per populated level, the roof plan, four elevations and two sections: A-A at Y, moved off a wall it would run along, and B-B across the stair. Print on A3 landscape at actual size. Each sheet lists its scale, project and revision.
 
 DXF uses millimetres at 1:1. Elevations accept `north`, `south`, `east` or `west`. The room schedule counts all enclosed spaces, including shafts and courtyards. Doors and windows preserve the boundary; a wall gap opens it. Room numbers are local to each plan, not persistent IDs. The limit is 4,096 walls per level.
 

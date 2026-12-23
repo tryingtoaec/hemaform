@@ -43,6 +43,7 @@ The first release, for Linux on x86-64.
 - Track orders, receipts, expenses, activity dependencies, progress and site issues. Inspect clearance and overlap findings in the model.
 - Export construction records separately as an A4 report or CSV tables. Native JSON keeps the records; IFC and web exports of native projects omit them.
 - Print a drawing index, project and revision with the standard PDF set. Long schedules continue on following pages.
+- The standard set includes a site plan, a roof plan with slopes and levels, and sections A-A and B-B marked on every plan. Layout adds Roof and Site views.
 - Count wall quantities up to sloping roofs and deduct openings.
 
 ### Exchange
