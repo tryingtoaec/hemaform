@@ -1,0 +1,193 @@
+namespace hf
+
+priv const STACK_LOW: i64 = 100
+priv const STACK_HIGH: i64 = 1900
+priv const STACK_STEP: i64 = 200
+priv const STACK_OUTSIDE: i64 = 900
+priv const STACK_LIMIT: i64 = 30000
+
+priv struct StackCore { stair: hemaform.Stair, lower: hemaform.Level, top: hemaform.Level }
+
+priv fn stack_core(b: hemaform.Building) -> StackCore fails { Refusal } {
+    let levels = b.levels_up()
+    if levels.len() < 2 { fail refuse("Error: no upper storey to repeat.") }
+    let top = levels[levels.len() - 1]
+    let core: Option<hemaform.Stair> = .None
+    for flight in b.stairs ?? [] {
+        if flight.upper != top.id { continue }
+        if core.is_some() { fail refuse("Error: multiple stairs lead to the top floor. Choose a stairwell before extending it.") }
+        core = .Some(flight)
+    }
+    let .Some(stair) = core else { fail refuse("Error: no staircase reaches the top floor. Connect it before adding another storey.") }
+    StackCore { stair, lower: design_level(b, stair.level)?, top }
+}
+
+priv fn stack_flight(stair: hemaform.Stair, lower: hemaform.Level, upper: hemaform.Level) -> UpperFlight fails { hemaform.BuildingError } {
+    upper_flight(hemaform.Stair { shape: .Some(stair.shape ?? .U), rails: .Some(false), ..stair }, lower, upper)?
+}
+
+priv fn stack_standing(b: hemaform.Building, level: hemaform.Level) -> Vec<hemaform.Member> {
+    [m.clone() for m in b.members ?? [] if m.z < level.elevation + STACK_HIGH && m.z + m.dz > level.elevation + STACK_LOW]
+}
+
+priv fn stack_member_rect(m: hemaform.Member) -> Rect { Rect { x0: m.x, y0: m.y, x1: m.x + m.dx, y1: m.y + m.dy } }
+
+priv fn stack_clear(mut b: hemaform.Building, core: StackCore, move arriving: UpperFlight) -> Vec<hemaform.Item> fails { Refusal, hemaform.BuildingError } {
+    let flight = move arriving
+    let rooms = upper_rooms(b, core.top.id)
+    let found = upper_room_at(rooms.view_of(), (flight.head.x0 + flight.head.x1) / 2, (flight.head.y0 + flight.head.y1) / 2)
+    let .Some(at) = found else {
+        if (core.stair.shape ?? .U) == .U { return [] }
+        fail refuse("Error: the stair arrives outside any room on the top floor, so a safe way to the next flight cannot be checked. Close the room around the stairwell first.")
+    }
+    let room = if rooms[at].name == "" { "the room where the stair arrives" } else { rooms[at].name.clone() }
+    let floor = upper_floor(b, core.top.id, rooms[at])
+    if !upper_inside(floor.outline.view_of(), flight.foot) {
+        fail refuse("Error: the next flight would start outside $room. Keep ${flight.foot.x1 - flight.foot.x0} x ${flight.foot.y1 - flight.foot.y0} mm of it free at ${flight.foot.x0},${flight.foot.y0}.")
+    }
+    for m in stack_standing(b, core.top) { if !core.stair.entry_guard(m) { flight.parts.push(stack_member_rect(m)) } }
+    if !upper_walkable(floor, flight.parts.view_of(), [flight.head, flight.foot]) {
+        fail refuse("Error: $room leaves no clear way around the stairwell, from where the stair arrives to where the next flight starts. Enlarge it or lay out another stair.")
+    }
+    floor.gates.push(flight.head)
+    floor.doors.push(flight.head)
+    let items: Vec<hemaform.Item> = [item.clone() for item in upper_items(b, core.top.id, floor) if item.z < STACK_HIGH && item.z + item.height > STACK_LOW]
+    let solid: Vec<Rect> = [r for r in flight.parts]
+    let blocked = false
+    for item in items {
+        let r = design_item_rect(item)
+        solid.push(r)
+        let stands = rect_meets(r, flight.foot)
+        if stands && !upper_movable(item) { fail refuse("Error: ${upper_titled(item)} stands where the next flight starts. Move it and try again.") }
+        if stands || (upper_movable(item) && upper_meets(r, flight.parts.view_of())) { blocked = true }
+    }
+    let joined = upper_joined(floor, solid.view_of())
+    joined[joined.len() - 1] = true
+    let need: Vec<Rect> = [flight.foot]
+    for i in 0..joined.len() { if joined[i] { need.push(floor.gates[i]) } }
+    if !blocked && upper_walkable(floor, solid.view_of(), need.view_of()) { return [] }
+    let near = upper_settle(floor, flight, items.view_of(), joined.view_of(), STACK_LIMIT)
+    let settled = if near is .Some(_) { move near } else { upper_settle(floor, flight, items.view_of(), joined.view_of(), STACK_LIMIT, true) }
+    let .Some((_, moved)) = move settled else {
+        fail refuse("Error: the furniture in $room leaves no clear way to the next flight. Remove a piece or enlarge the room, then try again.")
+    }
+    upper_shift(mut b, moved.view_of())
+}
+
+priv fn stack_supported(blocks: [hemaform.Block], solids: [hemaform.Solid], strip: Rect, elevation: i64) -> bool {
+    let (x0, y0, x1, y1) = (strip.x0 + 50, strip.y0 + 50, strip.x1 - 50, strip.y1 - 50)
+    for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1), ((x0 + x1) / 2, (y0 + y1) / 2)] {
+        let held = false
+        for k in blocks {
+            if (k.z + k.dz - elevation).abs() <= STACK_STEP && x >= k.x && x < k.x + k.dx && y >= k.y && y < k.y + k.dy { held = true; break }
+        }
+        let at = hemaform.P2 { x: x.to_f64(), y: y.to_f64() }
+        if !held { for s in solids { if (s.high.at(at) - elevation.to_f64()).abs() <= STACK_STEP.to_f64() && hemaform.rings_contain([s.base.clone()], at) { held = true; break } } }
+        if !held { return false }
+    }
+    true
+}
+
+priv fn stack_windows(mut b: hemaform.Building, level: hemaform.Level) -> u64 fails { hemaform.BuildingError } {
+    let (blocks, solids) = b.geometry()?
+    let rooms = upper_rooms(b, level.id)
+    let closed: u64 = 0
+    for i in 0..b.openings.len() {
+        let a = b.openings[i]
+        if a.sill != 0 || a.void is .Some(_) { continue }
+        let .Some(f) = design_frame(b, a) else { continue }
+        if f.level != level.id { continue }
+        let .Some((one, two)) = upper_sides(b, a, rooms.view_of()) else { continue }
+        let open = (one is .None && !stack_supported(blocks.view_of(), solids.view_of(), upper_beside(f, 1, 0, STACK_OUTSIDE, a.width / 2), level.elevation))
+            || (two is .None && !stack_supported(blocks.view_of(), solids.view_of(), upper_beside(f, -1, 0, STACK_OUTSIDE, a.width / 2), level.elevation))
+        if !open { continue }
+        b.openings[i] = hemaform.Aperture { id: a.id, host: a.host, offset: a.offset, width: a.width, sill: 900, height: 1200 }
+        closed += 1
+    }
+    closed
+}
+
+priv fn stack_guard(mut b: hemaform.Building, flight: UpperFlight, level: hemaform.Level) -> bool fails { hemaform.BuildingError } {
+    let rooms = upper_rooms(b, level.id)
+    let .Some(at) = upper_room_at(rooms.view_of(), (flight.head.x0 + flight.head.x1) / 2, (flight.head.y0 + flight.head.y1) / 2) else { return false }
+    let held: Vec<Rect> = [stack_member_rect(m) for m in stack_standing(b, level)]
+    let next = b.next_id()?
+    let first = next
+    let parts: Vec<hemaform.Member> = b.members.take().unwrap_or([])
+    let coats: Vec<hemaform.ElementFinish> = b.finishes.take().unwrap_or([])
+    for g in upper_guards(b, flight, rooms[at].outline.view_of(), level.id) {
+        let flat = g.x1 - g.x0 >= g.y1 - g.y0
+        let spans: Vec<(i64, i64)> = [if flat { (g.x0, g.x1) } else { (g.y0, g.y1) }]
+        for r in held { if rect_meets(r, g) { if flat { upper_cut(mut spans, r.x0, r.x1) } else { upper_cut(mut spans, r.y0, r.y1) } } }
+        for (low, high) in spans {
+            if high - low < 60 { continue }
+            let made = if flat { Rect { x0: low, x1: high, ..g } } else { Rect { y0: low, y1: high, ..g } }
+            parts.push(hemaform.Member { id: next, level: level.id, kind: "guard", x: made.x0, y: made.y0, z: level.elevation, dx: made.x1 - made.x0, dy: made.y1 - made.y0, dz: 1100 })
+            coats.push(hemaform.ElementFinish { host: next, finish: "glass" })
+            next += 1
+        }
+    }
+    if !parts.is_empty() { b.members = .Some(move parts) }
+    if !coats.is_empty() { b.finishes = .Some(move coats) }
+    next > first
+}
+
+priv fn stack_members(mut b: hemaform.Building, flight: hemaform.Stair, top: hemaform.Level, upper: hemaform.Level, move held: Vec<hemaform.Member>) -> () fails { hemaform.BuildingError } {
+    let parts = move held
+    let rise = upper.elevation - top.elevation
+    let next = b.next_id()? - 1
+    for m in parts { next = std.num.max(next, m.id) }
+    let copies: Map<u64, u64> = Map.new()
+    for i in 0..parts.len() {
+        if parts[i].level != top.id { continue }
+        if parts[i].z >= top.elevation + top.height || flight.entry_guard(parts[i]) {
+            parts[i].z += rise
+            parts[i].level = upper.id
+        } else {
+            next += 1
+            let part = parts[i].clone()
+            copies.insert(part.id, next)
+            part.id = next
+            part.level = upper.id
+            part.z += rise
+            parts.push(move part)
+        }
+    }
+    b.members = .Some(move parts)
+    if move b.finishes.take() is .Some(finishes) {
+        for i in 0..finishes.len() {
+            let .Some(host) = copies.lookup(finishes[i].host) else { continue }
+            finishes.push(hemaform.ElementFinish { host, finish: finishes[i].finish.clone() })
+        }
+        b.finishes = .Some(move finishes)
+    }
+}
+
+priv fn design_stack(mut b: hemaform.Building) -> str fails { Refusal, hemaform.BuildingError } {
+    let core = stack_core(b)?
+    let arriving = stack_flight(core.stair, core.lower, core.top)?
+    let guarded = stack_guard(mut b, arriving, core.top)?
+    let shifts = stack_clear(mut b, core, move arriving)?
+    let upper = design_repeat(mut b, core.top, true)?
+    if upper.elevation - core.top.elevation > 190 * core.stair.risers { fail refuse("Error: keeping the stairwell would require risers above 190 mm. Provide a larger stairwell.") }
+    let shaped = core.stair.shape is .Some(_)
+    let flight = hemaform.Stair { id: b.next_id()?, level: core.top.id, upper: upper.id, rails: if shaped { .Some(true) } else { core.stair.rails }, ..core.stair }
+    let flights = b.stairs.take() ?? []
+    flights.push(flight)
+    b.stairs = .Some(move flights)
+    if move b.members.take() is .Some(parts) { stack_members(mut b, flight, core.top, upper, move parts)? }
+    let closed = stack_windows(mut b, upper)?
+    let (blocks, solids) = b.geometry()?
+    let blocked = b.clearances(blocks.view_of(), solids.view_of(), [], [flight], [], 0.0, 0)
+    if !blocked.is_empty() { fail refuse("Error: stair landing on level ${blocked[0].level} is blocked by ${blocked[0].hits}. Clear the landing first.") }
+    for item in b.objects ?? [] {
+        if item.level == core.top.id && hemaform.item_overlaps(b, item, blocks.view_of(), solids.view_of()).contains(flight.id) {
+            fail refuse("Error: ${upper_titled(item)} is in the path of the next flight. Move it and try again.")
+        }
+    }
+    let report = "Extended the stairwell to ${b.level_title(upper.id)} at ${upper.elevation} mm."
+    if guarded { report.push(" Added the missing guards around the stairwell on ${b.level_title(core.top.id)}.") }
+    if !shifts.is_empty() { report.push(" Moved to clear the next flight: ${std.text.join([upper_titled(m) for m in shifts], ", ")}.") }
+    if closed > 0 { report.push(" Outside doors without a floor beyond them became windows: $closed.") }
+    report
+}
