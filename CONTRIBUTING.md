@@ -301,7 +301,7 @@ Settings has keyboard presets (Hemaform, Revit, Archicad, AutoCAD, SketchUp, Ble
 
 - Switching between 3D, plan, section and elevation animates the camera and the cut into the drawing. "Animate view changes" turns it off; a GTK setting `gtk-enable-animations=false` does too.
 - Cut: press Cut or Shift+K, then drag across the 3D view, starting anywhere or at an edge. Sideways cuts a wall plane, downwards a floor. The dot moves it; the bar opens it as a section or plan, or marks the section on the plan.
-- Selecting an element opens a small card with its name and the values changed most; "All properties" expands it and is remembered. The card stays off the selection, its handles, the view tools and other panes: it takes a free side, or where you drag its top strip (double-click the strip to return it). The strip's button docks it in its own column and narrows the drawing. When a view has no free room for it, the status bar offers to dock it.
+- The frame is docked: header, tool rail (or a bar under the drawing), an optional left panel, the properties column and the status bar. Nothing covers the drawing, which keeps its scale and centre when a panel opens or closes. The column shows the selection, the active tool's options, or the project; I hides it. Drag a panel's inner edge to resize it.
 - The toolbar beside a selection shows icons; hover one for its name. It hides while you drag or orbit.
 - Hold Shift+X over the 3D view to see through the wall, window or roof under the pointer and everything in front of it; floors and the ground stay. The wheel goes one layer deeper and a click picks inside.
 - Drag the sun button, or press Shift+S and move: sideways changes the hour, up and down the date. Escape puts it back.
@@ -319,8 +319,8 @@ Settings has keyboard presets (Hemaform, Revit, Archicad, AutoCAD, SketchUp, Ble
 - R turns a stair, F mirrors it and Tab changes its shape. A hole cut for a stair moves, resizes, copies and goes away with it. Tab also changes the door type.
 - With Push and pull, drag a wall face to move the wall. Joined walls, slabs and roofs follow. Hold Ctrl to change its thickness. Digits set the distance while dragging.
 - Drag with the middle button to orbit in 3D and pan in 2D. Right-click for actions. Shift+click adds to the selection.
-- The side panels hold properties and the model tree, furniture, time and weather, and settings.
-- **AI** opens a prompt at the bottom of the canvas. It shows the latest reply. **Expand** opens the project conversation, programs, suggestions and key settings. **Collapse** keeps your draft.
+- The left panel holds one of the project browser, furniture, time and weather, programs, parameters or settings. The browser opens by itself on screens at least 1600 wide.
+- **AI** opens a prompt at the bottom of the canvas. It shows the latest reply. **Expand** opens the project conversation, programs, suggestions and key settings. **Collapse** keeps your draft and × closes it.
 - Ctrl+E exports PDF, DXF, SVG, IFC, GLB, OBJ, CSV and a PNG of the 3D view.
 
 On Linux, right-click and middle drag need [blood#299](https://github.com/anomalyco/blood/pull/299). Until it is released, use the Edit menu and P to pan.
