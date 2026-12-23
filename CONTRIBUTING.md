@@ -153,6 +153,7 @@ These examples run through `hemaform run`, MCP or AI chat:
 - `expand width_pct=20` makes every floor 20% wider without changing depth. `expand depth=50000` sets the outside length to 50 m. `expand 25` grows **both** dimensions by 25%, not the floor area. This stretches the existing plan, not the number of rooms or windows.
 - `window auto n=2` adds two windows to free exterior spans on the active floor. Use `window selected() n=2` to restrict placement to selected walls.
 - `house count=24 columns=6 gap=6000` adds rows of furnished homes east of any existing building. Each defaults to one bedroom and 55 m². Columns and wall spacing are optional. The 20,000 element limit fits 500 of these homes or 400 two-bedroom homes per program.
+- `house bedrooms=2 area=90 at=-32m,15m` places one home on an existing site. In `house` and `towers`, `at=x,y` sets the southwest corner of the first slab. Columns extend east and rows north. Leave space for overhangs and access.
 
 ```sh
 ./hemaform run house.json -e 'set windows("bed") width+=200'
