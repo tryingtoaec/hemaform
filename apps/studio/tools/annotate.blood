@@ -1,6 +1,9 @@
 namespace studio
 
 priv const NOTE_SLOP: f32 = 6.0
+priv const TAG_HALF: f32 = 10.0
+priv const TAG_ARC: u64 = 6
+priv const TAG_SHOWN_SCALE: f32 = 0.03
 priv const NOTE_NAME_PT: f32 = 12.0
 priv const ROOM_NAME_MM: f32 = 150.0
 priv const NOTE_FIELD_W: f32 = 180.0
@@ -24,6 +27,7 @@ pub enum AnnotateAct {
     Reset { id: u64 },
     Split { split: bool },
     Promote { id: u64 },
+    ResetTag { id: u64 },
 }
 
 priv enum NoteDrag {
@@ -32,9 +36,18 @@ priv enum NoteDrag {
     Line { outline: Vec<Vec<hemaform.P2>> },
 }
 
-pub struct NoteEdit { input: ui.TextField = ui.TextField {}, split: Option<[hemaform.NotePoint; 2]> = .None }
+pub struct ScreenLabels { plan: hemaform.PlanLabels, rooms: Vec<hemaform.RoomTag> }
 
-pub struct NoteGrab { id: u64, index: u64, before: hemaform.Note, drag: NoteDrag, again: bool, moved: bool = false }
+pub struct LabelCache { key: u64, level: u64, labels: ScreenLabels }
+
+pub struct NoteEdit { input: ui.TextField = ui.TextField {}, split: Option<[hemaform.NotePoint; 2]> = .None, labels: Option<LabelCache> = .None }
+
+priv enum Grabbed {
+    Note { index: u64, before: hemaform.Note, drag: NoteDrag },
+    Tag { before: hemaform.Aperture, tag: hemaform.OpeningTag },
+}
+
+pub struct NoteGrab { id: u64, what: Grabbed, again: bool, moved: bool = false }
 
 priv struct RoomText { note: u64, at: ui.canvas.Pt, lines: Vec<str>, size: f32, area: str, area_pt: f32, w: f32, h: f32, tail: Option<ui.canvas.Pt> = .None }
 
@@ -202,6 +215,10 @@ priv fn annotate_act(mut s: Studio, move act: AnnotateAct, mut cmds: ui.Cmds<Msg
             }
         },
         .Reset { id } => annotate_reset(mut s, id)?,
+        .ResetTag { id } => if opening_at(s.doc.building, id) is .Some(index) && s.doc.building.openings[index].tag.is_some() {
+            let before = s.doc.building.openings[index]
+            swap_one(mut s, .Opening(before), .Opening(hemaform.Aperture { tag: .None, ..before }), "Tag back to the automatic position")?
+        },
         .Split { split } => if s.gesture.note_draft is .Some(draft) {
             let next = draft.clone()
             next.kind = if split { "room" } else { "text" }
@@ -535,19 +552,26 @@ priv fn separator_room(b: hemaform.Building, note: hemaform.Note) -> Vec<Vec<hem
 priv fn note_grabbed(s: Studio, cam: Camera, w: f32, h: f32, x: f32, y: f32) -> Option<NoteGrab> {
     if !s.draw.trail.is_empty() { return .None }
     let .Some(f) = sheet_fit(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, w, h) else { return .None }
+    let labels = screen_labels(s.doc.building, cam.level)
     let id = if s.tool == .Navigate {
         sheet_pick_plan(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, f, x, y)
     } else {
-        annotate_hit(s.doc.building, cam, f, x, y)
+        annotate_hit(s.doc.building, cam, f, x, y, labels)
     }
-    let .Some(index) = note_index(s.doc.building, id) else { return .None }
+    let .Some(index) = note_index(s.doc.building, id) else {
+        if s.tool != .Navigate { return .None }
+        let .Some(tag) = tag_under(labels.plan.tags.view_of(), f, x, y) else { return .None }
+        if tag.opening != id { return .None }
+        let .Some(at) = opening_at(s.doc.building, id) else { return .None }
+        return .Some(NoteGrab { id, what: .Tag { before: s.doc.building.openings[at], tag: move tag }, again: s.cam.selected == id })
+    }
     let .Some(before) = note_copy(s.doc.building, index) else { return .None }
     if !note_takes(s.tool, before.kind) { return .None }
     let drag: NoteDrag = if before.kind == "separator" {
         .Line { outline: separator_room(s.doc.building, before) }
     } else if before.kind == "room" {
         let base = hemaform.note_point(s.doc.building, before.points[0])
-        for room in room_texts(s.doc.building, cam.level, f) {
+        for room in room_texts(s.doc.building, f, labels) {
             if room.note == id {
                 base = hemaform.P2 { x: (f.mid_u + (room.at.x - f.x) / f.scale).to_f64(), y: (f.mid_v - (room.at.y - f.y) / f.scale).to_f64() }
             }
@@ -556,7 +580,81 @@ priv fn note_grabbed(s: Studio, cam: Camera, w: f32, h: f32, x: f32, y: f32) -> 
     } else {
         .Free
     }
-    .Some(NoteGrab { id, index, before: move before, drag: move drag, again: s.cam.selected == id })
+    .Some(NoteGrab { id, what: .Note { index, before: move before, drag: move drag }, again: s.cam.selected == id })
+}
+
+priv fn opening_at(b: hemaform.Building, id: u64) -> Option<u64> {
+    for i in 0..b.openings.len() { if b.openings[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn tag_dragged(before: hemaform.Aperture, tag: hemaform.OpeningTag, du: f64, dv: f64, grid: i64) -> hemaform.Aperture {
+    let x = note_snapped(tag.spot.x + du, grid).to_f64() - tag.at.x
+    let y = note_snapped(tag.spot.y + dv, grid).to_f64() - tag.at.y
+    let placed = hemaform.TagSpot { along: (x * tag.u.x + y * tag.u.y).round().to_i64(), out: (x * tag.n.x + y * tag.n.y).round().to_i64() }
+    hemaform.Aperture { tag: .Some(placed), ..before }
+}
+
+priv fn screen_labels(b: hemaform.Building, level: u64) -> ScreenLabels {
+    ScreenLabels { plan: hemaform.plan_labels(b, level, 100), rooms: hemaform.room_tags(b, level) }
+}
+
+priv fn label_key(s: Studio) -> u64 { stamp_mix(s.doc.epoch, annotate_stamp(s)) }
+
+priv fn annotate_remember(mut s: Studio, level: u64) {
+    let key = label_key(s)
+    if s.gesture.note_edit.labels is .Some(held) && held.key == key && held.level == level { return }
+    s.gesture.note_edit.labels = .Some(LabelCache { key, level, labels: screen_labels(s.doc.building, level) })
+}
+
+priv fn tag_half_width(mark: str) -> f32 { std.num.max(TAG_HALF, note_width(mark, hemaform.TAG_PT) * 0.5 + 5.0) }
+
+priv fn tag_outline(at: ui.canvas.Pt, half: f32, door: bool) -> Vec<ui.canvas.Pt> {
+    if !door {
+        let inner = half - TAG_HALF * 0.55
+        return [
+            ui.canvas.Pt.new(at.x - half, at.y), ui.canvas.Pt.new(at.x - inner, at.y - TAG_HALF), ui.canvas.Pt.new(at.x + inner, at.y - TAG_HALF),
+            ui.canvas.Pt.new(at.x + half, at.y), ui.canvas.Pt.new(at.x + inner, at.y + TAG_HALF), ui.canvas.Pt.new(at.x - inner, at.y + TAG_HALF),
+        ]
+    }
+    let ring: Vec<ui.canvas.Pt> = []
+    for i in 0..TAG_ARC * 2 + 2 {
+        let right = i <= TAG_ARC
+        let step = (if right { i } else { i - 1 }).to_f32() / TAG_ARC.to_f32()
+        let turn = step * SHEET_PI.to_f32() - SHEET_PI.to_f32() * 0.5
+        let centre = if right { at.x + half - TAG_HALF } else { at.x - half + TAG_HALF }
+        ring.push(ui.canvas.Pt.new(centre + turn.cos() * TAG_HALF, at.y + turn.sin() * TAG_HALF))
+    }
+    ring
+}
+
+priv fn tag_under(tags: [hemaform.OpeningTag], f: SheetFit, x: f32, y: f32) -> Option<hemaform.OpeningTag> {
+    if f.scale < TAG_SHOWN_SCALE { return .None }
+    for tag in tags {
+        let at = f.at(tag.spot)
+        if (x - at.x).abs() <= tag_half_width(tag.mark) + 3.0 && (y - at.y).abs() <= TAG_HALF + 3.0 { return .Some(tag.clone()) }
+    }
+    .None
+}
+
+priv fn sheet_tags(mut out: Vec<SheetMark>, mut words: Vec<SheetWord>, tags: [hemaform.OpeningTag], cam: Camera, f: SheetFit) {
+    if f.scale < TAG_SHOWN_SCALE { return }
+    let inks = hemaform.annotation_inks(f.medium)
+    for tag in tags {
+        let chosen = tag.opening == cam.selected
+        let ink = if chosen { sheet_red() } else { graphic_color(inks.tag) }
+        let at = f.at(tag.spot)
+        let from = f.at(tag.at)
+        let dx = from.x - at.x
+        let dy = from.y - at.y
+        let half = tag_half_width(tag.mark)
+        let inside = std.num.min(half / std.num.max(dx.abs(), 0.01), TAG_HALF / std.num.max(dy.abs(), 0.01))
+        if inside < 1.0 { sheet_stroke(mut out, from.x, from.y, at.x + dx * inside, at.y + dy * inside, 1.0, ink) }
+        let ring = tag_outline(at, half, tag.door)
+        sheet_fan(mut out, ring.view_of(), graphic_color(inks.ground))
+        sheet_ring(mut out, ring.view_of(), ui.canvas.StrokeStyle { width: 1.0, ink })
+        note_word(mut words, at.x, at.y, tag.mark.clone(), hemaform.TAG_PT, ui.FACE_MEDIUM, if chosen { sheet_red() } else { graphic_color(inks.tag_text) })
+    }
 }
 
 priv fn annotate_drag(mut s: Studio, cam: Camera, event: ui.DragEvent) -> bool fails { hemaform.BuildingError } {
@@ -587,24 +685,40 @@ priv fn annotate_drag(mut s: Studio, cam: Camera, event: ui.DragEvent) -> bool f
             if grab.moved && sheet_fit(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, r.w, r.h) is .Some(f) {
                 let du = (event.dx / f.scale).to_f64()
                 let dv = (-event.dy / f.scale).to_f64()
-                if note_followed(s.doc.building, grab.before, grab.drag, du, dv, s.prefs.snap) is .Some(next) && next.valid() {
-                    note_put(mut s.doc.building, grab.index, true, .Some(move next))
+                match grab.what {
+                    .Note { index, before, drag } => if note_followed(s.doc.building, before, drag, du, dv, s.prefs.snap) is .Some(next) && next.valid() {
+                        note_put(mut s.doc.building, index, true, .Some(move next))
+                    },
+                    .Tag { before, tag } => if opening_at(s.doc.building, before.id) is .Some(at) {
+                        s.doc.building.openings[at] = tag_dragged(before, tag, du, dv, s.prefs.snap)
+                    },
                 }
             }
             s.gesture.note_grab = .Some(move grab)
         },
         .End => {
-            let NoteGrab { id, index, before, again, moved, .. } = move grab
+            let NoteGrab { id, what, again, moved } = move grab
             pick_only(mut s, id)
-            if s.tool == .Dimension { s.gesture.note_open = .Some(id) }
-            if moved {
-                let .Some(after) = note_copy(s.doc.building, index) else { return true }
-                if std.json.encode(after) != std.json.encode(before) {
-                    s.notices.text = if after.kind == "room" { "Room name moved" } else if after.kind == "separator" { "Separation line moved" } else { "Note moved" }
-                    commit(mut s, .Note { index, before: .Some(move before), after: .Some(move after) })
-                }
-            } else if again || s.tool == .Label {
-                annotate_begin(mut s, move before)
+            match move what {
+                .Note { index, before, .. } => {
+                    if s.tool == .Dimension { s.gesture.note_open = .Some(id) }
+                    if moved {
+                        let .Some(after) = note_copy(s.doc.building, index) else { return true }
+                        if std.json.encode(after) != std.json.encode(before) {
+                            s.notices.text = if after.kind == "room" { "Room name moved" } else if after.kind == "separator" { "Separation line moved" } else { "Note moved" }
+                            commit(mut s, .Note { index, before: .Some(move before), after: .Some(move after) })
+                        }
+                    } else if again || s.tool == .Label {
+                        annotate_begin(mut s, move before)
+                    }
+                },
+                .Tag { before, .. } => if moved && opening_at(s.doc.building, id) is .Some(at) {
+                    let after = s.doc.building.openings[at]
+                    if after != before {
+                        s.doc.building.openings[at] = before
+                        swap_one(mut s, .Opening(before), .Opening(after), "Tag moved")?
+                    }
+                },
             }
         },
         .Cancel => {
@@ -618,11 +732,19 @@ priv fn annotate_drag(mut s: Studio, cam: Camera, event: ui.DragEvent) -> bool f
 
 priv fn annotate_abandon(mut s: Studio) {
     let slot = s.gesture.note_grab.take()
-    if move slot is .Some(grab) { note_put(mut s.doc.building, grab.index, true, .Some(grab.before.clone())) }
+    let .Some(grab) = move slot else { return }
+    match grab.what {
+        .Note { index, before, .. } => note_put(mut s.doc.building, index, true, .Some(before.clone())),
+        .Tag { before, .. } => if opening_at(s.doc.building, before.id) is .Some(at) { s.doc.building.openings[at] = before },
+    }
 }
 
 priv fn annotate_stamp(s: Studio) -> u64 {
-    let held: Option<u64> = if s.gesture.note_grab is .Some(grab) { .Some(grab.index) }
+    if s.gesture.note_grab is .Some(grab) && grab.what is .Tag { before, .. } {
+        let .Some(at) = opening_at(s.doc.building, before.id) else { return 0 }
+        return stamp_text(2, std.json.encode(s.doc.building.openings[at]))
+    }
+    let held: Option<u64> = if s.gesture.note_grab is .Some(grab) && grab.what is .Note { index, .. } { .Some(index) }
         else if s.gesture.grab is .Some(grip) && grip.held is .Note { index, .. } { .Some(index) }
         else { .None }
     let .Some(index) = held else { return 0 }
@@ -635,7 +757,8 @@ priv fn annotate_claims(s: Studio, pane: u64, w: f32, h: f32, x: f32, y: f32) ->
     let cam = pane_camera(s, pane)
     if cam.mode != .Plan || s.tool != .Navigate || grip_under(s, pane, w, h, x, y) { return false }
     let .Some(f) = sheet_fit(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, w, h) else { return false }
-    note_index(s.doc.building, sheet_pick_plan(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, f, x, y)).is_some()
+    let id = sheet_pick_plan(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, f, x, y)
+    note_index(s.doc.building, id).is_some() || (tag_under(screen_labels(s.doc.building, cam.level).plan.tags.view_of(), f, x, y) is .Some(tag) && tag.opening == id)
 }
 
 priv fn section_abandon(mut s: Studio) {
@@ -716,7 +839,7 @@ priv fn annotate_editor(s: Studio, mut v: ui.View<Msg>, cam: Camera, size: ui.Si
     let .Some(f) = sheet_fit(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, size.w, size.h) else { return }
     let at = f.at(hemaform.note_point(s.doc.building, note.points[0]))
     if note.kind == "room" && note_index(s.doc.building, note.id).is_some() {
-        for room in room_texts(s.doc.building, cam.level, f) {
+        for room in room_texts(s.doc.building, f, screen_labels(s.doc.building, cam.level)) {
             if room.note == note.id { at = room.at }
         }
     }
@@ -756,6 +879,15 @@ priv fn annotate_editor(s: Studio, mut v: ui.View<Msg>, cam: Camera, size: ui.Si
 }
 
 priv fn annotate_card(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles) {
+    let id = s.cam.selected
+    if opening_at(s.doc.building, id) is .Some(at) {
+        if s.doc.building.openings[at].tag.is_some() {
+            v.row("tag-reset", ui.Box { h: .Fixed { pt: 28.0 } }) { mut v =>
+                inspector_link(mut v, st, "reset", "Reset tag position", false, .Annotate { act: .ResetTag { id } })
+            }
+        }
+        return
+    }
     let .Some(note) = selected_note(s) else {
         inspector_header(s, mut v, st, 0, "Nothing selected", "", "")
         return
@@ -879,7 +1011,15 @@ priv fn sheet_compass(mut out: Vec<SheetMark>, mut words: Vec<SheetWord>, f: She
     }
 }
 
-pub fn sheet_hover(mut v: ui.View<Msg>, size: ui.Size, b: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], cam: Camera, id: u64) {
+priv fn annotate_hover(s: Studio, mut v: ui.View<Msg>, size: ui.Size, b: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], cam: Camera) {
+    if s.gesture.note_edit.labels is .Some(held) && held.key == label_key(s) {
+        sheet_hover(mut v, size, b, blocks, solids, cam, s.draw.under, s.gesture.note_edit.labels)
+        return
+    }
+    sheet_hover(mut v, size, b, blocks, solids, cam, s.draw.under)
+}
+
+pub fn sheet_hover(mut v: ui.View<Msg>, size: ui.Size, b: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], cam: Camera, id: u64, held: Option<LabelCache> = .None) {
     if id == 0 || id == cam.selected || cam.mode != .Plan { return }
     let .Some(f) = sheet_fit(b, blocks, solids, cam, size.w, size.h) else { return }
     let marks: Vec<SheetMark> = []
@@ -896,7 +1036,8 @@ pub fn sheet_hover(mut v: ui.View<Msg>, size: ui.Size, b: hemaform.Building, blo
     }
     if note_index(b, id) is .Some(index) && note_copy(b, index) is .Some(n) && n.level == cam.level {
         if n.kind == "room" {
-            for room in room_texts(b, cam.level, f) {
+            let rooms = if held is .Some(cache) && cache.level == cam.level { room_texts(b, f, cache.labels) } else { room_texts(b, f, screen_labels(b, cam.level)) }
+            for room in rooms {
                 if room.note == id { sheet_chosen(mut marks, room.at, room.w, room.h) }
             }
         } else if n.kind == "separator" {
@@ -936,32 +1077,28 @@ priv fn room_shift(b: hemaform.Building, id: u64) -> Option<hemaform.NoteShift> 
     .None
 }
 
-priv fn room_texts(b: hemaform.Building, level: u64, f: SheetFit) -> Vec<RoomText> {
-    let tags = hemaform.room_tags(b, level)
+priv fn room_placed(rooms: [hemaform.RoomLabel], tag: hemaform.RoomTag) -> Option<(hemaform.P2, bool)> {
+    for room in rooms {
+        if room.note == tag.note && (tag.note != 0 || (room.at.x == tag.at.x && room.at.y == tag.at.y)) { return .Some((room.spot, room.leader)) }
+    }
+    .None
+}
+
+priv fn room_texts(b: hemaform.Building, f: SheetFit, labels: ScreenLabels) -> Vec<RoomText> {
     let out: Vec<RoomText> = []
-    if tags.is_empty() { return move out }
-    let obstacles = hemaform.label_obstacles(b, level)
-    let pinned = false
-    if b.notes is .Some(notes) { for n in notes { if n.level == level && n.shift.is_some() { pinned = true } } }
-    let regions: Vec<hemaform.RoomRegion> = if pinned { hemaform.room_regions(b, level) } else { [] }
     let name_pt = room_name_pt(f)
     let area_pt = std.num.max(name_pt - 2.0, hemaform.ROOM_AREA_PT)
-    let grow = name_pt / NOTE_NAME_PT
-    for tag in tags {
+    for tag in labels.rooms {
+        let (spot, leader) = room_placed(labels.plan.rooms.view_of(), tag) ?? (tag.at, false)
+        let at = f.at(spot)
         let area = if tag.area >= 0 { hemaform.room_area_text(tag.area) } else { "" }
-        if room_shift(b, tag.note) is .Some(shift) {
-            let moved = hemaform.P2 { x: tag.at.x + shift.x.to_f64(), y: tag.at.y + shift.y.to_f64() }
-            let at = f.at(moved)
+        if !tag.name.is_empty() && (leader || room_shift(b, tag.note).is_some()) {
             let width = std.num.max(note_width(tag.name, name_pt), note_width(area, area_pt))
             let high = name_pt + 2.0 + if area.is_empty() { 0.0 } else { area_pt + 3.0 }
-            let home = room_around(regions.view_of(), tag.at)
-            let tail: Option<ui.canvas.Pt> = if home.is_some() && room_around(regions.view_of(), moved) != home { .Some(f.at(tag.at)) } else { .None }
+            let tail: Option<ui.canvas.Pt> = if leader { .Some(f.at(tag.at)) } else { .None }
             out.push(RoomText { note: tag.note, at, lines: [tag.name.clone()], size: name_pt, area: move area, area_pt, w: width + 12.0, h: high + 4.0, tail })
             continue
         }
-        let across = std.num.max(note_width(tag.name, name_pt), if tag.area >= 0 { 56.0 * grow } else { 0.0 })
-        let down: f32 = grow * if tag.name.is_empty() || tag.area < 0 { 14.0 } else { 30.0 }
-        let at = f.at(hemaform.label_spot(obstacles.view_of(), tag, (across / f.scale).to_f64(), (down / f.scale).to_f64()))
         let wide = tag.wide.to_f32() * f.scale - 4.0
         let tall = tag.tall.to_f32() * f.scale
         let fits = !area.is_empty() && note_width(area, area_pt) <= wide
@@ -984,9 +1121,9 @@ priv fn room_texts(b: hemaform.Building, level: u64, f: SheetFit) -> Vec<RoomTex
     move out
 }
 
-priv fn sheet_rooms(mut out: Vec<SheetMark>, mut words: Vec<SheetWord>, b: hemaform.Building, cam: Camera, f: SheetFit) {
+priv fn sheet_rooms(mut out: Vec<SheetMark>, mut words: Vec<SheetWord>, b: hemaform.Building, cam: Camera, f: SheetFit, labels: ScreenLabels) {
     let inks = hemaform.annotation_inks(f.medium)
-    for room in room_texts(b, cam.level, f) {
+    for room in room_texts(b, f, labels) {
         let chosen = room.note != 0 && room.note == cam.selected
         if chosen { sheet_chosen(mut out, room.at, room.w, room.h) }
         if room.tail is .Some(from) {
@@ -1040,7 +1177,9 @@ priv fn sheet_cut_line(mut out: Vec<SheetMark>, mut words: Vec<SheetWord>, cam: 
 
 priv fn annotate_marks(mut out: Vec<SheetMark>, mut words: Vec<SheetWord>, b: hemaform.Building, cam: Camera, f: SheetFit, w: f32, h: f32) {
     if b.has_solids() || !b.walls.is_empty() || !b.plates.is_empty() { sheet_cut_line(mut out, mut words, cam, f, w, h) }
-    sheet_rooms(mut out, mut words, b, cam, f)
+    let labels = screen_labels(b, cam.level)
+    sheet_rooms(mut out, mut words, b, cam, f, labels)
+    sheet_tags(mut out, mut words, labels.plan.tags.view_of(), cam, f)
     let .Some(notes) = b.notes else { return }
     let widest = (f.extent.right - f.extent.left).to_f32() * f.scale + CUT_MARGIN * 2.0
     for n in notes {
@@ -1082,29 +1221,18 @@ priv fn note_under(b: hemaform.Building, n: hemaform.Note, f: SheetFit, x: f32, 
     (x - at.x).abs() <= width * 0.5 + 4.0 && (y - at.y).abs() <= 9.0
 }
 
-priv fn room_hit(b: hemaform.Building, level: u64, f: SheetFit, x: f32, y: f32) -> u64 {
-    let .Some(notes) = b.notes else { return 0 }
-    let near = false
-    for n in notes {
-        if n.level != level || n.kind != "room" || !n.valid() { continue }
-        let seed = hemaform.note_point(b, n.points[0])
-        let shift = n.shift ?? hemaform.NoteShift { x: 0, y: 0 }
-        let at = f.at(hemaform.P2 { x: seed.x + shift.x.to_f64(), y: seed.y + shift.y.to_f64() })
-        let reach = if n.text is .Some(text) { note_width(text, hemaform.ROOM_NAME_MAX_PT) * 2.5 } else { 0.0 }
-        if (x - at.x).abs() <= reach + 240.0 && (y - at.y).abs() <= 180.0 { near = true }
-    }
-    if !near { return 0 }
-    let rooms = room_texts(b, level, f)
-    for i in 0..rooms.len() {
-        let room = rooms[rooms.len() - 1 - i]
-        if room.note != 0 && (x - room.at.x).abs() <= room.w * 0.5 && (y - room.at.y).abs() <= room.h * 0.5 { return room.note }
-    }
-    0
+priv fn annotation_hit(b: hemaform.Building, cam: Camera, f: SheetFit, x: f32, y: f32, labels: ScreenLabels) -> u64 {
+    let note = annotate_hit(b, cam, f, x, y, labels)
+    if note != 0 { return note }
+    if tag_under(labels.plan.tags.view_of(), f, x, y) is .Some(tag) { tag.opening } else { 0 }
 }
 
-priv fn annotate_hit(b: hemaform.Building, cam: Camera, f: SheetFit, x: f32, y: f32) -> u64 {
+priv fn annotate_hit(b: hemaform.Building, cam: Camera, f: SheetFit, x: f32, y: f32, labels: ScreenLabels) -> u64 {
     let .Some(notes) = b.notes else { return 0 }
-    let room = room_hit(b, cam.level, f, x, y)
+    let room: u64 = 0
+    for text in room_texts(b, f, labels) {
+        if text.note != 0 && (x - text.at.x).abs() <= text.w * 0.5 && (y - text.at.y).abs() <= text.h * 0.5 { room = text.note }
+    }
     for i in 0..notes.len() {
         let j = notes.len() - 1 - i
         if notes[j].level != cam.level || !notes[j].valid() { continue }

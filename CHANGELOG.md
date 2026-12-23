@@ -10,6 +10,7 @@ The first release, for Linux on x86-64.
 - Walls, doors, windows, slabs, roofs, stairs, columns, beams, structural grids, rooms, dimensions and parametric components.
 - `slab` and `roof` follow L, U and courtyard walls instead of covering the patio; pitched roofs on them are hipped.
 - Click a selected room name, double-click it or use its card to rename it. Drag room names and dimension lines and watch them move; Reset position puts them back. Names and dimensions are picked over the walls and floor under them.
+- Drag a door or window tag clear of what it covers; it keeps its place relative to the opening, prints there and resets from the card. Plan tags on screen keep one readable size.
 - A second name in an open room offers a separation line, so each zone gets its own area. Drag the line to adjust the zones.
 - A dimension shows its line, witness lines and value at the cursor before you place it.
 - Moving an exterior wall takes the slabs and roofs that end on it, on the same storey, keeping the roof's pitch and overhang. When a wall above or below lines up with it, one click moves that one too.
