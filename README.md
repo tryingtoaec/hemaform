@@ -2,7 +2,8 @@
 
 A programmable modeling engine for physical design.
 
-YES I KNOW THIS IS VERY BAD YET JUST LET ME PROMPT 
+YES I KNOW THIS IS VERY BAD YET JUST LET THE CLANKER COOK
+
 written in blood btw
 
 ![Umbral House from the pool deck](assets/umbral.jpg)
