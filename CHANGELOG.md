@@ -1,0 +1,33 @@
+# Changelog
+
+## 0.1.0
+
+The first release, for Linux on x86-64.
+
+### Draw and edit
+
+- Walls, doors, windows, slabs, roofs, stairs, columns, beams, structural grids, rooms, dimensions and parametric components.
+- Edit in plan, section, elevation or 3D: drag handles, push and pull faces, type exact lengths, or type commands in English or Spanish.
+- Views, sheets and quantities follow the same model as you edit it.
+
+### Exchange
+
+- Import and export IFC4. Export DXF, PDF, SVG, GLB, OBJ, CSV and PNG.
+- Open IFC files too large to edit in a read-only reference view.
+
+### Agents and scripts
+
+- Every change can be made from the command line or over MCP, and reviewed before it is saved.
+
+### On your computer
+
+- Install and uninstall under your home folder, with a menu entry and file associations.
+- Optional daily update check with checksummed downloads and one click rollback. No telemetry.
+- Unsaved work is kept and offered back after a crash, with a report you can read before sending.
+- Export, import and reset settings, or keep everything next to the program with `--portable`.
+
+### Known limits
+
+- Linux on x86-64 only. Windows and macOS builds do not exist yet.
+- The 3D view is ray traced on the GPU; without a usable GPU it is a shaded preview.
+- A model is one file; two people cannot edit it at the same time.
