@@ -1,0 +1,460 @@
+namespace studio
+
+priv const LIBRARY_REACH: f64 = 300.0
+priv const LIBRARY_STEP: i64 = 50
+priv const LIBRARY_TURN: i64 = 1500
+priv const LIBRARY_TILE: f32 = 116.0
+priv const LIBRARY_THUMB: f32 = 72.0
+priv const LIBRARY_ALL: str = "All"
+
+pub struct Haul { id: u64, du: i64, dv: i64, before: Vec<hemaform.Item>, moved: bool }
+
+pub struct Library {
+    group: str = "All",
+    query: str = "",
+    pick: str = "",
+    angle: i64 = 0,
+    ghost: Option<hemaform.Item> = .None,
+    haul: Option<Haul> = .None,
+}
+
+pub enum LibraryEvent {
+    Group { name: str },
+    Search { text: str },
+    Choose { kind: str },
+    Hover { side: bool, x: f32, y: f32, w: f32, h: f32 },
+    Leave,
+    Rotate,
+    Turn { delta: i64 },
+    Size { field: str, delta: i64 },
+    Finish { name: str },
+    Duplicate,
+    Delete,
+}
+
+priv fn library_index(s: Studio) -> Option<u64> {
+    let .Some(items) = s.building.objects else { return .None }
+    for i in 0..items.len() {
+        if items[i].id == s.cam.selected { return .Some(i) }
+    }
+    .None
+}
+
+priv fn library_items(s: Studio) -> Vec<hemaform.Item> {
+    if s.building.objects is .Some(items) { items.clone() } else { [] }
+}
+
+priv fn library_store(mut s: Studio, move items: Vec<hemaform.Item>) {
+    s.building.objects = if items.is_empty() { .None } else { .Some(move items) }
+}
+
+priv fn library_commit(mut s: Studio, move items: Vec<hemaform.Item>, notice: str) {
+    let before = s.building.objects.clone()
+    library_store(mut s, move items)
+    record(mut s, .Objects { before: move before, after: s.building.objects.clone() })
+    s.notice = notice.clone()
+}
+
+priv fn library_next_id(b: hemaform.Building) -> u64 fails { hemaform.BuildingError } {
+    let top = next_id(b)?
+    if b.objects is .Some(items) {
+        for item in items { top = std.num.max(top, item.id + 1) }
+    }
+    top
+}
+
+priv fn library_add(mut s: Studio, move item: hemaform.Item) -> () fails { hemaform.BuildingError } {
+    item.id = library_next_id(s.building)?
+    if !hemaform.item_valid(item) { fail .Dimensions }
+    let id = item.id
+    let items = library_items(s)
+    items.push(move item)
+    library_commit(mut s, move items, "Placed")
+    pick_only(mut s, id)
+}
+
+priv fn library_edit(mut s: Studio, change: |mut hemaform.Item| -> ()) -> () fails { hemaform.BuildingError } {
+    let .Some(index) = library_index(s) else { return }
+    let items = library_items(s)
+    change(mut items[index])
+    if !hemaform.item_valid(items[index]) { fail .Dimensions }
+    library_commit(mut s, move items, "Changed")
+}
+
+priv fn library_floor(s: Studio, w: f32, h: f32, x: f32, y: f32) -> Option<hemaform.P2> {
+    let .Some(scene) = s.lens_scene else { return .None }
+    let width = std.num.clamp(w, 1.0, 4096.0).to_u64()
+    let camera = hemaform.view_camera(scene, width) catch { std.Malformed {} => return .None }
+    let scale = w / width.to_f32()
+    let px = x / scale - width.to_f32() * 0.5
+    let py = h / scale * 0.5 - y / scale
+    let elevation: f32 = 0.0
+    for level in s.building.levels {
+        if level.id == s.cam.level { elevation = level.elevation.to_f32() }
+    }
+    let ox = camera[0]
+    let oy = camera[1]
+    let oz = camera[2]
+    let dx = camera[3] + camera[6] * px * camera[12]
+    let dy = camera[4] + camera[7] * px * camera[12]
+    let dz = camera[5] + py * camera[12]
+    if scene.parallel is .Some(true) {
+        let length = (camera[3] * camera[3] + camera[4] * camera[4] + camera[5] * camera[5]).sqrt()
+        dx = camera[3] / length
+        dy = camera[4] / length
+        dz = camera[5] / length
+        let flat_x = (scene.target.x - scene.eye.x).to_f32()
+        let flat_y = (scene.target.y - scene.eye.y).to_f32()
+        let span = (flat_x * flat_x + flat_y * flat_y).sqrt() * camera[12]
+        let ux = camera[7] * dz - camera[8] * dy
+        let uy = camera[8] * dx - camera[6] * dz
+        let uz = camera[6] * dy - camera[7] * dx
+        ox += camera[6] * px * span + ux * py * span - dx * 20000.0
+        oy += camera[7] * px * span + uy * py * span - dy * 20000.0
+        oz += camera[8] * px * span + uz * py * span - dz * 20000.0
+    }
+    if dz > -0.001 { return .None }
+    let t = (elevation - oz) / dz
+    if t <= 0.0 { return .None }
+    .Some(hemaform.P2 { x: (ox + dx * t).to_f64(), y: (oy + dy * t).to_f64() })
+}
+
+priv fn library_point(s: Studio, side: bool, x: f32, y: f32, w: f32, h: f32) -> Option<hemaform.P2> {
+    let cam = pane_camera(s, side)
+    if cam.mode == .Plan {
+        let .Some(point) = sheet_point(s.building, s.blocks.view_of(), s.solids.view_of(), cam, w, h, x, y, s.prefs.snap) else { return .None }
+        return .Some(hemaform.P2 { x: point.u.to_f64(), y: point.v.to_f64() })
+    }
+    if cam.mode != .Orbit || s.image.is_none() { return .None }
+    let .Some(point) = library_floor(s, w, h, x, y) else { return .None }
+    let step = std.num.max(s.prefs.snap, 1i64).to_f64()
+    .Some(hemaform.P2 { x: (point.x / step).round() * step, y: (point.y / step).round() * step })
+}
+
+priv fn library_proto(s: Studio, point: hemaform.P2) -> Option<hemaform.Item> {
+    let .Some(spec) = hemaform.item_spec(s.library.pick) else { return .None }
+    let item = hemaform.item_new(spec, 0, s.cam.level, 0, 0, s.library.angle)
+    .Some(hemaform.snap_item(s.building, item, point, LIBRARY_REACH))
+}
+
+priv fn library_update(mut s: Studio, move event: LibraryEvent) -> () fails { hemaform.BuildingError } {
+    match move event {
+        .Group(name) => s.library.group = move name,
+        .Search(text) => s.library.query = move text,
+        .Choose(kind) => {
+            let same = s.library.pick == kind
+            activate(mut s, .Navigate)
+            s.library.pick = if same { "" } else { move kind }
+            s.library.angle = 0
+            s.library.ghost = .None
+            if !same {
+                if s.cam.mode == .Section { show_mode(mut s, .Plan) }
+                clear_selection(mut s)
+                s.notice = "Click to place. R rotates, Esc stops"
+            }
+        },
+        .Hover { side, x, y, w, h } => {
+            s.library.ghost = if library_point(s, side, x, y, w, h) is .Some(point) { library_proto(s, point) } else { .None }
+        },
+        .Leave => s.library.ghost = .None,
+        .Rotate => {
+            if s.library.pick != "" {
+                s.library.angle = (s.library.angle + 9000) % 36000
+                if s.library.ghost.take() is .Some(ghost) {
+                    let turned = ghost.clone()
+                    turned.angle = s.library.angle
+                    s.library.ghost = .Some(move turned)
+                }
+            } else {
+                library_edit(mut s) { mut item => item.angle = (item.angle + 9000) % 36000 }?
+            }
+        },
+        .Turn { delta } => library_edit(mut s) { mut item => item.angle = (item.angle + delta + 36000) % 36000 }?,
+        .Size { field, delta } => {
+            let .Some(index) = library_index(s) else { return }
+            let items = library_items(s)
+            let .Some(spec) = hemaform.item_spec(items[index].kind) else { return }
+            match field {
+                "width" => items[index].width = std.num.clamp(items[index].width + delta, spec.min_width, spec.max_width),
+                "depth" => items[index].depth = std.num.clamp(items[index].depth + delta, spec.min_depth, spec.max_depth),
+                "height" => items[index].height = std.num.clamp(items[index].height + delta, spec.min_height, spec.max_height),
+                "z" => items[index].z = std.num.clamp(items[index].z + delta, -10000i64, 100000),
+                _ => return,
+            }
+            let now = items[index].clone()
+            if s.building.objects is .Some(held) {
+                if held[index].width == now.width && held[index].depth == now.depth && held[index].height == now.height && held[index].z == now.z { return }
+            }
+            library_commit(mut s, move items, "Changed")
+        },
+        .Finish { name } => library_edit(mut s) { mut item => item.finish = if name == "" { .None } else { .Some(name.clone()) } }?,
+        .Duplicate => { let _ = library_duplicate(mut s)? },
+        .Delete => { let _ = library_delete(mut s) },
+    }
+}
+
+priv fn library_rotates(s: Studio) -> bool { s.library.pick != "" || library_index(s) is .Some(_) }
+
+priv fn library_hovers(s: Studio) -> bool { s.tool == .Navigate && s.library.pick != "" }
+
+priv fn library_cancel(mut s: Studio) -> bool {
+    if s.library.pick == "" { return false }
+    s.library.pick = ""
+    s.library.ghost = .None
+    s.notice = "Ready"
+    true
+}
+
+priv fn library_delete(mut s: Studio) -> bool {
+    let .Some(index) = library_index(s) else { return false }
+    let items = library_items(s)
+    let kept: Vec<hemaform.Item> = [items[i].clone() for i in 0..items.len() if i != index]
+    library_commit(mut s, move kept, "Deleted")
+    clear_selection(mut s)
+    true
+}
+
+priv fn library_duplicate(mut s: Studio) -> bool fails { hemaform.BuildingError } {
+    let .Some(index) = library_index(s) else { return false }
+    let items = library_items(s)
+    let copy = items[index].clone()
+    let at = hemaform.P2 { x: (copy.x + copy.width + 100).to_f64(), y: copy.y.to_f64() }
+    if copy.angle == 9000 || copy.angle == 27000 { at = hemaform.P2 { x: copy.x.to_f64(), y: (copy.y + copy.width + 100).to_f64() } }
+    let placed = hemaform.snap_item(s.building, copy, at, LIBRARY_REACH)
+    library_add(mut s, move placed)?
+    true
+}
+
+priv fn library_drag(mut s: Studio, side: bool, event: ui.DragEvent) -> bool fails { hemaform.BuildingError } {
+    if s.tool != .Navigate { return false }
+    let r = event.rect
+    let x = event.x - r.x
+    let y = event.y - r.y
+    let click = event.dx * event.dx + event.dy * event.dy < 16.0
+    if event.kind is .Start {
+        s.library.haul = .None
+        if s.library.pick != "" || pane_camera(s, side).mode != .Plan { return false }
+        let .Some(point) = library_point(s, side, x, y, r.w, r.h) else { return false }
+        let hit = hemaform.item_at(s.building, pane_camera(s, side).level, point)
+        if hit == 0 { return false }
+        clear_input(mut s)
+        pick_only(mut s, hit)
+        let .Some(index) = library_index(s) else { return false }
+        let items = library_items(s)
+        let du = items[index].x - point.x.round().to_i64()
+        let dv = items[index].y - point.y.round().to_i64()
+        s.library.haul = .Some(Haul { id: hit, du, dv, before: move items, moved: false })
+        return true
+    }
+    let slot = s.library.haul.take()
+    if move slot is .Some(haul) {
+        match event.kind {
+            .Cancel => {
+                library_store(mut s, haul.before.clone())
+                s.epoch += 1
+            },
+            .End => if haul.moved {
+                let after = s.building.objects.clone()
+                record(mut s, .Objects { before: .Some(haul.before.clone()), after: move after })
+                s.notice = "Moved"
+            },
+            _ => {
+                if (haul.moved || !click) && library_point(s, side, x, y, r.w, r.h) is .Some(point) {
+                    let items = library_items(s)
+                    for i in 0..items.len() {
+                        if items[i].id != haul.id { continue }
+                        let target = hemaform.P2 { x: point.x + haul.du.to_f64(), y: point.y + haul.dv.to_f64() }
+                        items[i] = hemaform.snap_item(s.building, items[i], target, LIBRARY_REACH)
+                        haul.moved = true
+                    }
+                    library_store(mut s, move items)
+                    s.epoch += 1
+                }
+                s.library.haul = .Some(move haul)
+            },
+        }
+        return true
+    }
+    if !(event.kind is .End) || !click || s.library.pick == "" || s.photo_nav.dragging { return false }
+    let .Some(point) = library_point(s, side, x, y, r.w, r.h) else { return false }
+    let .Some(item) = library_proto(s, point) else { return false }
+    library_add(mut s, move item)?
+    true
+}
+
+priv fn library_screen(f: SheetFit, p: hemaform.P2) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(f.x + (p.x.to_f32() - f.mid_u) * f.scale, f.y - (p.y.to_f32() - f.mid_v) * f.scale)
+}
+
+priv fn library_wire(mut out: Vec<[ui.canvas.Pt; 2]>, scene: hemaform.RenderScene, w: f32, h: f32, item: hemaform.Item, elevation: i64) {
+    let width = std.num.clamp(w, 1.0, 4096.0).to_u64()
+    let height = std.num.clamp(h, 1.0, 4096.0).to_u64()
+    let scale = w / width.to_f32()
+    let floor = (elevation + item.z).to_f32()
+    let top = floor + item.height.to_f32()
+    let ring = hemaform.item_footprint(item)
+    let edges: Vec<[hemaform.R3; 2]> = []
+    for i in 0..4u64 {
+        let p = ring[i]
+        let q = ring[(i + 1) % 4]
+        edges.push([hemaform.R3 { x: p.x.to_f32(), y: p.y.to_f32(), z: top }, hemaform.R3 { x: q.x.to_f32(), y: q.y.to_f32(), z: top }])
+        edges.push([hemaform.R3 { x: p.x.to_f32(), y: p.y.to_f32(), z: floor }, hemaform.R3 { x: p.x.to_f32(), y: p.y.to_f32(), z: top }])
+    }
+    for line in hemaform.item_symbol(item) {
+        edges.push([hemaform.R3 { x: line[0].x.to_f32(), y: line[0].y.to_f32(), z: floor }, hemaform.R3 { x: line[1].x.to_f32(), y: line[1].y.to_f32(), z: floor }])
+    }
+    for edge in edges {
+        let .Some((ax, ay)) = hemaform.project_view(scene, width, height, edge[0]) else { continue }
+        let .Some((bx, by)) = hemaform.project_view(scene, width, height, edge[1]) else { continue }
+        out.push([ui.canvas.Pt.new((ax - width.to_f32() * 0.5) * scale + w * 0.5, (ay - height.to_f32() * 0.5) * scale + h * 0.5),
+            ui.canvas.Pt.new((bx - width.to_f32() * 0.5) * scale + w * 0.5, (by - height.to_f32() * 0.5) * scale + h * 0.5)])
+    }
+}
+
+priv fn library_overlay(s: Studio, mut v: ui.View<Msg>, side: bool, size: ui.Size) {
+    if !library_hovers(s) { return }
+    let .Some(ghost) = s.library.ghost else { return }
+    let cam = pane_camera(s, side)
+    let lines: Vec<[ui.canvas.Pt; 2]> = []
+    if cam.mode == .Plan {
+        if ghost.level != cam.level { return }
+        let .Some(f) = sheet_fit(s.building, s.blocks.view_of(), s.solids.view_of(), cam, size.w, size.h) else { return }
+        for line in hemaform.item_symbol(ghost) { lines.push([library_screen(f, line[0]), library_screen(f, line[1])]) }
+    } else if cam.mode == .Orbit && !s.image.is_none() {
+        let .Some(scene) = s.lens_scene else { return }
+        for level in s.building.levels {
+            if level.id == ghost.level { library_wire(mut lines, scene, size.w, size.h, ghost, level.elevation) }
+        }
+    } else { return }
+    let blocked = !hemaform.item_overlaps(s.building, ghost, s.blocks.view_of(), s.solids.view_of()).is_empty()
+    let ink = if blocked { ui.Color.from_rgb(0xff4354, 1.0) } else { ui.Color.from_rgb(0xececef, 0.9) }
+    let count = std.num.min(lines.len(), ui.canvas.CTX_STROKES)
+    v.canvas_static("furnish-ghost", size) { mut c =>
+        for i in 0..count { c.line(lines[i][0], lines[i][1], ui.canvas.StrokeStyle { width: 1.25, ink }) }
+    }
+}
+
+priv fn library_thumb(mut v: ui.View<Msg>, spec: hemaform.ItemSpec, w: f32, ink: ui.Color) {
+    let lines = hemaform.item_symbol(hemaform.item_new(spec, 1, 1, 0, 0, 0))
+    let scale = std.num.min((w - 12.0) / spec.width.to_f32(), (LIBRARY_THUMB - 8.0) / spec.depth.to_f32())
+    let count = std.num.min(lines.len(), ui.canvas.CTX_STROKES)
+    v.canvas_static("thumb", ui.Size { w, h: LIBRARY_THUMB }) { mut c =>
+        for i in 0..count {
+            let a = ui.canvas.Pt.new(w * 0.5 + lines[i][0].x.to_f32() * scale, LIBRARY_THUMB * 0.5 - lines[i][0].y.to_f32() * scale)
+            let b = ui.canvas.Pt.new(w * 0.5 + lines[i][1].x.to_f32() * scale, LIBRARY_THUMB * 0.5 - lines[i][1].y.to_f32() * scale)
+            c.line(a, b, ui.canvas.StrokeStyle { width: 1.0, ink })
+        }
+    }
+}
+
+priv fn library_stepper(mut v: ui.View<Msg>, st: InspectorStyles, field: str, title: str, value: str, move down: LibraryEvent, move up: LibraryEvent) {
+    let figure = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xececef, 1.0)), font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), text_align: .Some(.Center) })
+    v.row(field, ui.Box { h: .Fixed { pt: INSPECTOR_STEP }, gap: 4.0, align: .Center }) { mut v =>
+        v.text_box("label", title, .Fill, .Hug, st.label)
+        v.button_box("minus", "−", .Fixed { pt: INSPECTOR_STEP }, .Fixed { pt: INSPECTOR_STEP }, st.stepper, Msg.LibraryEvent { event: move down })
+        v.text_box("value", value, .Fixed { pt: INSPECTOR_VALUE }, .Hug, figure)
+        v.button_box("plus", "+", .Fixed { pt: INSPECTOR_STEP }, .Fixed { pt: INSPECTOR_STEP }, st.stepper, Msg.LibraryEvent { event: move up })
+    }
+}
+
+priv fn library_size(mut v: ui.View<Msg>, st: InspectorStyles, field: str, title: str, value: i64) {
+    library_stepper(mut v, st, field, title, "$value",
+        .Size { field: field.clone(), delta: -LIBRARY_STEP }, .Size { field: field.clone(), delta: LIBRARY_STEP })
+}
+
+priv fn library_selected(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, index: u64, w: f32) {
+    let .Some(items) = s.building.objects else { return }
+    let item = items[index].clone()
+    let title = if hemaform.item_spec(item.kind) is .Some(spec) { spec.title.clone() } else { item.kind.clone() }
+    let warn = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xff4354, 1.0)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    let clashes = hemaform.item_overlaps(s.building, item, s.blocks.view_of(), s.solids.view_of())
+    v.col("piece", ui.Box { gap: 4.0 }) { mut v =>
+        v.text("title", title, st.title)
+        if !clashes.is_empty() {
+            let first = if clashes.len() == 1 { "Overlaps element ${clashes[0]}" } else { "Overlaps ${clashes.len()} elements" }
+            v.text("warning", first, warn)
+        }
+        library_size(mut v, st, "width", "Width", item.width)
+        library_size(mut v, st, "depth", "Depth", item.depth)
+        library_size(mut v, st, "height", "Height", item.height)
+        library_size(mut v, st, "z", "Above floor", item.z)
+        library_stepper(mut v, st, "angle", "Angle", "${item.angle / 100}°", .Turn { delta: -LIBRARY_TURN }, .Turn { delta: LIBRARY_TURN })
+        let chip = (w - 2.0 * INSPECTOR_PAD - 8.0) / 3.0
+        let current = item.finish.clone() ?? ""
+        let finishes: [(str, str); 9] = [("", "Default"), ("wood", "Wood"), ("stone", "Stone"), ("plaster", "Plaster"), ("fabric", "Fabric"), ("ceramic", "Ceramic"), ("metal", "Metal"), ("concrete", "Concrete"), ("tile", "Tile")]
+        for row in 0..3u64 {
+            v.row_at("finishes", row, ui.Box { h: .Fixed { pt: 24.0 }, gap: 4.0 }) { mut v =>
+                for k in 0..3u64 {
+                    let (name, label) = finishes[row * 3 + k]
+                    let style = if current == name { st.segment_on } else { st.stepper }
+                    v.button_box(label, label, .Fixed { pt: chip }, .Fixed { pt: 24.0 }, style, Msg.LibraryEvent { event: .Finish { name: name.clone() } })
+                }
+            }
+        }
+        v.row("actions", ui.Box { h: .Fixed { pt: INSPECTOR_STEP }, gap: 4.0 }) { mut v =>
+            let half = (w - 2.0 * INSPECTOR_PAD - 4.0) * 0.5
+            v.button_box("duplicate", "Duplicate", .Fixed { pt: half }, .Fixed { pt: INSPECTOR_STEP }, st.cancel, Msg.LibraryEvent { event: .Duplicate })
+            v.button_box("delete", "Delete", .Fixed { pt: half }, .Fixed { pt: INSPECTOR_STEP }, st.cancel, Msg.LibraryEvent { event: .Delete })
+        }
+    }
+}
+
+priv fn library_panel(s: Studio, mut v: ui.View<Msg>, w: f32, _h: f32) {
+    let st = inspector_styles(mut v)
+    let panel = inspector_fill(mut v, 0x151518, 0.0)
+    let box = ui.Box { style: panel, w: .Fixed { pt: w }, h: .Fill, gap: 8.0 }
+    v.col("library", box.with_pad_all(INSPECTOR_PAD)) { mut v =>
+        inspector_eyebrow(mut v, st, "title", "LIBRARY")
+        if library_index(s) is .Some(index) && s.library.pick == "" {
+            library_selected(s, mut v, st, index, w)
+            inspector_rule(mut v, st, "divider")
+        } else if s.library.pick != "" {
+            v.text("hint", "Click in plan or 3D. R rotates, Esc stops.", st.context)
+        }
+        let input = v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(0x09090b, 1.0)), border_w: 1.0, border: .Some(ui.Color.from_rgb(0x303035, 1.0)), radius: 4.0,
+            pad: ui.Insets.xy(8.0, 6.0), color: .Some(ui.Color.from_rgb(0xececef, 1.0)), font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        })
+        let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: input }
+        v.field("search", "Search furniture", s.library.query, spec) { move text => Msg.LibraryEvent { event: .Search { text } } }
+        let third = (w - 2.0 * INSPECTOR_PAD - 8.0) / 3.0
+        let groups: Vec<str> = [LIBRARY_ALL.clone()]
+        for group in hemaform.ITEM_GROUPS { groups.push(group.clone()) }
+        for row in 0..3u64 {
+            v.row_at("groups", row, ui.Box { h: .Fixed { pt: 24.0 }, gap: 4.0 }) { mut v =>
+                for k in 0..3u64 {
+                    let name = groups[row * 3 + k].clone()
+                    let style = if s.library.group == name { st.segment_on } else { st.stepper }
+                    v.button_box(name, name, .Fixed { pt: third }, .Fixed { pt: 24.0 }, style, Msg.LibraryEvent { event: .Group { name: name.clone() } })
+                }
+            }
+        }
+        let shown: Vec<u64> = []
+        for i in 0..hemaform.ITEM_SPECS.len() {
+            let grouped = s.library.query != "" || s.library.group == LIBRARY_ALL || hemaform.ITEM_SPECS[i].group == s.library.group
+            if grouped && (s.library.query == "" || palette_rank(hemaform.ITEM_SPECS[i].title, s.library.query) is .Some(_)) { shown.push(i) }
+        }
+        if shown.is_empty() { v.text("none", "Nothing matches", st.context) }
+        let half = (w - 2.0 * INSPECTOR_PAD - 6.0) * 0.5
+        let ivory = ui.Color.from_rgb(0xa1a1ab, 1.0)
+        let red = ui.Color.from_rgb(0xff4354, 1.0)
+        v.scroll("tiles", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+            for row in 0..(shown.len() + 1) / 2 {
+                v.row_at("row", row, ui.Box { h: .Fixed { pt: LIBRARY_TILE }, gap: 6.0 }) { mut v =>
+                    for k in 0..2u64 {
+                        if row * 2 + k >= shown.len() { continue }
+                        let index = shown[row * 2 + k]
+                        let entry = hemaform.ITEM_SPECS[index].clone()
+                        let picked = s.library.pick == entry.kind
+                        let tile = ui.Box { style: if picked { st.picked } else { st.item }, w: .Fixed { pt: half }, h: .Fixed { pt: LIBRARY_TILE }, gap: 4.0, align: .Center }
+                        v.col_at("tile", index, tile.with_pad_all(6.0)) { mut v =>
+                            v.on_click(Msg.LibraryEvent { event: .Choose { kind: entry.kind.clone() } })
+                            library_thumb(mut v, entry, half - 14.0, if picked { red } else { ivory })
+                            v.text("name", entry.title, if picked { st.picked_name } else { st.name })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

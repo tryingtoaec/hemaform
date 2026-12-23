@@ -30,31 +30,86 @@ priv fn layout_tool(call: Call, mut draft: Option<hemaform.Building>) -> str {
     feedback
 }
 
-priv struct Draft {
-    base: Option<hemaform.Building> = .None,
-    proposal: Option<hemaform.Proposal> = .None,
-    model: Option<hemaform.Building> = .None,
+priv struct Session {
+    base: hemaform.Building,
+    design: Design,
+    pending: Option<hemaform.Proposal> = .None,
+    changed: bool = false,
+    steps: Vec<str> = [],
 }
 
-priv fn assistant(mut draft: Draft, prompt: str) -> () needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { RemoteError, std.json.Bad } {
-    let summary = match draft.base { .Some(b) => model_summary(b), .None => "" }
-    let messages = start_chat(prompt, summary)
-    for turn in 0..8 {
-        let reply = parse_reply(completion(chat_request(messages, summary.is_empty()))?)?
-        if reply.calls.len() == 0 {
-            std.sys.Stdio.eprintln(std.json.encode(reply.text))
-            return
+@derive(std.Json)
+priv struct Offer {
+    base: str,
+    model: hemaform.Building,
+    @std.Json(omit_empty)
+    look: Option<hemaform.RenderAtmosphere> = .None,
+    steps: Vec<str>,
+}
+
+priv const TURN_LIMIT: u64 = 24
+
+priv fn assistant_session(move base: hemaform.Building) -> Session {
+    let model = design_copy(base)
+    Session { base: move base, design: Design { model: move model } }
+}
+
+priv fn session_call(mut s: Session, call: Call) -> str {
+    if call.name == "inspect" { return inspect_element(s.design.model, call.arguments) }
+    if call.name == "summary" { return model_summary(s.design.model) }
+    if call.name == "check_design" { return design_check(s.design.model) }
+    if call.name == "preview" && !s.changed { return call_tool(s.base, call, mut s.pending) }
+    if call.name != "preview" && !design_mutates(call.name) { return "Error: unknown tool ${call.name}." }
+    if s.pending.take() is .Some(proposal) {
+        let folded = try { Option.Some(hemaform.evaluate_proposal(s.design.model, proposal)?) } catch {
+            _ => .None,
         }
-        if reply.calls.len() > 16 { fail .Rejected }
-        let results: Vec<str> = []
-        for call in reply.calls {
-            let result = match draft.base {
-                .Some(b) => call_tool(b, call, mut draft.proposal),
-                .None => layout_tool(call, mut draft.model),
+        if folded is .Some(model) {
+            s.design.model = design_copy(model)
+            s.changed = true
+        }
+    }
+    if call.name == "preview" {
+        let pending: Option<hemaform.Proposal> = .None
+        let report = call_tool(s.design.model, call, mut pending)
+        if move pending is .Some(proposal) {
+            let edited = try { Option.Some(hemaform.evaluate_proposal(s.design.model, proposal)?) } catch {
+                _ => .None,
             }
-            results.push(move result)
+            if edited is .Some(model) { s.design.model = design_copy(model) }
         }
-        messages = continue_chat(messages, reply, results.view_of())
+        return report
+    }
+    let (report, next, _) = design_run(s.design, call.name, call.arguments)
+    if move next is .Some(design) {
+        s.design = move design
+        s.changed = true
+    }
+    report
+}
+
+priv fn assistant_turn(mut s: Session, mut messages: str, body: str) -> bool needs { std.sys.Stdio } fails { RemoteError, std.json.Bad } {
+    let reply = parse_reply(body)?
+    if reply.calls.len() == 0 {
+        std.sys.Stdio.eprintln(std.json.encode(reply.text))
+        return true
+    }
+    if reply.calls.len() > 16 { fail .Rejected }
+    let results: Vec<str> = []
+    for call in reply.calls {
+        std.sys.Stdio.eprintln("> ${call.name}")
+        results.push(session_call(mut s, call))
+        s.steps.push(call.name.clone())
+    }
+    messages = continue_chat(messages, reply, results.view_of())
+    false
+}
+
+priv fn assistant(mut s: Session, prompt: str) -> () needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { RemoteError, std.json.Bad } {
+    let summary = if s.base.walls.is_empty() && !s.base.has_solids() { "" } else { model_summary(s.base) }
+    let messages = start_chat(prompt, summary)
+    for turn in 0..TURN_LIMIT {
+        if assistant_turn(mut s, mut messages, completion(chat_request(messages))?)? { return }
     }
     fail .Rejected
 }
@@ -67,27 +122,30 @@ priv fn run_assistant(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, s
         return 2
     }
     let source = ""
-    let draft = Draft {}
+    let base = design_empty()
     if !create {
         source = std.sys.Fs.read_text(args[1]) catch {
             std.Malformed {} => { std.sys.Stdio.eprintln("Invalid file encoding."); return 2 },
             _ => ?,
         }
-        let b = std.json.decode<hemaform.Building>(source) ?? { std.sys.Stdio.eprintln("Invalid building file."); return 2 }
-        let blocks = b.blocks() ?? { std.sys.Stdio.eprintln("Invalid building."); return 2 }
-        if blocks.is_empty() && !b.has_solids() { std.sys.Stdio.eprintln("Empty building."); return 2 }
-        draft.base = .Some(move b)
+        base = std.json.decode<hemaform.Building>(source) ?? { std.sys.Stdio.eprintln("Invalid building file."); return 2 }
+        if !base.walls.is_empty() || base.has_solids() {
+            let _blocks = base.blocks() ?? { std.sys.Stdio.eprintln("Invalid building."); return 2 }
+        }
+        if args[0] == "propose" && base.walls.is_empty() && !base.has_solids() { std.sys.Stdio.eprintln("Empty building."); return 2 }
     }
+    let session = assistant_session(move base)
+    let layout: Option<hemaform.Building> = .None
     try {
         match args[0] {
-            "propose" => draft.proposal = .Some(std.json.decode<hemaform.Proposal>(args[2])?),
+            "propose" => session.pending = .Some(std.json.decode<hemaform.Proposal>(args[2])?),
             "layout" => {
                 let call = Call { id: "local", name: "layout", arguments: args[1].clone() }
-                let result = layout_tool(call, mut draft.model)
+                let result = layout_tool(call, mut layout)
                 std.sys.Stdio.eprintln(result)
-                if draft.model is .None { return 2 }
+                if layout is .None { return 2 }
             },
-            _ => assistant(mut draft, args[count - 1])?,
+            _ => assistant(mut session, args[count - 1])?,
         }
     } catch {
         RemoteError.MissingKey => { std.sys.Stdio.eprintln("Set DEEPSEEK_API_KEY in your environment."); return 2 },
@@ -97,12 +155,21 @@ priv fn run_assistant(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, s
         RemoteError.Rejected => { std.sys.Stdio.eprintln("Request rejected or tool limit exceeded."); return 2 },
         std.json.Bad { .. } => { std.sys.Stdio.eprintln("Invalid proposal or incomplete assistant response."); return 2 },
     }
-    if draft.model is .Some(model) {
+    if args[0] == "design" && session.changed { layout = .Some(design_copy(session.design.model)) }
+    if layout is .Some(model) {
         std.sys.Stdio.write_out(std.json.encode_pretty(model))?
         return 0
     }
-    let .Some(b) = move draft.base else { std.sys.Stdio.eprintln("No layout proposed."); return 1 }
-    let .Some(proposal) = move draft.proposal else { std.sys.Stdio.eprintln("No changes proposed."); return 1 }
+    if create { std.sys.Stdio.eprintln("No layout proposed."); return 1 }
+    if session.changed || session.design.look is .Some(_) {
+        let Session { design, steps, .. } = move session
+        let Design { model, look } = move design
+        let offer = Offer { base: hemaform.review_key(source), model: move model, look: move look, steps: move steps }
+        std.sys.Stdio.write_out(std.json.encode_pretty(offer))?
+        return 0
+    }
+    let b = design_copy(session.base)
+    let .Some(proposal) = move session.pending else { std.sys.Stdio.eprintln("No changes proposed."); return 1 }
     let diff = hemaform.describe(b, proposal) ?? { std.sys.Stdio.eprintln("Invalid changes. No review created."); return 2 }
     std.sys.Stdio.eprintln(diff)
     let review = hemaform.Review { base: hemaform.review_key(source), proposal: move proposal }

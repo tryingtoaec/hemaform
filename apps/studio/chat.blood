@@ -4,9 +4,21 @@ priv const CHAT_POLL_NS: i64 = 100_000_000
 
 pub struct ChatExchange { prompt: str, reply: str = "" }
 
-priv struct ChatJob { child: Option<std.sys.IoChild> = .None }
+priv struct ChatJob { child: Option<std.sys.IoChild> = .None, err: std.bytes.Bytes = std.bytes.Bytes.new() }
 
-pub struct ChatOffer { review: hemaform.Review, diff: str }
+@derive(std.Json)
+priv struct ChatDesign {
+    base: str,
+    model: hemaform.Building,
+    look: Option<hemaform.RenderAtmosphere> = .None,
+    steps: Vec<str>,
+}
+
+pub struct ChatOffer {
+    review: Option<hemaform.Review> = .None,
+    design: Option<ChatDesign> = .None,
+    diff: str,
+}
 
 pub struct Chat {
     draft: str = "",
@@ -14,16 +26,28 @@ pub struct Chat {
     log: Vec<ChatExchange> = [],
     busy: bool = false,
     offer: Option<ChatOffer> = .None,
+    sent: str = "",
+    source: str = "",
+    scratch: str = "",
+    step: str = "",
+    applied: Option<u64> = .None,
+    air: Option<hemaform.RenderAtmosphere> = .None,
 }
 
 pub enum ChatEvent {
     Type { text: str },
+    Suggest { text: str },
     Send,
     Cancel,
     Poll,
     Preview,
+    Compare,
+    Accept,
+    Reject,
     Dismiss,
 }
+
+priv const CHAT_IDEAS: [str; 2] = ["Two bedroom house, 90 m2", "Add a pool terrace"]
 
 priv fn chat_panel(s: Studio, mut v: ui.View<Msg>) {
     let st = inspector_styles(mut v)
@@ -31,7 +55,7 @@ priv fn chat_panel(s: Studio, mut v: ui.View<Msg>) {
     let box = ui.Box { style: panel, w: .Fixed { pt: INSPECTOR_WIDTH }, h: .Fill, gap: 10.0 }
     v.col("chat", box.with_pad_all(INSPECTOR_PAD)) { mut v =>
         inspector_eyebrow(mut v, st, "eyebrow", "ASSISTANT")
-        v.text("about", "DeepSeek reads the saved file and proposes changes. Each message is a new request. Set DEEPSEEK_API_KEY before starting Studio.", st.context)
+        v.text("about", "Describe a house or a change. DeepSeek proposes, you preview and decide. Set DEEPSEEK_API_KEY before starting Studio.", st.context)
         v.scroll("log", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
             let count = s.chat.log.len()
             for i in 0..count {
@@ -42,7 +66,8 @@ priv fn chat_panel(s: Studio, mut v: ui.View<Msg>) {
                     v.text("prompt", exchange.prompt, st.label)
                     v.text("model", "ASSISTANT", st.unit)
                     let waiting = exchange.reply == "" && i == 0 && s.chat.busy
-                    v.text("reply", if waiting { "Working…" } else { exchange.reply }, st.context)
+                    let pending = if s.chat.step == "" { "Working…" } else { "Running ${s.chat.step}…" }
+                    v.text("reply", if waiting { pending } else { exchange.reply.clone() }, st.context)
                 }
             }
         }
@@ -60,7 +85,29 @@ priv fn chat_panel(s: Studio, mut v: ui.View<Msg>) {
                     Msg.ChatEvent { event: .Preview })
             }
         }
+        if chat_applied(s) is .Some(mark) {
+            inspector_rule(mut v, st, "shown")
+            v.row("compare", ui.Box { h: .Fixed { pt: INSPECTOR_ROW }, gap: 4.0, align: .Center }) { mut v =>
+                v.button_box("toggle", if s.cursor == mark { "Show before" } else { "Show after" }, .Fill,
+                    .Fixed { pt: INSPECTOR_STEP }, st.cancel, Msg.ChatEvent { event: .Compare })
+                v.button_box("reject", "Reject", .Fixed { pt: 60.0 }, .Fixed { pt: INSPECTOR_STEP }, st.cancel,
+                    Msg.ChatEvent { event: .Reject })
+                v.button_box("accept", "Accept", .Fixed { pt: 60.0 }, .Fixed { pt: INSPECTOR_STEP }, st.apply,
+                    Msg.ChatEvent { event: .Accept })
+            }
+        }
         if s.chat.notice != "" { v.text("notice", s.chat.notice, st.picked_meta) }
+        if !s.chat.busy && s.chat.offer is .None {
+            v.col("ideas", ui.Box { gap: 4.0 }) { mut v =>
+                for i in 0..CHAT_IDEAS.len() {
+                    let idea = CHAT_IDEAS[i]
+                    v.col_ix(i, ui.Box {}) { mut v =>
+                        v.button_box("idea", idea, .Fill, .Fixed { pt: INSPECTOR_STEP }, st.cancel,
+                            Msg.ChatEvent { event: .Suggest { text: idea.clone() } })
+                    }
+                }
+            }
+        }
         v.row("compose", ui.Box { h: .Fixed { pt: INSPECTOR_ROW }, gap: 4.0, align: .Center }) { mut v =>
             let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: INSPECTOR_STEP }, style: st.input }
             v.field("input", "Message", s.chat.draft, spec) { move text => Msg.ChatEvent { event: .Type { text } } }
@@ -74,14 +121,22 @@ priv fn chat_panel(s: Studio, mut v: ui.View<Msg>) {
 priv fn chat_update(mut s: Studio, move event: ChatEvent, mut cmds: ui.Cmds<Msg>, mut job: ChatJob) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     match move event {
         .Type { text } => s.chat.draft = move text,
+        .Suggest { text } => {
+            s.chat.draft = move text
+            chat_send(mut s, mut cmds, mut job)
+        },
         .Send => chat_send(mut s, mut cmds, mut job),
         .Cancel => {
             chat_cancel(mut job)
+            chat_clean(mut s)
             s.chat.busy = false
             chat_reply(mut s, "Cancelled.")
         },
         .Poll => chat_poll(mut s, mut cmds, mut job),
         .Preview => chat_preview(mut s),
+        .Compare => chat_compare(mut s),
+        .Accept => chat_accept(mut s),
+        .Reject => chat_reject(mut s),
         .Dismiss => { s.chat.offer = .None; s.chat.notice = "" },
     }
 }
@@ -90,31 +145,62 @@ priv fn chat_send(mut s: Studio, mut cmds: ui.Cmds<Msg>, mut job: ChatJob) needs
     if s.chat.busy { return }
     let prompt = s.chat.draft.trim()
     if prompt == "" { return }
-    if !chat_saved(mut s) { return }
     let key = std.sys.Env.var("DEEPSEEK_API_KEY") ?? ""
     if key.is_empty() {
         s.chat.notice = "No API key. Quit, set DEEPSEEK_API_KEY in your environment and start Studio again."
         return
     }
-    try { chat_launch(mut job, s.path, prompt)? } catch {
+    let target = chat_source(mut s)
+    if target == "" { return }
+    job.err = std.bytes.Bytes.new()
+    try { chat_launch(mut job, target, prompt)? } catch {
         std.sys.IoError { .. } | std.NotFound {} => {
+            chat_clean(mut s)
             s.chat.notice = "Could not start hemaform. Build it next to the studio binary."
             return
         },
     }
+    s.chat.sent = std.json.encode(s.building)
     s.chat.busy = true
     s.chat.offer = .None
+    s.chat.applied = .None
+    s.chat.step = ""
     s.chat.notice = ""
     s.chat.draft = ""
     s.chat.log.push(ChatExchange { prompt: move prompt })
     chat_wait(mut cmds)
 }
 
-priv fn chat_saved(mut s: Studio) -> bool needs { std.sys.Fs } {
-    if s.dirty {
-        s.chat.notice = "Save or discard your changes first. The assistant works on the saved file."
-        return false
+priv fn chat_source(mut s: Studio) -> str needs { std.sys.Env, std.sys.Fs } {
+    chat_clean(mut s)
+    if s.path != "" && !s.dirty {
+        if !chat_saved(mut s) { return "" }
+        s.chat.source = s.saved.clone()
+        return s.path.clone()
     }
+    let text = std.json.encode_pretty(s.building)
+    text.push("\n")
+    let digest = hemaform.review_key(text)
+    let path = std.path.join(std.sys.temp_dir(), "hemaform-chat-${digest[0..16]}.json")
+    try { std.sys.write_text(path, text)? } catch {
+        std.sys.IoError { .. } => {
+            s.chat.notice = "Could not write a temporary copy of the project."
+            return ""
+        },
+    }
+    s.chat.source = move text
+    s.chat.scratch = path.clone()
+    path
+}
+
+priv fn chat_clean(mut s: Studio) needs { std.sys.Fs } {
+    if s.chat.scratch == "" { return }
+    try { std.sys.Fs.remove_tree(s.chat.scratch)? } catch { std.sys.IoError { .. } => () }
+    s.chat.scratch = ""
+}
+
+priv fn chat_saved(mut s: Studio) -> bool needs { std.sys.Fs } {
+    if s.path == "" || s.dirty { return true }
     let current = try { std.sys.Fs.read_text(s.path)? == s.saved } catch {
         std.sys.IoError { .. } | std.Malformed {} => false,
     }
@@ -128,7 +214,7 @@ priv fn chat_launch(mut job: ChatJob, path: str, prompt: str) -> () needs { std.
     std.sys.arg(mut command, "ask")
     std.sys.arg(mut command, path)
     std.sys.arg(mut command, prompt)
-    command.timeout_ns = 180_000_000_000
+    command.timeout_ns = 600_000_000_000
     let options = std.sys.SpawnOptions.piped()
     options.stdin = .Null
     let child = std.sys.spawn_io(command, options)?
@@ -147,27 +233,43 @@ priv fn chat_wait(mut cmds: ui.Cmds<Msg>) {
     cmds.after(std.time.Duration { ns: CHAT_POLL_NS }, Msg.ChatEvent { event: .Poll })
 }
 
-priv fn chat_poll(mut s: Studio, mut cmds: ui.Cmds<Msg>, mut job: ChatJob) needs { std.sys.Process } {
+priv fn chat_poll(mut s: Studio, mut cmds: ui.Cmds<Msg>, mut job: ChatJob) needs { std.sys.Fs, std.sys.Process } {
     if !s.chat.busy { return }
     let .Some(child) = move std.mem.replace(mut job.child, .None) else { return }
     let status = try { child.wait_within(100_000)? } catch {
         std.sys.IoError { .. } => {
             child.abort()
+            chat_clean(mut s)
             s.chat.busy = false
             chat_reply(mut s, "Request timed out or failed.")
             return
         },
     }
     if status is .None {
+        try { while child.read_stderr_within(mut job.err, 0)? > 0 {} } catch { std.sys.IoError { .. } => () }
+        chat_progress(mut s, job.err.view_of())
         if move std.mem.replace(mut job.child, .Some(move child)) is .Some(old) { old.abort() }
         chat_wait(mut cmds)
         return
     }
     s.chat.busy = false
+    chat_clean(mut s)
     let output = try { child.close()? } catch {
         std.sys.IoError { .. } => { chat_reply(mut s, "Cannot read assistant response."); return },
     }
-    chat_finish(mut s, output.status, output.stdout, output.stderr)
+    let early = job.err.to_str() catch { std.Malformed {} => "" }
+    chat_finish(mut s, output.status, output.stdout, "$early${output.stderr}")
+}
+
+priv fn chat_progress(mut s: Studio, stderr: [u8]) {
+    let start: u64 = 0
+    for i in 0..stderr.len() {
+        if stderr[i] != '\n' { continue }
+        if i > start + 2 && stderr[start] == '>' {
+            s.chat.step = std.text.from_utf8_slice(stderr[start + 2..i]) catch { std.Malformed {} => "" }
+        }
+        start = i + 1
+    }
 }
 
 priv fn chat_reply(mut s: Studio, move reply: str) {
@@ -177,16 +279,21 @@ priv fn chat_reply(mut s: Studio, move reply: str) {
 }
 
 priv fn chat_answer(stderr: str) -> str {
-    let first = stderr.split("\n")
-    if first.len() > 0 {
-        try { return std.json.decode<str>(first[0])? } catch { std.json.Bad { .. } => () }
+    for line in stderr.split("\n") {
+        if line.starts_with("> ") { continue }
+        try { return std.json.decode<str>(line)? } catch { std.json.Bad { .. } => () }
+        break
     }
     stderr.trim()
 }
 
 priv fn chat_finish(mut s: Studio, status: std.sys.Exit, stdout: str, stderr: str) {
+    if s.chat.sent == "" {
+        s.chat.sent = std.json.encode(s.building)
+        s.chat.source = s.saved.clone()
+    }
     if status == .Code(0) {
-        let offer = try { chat_offer(s.saved, stdout)? } catch {
+        let offer = try { chat_offer(s.chat.source, stdout)? } catch {
             std.json.Bad { .. } | hemaform.BuildingError.Conflict | hemaform.BuildingError.Collision
             | hemaform.BuildingError.Opening | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel
             | hemaform.BuildingError.MissingWall | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate
@@ -206,31 +313,123 @@ priv fn chat_finish(mut s: Studio, status: std.sys.Exit, stdout: str, stderr: st
     }
 }
 
-priv fn chat_offer(saved: str, stdout: str) -> ChatOffer fails { std.json.Bad, hemaform.BuildingError } {
+priv fn chat_offer(source: str, stdout: str) -> ChatOffer fails { std.json.Bad, hemaform.BuildingError } {
+    let value = std.json.decode<std.json.Value>(stdout)?
+    if value.get_view("model") is .Some(_) {
+        let design = std.json.decode<ChatDesign>(stdout)?
+        if design.base != hemaform.review_key(source) { fail hemaform.BuildingError.Conflict }
+        let _checked = modeled(design.model)?
+        let next = design.model
+        let diff = "${next.levels.len()} levels, ${next.walls.len()} walls, ${next.openings.len()} openings\n${std.text.join(design.steps.clone(), ", ")}"
+        return ChatOffer { design: .Some(move design), diff: move diff }
+    }
     let review = std.json.decode<hemaform.Review>(stdout)?
-    if review.base != hemaform.review_key(saved) { fail hemaform.BuildingError.Conflict }
-    let diff = hemaform.describe(std.json.decode<hemaform.Building>(saved)?, review.proposal)?
-    ChatOffer { review: move review, diff: move diff }
+    if review.base != hemaform.review_key(source) { fail hemaform.BuildingError.Conflict }
+    let diff = hemaform.describe(std.json.decode<hemaform.Building>(source)?, review.proposal)?
+    ChatOffer { review: .Some(move review), diff: move diff }
+}
+
+priv fn chat_swap(mut s: Studio, text: str) -> () fails { hemaform.BuildingError } {
+    let next = std.json.decode<hemaform.Building>(text) catch {
+        std.json.Bad { .. } => fail .Version,
+    }
+    let (blocks, solids) = modeled(next)?
+    s.building = move next
+    s.blocks = move blocks
+    s.solids = move solids
 }
 
 priv fn chat_preview(mut s: Studio) needs { std.sys.Fs } {
     if s.chat.offer is .None || !chat_saved(mut s) { return }
+    if std.json.encode(s.building) != s.chat.sent {
+        s.chat.notice = "The project changed since you asked. Ask again."
+        return
+    }
     let .Some(offer) = std.mem.replace(mut s.chat.offer, .None) else { return }
-    try { preview_review(mut s, offer.review)? } catch {
-        hemaform.BuildingError.Conflict => {
-            s.chat.notice = "This proposal is for an older version of the file. Ask again."
-            return
-        },
-        hemaform.BuildingError.Collision | hemaform.BuildingError.Opening | hemaform.BuildingError.Dimensions
-        | hemaform.BuildingError.MissingLevel | hemaform.BuildingError.MissingWall | hemaform.BuildingError.Version
-        | hemaform.BuildingError.Duplicate | hemaform.BuildingError.UnknownField => {
-            s.chat.notice = "The proposal does not fit this model."
-            return
-        },
+    let ChatOffer { review, design, .. } = move offer
+    let look: Option<hemaform.RenderAtmosphere> = .None
+    let chosen: u64 = 0
+    let after = ""
+    if move design is .Some(design) {
+        let ChatDesign { model, look: air, .. } = move design
+        after = std.json.encode(model)
+        look = move air
+    } else if move review is .Some(review) {
+        chosen = review.proposal.changes[0].id
+        let next = try { hemaform.evaluate_proposal(s.building, review.proposal)? } catch {
+            _ => { s.chat.notice = "The proposal does not fit this model."; return },
+        }
+        after = std.json.encode(next)
+    }
+    let before = s.chat.sent.clone()
+    try { chat_swap(mut s, after)? } catch {
+        _ => { s.chat.notice = "The proposal does not fit this model."; return },
+    }
+    record(mut s, .Model { before: move before, after: move after })
+    chat_frame(mut s)
+    s.cam.selected = chosen
+    s.chat.applied = .Some(s.cursor)
+    s.chat.air = .None
+    if look is .Some(air) {
+        s.chat.air = .Some(s.weather.air.clone())
+        chat_air(mut s, air)
     }
     clear_input(mut s)
     s.anchor = .None
     s.tip = .None
     s.hover = .None
-    s.chat.notice = "Preview shown. Use Save or Discard above."
+    s.notice = "Assistant preview"
+    s.chat.notice = "Preview shown. Nothing is saved."
+}
+
+priv fn chat_air(mut s: Studio, air: hemaform.RenderAtmosphere) {
+    s.weather.air = air.clone()
+    s.weather.touched = true
+    s.weather.edit += 1
+}
+
+priv fn chat_frame(mut s: Studio) {
+    let found = false
+    for level in s.building.levels { if level.id == s.cam.level { found = true } }
+    if !found && !s.building.levels.is_empty() { s.cam.level = s.building.levels[0].id }
+    s.cam.frame = .None
+    s.side.frame = .None
+}
+
+priv fn chat_applied(s: Studio) -> Option<u64> {
+    let .Some(mark) = s.chat.applied else { return .None }
+    if mark == 0 || s.history.len() != mark || (s.cursor != mark && s.cursor != mark - 1) { return .None }
+    if !(s.history[mark - 1] is .Model { .. }) { return .None }
+    .Some(mark)
+}
+
+priv fn chat_step_to(mut s: Studio, forward: bool) -> bool {
+    try { travel(mut s, forward)? } catch {
+        _ => { s.chat.notice = "Could not switch the preview."; return false },
+    }
+    chat_frame(mut s)
+    true
+}
+
+priv fn chat_compare(mut s: Studio) {
+    let .Some(mark) = chat_applied(s) else { return }
+    let after = s.cursor != mark
+    if chat_step_to(mut s, after) { s.chat.notice = if after { "Showing the proposal." } else { "Showing the model before." } }
+}
+
+priv fn chat_accept(mut s: Studio) {
+    let .Some(mark) = chat_applied(s) else { return }
+    if s.cursor != mark && !chat_step_to(mut s, true) { return }
+    s.chat.applied = .None
+    s.chat.air = .None
+    s.chat.notice = "Accepted. Save when ready; Undo reverts it."
+}
+
+priv fn chat_reject(mut s: Studio) {
+    let .Some(mark) = chat_applied(s) else { return }
+    if s.cursor == mark && !chat_step_to(mut s, false) { return }
+    s.history.truncate(s.cursor)
+    s.chat.applied = .None
+    if s.chat.air.take() is .Some(air) { chat_air(mut s, air) }
+    s.chat.notice = "Rejected."
 }

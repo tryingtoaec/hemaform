@@ -143,36 +143,55 @@ priv fn building_trim(b: Building, blocks: [Block], ends: [u64; 3], wells: [Bloc
 }
 
 priv fn building_reject_overlaps(blocks: [Block]) -> () fails { BuildingError } {
-    if blocks.len() == 0 { return }
-    let first = blocks[0]
-    let left = first.x
-    let right = first.x
-    let low = first.z
-    let high = first.z
-    let width: i64 = 0
-    let height: i64 = 0
-    for b in blocks {
-        if b.x < left { left = b.x }
-        if b.x + b.dx > right { right = b.x + b.dx }
-        if b.z < low { low = b.z }
-        if b.z + b.dz > high { high = b.z + b.dz }
-        width = width + b.dx
-        height = height + b.dz
+    if blocks.len() < 2 { return }
+    let stacked: Vec<Block> = [b for b in blocks]
+    stacked.sort_by_key { b => b.z }
+    let band: Vec<Block> = []
+    let top = stacked[0].z
+    for b in stacked {
+        if b.z >= top && !band.is_empty() {
+            building_sweep(mut band)?
+            band.clear()
+        }
+        top = std.num.max(top, b.z + b.dz)
+        band.push(b)
     }
-    if height * (right - left) < width * (high - low) {
-        let turned: Vec<Block> = [Block { host: b.host, x: b.z, y: b.y, z: b.x, dx: b.dz, dy: b.dy, dz: b.dx } for b in blocks]
-        building_sweep_x(turned.view_of())?
-    } else {
-        building_sweep_x(blocks)?
-    }
+    building_sweep(mut band)?
 }
 
-priv fn building_sweep_x(blocks: [Block]) -> () fails { BuildingError } {
-    let order: Vec<u64> = [i for i in 0..blocks.len()]
-    order.sort_by { i, j => blocks[i].x.cmp(blocks[j].x) }
+priv fn building_sweep(mut blocks: Vec<Block>) -> () fails { BuildingError } {
+    if blocks.len() < 2 { return }
+    let low = blocks[0]
+    let high = Block { x: low.x + low.dx, y: low.y + low.dy, z: low.z + low.dz, ..low }
+    let size = Block { dx: 0, dy: 0, dz: 0, ..low }
+    for b in blocks {
+        low.x = std.num.min(low.x, b.x)
+        low.y = std.num.min(low.y, b.y)
+        low.z = std.num.min(low.z, b.z)
+        high.x = std.num.max(high.x, b.x + b.dx)
+        high.y = std.num.max(high.y, b.y + b.dy)
+        high.z = std.num.max(high.z, b.z + b.dz)
+        size.dx += b.dx
+        size.dy += b.dy
+        size.dz += b.dz
+    }
+    let wide = high.x - low.x
+    let deep = high.y - low.y
+    let tall = high.z - low.z
+    if size.dy * wide < size.dx * deep && size.dy * tall <= size.dz * deep {
+        for i in 0..blocks.len() {
+            let b = blocks[i]
+            blocks[i] = Block { x: b.y, y: b.x, dx: b.dy, dy: b.dx, ..b }
+        }
+    } else if size.dz * wide < size.dx * tall {
+        for i in 0..blocks.len() {
+            let b = blocks[i]
+            blocks[i] = Block { x: b.z, z: b.x, dx: b.dz, dz: b.dx, ..b }
+        }
+    }
+    blocks.sort_by_key { b => b.x }
     let active: Vec<Block> = []
-    for next in order {
-        let b = blocks[next]
+    for b in blocks {
         let index: u64 = 0
         while index < active.len() {
             let a = active[index]
@@ -274,7 +293,9 @@ pub fn Building.geometry(b: Building) -> (Vec<Block>, Vec<Solid>) fails { Buildi
             let .Some(upper) = levels.lookup(stair.upper) else { fail .MissingLevel }
             let first = blocks.len()
             stair_blocks(mut blocks, stair, lower, upper)?
-            wells.push(building_bounds(blocks.view_of()[first..]))
+            let shut: Vec<Block> = [blocks[i] for i in 0..walls_end]
+            stair_open_sides(mut blocks, stair, first, shut.view_of())
+            for well in stair_wells(stair, blocks.view_of()[first..]) { wells.push(well) }
         }
     }
     let members_start = blocks.len()
@@ -303,8 +324,415 @@ pub fn Building.geometry(b: Building) -> (Vec<Block>, Vec<Solid>) fails { Buildi
         blocks = building_trim(b, blocks.view_of(), [walls_end, plates_end, members_start], wells.view_of(), columns.view_of())?
     }
     building_reject_overlaps(blocks.view_of())?
+    check_items(b, mut ids, levels)?
     if !b.has_solids() { return (move blocks, []) }
     check_solid_inputs(b, mut ids, levels)?
     let solids = b.solids(blocks.view_of())?
     (move blocks, move solids)
+}
+
+pub fn Building.wall_after(b: Building, id: u64, mut cursor: u64) -> Option<Partition> {
+    let count = b.walls.len()
+    let from = std.num.min(cursor, count)
+    for at in from..count {
+        if b.walls[at].id == id {
+            cursor = at
+            return .Some(b.walls[at])
+        }
+    }
+    for at in 0..from {
+        if b.walls[at].id == id {
+            cursor = at
+            return .Some(b.walls[at])
+        }
+    }
+    .None
+}
+
+const MASSING_REACH: u64 = 512
+
+pub struct Massing {
+    ready: bool = false,
+    levels: Vec<Level> = [],
+    walls: Vec<Partition> = [],
+    openings: Vec<Aperture> = [],
+    plates: Vec<Plate> = [],
+    fixed: str = "",
+    wells: Vec<Block> = [],
+    columns: Vec<Block> = [],
+    rails: Vec<Block> = [],
+    ids: Map<u64, bool> = Map.new(),
+    spans: Vec<u64> = [],
+    slabs: u64 = 0,
+    blocks: Vec<Block> = [],
+}
+
+pub fn Massing.update(mut m: Massing, b: Building, mut blocks: Vec<Block>, mut solids: Vec<Solid>) -> () fails { BuildingError } {
+    if massing_patch(mut m, b) {
+        solids.clear()
+    } else {
+        let (fresh, shaped) = b.geometry()?
+        massing_capture(mut m, b, move fresh)
+        solids = move shaped
+    }
+    blocks.clear()
+    blocks.append_copy(m.blocks)
+}
+
+priv fn massing_fixed(b: Building) -> str {
+    let text = std.json.encode(b.stairs)
+    text.push(std.json.encode(b.members))
+    text.push(std.json.encode(b.objects))
+    text
+}
+
+priv fn massing_level(levels: [Level], id: u64) -> Option<Level> {
+    for level in levels {
+        if level.id == id { return .Some(level) }
+    }
+    .None
+}
+
+priv fn massing_same_wall(a: Partition, b: Partition) -> bool {
+    a.id == b.id && a.level == b.level && a.x == b.x && a.y == b.y && a.vertical == b.vertical && a.span == b.span && a.thickness == b.thickness
+}
+
+priv fn massing_same_opening(a: Aperture, b: Aperture) -> bool {
+    a.id == b.id && a.host == b.host && a.offset == b.offset && a.width == b.width && a.sill == b.sill && a.height == b.height
+}
+
+priv fn massing_same_plate(a: Plate, b: Plate) -> bool {
+    a.id == b.id && a.level == b.level && a.roof == b.roof && a.x == b.x && a.y == b.y && a.width == b.width && a.depth == b.depth && a.thickness == b.thickness
+}
+
+priv fn massing_capture(mut m: Massing, b: Building, move blocks: Vec<Block>) {
+    m.blocks = move blocks
+    m.ready = false
+    if b.has_solids() { return }
+    let ids: Map<u64, bool> = Map.new()
+    let levels: Map<u64, Level> = Map.new()
+    for level in b.levels {
+        ids.insert(level.id, true)
+        levels.insert(level.id, level)
+    }
+    let walls: Map<u64, bool> = Map.new()
+    for wall in b.walls {
+        ids.insert(wall.id, true)
+        walls.insert(wall.id, true)
+    }
+    for a in b.openings { ids.insert(a.id, true) }
+    let plates: Map<u64, bool> = Map.new()
+    for plate in b.plates {
+        ids.insert(plate.id, true)
+        plates.insert(plate.id, true)
+    }
+    m.columns.clear()
+    m.wells.clear()
+    m.rails.clear()
+    if b.members is .Some(parts) {
+        for p in parts {
+            ids.insert(p.id, true)
+            if p.kind == "column" { m.columns.push(Block { host: p.id, x: p.x, y: p.y, z: p.z, dx: p.dx, dy: p.dy, dz: p.dz }) }
+        }
+    }
+    if b.stairs is .Some(stairs) {
+        let steps: Vec<Block> = []
+        for stair in stairs {
+            ids.insert(stair.id, true)
+            let .Some(lower) = levels.lookup(stair.level) else { return }
+            let .Some(upper) = levels.lookup(stair.upper) else { return }
+            for well in stair_wells(stair, m.blocks.view_of()) { m.wells.push(well) }
+            if !(stair.rails ?? false) { continue }
+            steps.clear()
+            stair_blocks(mut steps, stair, lower, upper) catch { _ => return }
+            let bounds = building_bounds(steps.view_of())
+            m.rails.push(Block { x: bounds.x - STAIR_RAIL, y: bounds.y - STAIR_RAIL, dx: bounds.dx + 2 * STAIR_RAIL, dy: bounds.dy + 2 * STAIR_RAIL, ..bounds })
+        }
+    }
+    if b.objects is .Some(items) {
+        for item in items { ids.insert(item.id, true) }
+    }
+    m.ids = move ids
+    let at: u64 = 0
+    m.spans.clear()
+    for wall in b.walls {
+        let from = at
+        while at < m.blocks.len() && m.blocks[at].host == wall.id { at += 1 }
+        m.spans.push(at - from)
+    }
+    let under = at
+    while at < m.blocks.len() && plates.contains(m.blocks[at].host) { at += 1 }
+    m.slabs = at - under
+    m.levels = b.levels.clone()
+    m.walls = b.walls.clone()
+    m.openings = b.openings.clone()
+    m.plates = b.plates.clone()
+    m.fixed = massing_fixed(b)
+    m.ready = true
+}
+
+priv fn massing_clear(old: [Block], fresh: [Block], reach: Block) -> bool {
+    for a in old {
+        if !building_overlaps(a, reach) { continue }
+        for c in fresh {
+            if building_overlaps(a, c) { return false }
+        }
+    }
+    true
+}
+
+priv fn massing_beside_rail(rails: [Block], levels: [Level], wall: Partition) -> bool {
+    if rails.is_empty() { return false }
+    let .Some(level) = massing_level(levels, wall.level) else { return true }
+    let body = Block {
+        host: wall.id, x: wall.x, y: wall.y, z: level.elevation, dz: level.height,
+        dx: if wall.vertical { wall.thickness } else { wall.span }, dy: if wall.vertical { wall.span } else { wall.thickness },
+    }
+    for rail in rails {
+        if building_overlaps(body, rail) { return true }
+    }
+    false
+}
+
+priv fn massing_wall_piece(wall: Partition, level: Level, mut cuts: Vec<Aperture>, columns: [Block], mut out: Vec<Block>) -> () fails { BuildingError } {
+    building_check_position(wall.x)?
+    building_check_position(wall.y)?
+    building_check_size(wall.span)?
+    building_check_size(wall.thickness)?
+    for a in cuts {
+        if a.offset < 0 || a.width <= 0 || a.width > wall.span || a.offset > wall.span - a.width
+            || a.sill < 0 || a.height <= 0 || a.height > level.height || a.sill > level.height - a.height { fail .Opening }
+    }
+    cuts.sort_by { p, q => p.offset.cmp(q.offset) }
+    let raw: Vec<Block> = []
+    building_cut_wall(mut raw, wall, level, cuts.view_of())?
+    for block in raw { building_carve(mut out, block, columns)? }
+}
+
+priv fn massing_slabs(b: Building, levels: [Level], wells: [Block], mut out: Vec<Block>) -> () fails { BuildingError } {
+    for plate in b.plates {
+        let .Some(level) = massing_level(levels, plate.level) else { fail .MissingLevel }
+        building_check_position(plate.x)?
+        building_check_position(plate.y)?
+        building_check_size(plate.width)?
+        building_check_size(plate.depth)?
+        building_check_size(plate.thickness)?
+        let z = if plate.roof { level.elevation + level.height } else { level.elevation - plate.thickness }
+        building_carve(mut out, Block { host: plate.id, x: plate.x, y: plate.y, z, dx: plate.width, dy: plate.depth, dz: plate.thickness }, wells)?
+    }
+}
+
+priv fn massing_patch(mut m: Massing, b: Building) -> bool {
+    if !m.ready || b.version != 2 || b.has_solids() || b.levels.len() != m.levels.len() || massing_fixed(b) != m.fixed { return false }
+    for i in 0..b.levels.len() {
+        let a = b.levels[i]
+        let c = m.levels[i]
+        if a.id != c.id || a.elevation != c.elevation || a.height != c.height { return false }
+    }
+    let count = b.walls.len()
+    let held = m.walls.len()
+    let limit = std.num.min(count, held)
+    let head: u64 = 0
+    while head < limit && massing_same_wall(m.walls[head], b.walls[head]) { head += 1 }
+    let tail: u64 = 0
+    while tail < limit - head && massing_same_wall(m.walls[held - 1 - tail], b.walls[count - 1 - tail]) { tail += 1 }
+    let was_end = held - tail
+    let now_end = count - tail
+    let many = std.num.min(b.openings.len(), m.openings.len())
+    let first: u64 = 0
+    while first < many && massing_same_opening(m.openings[first], b.openings[first]) { first += 1 }
+    let last: u64 = 0
+    while last < many - first && massing_same_opening(m.openings[m.openings.len() - 1 - last], b.openings[b.openings.len() - 1 - last]) { last += 1 }
+    let cut_end = m.openings.len() - last
+    let add_end = b.openings.len() - last
+    let reslab = b.plates.len() != m.plates.len()
+    if !reslab {
+        for i in 0..b.plates.len() {
+            if !massing_same_plate(m.plates[i], b.plates[i]) { reslab = true }
+        }
+    }
+    if head == was_end && head == now_end && first == cut_end && first == add_end && !reslab { return true }
+    if was_end - head > MASSING_REACH || now_end - head > MASSING_REACH || cut_end - first > MASSING_REACH || add_end - first > MASSING_REACH { return false }
+    let gone: Vec<u64> = []
+    let dropped: Map<u64, bool> = Map.new()
+    let before: Map<u64, u64> = Map.new()
+    for i in head..was_end {
+        let id = m.walls[i].id
+        gone.push(id)
+        dropped.insert(id, true)
+        before.insert(id, i)
+    }
+    let older: Map<u64, u64> = Map.new()
+    for i in first..cut_end {
+        let id = m.openings[i].id
+        gone.push(id)
+        older.insert(id, i)
+    }
+    if reslab {
+        for plate in m.plates { gone.push(plate.id) }
+    }
+    let freed: Map<u64, bool> = Map.new()
+    for id in gone { freed.insert(id, true) }
+    let added: Vec<u64> = [b.walls[j].id for j in head..now_end]
+    for i in first..add_end { added.push(b.openings[i].id) }
+    if reslab {
+        for plate in b.plates { added.push(plate.id) }
+    }
+    let claimed: Map<u64, bool> = Map.new()
+    for id in added {
+        if id == 0 || claimed.contains(id) || (m.ids.contains(id) && !freed.contains(id)) { return false }
+        claimed.insert(id, true)
+    }
+    let remade: Map<u64, bool> = Map.new()
+    for j in head..now_end {
+        let w = b.walls[j]
+        let present = before.lookup(w.id)
+        if present is .Some(_) { dropped.remove(w.id) }
+        if present is .Some(i) && massing_same_wall(m.walls[i], w) { continue }
+        if massing_level(m.levels.view_of(), w.level) is .None { return false }
+        remade.insert(w.id, true)
+    }
+    let hosts: Map<u64, bool> = Map.new()
+    let required: Vec<u64> = []
+    for i in first..add_end {
+        let a = b.openings[i]
+        if older.lookup(a.id) is .Some(k) && massing_same_opening(m.openings[k], a) {
+            older.remove(a.id)
+            continue
+        }
+        hosts.insert(a.host, true)
+        required.push(a.host)
+    }
+    for i in first..cut_end {
+        let a = m.openings[i]
+        if older.contains(a.id) { hosts.insert(a.host, true) }
+    }
+    let dirty: Vec<u64> = []
+    let slot: Map<u64, u64> = Map.new()
+    for j in 0..count {
+        let id = b.walls[j].id
+        if !remade.contains(id) && !hosts.contains(id) { continue }
+        slot.insert(id, dirty.len())
+        dirty.push(j)
+    }
+    for host in required {
+        if !slot.contains(host) { return false }
+    }
+    let cuts: Vec<Vec<Aperture>> = []
+    for _ in 0..dirty.len() { cuts.push([]) }
+    if !dirty.is_empty() || !dropped.is_empty() {
+        for a in b.openings {
+            if slot.lookup(a.host) is .Some(k) { cuts[k].push(a) }
+            else if dropped.contains(a.host) { return false }
+        }
+    }
+    let fresh: Vec<Block> = []
+    let made: Vec<u64> = []
+    for k in 0..dirty.len() {
+        let w = b.walls[dirty[k]]
+        let .Some(level) = massing_level(m.levels.view_of(), w.level) else { return false }
+        let from = fresh.len()
+        massing_wall_piece(w, level, mut cuts[k], m.columns.view_of(), mut fresh) catch { _ => return false }
+        made.push(fresh.len() - from)
+    }
+    let walled = fresh.len()
+    if reslab { massing_slabs(b, m.levels.view_of(), m.wells.view_of(), mut fresh) catch { _ => return false } }
+    if fresh.len() > MASSING_REACH { return false }
+    let starts: Vec<u64> = Vec.with_capacity(held + 1)
+    let total: u64 = 0
+    for i in 0..held {
+        starts.push(total)
+        total += m.spans[i]
+    }
+    starts.push(total)
+    let origin: Vec<u64> = []
+    let stale: Vec<bool> = [false for _ in 0..held]
+    for i in head..was_end {
+        if !dropped.contains(m.walls[i].id) { continue }
+        if massing_beside_rail(m.rails.view_of(), m.levels.view_of(), m.walls[i]) { return false }
+        stale[i] = true
+    }
+    for j in dirty {
+        let old = if j < head { j } else if j >= now_end { j - now_end + was_end } else { before.lookup(b.walls[j].id) ?? held }
+        if massing_beside_rail(m.rails.view_of(), m.levels.view_of(), b.walls[j]) { return false }
+        if old < held {
+            if massing_beside_rail(m.rails.view_of(), m.levels.view_of(), m.walls[old]) { return false }
+            stale[old] = true
+        }
+        origin.push(old)
+    }
+    if !fresh.is_empty() {
+        let reach = building_bounds(fresh.view_of())
+        let old = m.blocks.view_of()
+        let from: u64 = 0
+        for i in 0..held {
+            if !stale[i] { continue }
+            if !massing_clear(old[from..starts[i]], fresh.view_of(), reach) { return false }
+            from = starts[i + 1]
+        }
+        if !massing_clear(old[from..total], fresh.view_of(), reach) { return false }
+        let rest = if reslab { total + m.slabs } else { total }
+        if !massing_clear(old[rest..], fresh.view_of(), reach) { return false }
+        for i in 0..fresh.len() {
+            for j in i + 1..fresh.len() {
+                if building_overlaps(fresh[i], fresh[j]) { return false }
+            }
+        }
+    }
+    let still = count == held && (!reslab || fresh.len() - walled == m.slabs)
+    for j in head..now_end {
+        if still && m.walls[j].id != b.walls[j].id { still = false }
+    }
+    for k in 0..dirty.len() {
+        if still && made[k] != m.spans[origin[k]] { still = false }
+    }
+    if still {
+        let at: u64 = 0
+        for k in 0..dirty.len() {
+            let to = starts[dirty[k]]
+            for n in 0..made[k] { m.blocks[to + n] = fresh[at + n] }
+            at += made[k]
+        }
+        if reslab {
+            for n in 0..m.slabs { m.blocks[total + n] = fresh[walled + n] }
+        }
+    } else {
+        let out: Vec<Block> = Vec.with_capacity(m.blocks.len() + fresh.len())
+        let spans: Vec<u64> = Vec.with_capacity(count)
+        let at: u64 = 0
+        for j in 0..count {
+            if slot.lookup(b.walls[j].id) is .Some(k) {
+                for n in 0..made[k] { out.push(fresh[at + n]) }
+                at += made[k]
+                spans.push(made[k])
+                continue
+            }
+            let old = if j < head { j } else if j >= now_end { j - now_end + was_end } else { before.lookup(b.walls[j].id) ?? held }
+            for n in starts[old]..starts[old + 1] { out.push(m.blocks[n]) }
+            spans.push(m.spans[old])
+        }
+        if reslab {
+            for n in walled..fresh.len() { out.push(fresh[n]) }
+        } else {
+            for n in total..total + m.slabs { out.push(m.blocks[n]) }
+        }
+        for n in total + m.slabs..m.blocks.len() { out.push(m.blocks[n]) }
+        if reslab { m.slabs = fresh.len() - walled }
+        m.blocks = move out
+        m.spans = move spans
+    }
+    for id in gone { m.ids.remove(id) }
+    for id in added { m.ids.insert(id, true) }
+    if count == held {
+        for j in head..now_end { m.walls[j] = b.walls[j] }
+    } else {
+        m.walls = b.walls.clone()
+    }
+    if b.openings.len() == m.openings.len() {
+        for i in first..add_end { m.openings[i] = b.openings[i] }
+    } else {
+        m.openings = b.openings.clone()
+    }
+    if reslab { m.plates = b.plates.clone() }
+    true
 }

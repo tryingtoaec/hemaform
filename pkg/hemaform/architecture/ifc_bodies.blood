@@ -49,7 +49,8 @@ pub fn ifc_stair(mut f: IfcFile, stair: Stair, blocks: [Block], level: Level, st
     }
     let shape = ifc_body(mut f, solids)
     let guid = f.guid("stair", stair.id)
-    f.add("IFCSTAIR('${guid}',$$,'Stair ${stair.id}',$$,$$,#${place},#${shape},'${stair.id}',.HALF_TURN_STAIR.)")
+    let turn = match stair.shape ?? .U { .Straight => "STRAIGHT_RUN_STAIR", .L => "QUARTER_TURN_STAIR", .U => "HALF_TURN_STAIR" }
+    f.add("IFCSTAIR('${guid}',$$,'Stair ${stair.id}',$$,$$,#${place},#${shape},'${stair.id}',.${turn}.)")
 }
 
 pub fn ifc_member(mut f: IfcFile, member: Member, level: Level, storey_place: u64) -> u64 fails { BuildingError } {
@@ -110,8 +111,12 @@ fn ifc_outline_shape(mut f: IfcFile, ring: [P2], height: i64) -> u64 {
 }
 
 fn ifc_brep(mut f: IfcFile, s: Solid, elevation: f64) -> u64 {
+    ifc_brep_local(mut f, s, 0.0, 0.0, elevation, 1.0, 0.0)
+}
+
+fn ifc_brep_local(mut f: IfcFile, s: Solid, x: f64, y: f64, z: f64, c: f64, sn: f64) -> u64 {
     let shell = prism_shell(s)
-    let points: Vec<u64> = [f.add("IFCCARTESIANPOINT((${ifc_real(p[0])},${ifc_real(p[1])},${ifc_real(p[2] - elevation)}))") for p in shell.points]
+    let points: Vec<u64> = [f.add("IFCCARTESIANPOINT((${ifc_real((p[0] - x) * c + (p[1] - y) * sn)},${ifc_real((p[1] - y) * c - (p[0] - x) * sn)},${ifc_real(p[2] - z)}))") for p in shell.points]
     let faces = ""
     for face in shell.faces {
         let refs = ""
@@ -122,6 +127,78 @@ fn ifc_brep(mut f: IfcFile, s: Solid, elevation: f64) -> u64 {
     }
     let closed = f.add("IFCCLOSEDSHELL((${faces}))")
     f.add("IFCFACETEDBREP(#${closed})")
+}
+
+fn ifc_string(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c == 39 {
+            out.push("''")
+        } else if c == 92 {
+            out.push("\\\\")
+        } else if c >= 32 && c <= 126 {
+            std.text.push_scalar(mut out, c)
+        } else {
+            out.push(if c < 65536 { "\\X2\\" } else { "\\X4\\" })
+            let digits: u32 = if c < 65536 { 4 } else { 8 }
+            for i in 0..digits { std.text.push_scalar(mut out, "0123456789ABCDEF".byte(((c >> ((digits - 1 - i) * 4)) & 15).to_u64()).to_u32()) }
+            out.push("\\X0\\")
+        }
+    }
+    out
+}
+
+fn ifc_furnish(mut f: IfcFile, b: Building, levels: Map<u64, u64>, places: [u64], mut contents: Vec<str>) -> () fails { BuildingError } {
+    let .Some(items) = b.objects else { return }
+    for item in items {
+        let .Some(i) = levels.lookup(item.level) else { fail .MissingLevel }
+        let .Some(spec) = item_spec(item.kind) else { fail .UnknownField }
+        let elevation = b.levels[i].elevation
+        let radians = item.angle.to_f64() * (3.141592653589793 / 18000.0)
+        let c = if item.angle == 9000 || item.angle == 27000 { 0.0 } else { radians.cos() }
+        let sn = if item.angle == 0 || item.angle == 18000 { 0.0 } else { radians.sin() }
+        let origin = f.add("IFCCARTESIANPOINT((${item.x}.,${item.y}.,${item.z}.))")
+        let direction = f.add("IFCDIRECTION((${ifc_real(c)},${ifc_real(sn)},0.))")
+        let up = f.up
+        let frame = f.add("IFCAXIS2PLACEMENT3D(#${origin},#${up},#${direction})")
+        let place = f.add("IFCLOCALPLACEMENT(#${places[i]},#${frame})")
+        let solids = ""
+        for part in item_parts(item, elevation) {
+            ifc_append(mut solids, ifc_brep_local(mut f, part.solid, item.x.to_f64(), item.y.to_f64(), (elevation + item.z).to_f64(), c, sn))
+        }
+        let shape = if solids.is_empty() { "$$" } else { "#${ifc_brep_shape(mut f, solids)}" }
+        let guid = f.guid("object", item.id)
+        let product = f.add("${spec.ifc}('${guid}',$$,'${spec.title} ${item.id}',$$,'${item.kind}',#${place},${shape},'${item.id}',.${spec.predefined}.)")
+        ifc_append(mut contents[i], product)
+    }
+}
+
+fn ifc_rooms(mut f: IfcFile, b: Building, levels: Map<u64, u64>, places: [u64], storeys: [u64]) -> () fails { BuildingError } {
+    let .Some(notes) = b.notes else { return }
+    for i in 0..b.levels.len() {
+        let level = b.levels[i]
+        let rooms = [n.clone() for n in notes if n.kind == "room" && n.level == level.id && n.valid()]
+        if rooms.is_empty() { continue }
+        let regions = room_regions(b, level.id)
+        let used: Set<u64> = Set.new()
+        let spaces = ""
+        for n in rooms {
+            let at = note_point(b, n.points[0])
+            let shape = "$$"
+            for r in 0..regions.len() {
+                if used.contains(r) || regions[r].outline.is_empty() || !ifc_inside(regions[r].outline[0].view_of(), at) { continue }
+                used.insert(r)
+                shape = "#${ifc_outline_shape(mut f, regions[r].outline[0].view_of(), level.height)}"
+                break
+            }
+            let place = ifc_place(mut f, places[i], 0, 0, 0, false)
+            let guid = f.guid("room", n.id)
+            let name = if n.text is .Some(text) { ifc_string(text) } else { "" }
+            ifc_append(mut spaces, f.add("IFCSPACE('${guid}',$$,'${name}',$$,$$,#${place},${shape},$$,.ELEMENT.,.SPACE.,$$)"))
+        }
+        let relation = f.guid("rooms", level.id)
+        f.add("IFCRELAGGREGATES('${relation}',$$,$$,$$,#${storeys[i]},(${spaces}))")
+    }
 }
 
 fn ifc_brep_shape(mut f: IfcFile, items: str) -> u64 {

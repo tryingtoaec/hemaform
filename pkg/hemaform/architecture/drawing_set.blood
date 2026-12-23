@@ -189,7 +189,8 @@ priv fn plot_schedule(b: Building, first: u64) -> Vec<str> {
 priv fn plot_rooms(b: Building, first: u64) -> Vec<str> fails { BuildingError } {
     let rows = rooms_csv(b)?.lines()
     let sheets: Vec<str> = []
-    let columns: [(i64, str)] = [(16, "LEVEL"), (80, "ROOM"), (144, "AREA m2"), (232, "PERIMETER mm")]
+    let named = !rows.is_empty() && rows[0].ends_with(",name")
+    let columns: [(i64, str)] = [(16, "LEVEL"), (80, "ROOM"), (144, "AREA m2"), (232, "PERIMETER mm"), (300, if named { "NAME" } else { "" })]
     let s = ""
     for i in 1..rows.len() {
         let cells = rows[i].split(",")
@@ -201,6 +202,16 @@ priv fn plot_rooms(b: Building, first: u64) -> Vec<str> fails { BuildingError } 
         plot_text(mut s, 80, y, "R", cells[2])
         plot_text(mut s, 144, y, "R", plot_square_metres(area))
         plot_text(mut s, 232, y, "R", cells[4])
+        if named {
+            let name = std.text.join(cells.slice(5, cells.len()), ",")
+            if name.starts_with("\"") && name.len() >= 2 {
+                let inner = name[1..name.len() - 1].clone()
+                name = inner.replace("\"\"", "\"")
+            }
+            let text: str = ""
+            plot_string(mut text, name)
+            plot_text(mut s, 300, y, "R", text)
+        }
         if row == 31 || i + 1 == rows.len() {
             s.push("Q\n")
             sheets.push(std.mem.replace(mut s, ""))
@@ -213,8 +224,8 @@ pub fn drawing_pdf(b: Building, blocks: [Block], cut: i64) -> str fails { Buildi
     let pdf = DrawingSet { offsets: [] }
     pdf.object("<< /Type /Catalog /Pages 2 0 R >>")
     pdf.offsets.push(0)
-    pdf.object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
-    pdf.object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>")
+    pdf.object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    pdf.object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
     let page: u64 = 1
     for level in b.levels {
         let plan = plot_plan(b, blocks, level, cut, page)?
@@ -231,6 +242,609 @@ pub fn drawing_pdf(b: Building, blocks: [Block], cut: i64) -> str fails { Buildi
     for sheet in plot_rooms(b, page)? {
         pdf.page(sheet)
         page += 1
+    }
+    pdf.finish()
+}
+
+@derive(std.Json)
+pub struct Sheet { name: str, paper: str, landscape: bool, frames: Vec<SheetFrame> }
+
+@derive(std.Json)
+pub struct SheetFrame {
+    view: str, scale: i64, x: i64, y: i64, width: i64, height: i64,
+    level: u64, cut: i64, across_x: bool, flip: bool, pan_x: i64, pan_y: i64,
+}
+
+pub const SHEET_PAPERS: [str; 4] = ["A4", "A3", "A2", "A1"]
+pub const SHEET_SCALES: [i64; 7] = [20, 50, 75, 100, 150, 200, 500]
+pub const SHEET_MARGIN: i64 = 10
+pub const SHEET_TITLE: i64 = 30
+pub const SHEET_CAPTION: i64 = 14
+pub const SHEET_FRAME_MIN: i64 = 20
+priv const SHEET_GUTTER: i64 = 6
+
+pub fn sheet_size(paper: str, landscape: bool) -> (i64, i64) fails { BuildingError } {
+    let (short, long): (i64, i64) = match paper {
+        "A4" => (210, 297),
+        "A3" => (297, 420),
+        "A2" => (420, 594),
+        "A1" => (594, 841),
+        _ => fail .Dimensions,
+    }
+    if landscape { (long, short) } else { (short, long) }
+}
+
+pub fn sheet_area(sheet: Sheet) -> [i64; 4] fails { BuildingError } {
+    let (w, h) = sheet_size(sheet.paper, sheet.landscape)?
+    [SHEET_MARGIN, SHEET_MARGIN + SHEET_TITLE, w - SHEET_MARGIN, h - SHEET_MARGIN]
+}
+
+pub fn sheet_scaled(view: str) -> bool { view == "plan" || view == "section" || view == "north" || view == "south" || view == "east" || view == "west" }
+
+priv fn sheet_upright(view: str) -> bool { sheet_scaled(view) && view != "plan" }
+
+priv fn sheet_tabled(view: str) -> bool { view == "openings" || view == "rooms" }
+
+pub fn sheet_frame_fits(sheet: Sheet, f: SheetFrame) -> bool fails { BuildingError } {
+    let a = sheet_area(sheet)?
+    (f.scale > 0 || !sheet_scaled(f.view)) && f.width >= SHEET_FRAME_MIN && f.height >= SHEET_FRAME_MIN
+        && f.x >= a[0] && f.y >= a[1] && f.x + f.width <= a[2] && f.y + f.height <= a[3]
+}
+
+pub fn frame_title(b: Building, f: SheetFrame) -> str {
+    match f.view {
+        "plan" => {
+            let height: i64 = 0
+            for level in b.levels { if level.id == f.level { height = level.elevation } }
+            let below: Vec<i64> = []
+            for level in b.levels { if level.elevation < height && !below.contains(level.elevation) { below.push(level.elevation) } }
+            match below.len() { 0 => "Ground floor plan", 1 => "First floor plan", 2 => "Second floor plan", _ => "Upper floor plan" }
+        },
+        "section" => if f.across_x { "Section B-B" } else { "Section A-A" },
+        "north" => "North elevation",
+        "south" => "South elevation",
+        "east" => "East elevation",
+        "west" => "West elevation",
+        "render" => "Rendered view",
+        "openings" => "Door and window schedule",
+        "rooms" => "Room schedule",
+        _ => "Isometric view",
+    }
+}
+
+priv fn table_rows(mut out: Vec<DrawItem>, columns: [(f64, str)], rows: [Vec<str>], width: f64) {
+    let y: f64 = -5.0
+    for (x, label) in columns { page_word(mut out, x, y, 2.0, label.clone(), 0, .Faint, true) }
+    inked_line(mut out, P2 { x: 0.0, y: y - 2.0 }, P2 { x: width, y: y - 2.0 }, 0.35, .Line, false)
+    for row in rows {
+        y -= 6.0
+        for i in 0..std.num.min(row.len(), columns.len()) { page_word(mut out, columns[i].0, y - 1.0, 2.6, row[i].clone(), 0, .Line, false) }
+        inked_line(mut out, P2 { x: 0.0, y: y - 2.8 }, P2 { x: width, y: y - 2.8 }, 0.1, .Faint, false)
+    }
+}
+
+priv fn sheet_table(b: Building, view: str) -> Drawing fails { BuildingError } {
+    let out: Vec<DrawItem> = []
+    let rows: Vec<Vec<str>> = []
+    if view == "openings" {
+        for t in opening_types(b) {
+            let row: Vec<str> = [t.mark.clone(), opening_kind_name(t.kind).clone(), "${t.width}", "${t.height}", "${t.sill}", "${t.count}"]
+            rows.push(move row)
+        }
+        table_rows(mut out, [(0.0, "MARK"), (18.0, "TYPE"), (56.0, "WIDTH"), (76.0, "HEIGHT"), (96.0, "SILL"), (114.0, "QTY")], rows.view_of(), 126.0)
+    } else {
+        let lines = rooms_csv(b)?.lines()
+        for i in 1..lines.len() {
+            let cells = lines[i].split(",")
+            let area = try { std.num.parse_i64(cells[3])? } catch { _ => fail .Dimensions }
+            let name = if cells.len() > 5 { cells[5].replace("\"", "") } else { "Room ${cells[2]}" }
+            let row: Vec<str> = [cells[1].clone(), move name, "${plot_square_metres(area)} m2", cells[4].clone()]
+            rows.push(move row)
+        }
+        table_rows(mut out, [(0.0, "LEVEL"), (20.0, "ROOM"), (72.0, "AREA"), (100.0, "PERIMETER")], rows.view_of(), 126.0)
+    }
+    Drawing { items: move out }
+}
+
+pub fn frame_view(b: Building, blocks: [Block], solids: [Solid], f: SheetFrame) -> Drawing fails { BuildingError } {
+    match f.view {
+        "plan" => plan_view(b, blocks, f.level)?,
+        "section" => upright_view(b, blocks, solids, section_side(f.across_x, f.flip), .Some(f.cut), false)?,
+        "north" | "south" | "east" | "west" => upright_view(b, blocks, solids, f.view, .None, false)?,
+        "3d" => iso_view(b, blocks, solids)?,
+        "render" => Drawing { items: [] },
+        "openings" | "rooms" => sheet_table(b, f.view)?,
+        _ => fail .Dimensions,
+    }
+}
+
+priv fn drawn_extent(items: [DrawItem]) -> Option<[f64; 4]> {
+    let e: [f64; 4] = [f64.MAX, f64.MAX, -f64.MAX, -f64.MAX]
+    for item in items {
+        match item {
+            .Face { ring, .. } => for p in ring {
+                e[0] = e[0].min(p.x)
+                e[1] = e[1].min(p.y)
+                e[2] = e[2].max(p.x)
+                e[3] = e[3].max(p.y)
+            },
+            .Stroke { from, to, .. } => for p in [from, to] {
+                e[0] = e[0].min(p.x)
+                e[1] = e[1].min(p.y)
+                e[2] = e[2].max(p.x)
+                e[3] = e[3].max(p.y)
+            },
+            _ => {},
+        }
+    }
+    if e[0] > e[2] { .None } else { .Some(e) }
+}
+
+priv fn sheet_frame(view: str, level: u64, cut: i64) -> SheetFrame {
+    SheetFrame { view: view.clone(), scale: 0, x: 0, y: 0, width: 0, height: 0, level, cut, across_x: false, flip: false, pan_x: 0, pan_y: 0 }
+}
+
+priv fn sheet_sides(view: str) -> i64 { if sheet_upright(view) { 24 } else { 6 } }
+
+priv struct SheetGrid { paper: str, landscape: bool, scale: i64, columns: u64, score: f64 }
+
+priv fn grid_spans(extents: [[f64; 4]], views: [SheetFrame], scale: i64, columns: u64) -> (Vec<i64>, Vec<i64>) {
+    let rows = (views.len() + columns - 1) / columns
+    let wide: Vec<i64> = [0i64 for _ in 0..columns]
+    let tall: Vec<i64> = [0i64 for _ in 0..rows]
+    for i in 0..views.len() {
+        let e = extents[i]
+        let w = ((e[2] - e[0]) / scale.to_f64()).ceil().to_i64() + sheet_sides(views[i].view) * 2
+        let h = ((e[3] - e[1]) / scale.to_f64()).ceil().to_i64() + SHEET_CAPTION + 10
+        wide[i % columns] = std.num.max(wide[i % columns], w)
+        tall[i / columns] = std.num.max(tall[i / columns], h)
+    }
+    (move wide, move tall)
+}
+
+priv fn grid_total(spans: [i64]) -> i64 {
+    let sum: i64 = 0
+    for span in spans { sum += span }
+    sum
+}
+
+priv fn sheet_grid(extents: [[f64; 4]], views: [SheetFrame]) -> SheetGrid fails { BuildingError } {
+    let best = SheetGrid { paper: "A1", landscape: true, scale: 500, columns: 1, score: f64.MAX }
+    for p in 0..SHEET_PAPERS.len() {
+        for landscape in [true, false] {
+            let (width, height) = sheet_size(SHEET_PAPERS[p], landscape)?
+            let room_w = width - SHEET_MARGIN * 2
+            let room_h = height - SHEET_MARGIN * 2 - SHEET_TITLE
+            for n in 0..SHEET_SCALES.len() {
+                let scale = SHEET_SCALES[n]
+                for columns in 1..views.len() + 1 {
+                    let (wide, tall) = grid_spans(extents, views, scale, columns)
+                    let w = grid_total(wide.view_of()) + SHEET_GUTTER * (wide.len().to_i64() - 1)
+                    let h = grid_total(tall.view_of()) + SHEET_GUTTER * (tall.len().to_i64() - 1)
+                    if w > room_w || h > room_h { continue }
+                    let fill = (w * h).to_f64() / (room_w * room_h).to_f64()
+                    let miss = (0.65 - fill).max(fill - 0.82).max(0.0)
+                    let class: f64 = if scale <= 100 { 0.0 } else if scale <= 200 { 1.0 } else { 3.0 }
+                    let score = class * 10.0 + miss * 20.0 + p.to_f64() * 0.5 + n.to_f64() * 0.05 + if landscape { 0.0 } else { 0.3 } - fill * 0.1
+                    if score < best.score {
+                        best = SheetGrid { paper: SHEET_PAPERS[p].clone(), landscape, scale, columns, score }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn sheet_layout_grid(b: Building, blocks: [Block], solids: [Solid], name: str, move views: Vec<SheetFrame>, fixed: Option<(str, bool)>) -> Sheet fails { BuildingError } {
+    let extents: Vec<[f64; 4]> = []
+    for f in views {
+        let drawn = frame_view(b, blocks, solids, f)?
+        let e = drawn_extent(drawn.items.view_of()) ?? [0.0, 0.0, 1000.0, 1000.0]
+        if sheet_upright(f.view) {
+            e[1] = e[1].min(0.0)
+        }
+        extents.push(e)
+    }
+    let grid = sheet_grid(extents.view_of(), views.view_of())?
+    if fixed is .Some((paper, landscape)) {
+        grid.paper = paper.clone()
+        grid.landscape = landscape
+        let (width, height) = sheet_size(paper, landscape)?
+        for scale in SHEET_SCALES {
+            let found = false
+            for columns in 1..views.len() + 1 {
+                let (wide, tall) = grid_spans(extents.view_of(), views.view_of(), scale, columns)
+                if grid_total(wide.view_of()) + SHEET_GUTTER * (wide.len().to_i64() - 1) <= width - SHEET_MARGIN * 2
+                    && grid_total(tall.view_of()) + SHEET_GUTTER * (tall.len().to_i64() - 1) <= height - SHEET_MARGIN * 2 - SHEET_TITLE {
+                    grid.scale = scale
+                    grid.columns = columns
+                    found = true
+                    break
+                }
+            }
+            if found { break }
+        }
+    }
+    let (wide, tall) = grid_spans(extents.view_of(), views.view_of(), grid.scale, grid.columns)
+    let (width, height) = sheet_size(grid.paper, grid.landscape)?
+    let spare_x = width - SHEET_MARGIN * 2 - grid_total(wide.view_of())
+    let spare_y = height - SHEET_MARGIN * 2 - SHEET_TITLE - grid_total(tall.view_of())
+    let gx = std.num.max(spare_x / (wide.len().to_i64() + 1), 0)
+    let gy = std.num.max(spare_y / (tall.len().to_i64() + 1), 0)
+    let top = height - SHEET_MARGIN - gy
+    let scale = grid.scale.to_f64()
+    let frames: Vec<SheetFrame> = []
+    for row in 0..tall.len() {
+        let x = SHEET_MARGIN + gx
+        let y = std.num.max(top - tall[row], SHEET_MARGIN + SHEET_TITLE)
+        let below: f64 = 0.0
+        for column in 0..grid.columns {
+            let i = row * grid.columns + column
+            if i < views.len() && sheet_upright(views[i].view) { below = below.max(-extents[i][1] / scale) }
+        }
+        for column in 0..grid.columns {
+            let i = row * grid.columns + column
+            if i >= views.len() { break }
+            let f = views[i].clone()
+            f.scale = if sheet_scaled(f.view) { grid.scale } else { 0 }
+            f.x = x
+            f.y = y
+            f.width = std.num.min(wide[column], width - SHEET_MARGIN - x)
+            f.height = std.num.min(tall[row], height - SHEET_MARGIN - y)
+            if sheet_upright(f.view) {
+                let e = extents[i]
+                let middle = f.y.to_f64() + (SHEET_CAPTION.to_f64() + f.height.to_f64()) * 0.5
+                let ground = middle - (e[1] + e[3]) * 0.5 / scale
+                f.pan_y = (f.y.to_f64() + SHEET_CAPTION.to_f64() + 5.0 + below - ground).round().to_i64()
+            }
+            x += wide[column] + gx
+            frames.push(move f)
+        }
+        top = y - gy
+    }
+    for i in 0..frames.len() {
+        if frames[i].view != "section" { continue }
+        for j in 0..frames.len() {
+            if frames[j].view != section_side(frames[i].across_x, frames[i].flip) || j % grid.columns != i % grid.columns { continue }
+            frames[i].pan_x = frames[j].pan_x + (((extents[i][0] + extents[i][2]) - (extents[j][0] + extents[j][2])) * 0.5 / scale).round().to_i64()
+        }
+    }
+    Sheet { name: name.clone(), paper: grid.paper.clone(), landscape: grid.landscape, frames: move frames }
+}
+
+priv fn sheet_tables(b: Building, blocks: [Block], solids: [Solid], name: str, views: [SheetFrame], fixed: Option<(str, bool)>) -> Sheet fails { BuildingError } {
+    let needed: i64 = 0
+    let heights: Vec<i64> = []
+    for f in views {
+        if !sheet_tabled(f.view) { continue }
+        let table = frame_view(b, blocks, solids, f)?
+        let low = drawn_extent(table.items.view_of()) ?? [0.0, -30.0, 126.0, 0.0]
+        let h = (-low[1]).ceil().to_i64() + SHEET_CAPTION + 6
+        heights.push(h)
+        needed += h + SHEET_GUTTER
+    }
+    let (paper, landscape): (str, bool) = if fixed is .Some((paper, landscape)) { (paper.clone(), landscape) } else {
+        let chosen = "A1"
+        for candidate in ["A3", "A2"] {
+            let (_, height) = sheet_size(candidate, true)?
+            if needed <= height - SHEET_MARGIN * 2 - SHEET_TITLE {
+                chosen = candidate
+                break
+            }
+        }
+        (chosen.clone(), true)
+    }
+    let (width, height) = sheet_size(paper, landscape)?
+    let column: i64 = 136
+    let left = SHEET_MARGIN + 4
+    let right = width - SHEET_MARGIN - 4 - column
+    let base = SHEET_MARGIN + SHEET_TITLE + 4
+    let top = height - SHEET_MARGIN - 4
+    let frames: Vec<SheetFrame> = []
+    let pictures: u64 = 0
+    for f in views { if !sheet_tabled(f.view) { pictures += 1 } }
+    let room = if heights.is_empty() { width - SHEET_MARGIN * 2 - 8 } else { right - left - SHEET_GUTTER }
+    let x = left
+    let ceiling = top
+    let table: u64 = 0
+    for view in views {
+        let f = view.clone()
+        if sheet_tabled(f.view) {
+            let h = std.num.min(heights[table], std.num.max(ceiling - base, SHEET_FRAME_MIN))
+            table += 1
+            f.x = right
+            f.width = column
+            f.height = h
+            f.y = std.num.max(ceiling - h, base)
+            ceiling = f.y - SHEET_GUTTER
+        } else {
+            let share = (room - SHEET_GUTTER * (pictures.to_i64() - 1)) / std.num.max(pictures.to_i64(), 1)
+            f.x = x
+            f.y = base
+            f.width = share
+            f.height = top - base
+            x += share + SHEET_GUTTER
+        }
+        frames.push(move f)
+    }
+    Sheet { name: name.clone(), paper: move paper, landscape, frames: move frames }
+}
+
+pub fn sheet_arrange(b: Building, blocks: [Block], solids: [Solid], sheet: Sheet, fixed: bool) -> Sheet fails { BuildingError } {
+    let views: Vec<SheetFrame> = []
+    let tabled = false
+    for f in sheet.frames {
+        if !sheet_scaled(f.view) { tabled = true }
+        let again = f.clone()
+        again.pan_x = 0
+        again.pan_y = 0
+        views.push(move again)
+    }
+    let keep: Option<(str, bool)> = if fixed { .Some((sheet.paper.clone(), sheet.landscape)) } else { .None }
+    if tabled { return sheet_tables(b, blocks, solids, sheet.name, views.view_of(), keep)? }
+    if views.is_empty() { return Sheet { name: sheet.name.clone(), paper: sheet.paper.clone(), landscape: sheet.landscape, frames: [] } }
+    sheet_layout_grid(b, blocks, solids, sheet.name, move views, keep)?
+}
+
+pub fn sheet_set(b: Building, blocks: [Block], solids: [Solid], cut: i64) -> Vec<Sheet> fails { BuildingError } {
+    let plans: Vec<SheetFrame> = []
+    let seen: Vec<i64> = []
+    for level in b.levels {
+        if seen.contains(level.elevation) || plans.len() == 4 { continue }
+        let drawn = plan_view(b, blocks, level.id)?
+        if drawn.items.is_empty() { continue }
+        seen.push(level.elevation)
+        plans.push(sheet_frame("plan", level.id, cut))
+    }
+    let uprights: Vec<SheetFrame> = [sheet_frame("east", 0, cut), sheet_frame("west", 0, cut), sheet_frame("south", 0, cut), sheet_frame("north", 0, cut), sheet_frame("section", 0, cut)]
+    let solid: Vec<SheetFrame> = [sheet_frame("3d", 0, cut), sheet_frame("openings", 0, cut), sheet_frame("rooms", 0, cut)]
+    let out: Vec<Sheet> = []
+    for (name, views) in [("Plans", move plans), ("Elevations and section", move uprights), ("3D and schedules", move solid)] {
+        let draft = Sheet { name: name.clone(), paper: "A3", landscape: true, frames: views.clone() }
+        out.push(sheet_arrange(b, blocks, solids, draft, false)?)
+    }
+    out
+}
+
+priv fn page_inside(p: P2, box: [f64; 4]) -> bool { p.x >= box[0] && p.x <= box[2] && p.y >= box[1] && p.y <= box[3] }
+
+priv fn page_stroke(mut out: Vec<DrawItem>, from: P2, to: P2, width: f64, ink: Ink, dashed: bool, box: [f64; 4]) {
+    let t0: f64 = 0.0
+    let t1: f64 = 1.0
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    for (p, q) in [(-dx, from.x - box[0]), (dx, box[2] - from.x), (-dy, from.y - box[1]), (dy, box[3] - from.y)] {
+        if p.abs() < 0.000000001 {
+            if q < 0.0 { return }
+            continue
+        }
+        let r = q / p
+        if p < 0.0 { t0 = t0.max(r) } else { t1 = t1.min(r) }
+    }
+    if t0 >= t1 { return }
+    out.push(.Stroke { from: P2 { x: from.x + dx * t0, y: from.y + dy * t0 }, to: P2 { x: from.x + dx * t1, y: from.y + dy * t1 }, width, ink, dashed })
+}
+
+priv fn page_place(mut out: Vec<DrawItem>, items: [DrawItem], shift: P2, scale: f64, box: [f64; 4]) {
+    for item in items {
+        match item {
+            .Face { ring, ink, tone } => {
+                let moved: Vec<P2> = [P2 { x: shift.x + p.x / scale, y: shift.y + p.y / scale } for p in ring]
+                let clip: [P2; 4] = [P2 { x: box[0], y: box[1] }, P2 { x: box[2], y: box[1] }, P2 { x: box[2], y: box[3] }, P2 { x: box[0], y: box[3] }]
+                let inside = true
+                for p in moved { if !page_inside(p, box) { inside = false } }
+                if !inside { moved = view_clip(moved.view_of(), clip) }
+                if moved.len() >= 3 { out.push(.Face { ring: move moved, ink: ink, tone: tone }) }
+            },
+            .Stroke { from, to, width, ink, dashed } => page_stroke(mut out,
+                P2 { x: shift.x + from.x / scale, y: shift.y + from.y / scale },
+                P2 { x: shift.x + to.x / scale, y: shift.y + to.y / scale }, width, ink, dashed, box),
+            .Word { at, size, text, align, ink, bold } => {
+                let p = P2 { x: shift.x + at.x / scale, y: shift.y + at.y / scale }
+                if page_inside(p, box) { out.push(.Word { at: p, size: size / scale, text: text.clone(), align: align, ink: ink, bold: bold }) }
+            },
+            .Picture { .. } => {},
+        }
+    }
+}
+
+priv fn page_rect(mut out: Vec<DrawItem>, x0: f64, y0: f64, x1: f64, y1: f64, width: f64, ink: Ink) {
+    let ring: [P2; 4] = [P2 { x: x0, y: y0 }, P2 { x: x1, y: y0 }, P2 { x: x1, y: y1 }, P2 { x: x0, y: y1 }]
+    inked_ring(mut out, ring, width, ink, false)
+}
+
+priv fn page_block(mut out: Vec<DrawItem>, x0: f64, y0: f64, x1: f64, y1: f64, ink: Ink) {
+    inked_face(mut out, [P2 { x: x0, y: y0 }, P2 { x: x1, y: y0 }, P2 { x: x1, y: y1 }, P2 { x: x0, y: y1 }], ink, TONE_PLAIN)
+}
+
+priv fn page_word(mut out: Vec<DrawItem>, x: f64, y: f64, size: f64, move text: str, align: u8, ink: Ink, bold: bool) {
+    out.push(.Word { at: P2 { x, y }, size, text: move text, align, ink, bold })
+}
+
+priv fn page_bar(mut out: Vec<DrawItem>, x: f64, y: f64, scale: i64) {
+    let step: i64 = if scale <= 20 { 250 } else if scale <= 100 { 1000 } else if scale <= 200 { 2000 } else { 5000 }
+    let long = step.to_f64() / scale.to_f64()
+    for i in 0..4u64 {
+        let from = x + long * i.to_f64()
+        page_block(mut out, from, y, from + long, y + 1.2, if i % 2 == 0 { Ink.Line } else { Ink.Paper })
+    }
+    page_rect(mut out, x, y, x + long * 4.0, y + 1.2, 0.13, .Line)
+    page_word(mut out, x + long * 4.0 + 1.5, y, 2.0, "${step * 4 / 1000} m", 0, .Faint, false)
+}
+
+priv fn page_north(mut out: Vec<DrawItem>, x: f64, y: f64) {
+    inked_face(mut out, [P2 { x, y: y + 8.0 }, P2 { x: x - 2.2, y }, P2 { x, y: y + 1.8 }, P2 { x: x + 2.2, y }], .Line, TONE_PLAIN)
+    page_word(mut out, x, y + 9.0, 2.8, "N", 1, .Line, true)
+}
+
+priv fn page_caption(mut out: Vec<DrawItem>, b: Building, f: SheetFrame, number: u64) {
+    let x = f.x.to_f64()
+    let y = f.y.to_f64()
+    let ring: Vec<P2> = [P2 { x: x + 5.0 + 4.0 * (i.to_f64() * std.f64.PI / 12.0).cos(), y: y + 6.5 + 4.0 * (i.to_f64() * std.f64.PI / 12.0).sin() } for i in 0..24u64]
+    inked_ring(mut out, ring.view_of(), 0.35, .Line, false)
+    page_word(mut out, x + 5.0, y + 5.3, 3.4, "$number", 1, .Line, true)
+    page_word(mut out, x + 12.0, y + 7.6, 3.4, frame_title(b, f), 0, .Line, true)
+    let right = x + f.width.to_f64() - 2.0
+    inked_line(mut out, P2 { x: x + 9.0, y: y + 6.5 }, P2 { x: right, y: y + 6.5 }, 0.25, .Line, false)
+    let scale = if sheet_scaled(f.view) { "Scale 1:${f.scale}" } else if sheet_tabled(f.view) { "" } else { "Not to scale" }
+    page_word(mut out, x + 12.0, y + 2.6, 2.3, move scale, 0, .Faint, false)
+    if sheet_scaled(f.view) && f.width >= 75 { page_bar(mut out, x + 34.0, y + 2.6, f.scale) }
+}
+
+priv fn page_title(mut out: Vec<DrawItem>, sheet: Sheet, width: i64, project: str, date: str, number: u64) {
+    let right = (width - SHEET_MARGIN).to_f64()
+    let base = SHEET_MARGIN.to_f64()
+    let tall = (SHEET_TITLE - 4).to_f64()
+    let left = right - ((width - SHEET_MARGIN * 2).to_f64()).min(176.0)
+    page_rect(mut out, left, base, right, base + tall, 0.35, .Line)
+    inked_line(mut out, P2 { x: left + 38.0, y: base }, P2 { x: left + 38.0, y: base + tall }, 0.18, .Line, false)
+    inked_line(mut out, P2 { x: right - 40.0, y: base }, P2 { x: right - 40.0, y: base + tall }, 0.18, .Line, false)
+    inked_line(mut out, P2 { x: left + 38.0, y: base + 13.0 }, P2 { x: right, y: base + 13.0 }, 0.18, .Line, false)
+    page_block(mut out, left + 4.0, base + 8.0, left + 5.4, base + 18.0, .Accent)
+    page_block(mut out, left + 8.4, base + 8.0, left + 9.8, base + 18.0, .Accent)
+    page_block(mut out, left + 5.4, base + 12.3, left + 8.4, base + 13.7, .Accent)
+    page_word(mut out, left + 12.0, base + 11.4, 4.2, "Hemaform", 0, .Line, true)
+    page_word(mut out, left + 41.0, base + 21.0, 1.7, "PROJECT", 0, .Faint, false)
+    page_word(mut out, left + 41.0, base + 15.5, 4.2, project.clone(), 0, .Line, true)
+    page_word(mut out, left + 41.0, base + 9.0, 1.7, "SHEET", 0, .Faint, false)
+    page_word(mut out, left + 41.0, base + 3.5, 3.4, sheet.name.clone(), 0, .Line, false)
+    let common: i64 = 0
+    let mixed = false
+    for f in sheet.frames {
+        if !sheet_scaled(f.view) { continue }
+        if common != 0 && common != f.scale { mixed = true }
+        common = f.scale
+    }
+    let scale = if common == 0 { "Not to scale" } else if mixed { "As shown" } else { "1:$common" }
+    let pad = if number < 10 { "0" } else { "" }
+    page_word(mut out, right - 20.0, base + 16.0, 7.0, "A-$pad$number", 1, .Line, true)
+    page_word(mut out, right - 37.0, base + 8.0, 2.4, "$scale  ${sheet.paper}", 0, .Line, false)
+    page_word(mut out, right - 37.0, base + 3.0, 2.4, date.clone(), 0, .Faint, false)
+}
+
+pub fn page_drawing(b: Building, sheet: Sheet, views: [Drawing], project: str, date: str, number: u64) -> Drawing fails { BuildingError } {
+    let (width, height) = sheet_size(sheet.paper, sheet.landscape)?
+    if views.len() != sheet.frames.len() { fail .Dimensions }
+    let out: Vec<DrawItem> = []
+    for i in 0..sheet.frames.len() {
+        let f = sheet.frames[i]
+        if !sheet_frame_fits(sheet, f)? { fail .Dimensions }
+        let inner: [f64; 4] = [f.x.to_f64(), (f.y + SHEET_CAPTION).to_f64(), (f.x + f.width).to_f64(), (f.y + f.height).to_f64()]
+        let pan = P2 { x: f.pan_x.to_f64(), y: f.pan_y.to_f64() }
+        if f.view == "render" {
+            let w = inner[2] - inner[0]
+            let h = inner[3] - inner[1]
+            let wide = w.min(h * 16.0 / 9.0)
+            let high = wide * 9.0 / 16.0
+            let x = inner[0] + (w - wide) * 0.5
+            let y = inner[1] + (h - high) * 0.5
+            out.push(.Picture { low: P2 { x, y }, high: P2 { x: x + wide, y: y + high } })
+        } else if drawn_extent(views[i].items.view_of()) is .Some(e) {
+            if sheet_tabled(f.view) {
+                page_place(mut out, views[i].items.view_of(), P2 { x: inner[0] + 4.0, y: inner[3] }, 1.0, inner)
+            } else {
+                let z0 = if sheet_upright(f.view) { e[1].min(0.0) } else { e[1] }
+                let scale = if sheet_scaled(f.view) { f.scale.to_f64() } else {
+                    ((e[2] - e[0]) / (inner[2] - inner[0] - 8.0)).max((e[3] - e[1]) / (inner[3] - inner[1] - 8.0)).max(0.000001)
+                }
+                let shift = P2 { x: (inner[0] + inner[2]) * 0.5 - (e[0] + e[2]) * 0.5 / scale + pan.x, y: (inner[1] + inner[3]) * 0.5 - (z0 + e[3]) * 0.5 / scale + pan.y }
+                page_place(mut out, views[i].items.view_of(), shift, scale, inner)
+                if sheet_upright(f.view) {
+                    let notes = upright_notes(b, e[0], e[2], e[3], scale)
+                    page_place(mut out, notes.view_of(), shift, scale, inner)
+                }
+            }
+        }
+        page_caption(mut out, b, f, i + 1)
+        if f.view == "plan" { page_north(mut out, inner[2] - 5.0, inner[3] - 13.0) }
+    }
+    page_rect(mut out, SHEET_MARGIN.to_f64(), SHEET_MARGIN.to_f64(), (width - SHEET_MARGIN).to_f64(), (height - SHEET_MARGIN).to_f64(), 0.5, .Line)
+    page_title(mut out, sheet, width, project, date, number)
+    Drawing { items: move out }
+}
+
+priv fn page_gray(ink: Ink, tone: u8) -> str {
+    let gray = match ink {
+        .Wall => if tone == TONE_CUT { "0.12 g" } else if tone == TONE_BEYOND { "0.97 g" } else if tone == TONE_SHADE { "0.70 g" } else { "0.94 g" },
+        .Slab => if tone == TONE_CUT { "0.35 g" } else if tone == TONE_BEYOND { "0.93 g" } else if tone == TONE_SHADE { "0.62 g" } else { "0.82 g" },
+        .Roof => if tone == TONE_CUT { "0.25 g" } else if tone == TONE_BEYOND { "0.90 g" } else if tone == TONE_SHADE { "0.52 g" } else { "0.72 g" },
+        .Window => if tone == TONE_SHADE { "0.62 g" } else { "0.86 g" },
+        .Door => if tone == TONE_SHADE { "0.50 g" } else if tone == TONE_BEYOND { "0.92 g" } else { "0.78 g" },
+        .Furniture => if tone == TONE_SHADE { "0.65 g" } else { "0.91 g" },
+        .Glass => "0.75 g",
+        .Line => "0.1 g",
+        .Faint => "0.5 g",
+        .Ground => "0 g",
+        .Accent => "0.69 0.06 0.13 rg",
+        .Paper => "1 g",
+    }
+    gray.clone()
+}
+
+priv fn page_hex(mut out: str, bytes: [u8]) {
+    let digits = "0123456789abcdef"
+    for i in 0..bytes.len() {
+        std.text.push_char(mut out, std.text.Char(digits.byte((bytes[i] / 16).to_u64()).to_u32()))
+        std.text.push_char(mut out, std.text.Char(digits.byte((bytes[i] % 16).to_u64()).to_u32()))
+        if i % 40 == 39 { out.push("\n") }
+    }
+}
+
+pub fn page_pdf(page: Drawing, width: i64, height: i64, across: u64, down: u64, rgb: [u8]) -> str {
+    let points: f64 = 2.834645669
+    let pictured = across * down > 0 && rgb.len() == across * down * 3
+    let s = "q 2.834645669 0 0 2.834645669 0 0 cm 1 J\n"
+    for item in page.items {
+        match item {
+            .Face { ring, ink, tone } => {
+                s.push("${page_gray(ink, tone)} ")
+                plot_ring(mut s, ring.view_of())
+                s.push("f\n")
+            },
+            .Stroke { from, to, width, ink, dashed } => {
+                let gray = page_gray(ink, TONE_PLAIN)
+                let stroke = if ink == .Accent { gray.replace("rg", "RG") } else { gray.replace("g", "G") }
+                s.push("$stroke ${plot_number(width)} w ")
+                if dashed { s.push("[2 1] 0 d ") }
+                plot_segment(mut s, from, to)
+                s.push("S\n")
+                if dashed { s.push("[] 0 d\n") }
+            },
+            .Word { at, size, text, align, ink, bold } => {
+                let back = label_width(text, size) * align.to_f64() * 0.5
+                let font = if bold { "/B" } else { "/R" }
+                s.push("${page_gray(ink, TONE_PLAIN)} BT $font ${plot_number(size)} Tf ${plot_number(at.x - back)} ${plot_number(at.y)} Td (")
+                plot_string(mut s, text)
+                s.push(") Tj ET\n")
+            },
+            .Picture { low, high } => if pictured {
+                s.push("q ${plot_number(high.x - low.x)} 0 0 ${plot_number(high.y - low.y)} ${plot_number(low.x)} ${plot_number(low.y)} cm /Im Do Q\n")
+            },
+        }
+    }
+    s.push("Q\n")
+    let pdf = DrawingSet { offsets: [] }
+    pdf.object("<< /Type /Catalog /Pages 2 0 R >>")
+    pdf.offsets.push(0)
+    pdf.object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    pdf.object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
+    let number = pdf.offsets.len() + 1
+    pdf.pages.push("$number 0 R ")
+    let images = if pictured { " /XObject << /Im ${number + 2} 0 R >>" } else { "" }
+    pdf.object("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${plot_number(width.to_f64() * points)} ${plot_number(height.to_f64() * points)}] /Resources << /Font << /R 3 0 R /B 4 0 R >>$images >> /Contents ${number + 1} 0 R >>")
+    pdf.offsets.push(pdf.data.len())
+    pdf.data.push("${number + 1} 0 obj\n<< /Length ${s.len()} >>\nstream\n")
+    pdf.data.push(s)
+    pdf.data.push("endstream\nendobj\n")
+    if pictured {
+        let hex = ""
+        page_hex(mut hex, rgb)
+        hex.push(">")
+        pdf.offsets.push(pdf.data.len())
+        pdf.data.push("${number + 2} 0 obj\n<< /Type /XObject /Subtype /Image /Width $across /Height $down /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length ${hex.len()} >>\nstream\n")
+        pdf.data.push(hex)
+        pdf.data.push("\nendstream\nendobj\n")
     }
     pdf.finish()
 }

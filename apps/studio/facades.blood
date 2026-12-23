@@ -1,0 +1,470 @@
+namespace studio
+
+priv const FACADE_NOTE_PX: f32 = 4.2
+priv const FACADE_LEFT: f32 = 110.0
+priv const FACADE_RIGHT: f32 = 120.0
+
+@derive(Copy, Eq)
+pub enum Compass { North, South, East, West }
+
+pub enum ViewEvent {
+    Face { side: Compass },
+    Shadows,
+    Axis,
+    Flip,
+    Paper { name: str },
+    Orientation,
+    Scale { scale: i64 },
+    Arrange,
+    Add { view: str },
+    Remove,
+    Export,
+    NextKind,
+    Sheet { index: u64 },
+    NewSheet { copy: bool },
+    DeleteSheet,
+    Rename,
+    Type { text: str },
+    Named,
+}
+
+pub struct ViewCache { key: str, epoch: u64, drawing: hemaform.Drawing }
+
+pub struct Views {
+    shadows: bool = false,
+    frame: Option<u64> = .None,
+    grab: Option<FrameGrab> = .None,
+    draft: Option<Vec<hemaform.Sheet>> = .None,
+    sheet: u64 = 0,
+    kind: u64 = 0,
+    inside: Option<u64> = .None,
+    guides: Vec<Guide> = [],
+    render: Option<SheetImage> = .None,
+    tracing: bool = false,
+    cache: Vec<ViewCache> = [],
+    date: str = "",
+}
+
+priv fn compass_name(side: Compass) -> str {
+    let name = match side { .North => "north", .South => "south", .East => "east", .West => "west" }
+    name.clone()
+}
+
+priv fn upright_side(cam: Camera) -> str {
+    if cam.mode == .Section { hemaform.section_side(cam.cut_x, cam.flip) } else { compass_name(cam.side) }
+}
+
+priv fn upright_cut(cam: Camera) -> Option<i64> {
+    if cam.mode == .Section { .Some(cam.cut) } else { .None }
+}
+
+priv fn upright_sign(side: str) -> f32 {
+    if side == "north" || side == "west" { -1.0 } else { 1.0 }
+}
+
+priv fn upright_axis(side: str) -> u64 {
+    if side == "north" || side == "south" { 0 } else { 1 }
+}
+
+priv fn upright_model(b: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], cam: Camera) -> (Vec<hemaform.Block>, Vec<hemaform.Solid>) {
+    let kept: Vec<hemaform.Block> = []
+    let shaped: Vec<hemaform.Solid> = []
+    for k in blocks {
+        if !(sheet_plate(b, k.host) is .Some(plate) && plate.roof && !cam.roofs) { kept.push(k) }
+    }
+    for s in solids {
+        if !sheet_veiled(b, cam, s.host) { shaped.push(s.clone()) }
+    }
+    (move kept, move shaped)
+}
+
+priv fn upright_picks(b: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], cam: Camera) -> Vec<hemaform.ViewPick> {
+    let (kept, shaped) = upright_model(b, blocks, solids, cam)
+    hemaform.upright_picks(b, kept.view_of(), shaped.view_of(), upright_side(cam), upright_cut(cam)) catch { _ => [] }
+}
+
+priv fn upright_drawn(b: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], cam: Camera, shadows: bool) -> hemaform.Drawing {
+    let (kept, shaped) = upright_model(b, blocks, solids, cam)
+    hemaform.upright_view(b, kept.view_of(), shaped.view_of(), upright_side(cam), upright_cut(cam), shadows) catch { _ => hemaform.Drawing { items: [] } }
+}
+
+priv fn upright_key(cam: Camera, shadows: bool) -> str {
+    let cut = if upright_cut(cam) is .Some(at) { "$at" } else { "" }
+    "${upright_side(cam)} $cut ${cam.roofs} $shadows"
+}
+
+priv fn upright_fit(b: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], cam: Camera, w: f32, h: f32) -> Option<SheetFit> {
+    let picks = upright_picks(b, blocks, solids, cam)
+    let .Some(bounds) = hemaform.view_extent(picks.view_of()) else { return .None }
+    let low = bounds[1].floor().to_i64()
+    let high = bounds[3].ceil().to_i64()
+    for level in b.levels {
+        low = std.num.min(low, level.elevation)
+        high = std.num.max(high, level.elevation)
+    }
+    let e = SheetExtent { left: bounds[0].floor().to_i64(), low, right: bounds[2].ceil().to_i64(), high }
+    let area = cam.frame ?? [e.left, e.low, e.right, e.high]
+    let du = std.num.max(area[2] - area[0], 1).to_f32()
+    let dv = std.num.max(area[3] - area[1], 1).to_f32()
+    let room_w = std.num.max(w - FACADE_LEFT - FACADE_RIGHT, 1.0)
+    let room_h = std.num.max(h - 96.0, 1.0)
+    .Some(SheetFit {
+        scale: std.num.min(room_w / du, room_h / dv) * cam.zoom,
+        mid_u: area[0].to_f32() + du * 0.5,
+        mid_v: area[1].to_f32() + dv * 0.5,
+        x: w * 0.5 + (FACADE_LEFT - FACADE_RIGHT) * 0.5 + cam.pan_x,
+        y: h * 0.5 + cam.pan_y,
+        extent: e,
+    })
+}
+
+priv fn facade_ink(ink: hemaform.Ink, tone: u8) -> ui.Color {
+    let beyond = tone == hemaform.TONE_BEYOND
+    let cut = tone == hemaform.TONE_CUT
+    let shade = tone == hemaform.TONE_SHADE
+    let rgb: u32 = match ink {
+        .Wall => if cut { 0xd9d9de } else if beyond { 0x1a1c22 } else if shade { 0x14161a } else { 0x2a2d35 },
+        .Slab => if cut { 0x565d6b } else if beyond { 0x20232b } else if shade { 0x191b21 } else { 0x343945 },
+        .Roof => if cut { 0x6a4650 } else if beyond { 0x241a1d } else if shade { 0x1f1417 } else { 0x41272d },
+        .Window => if beyond { 0x152028 } else if shade { 0x122029 } else { 0x1f3a4a },
+        .Door => if beyond { 0x201a1a } else if shade { 0x1f1614 } else { 0x40302b },
+        .Furniture => if beyond { 0x191a20 } else if shade { 0x121317 } else { 0x23252c },
+        .Glass => 0x79c3e0,
+        .Line => if beyond { 0x767d8b } else { 0xc4c8d0 },
+        .Faint => 0x6b7280,
+        .Ground => 0x9a8288,
+        .Accent => 0xff4354,
+        .Paper => 0x101114,
+    }
+    ui.Color.from_rgb(rgb, 1.0)
+}
+
+priv fn facade_cross(a: ui.canvas.Pt, b: ui.canvas.Pt, c: ui.canvas.Pt) -> f32 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+priv fn facade_triangles(mut out: Vec<SheetMark>, points: [ui.canvas.Pt], ink: ui.Color) {
+    if points.len() < 5 {
+        sheet_fan(mut out, points, ink)
+        return
+    }
+    let area: f32 = 0.0
+    for i in 0..points.len() {
+        let p = points[i]
+        let q = points[(i + 1) % points.len()]
+        area += p.x * q.y - q.x * p.y
+    }
+    let turn: f32 = if area < 0.0 { -1.0 } else { 1.0 }
+    let left: Vec<u64> = [i for i in 0..points.len()]
+    while left.len() > 3 {
+        let clipped = false
+        for i in 0..left.len() {
+            let a = points[left[(i + left.len() - 1) % left.len()]]
+            let b = points[left[i]]
+            let c = points[left[(i + 1) % left.len()]]
+            if facade_cross(a, b, c) * turn <= 0.0 { continue }
+            let empty = true
+            for j in left {
+                let p = points[j]
+                if facade_cross(a, b, p) * turn > 0.0 && facade_cross(b, c, p) * turn > 0.0 && facade_cross(c, a, p) * turn > 0.0 {
+                    empty = false
+                    break
+                }
+            }
+            if !empty { continue }
+            out.push(.Tri { a, b, c, ink })
+            let rest: Vec<u64> = []
+            for j in 0..left.len() { if j != i { rest.push(left[j]) } }
+            left = move rest
+            clipped = true
+            break
+        }
+        if !clipped { break }
+    }
+    if left.len() == 3 { out.push(.Tri { a: points[left[0]], b: points[left[1]], c: points[left[2]], ink }) }
+}
+
+priv fn facade_marks(mut out: Vec<SheetMark>, mut words: Vec<SheetWord>, items: [hemaform.DrawItem], f: SheetFit, printed: bool) {
+    for item in items {
+        match item {
+            .Face { ring, ink, tone } => {
+                let points: Vec<ui.canvas.Pt> = [sheet_place(f, p) for p in ring]
+                facade_triangles(mut out, points.view_of(), if printed { page_ink(ink, tone) } else { facade_ink(ink, tone) })
+            },
+            .Stroke { from, to, width, ink, dashed } => {
+                let color = if printed { page_ink(ink, hemaform.TONE_PLAIN) } else { facade_ink(ink, if ink == .Faint { hemaform.TONE_BEYOND } else { hemaform.TONE_PLAIN }) }
+                let wide = if printed { std.num.max(width.to_f32() * f.scale, 0.8) } else { std.num.max(width.to_f32() * 5.0, 0.8) }
+                let st = if dashed {
+                    ui.canvas.StrokeStyle { width: wide, ink: color, caps: ui.CAP_DASH, dash_period: 9.0, dash_duty: 0.6 }
+                } else { ui.canvas.StrokeStyle { width: wide, ink: color } }
+                out.push(.Line { from: sheet_place(f, from), to: sheet_place(f, to), st })
+            },
+            .Picture { .. } => {},
+            .Word { at, size, text, align, ink, bold } => {
+                let pt = std.num.clamp(size.to_f32() * f.scale * 1.15, 4.0, 40.0)
+                if printed && size.to_f32() * f.scale < 3.5 { continue }
+                let wide = hemaform.label_width(text, pt.to_f64()).to_f32()
+                let spot = sheet_place(f, at)
+                let x = spot.x + wide * (0.5 - align.to_f32() * 0.5)
+                let color = if printed { page_ink(ink, hemaform.TONE_PLAIN) } else { facade_ink(ink, hemaform.TONE_PLAIN) }
+                words.push(SheetWord { x, y: spot.y - pt * 0.35, text: text.clone(), size: pt, face: if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, ink: color })
+            },
+        }
+    }
+}
+
+priv fn upright_body(mut out: Vec<SheetMark>, mut words: Vec<SheetWord>, b: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], cam: Camera, f: SheetFit, drawn: hemaform.Drawing) {
+    facade_marks(mut out, mut words, drawn.items.view_of(), f, false)
+    if cam.selected != 0 { facade_chosen(mut out, b, blocks, solids, cam, f) }
+    let e = f.extent
+    let unit = (FACADE_NOTE_PX / f.scale).to_f64()
+    let notes = hemaform.upright_notes(b, e.left.to_f64(), e.right.to_f64(), e.high.to_f64(), unit)
+    facade_marks(mut out, mut words, notes.view_of(), f, false)
+}
+
+priv fn facade_chosen(mut out: Vec<SheetMark>, b: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], cam: Camera, f: SheetFit) {
+    let picks = upright_picks(b, blocks, solids, cam)
+    for a in b.openings {
+        if a.id != cam.selected || !upright_shown(b, picks.view_of(), cam, a) { continue }
+        let side = upright_side(cam)
+        let .Some(wall) = sheet_wall(b, a.host) else { continue }
+        let .Some(level) = sheet_level(b, wall.level) else { continue }
+        if wall.vertical == (upright_axis(side) == 0) { continue }
+        let sign = if upright_sign(side) < 0.0 { -1i64 } else { 1 }
+        let along = if wall.vertical { wall.y + a.offset } else { wall.x + a.offset }
+        let u = std.num.min(sign * along, sign * (along + a.width))
+        sheet_outline(mut out, sheet_box(f, u, level.elevation + a.sill, a.width, a.height), ui.canvas.StrokeStyle { width: 2.0, ink: sheet_red() })
+    }
+}
+
+priv fn upright_shown(b: hemaform.Building, picks: [hemaform.ViewPick], cam: Camera, a: hemaform.Aperture) -> bool {
+    let .Some(wall) = sheet_wall(b, a.host) else { return false }
+    let .Some(level) = sheet_level(b, wall.level) else { return false }
+    let sign = upright_sign(upright_side(cam)).to_f64()
+    let along = (if wall.vertical { wall.y + a.offset } else { wall.x + a.offset }) + a.width / 2
+    hemaform.view_hit(picks, hemaform.P2 { x: sign * along.to_f64(), y: (level.elevation + a.sill + a.height / 2).to_f64() }) == a.id
+}
+
+priv fn upright_pick(b: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], cam: Camera, f: SheetFit, x: f32, y: f32) -> u64 {
+    let picks = upright_picks(b, blocks, solids, cam)
+    hemaform.view_hit(picks.view_of(), hemaform.P2 { x: (f.mid_u + (x - f.x) / f.scale).to_f64(), y: (f.mid_v - (y - f.y) / f.scale).to_f64() })
+}
+
+priv fn upright_snap(mut snap: SheetSnap, b: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], cam: Camera, f: SheetFit) {
+    for pick in upright_picks(b, blocks, solids, cam) {
+        for p in pick.ring { sheet_catch(mut snap, f, p) }
+    }
+}
+
+priv fn upright_cached(s: Studio, cam: Camera) -> Option<hemaform.Drawing> {
+    let key = upright_key(cam, s.views.shadows && cam.mode != .Section)
+    for entry in s.views.cache {
+        if entry.epoch == s.epoch && entry.key == key { return .Some(hemaform.Drawing { items: entry.drawing.items.clone() }) }
+    }
+    .None
+}
+
+priv fn upright_refresh(mut s: Studio, cam: Camera) {
+    let shadows = s.views.shadows && cam.mode != .Section
+    let key = upright_key(cam, shadows)
+    for entry in s.views.cache {
+        if entry.epoch == s.epoch && entry.key == key { return }
+    }
+    let drawing = upright_drawn(s.building, s.blocks.view_of(), s.solids.view_of(), cam, shadows)
+    cache_put(mut s.views, move key, s.epoch, move drawing)
+}
+
+priv fn cache_put(mut views: Views, move key: str, epoch: u64, move drawing: hemaform.Drawing) {
+    let kept: Vec<ViewCache> = []
+    for entry in std.mem.replace(mut views.cache, []) {
+        if entry.epoch == epoch && entry.key != key && kept.len() < 12 { kept.push(ViewCache { key: entry.key.clone(), epoch, drawing: hemaform.Drawing { items: entry.drawing.items.clone() } }) }
+    }
+    kept.push(ViewCache { key: move key, epoch, drawing: move drawing })
+    views.cache = move kept
+}
+
+priv fn upright_marks(s: Studio, cam: Camera, size: ui.Size, anchor: Option<MeasurePoint>, tip: Option<MeasurePoint>) -> (Vec<SheetMark>, Vec<SheetWord>) {
+    let marks: Vec<SheetMark> = []
+    let words: Vec<SheetWord> = []
+    if upright_fit(s.building, s.blocks.view_of(), s.solids.view_of(), cam, size.w, size.h) is .Some(f) {
+        sheet_backdrop(mut marks, f, size.w, size.h)
+        match upright_cached(s, cam) {
+            .Some(drawn) => upright_body(mut marks, mut words, s.building, s.blocks.view_of(), s.solids.view_of(), cam, f, drawn),
+            .None => upright_body(mut marks, mut words, s.building, s.blocks.view_of(), s.solids.view_of(), cam, f, upright_drawn(s.building, s.blocks.view_of(), s.solids.view_of(), cam, s.views.shadows && cam.mode != .Section)),
+        }
+        sheet_band(mut marks, mut words, f, anchor, tip, false)
+    } else {
+        sheet_fill(mut marks, SheetBox { left: 0.0, top: 0.0, w: size.w, h: size.h }, sheet_ground())
+    }
+    (move marks, move words)
+}
+
+priv fn upright_view(s: Studio, mut v: ui.View<Msg>, size: ui.Size, cam: Camera, anchor: Option<MeasurePoint>, tip: Option<MeasurePoint>) {
+    let (marks, words) = upright_marks(s, cam, size, anchor, tip)
+    if cam.sheet_paper {
+        for i in 0..marks.len() { marks[i] = sheet_paper_mark(marks[i]) }
+        for word in mut words { word.ink = sheet_papered(word.ink) }
+    }
+    sheet_present(mut v, size, marks.view_of(), words.view_of())
+}
+
+priv fn upright_handles(s: Studio, cam: Camera, w: f32, h: f32) -> Vec<Handle> {
+    let out: Vec<Handle> = []
+    let .Some(f) = upright_fit(s.building, s.blocks.view_of(), s.solids.view_of(), cam, w, h) else { return out }
+    let picks = upright_picks(s.building, s.blocks.view_of(), s.solids.view_of(), cam)
+    let side = upright_side(cam)
+    let across = upright_axis(side)
+    let hidden = 1 - across
+    let sign = upright_sign(side)
+    let window = false
+    let opening = false
+    for a in s.building.openings {
+        if a.id != cam.selected { continue }
+        if sheet_wall(s.building, a.host) is .Some(wall) {
+            if wall.vertical == (across == 0) || !upright_shown(s.building, picks.view_of(), cam, a) { return out }
+            opening = true
+            window = a.sill > 0
+        }
+    }
+    if !opening {
+        let seen = false
+        for pick in picks {
+            if pick.host == cam.selected { seen = true; break }
+        }
+        if !seen { return out }
+    }
+    for g in move handle_grips(s, Camera { mode: .Orbit, ..cam }) {
+        if g.dir[hidden].abs() > 0.000001 || g.planar { continue }
+        let x = f.x + (sign * g.at[across].to_f32() - f.mid_u) * f.scale
+        let y = f.y - (g.at[2].to_f32() - f.mid_v) * f.scale
+        let ax = sign * g.dir[across].to_f32() * f.scale
+        let ay = -g.dir[2].to_f32() * f.scale
+        if window && g.field == "offset" && g.field2 == "" {
+            let moves: Vec<HandleMove> = [
+                HandleMove { id: cam.selected, field: "offset", cu: 1.0, cv: 0.0 },
+                HandleMove { id: cam.selected, field: "sill", cu: 0.0, cv: 1.0 },
+            ]
+            out.push(Handle { id: cam.selected, field: "body", x, y, ax: sign * f.scale, ay: 0.0, sign: 1, bx: 0.0, by: -f.scale, planar: true, moves: move moves })
+            continue
+        }
+        handle_place(mut out, cam.selected, move g, x, y, ax, ay, 0.0, 0.0)
+    }
+    out
+}
+
+priv fn upright_options(s: Studio, mut v: ui.View<Msg>) {
+    let subtle = inspector_text(mut v, 12.0, ui.FACE_TABULAR_MONO, 0xa1a1ab)
+    if s.cam.mode == .Section {
+        tool(mut v, "axis-y", "Along Y", 62.0, !s.cam.cut_x, .View { event: .Axis })
+        tool(mut v, "axis-x", "Along X", 62.0, s.cam.cut_x, .View { event: .Axis })
+        shell_rule(mut v, "axis-rule", true)
+        tool(mut v, "back", "-100", 48.0, false, .Cut(-100))
+        v.text("cut", " Cut ${if s.cam.cut_x { "X" } else { "Y" }} ${s.cam.cut} mm ", subtle)
+        tool(mut v, "forward", "+100", 48.0, false, .Cut(100))
+        shell_rule(mut v, "flip-rule", true)
+        tool(mut v, "flip", "Flip view", 72.0, s.cam.flip, .View { event: .Flip })
+    } else {
+        for side in [Compass.North, Compass.South, Compass.East, Compass.West] {
+            let title = match side { .North => "North", .South => "South", .East => "East", .West => "West" }
+            tool(mut v, title, title, 58.0, s.cam.side == side, .View { event: .Face { side } })
+        }
+        shell_rule(mut v, "shadow-rule", true)
+        tool(mut v, "shadows", "Shadows", 72.0, s.views.shadows, .View { event: .Shadows })
+    }
+    icon_button(mut v, "roofs", .RoofHide, if s.cam.roofs { "Hide roofs" } else { "Show roofs" }, "R", !s.cam.roofs, true, .Roof)
+}
+
+priv fn section_turn(mut s: Studio) {
+    let low = i64.MAX
+    let high = i64.MIN
+    for k in s.blocks {
+        let from = if s.cam.cut_x { k.y } else { k.x }
+        let size = if s.cam.cut_x { k.dy } else { k.dx }
+        low = std.num.min(low, from)
+        high = std.num.max(high, from + size)
+    }
+    for solid in s.solids {
+        let r = solid.bounds()
+        low = std.num.min(low, (if s.cam.cut_x { r.ly } else { r.lx }).floor().to_i64())
+        high = std.num.max(high, (if s.cam.cut_x { r.hy } else { r.hx }).ceil().to_i64())
+    }
+    s.cam.cut_x = !s.cam.cut_x
+    if low <= high { s.cam.cut = (low + high) / 2 }
+}
+
+priv fn views_update(mut s: Studio, move event: ViewEvent) -> () needs { std.sys.Fs } fails { hemaform.BuildingError, std.sys.IoError } {
+    match move event {
+        .Face { side } => { s.cam.side = side; fit(mut s.cam) },
+        .Shadows => s.views.shadows = !s.views.shadows,
+        .Axis => { section_turn(mut s); fit(mut s.cam); s.notice = "Section at ${if s.cam.cut_x { "X" } else { "Y" }} ${s.cam.cut} mm" },
+        .Flip => { s.cam.flip = !s.cam.flip; fit(mut s.cam) },
+        .Paper { name } => layout_paper(mut s, name, false)?,
+        .Orientation => { let name = layout_sheet(s).paper.clone(); layout_paper(mut s, name, true)? },
+        .Scale { scale } => layout_scale(mut s, scale)?,
+        .Arrange => layout_reset(mut s)?,
+        .Add { view } => {
+            let held = false
+            for f in layout_sheet(s).frames { if f.view == "render" { held = true } }
+            if view == "render" {
+                s.views.tracing = true
+                s.notice = "Tracing the render"
+                if held { return }
+            }
+            layout_add(mut s, view)?
+        },
+        .Remove => layout_remove(mut s),
+        .Export => layout_export(mut s)?,
+        .NextKind => s.views.kind += 1,
+        .Sheet { index } => layout_go(mut s, index),
+        .NewSheet { copy } => layout_sheet_add(mut s, copy),
+        .DeleteSheet => layout_sheet_delete(mut s),
+        .Rename => { clear_input(mut s); s.draft = layout_sheet(s).name.clone(); s.editing = "sheet-name" },
+        .Type { text } => s.draft = move text,
+        .Named => layout_rename(mut s),
+    }
+}
+
+priv fn views_trace(mut s: Studio) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, trace.Gpu } {
+    s.views.tracing = false
+    let width = s.exports.width
+    let samples = s.exports.samples
+    s.exports.width = LAYOUT_ACROSS
+    s.exports.samples = 48
+    try {
+        let render = export_prepare(mut s, 16.0 / 9.0)?
+        let done = false
+        if render.gpu is .Some(_) && render.width == LAYOUT_ACROSS && render.height == LAYOUT_DOWN {
+            while !done { done = export_trace(mut render)? }
+        }
+        export_release(mut render)
+        if done {
+            let rgb = std.mem.replace(mut render.rgb, [])
+            let rgba: Vec<u8> = Vec.with_capacity(rgb.len() / 3 * 4)
+            for i in 0..rgb.len() / 3 {
+                for k in 0u64..3 { rgba.push(rgb[i * 3 + k]) }
+                rgba.push(255u8)
+            }
+            s.views.render = .Some(SheetImage { rgb: move rgb, rgba: move rgba })
+            s.notice = "Render placed on the sheet"
+        } else { s.notice = "The render view needs a GPU adapter" }
+    } catch {
+        std.sys.IoError { .. } | std.json.Bad { .. } | std.Malformed {} => s.notice = "Cannot read the scene for the render",
+        trace.TraceError.Adapter | trace.TraceError.Device | trace.TraceError.Pipeline
+        | trace.TraceError.Scene | trace.TraceError.Frame | trace.TraceError.Gpu => s.notice = "The GPU render failed",
+    }
+    s.exports.width = width
+    s.exports.samples = samples
+}
+
+priv fn views_refresh(mut s: Studio, layout: bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, trace.Gpu } {
+    if layout {
+        if s.views.date.is_empty() { s.views.date = std.time.format_civil(std.time.at_offset(std.sys.Clock.wall(), s.files.zone), "%Y-%m-%d") }
+        layout_refresh(mut s)
+        if s.views.tracing { views_trace(mut s) }
+    }
+    for side in [false, true] {
+        if side && !s.split { continue }
+        let cam = pane_camera(s, side)
+        if cam.mode != .Plan && cam.mode != .Orbit { upright_refresh(mut s, cam) }
+    }
+}

@@ -1,0 +1,577 @@
+namespace studio
+
+priv const GHOST_SNAP: i64 = 200
+priv const GHOST_WALL_REACH: i64 = 300
+
+pub struct Placing {
+    turns: i64 = 0,
+    mirrored: bool = false,
+    shape: hemaform.StairShape = .U,
+    flip: bool = false,
+    door: Option<hemaform.DoorKind> = .None,
+    side: bool = false,
+    free: Option<MeasurePoint> = .None,
+    at: Option<MeasurePoint> = .None,
+    host: u64 = 0,
+    reason: str = "",
+    typed: Option<i64> = .None,
+}
+
+priv fn ghost_places(tool: Tool) -> bool {
+    tool == .Door || tool == .Window || tool == .Column || tool == .Beam || tool == .Wall
+        || tool == .Slab || tool == .Roof || tool == .Stair
+}
+
+priv fn ghost_active(s: Studio) -> bool { ghost_places(s.tool) && s.placing.at is .Some(_) }
+
+priv fn ghost_clear(mut s: Studio) {
+    s.placing.at = .None
+    s.placing.free = .None
+    s.placing.host = 0
+    s.placing.reason = ""
+    s.placing.typed = .None
+}
+
+priv fn ghost_update(mut s: Studio, side: bool, w: f32, h: f32, x: f32, y: f32) {
+    let cam = pane_camera(s, side)
+    if cam.mode != .Plan || !ghost_places(s.tool) {
+        ghost_clear(mut s)
+        return
+    }
+    let .Some(fit) = sheet_fit(s.building, s.blocks.view_of(), s.solids.view_of(), cam, w, h) else {
+        ghost_clear(mut s)
+        return
+    }
+    let free = MeasurePoint {
+        u: (fit.mid_u + (x - fit.x) / fit.scale).round().to_i64(),
+        v: (fit.mid_v - (y - fit.y) / fit.scale).round().to_i64(),
+    }
+    let .Some(snapped) = sheet_point(s.building, s.blocks.view_of(), s.solids.view_of(), cam, w, h, x, y, s.prefs.snap) else {
+        ghost_clear(mut s)
+        return
+    }
+    let point = if s.tool == .Door || s.tool == .Window { free } else { snapped }
+    let moved = !(s.placing.at is .Some(old) && old.u == point.u && old.v == point.v) || s.placing.side != side
+    s.placing.side = side
+    s.placing.free = .Some(free)
+    if !moved { return }
+    ghost_at(mut s, point)
+}
+
+priv fn ghost_refresh(mut s: Studio) {
+    if s.placing.at is .Some(point) { ghost_at(mut s, point) }
+}
+
+priv fn ghost_at(mut s: Studio, point: MeasurePoint) {
+    s.placing.at = .Some(point)
+    s.placing.host = if s.tool == .Door || s.tool == .Window { ghost_host(s, point) } else { 0 }
+    if s.placing.host == 0 { s.placing.typed = .None }
+    s.placing.reason = ghost_verdict(mut s, point)
+}
+
+priv fn ghost_why(error: hemaform.BuildingError) -> str {
+    match error {
+        .Collision => "Hits another element",
+        .Opening => "Does not fit in this wall",
+        .MissingWall => "Point at a wall",
+        .MissingLevel => "No level above. Click to add one, or use the plus button",
+        .Dimensions => "Size is out of range",
+        _ => "Cannot be placed here",
+    }
+}
+
+priv fn ghost_verdict(mut s: Studio, point: MeasurePoint) -> str {
+    try {
+        let element = match ghost_candidate(s, point)? {
+            .Some(found) => move found,
+            .None => return "",
+        }
+        if element is .Stair(stair) && ghost_blocker(s, stair)? is .Some(what) { return what.clone() }
+        ghost_validate(mut s, move element)?
+        ""
+    } catch {
+        e => ghost_why(e),
+    }
+}
+
+priv fn ghost_blocker(s: Studio, stair: hemaform.Stair) -> Option<str> fails { hemaform.BuildingError } {
+    let blocks = ghost_stair_blocks(s, stair)?
+    for built in s.blocks {
+        let what = if wall_of(s.building, built.host) is .Some(_) {
+            "Hits the wall"
+        } else if s.building.members is .Some(parts) && ghost_member(parts.view_of(), built.host) {
+            "Hits a column or beam"
+        } else if s.building.stairs is .Some(flights) && ghost_flight_of(flights.view_of(), built.host) {
+            "Hits another stair"
+        } else {
+            continue
+        }
+        for b in blocks {
+            if b.x < built.x + built.dx && built.x < b.x + b.dx && b.y < built.y + built.dy && built.y < b.y + b.dy
+                && b.z < built.z + built.dz && built.z < b.z + b.dz { return .Some(what) }
+        }
+    }
+    .None
+}
+
+priv fn ghost_flight_of(flights: [hemaform.Stair], id: u64) -> bool {
+    for a in flights { if a.id == id { return true } }
+    false
+}
+
+priv fn ghost_settle(s: Studio, level: u64, upper: u64, x: i64, y: i64, across: i64, deep: i64) -> (i64, i64) {
+    let px = x
+    let py = y
+    for _ in 0..3 {
+        for w in s.building.walls {
+            if w.level != level && w.level != upper { continue }
+            let wide = if w.vertical { w.thickness } else { w.span }
+            let long = if w.vertical { w.span } else { w.thickness }
+            if px >= w.x + wide || px + across <= w.x || py >= w.y + long || py + deep <= w.y { continue }
+            let best = i64.MAX
+            let dx: i64 = 0
+            let dy: i64 = 0
+            for shift in [w.x - across - px, w.x + wide - px] {
+                if shift.abs() <= across / 2 + w.thickness && shift.abs() < best {
+                    best = shift.abs()
+                    dx = shift
+                    dy = 0
+                }
+            }
+            for shift in [w.y - deep - py, w.y + long - py] {
+                if shift.abs() <= deep / 2 + w.thickness && shift.abs() < best {
+                    best = shift.abs()
+                    dx = 0
+                    dy = shift
+                }
+            }
+            px += dx
+            py += dy
+        }
+    }
+    (px, py)
+}
+
+priv fn ghost_member(parts: [hemaform.Member], id: u64) -> bool {
+    for m in parts { if m.id == id { return true } }
+    false
+}
+
+priv fn ghost_validate(mut s: Studio, move element: Element) -> () fails { hemaform.BuildingError } {
+    let id = element_id(element)
+    put(mut s.building, element, u64.MAX, [])
+    defer { take(mut s.building, id) }
+    let _ = s.building.geometry()?
+}
+
+priv fn ghost_candidate(s: Studio, point: MeasurePoint) -> Option<Element> fails { hemaform.BuildingError } {
+    match s.tool {
+        .Door | .Window => {
+            if s.placing.host == 0 { fail .MissingWall }
+            .Some(.Opening(ghost_opening(s, point, s.placing.host)?))
+        },
+        .Column => .Some(.Member(column_member(s, point)?)),
+        .Beam => if s.anchor is .Some(start) { .Some(.Member(beam_member(s, start, point)?)) } else { .None },
+        .Stair => .Some(.Stair(stair_element(s, point)?)),
+        _ => .None,
+    }
+}
+
+priv fn ghost_opening(s: Studio, point: MeasurePoint, host: u64) -> hemaform.Aperture fails { hemaform.BuildingError } {
+    let types = s.prefs.types
+    let opening = if s.tool == .Door {
+        opening_element(s, point, host, types.door_width, types.door_height, 0)?
+    } else {
+        opening_element(s, point, host, types.window_width, types.window_height, types.window_sill)?
+    }
+    if s.placing.typed is .Some(distance) { opening.offset = distance }
+    opening
+}
+
+priv fn ghost_host(s: Studio, point: MeasurePoint) -> u64 {
+    let nearest = i64.MAX
+    let host: u64 = 0
+    for w in s.building.walls {
+        if w.level != s.cam.level { continue }
+        let along = if w.vertical { point.v - w.y } else { point.u - w.x }
+        if along < 0 || along > w.span { continue }
+        let off = ((if w.vertical { point.u } else { point.v }) - wall_mid(w)).abs()
+        if off <= w.thickness / 2 + GHOST_WALL_REACH && off < nearest {
+            nearest = off
+            host = w.id
+        }
+    }
+    if s.building.angled is .Some(walls) {
+        for w in walls {
+            if w.level != s.cam.level { continue }
+            let length = w.length()
+            let dx = (w.x2 - w.x).to_f64() / length
+            let dy = (w.y2 - w.y).to_f64() / length
+            let px = (point.u - w.x).to_f64()
+            let py = (point.v - w.y).to_f64()
+            let along = px * dx + py * dy
+            if along < 0.0 || along > length { continue }
+            let off = (px * dy - py * dx).abs().round().to_i64()
+            if off <= w.thickness / 2 + GHOST_WALL_REACH && off < nearest {
+                nearest = off
+                host = w.id
+            }
+        }
+    }
+    host
+}
+
+priv fn door_positive(s: Studio, host: u64, point: MeasurePoint) -> bool {
+    if wall_of(s.building, host) is .Some(w) { return (if w.vertical { point.u } else { point.v }) >= wall_mid(w) }
+    if s.building.angled is .Some(walls) {
+        for w in walls {
+            if w.id != host { continue }
+            return (w.x2 - w.x) * (point.v - w.y) - (w.y2 - w.y) * (point.u - w.x) >= 0
+        }
+    }
+    true
+}
+
+priv fn ghost_turn(mut s: Studio) {
+    if s.tool == .Stair { s.placing.turns = (s.placing.turns + 1) % 4 }
+    else if s.tool == .Door { s.placing.flip = !s.placing.flip }
+    ghost_refresh(mut s)
+}
+
+priv fn ghost_mirror(mut s: Studio) {
+    if s.tool == .Stair { s.placing.mirrored = !s.placing.mirrored }
+    else if s.tool == .Door { s.placing.flip = !s.placing.flip }
+    ghost_refresh(mut s)
+}
+
+priv fn ghost_variant(mut s: Studio) {
+    if s.tool == .Stair {
+        s.placing.shape = match s.placing.shape { .Straight => .L, .L => .U, .U => .Straight }
+        s.notice = match s.placing.shape { .Straight => "Straight stair", .L => "L stair", .U => "U stair" }
+    } else if s.tool == .Door {
+        s.placing.door = match s.placing.door {
+            .None => .Some(.Swing),
+            .Some(.Swing) => .Some(.Double),
+            .Some(.Double) => .Some(.Sliding),
+            .Some(.Sliding) => .None,
+        }
+        s.notice = match s.placing.door {
+            .None => "Door kind by width",
+            .Some(.Swing) => "Swing door",
+            .Some(.Double) => "Double door",
+            .Some(.Sliding) => "Sliding door",
+        }
+    }
+    ghost_refresh(mut s)
+}
+
+priv fn ghost_precise(mut s: Studio, event: PreciseEvent) -> bool fails { hemaform.BuildingError } {
+    if !(s.tool == .Door || s.tool == .Window) || s.placing.host == 0 { return false }
+    match event {
+        .Type { ch } => {
+            if ch < '0' || ch > '9' { return false }
+            let next = (s.placing.typed ?? 0) * 10 + (ch - '0').to_i64()
+            if next <= 100000 { s.placing.typed = .Some(next) }
+        },
+        .Back => {
+            let .Some(typed) = s.placing.typed else { return false }
+            s.placing.typed = if typed >= 10 { .Some(typed / 10) } else { .None }
+        },
+        .Cancel => {
+            if s.placing.typed is .None { return false }
+            s.placing.typed = .None
+        },
+        .Commit => {
+            if s.placing.typed is .None { return false }
+            let .Some(point) = s.placing.at else { return false }
+            let opening = ghost_opening(s, point, s.placing.host)?
+            create(mut s, .Opening(opening), s.building.openings.len(), [])?
+            s.notice = if s.tool == .Door { "Door added" } else { "Window added" }
+            s.placing.typed = .None
+        },
+        .Tab => return false,
+    }
+    ghost_refresh(mut s)
+    true
+}
+
+priv fn ghost_against(s: Studio, stair: hemaform.Stair) -> hemaform.Stair {
+    let (across, deep) = stair.footprint()
+    let out = stair
+    let near_x = GHOST_SNAP
+    let near_y = GHOST_SNAP
+    for w in s.building.walls {
+        if w.level != stair.level { continue }
+        if w.vertical {
+            if stair.y >= w.y + w.span || stair.y + deep <= w.y { continue }
+            for edge in [w.x + w.thickness, w.x - across] {
+                if (edge - stair.x).abs() <= near_x {
+                    near_x = (edge - stair.x).abs()
+                    out.x = edge
+                }
+            }
+        } else {
+            if stair.x >= w.x + w.span || stair.x + across <= w.x { continue }
+            for edge in [w.y + w.thickness, w.y - deep] {
+                if (edge - stair.y).abs() <= near_y {
+                    near_y = (edge - stair.y).abs()
+                    out.y = edge
+                }
+            }
+        }
+    }
+    let (x, y) = ghost_settle(s, stair.level, stair.upper, out.x, out.y, across, deep)
+    out.x = x
+    out.y = y
+    out
+}
+
+priv fn ghost_level_above(mut s: Studio) -> () fails { hemaform.BuildingError } {
+    let level = s.cam.level
+    add_level(mut s)?
+    s.cam.level = level
+    s.notice = "Level added above. Click again to place the stair"
+}
+
+priv fn upper_level(s: Studio, lower: hemaform.Level) -> Option<hemaform.Level> {
+    let next: Option<hemaform.Level> = .None
+    for level in s.building.levels {
+        if level.elevation <= lower.elevation { continue }
+        if next is .Some(best) && best.elevation <= level.elevation { continue }
+        next = .Some(level)
+    }
+    next
+}
+
+priv fn stair_element(s: Studio, point: MeasurePoint) -> hemaform.Stair fails { hemaform.BuildingError } {
+    let lower = current_level(s)?
+    let .Some(upper) = upper_level(s, lower) else { fail .MissingLevel }
+    let (risers, going) = hemaform.stair_sizing(upper.elevation - lower.elevation)
+    ghost_against(s, hemaform.Stair {
+        id: next_id(s.building)?,
+        level: lower.id,
+        upper: upper.id,
+        x: point.u,
+        y: point.v,
+        width: s.prefs.types.stair_width,
+        going,
+        risers,
+        shape: .Some(s.placing.shape),
+        turns: if s.placing.turns == 0 { .None } else { .Some(s.placing.turns) },
+        mirrored: if s.placing.mirrored { .Some(true) } else { .None },
+        rails: .Some(true),
+    })
+}
+
+priv fn stair_note(s: Studio, stair: hemaform.Stair) -> str {
+    let low: i64 = 0
+    let high: i64 = 0
+    for level in s.building.levels {
+        if level.id == stair.level { low = level.elevation }
+        if level.id == stair.upper { high = level.elevation }
+    }
+    stair.readout(high - low)
+}
+
+priv fn ghost_stair_blocks(s: Studio, stair: hemaform.Stair) -> Vec<hemaform.Block> fails { hemaform.BuildingError } {
+    let lower = current_level(s)?
+    let .Some(upper) = upper_level(s, lower) else { fail .MissingLevel }
+    let blocks: Vec<hemaform.Block> = []
+    hemaform.stair_blocks(mut blocks, stair, lower, upper)?
+    let walls: Vec<hemaform.Block> = [b for b in s.blocks if wall_of(s.building, b.host) is .Some(_)]
+    hemaform.stair_open_sides(mut blocks, stair, 0, walls.view_of())
+    blocks
+}
+
+priv fn ghost_stair_boxes(s: Studio, point: MeasurePoint) -> (Vec<SculptBox>, bool) {
+    let out: Vec<SculptBox> = []
+    try {
+        let stair = stair_element(s, point)?
+        for b in ghost_stair_blocks(s, stair)? { out.push(rect_box(b.x, b.y, b.dx, b.dy, b.z, b.z + b.dz)) }
+        let fits = ghost_blocker(s, stair)? is .None
+        (move out, fits)
+    } catch {
+        _ => (move out, false),
+    }
+}
+
+@derive(Copy)
+priv struct GhostSpan { x: f64, y: f64, ux: f64, uy: f64, length: i64, half: f64, positive_left: f64 }
+
+priv fn ghost_span(b: hemaform.Building, host: u64) -> Option<GhostSpan> {
+    if wall_of(b, host) is .Some(w) {
+        let half = w.thickness.to_f64() * 0.5
+        return .Some(if w.vertical {
+            GhostSpan { x: w.x.to_f64() + half, y: w.y.to_f64(), ux: 0.0, uy: 1.0, length: w.span, half, positive_left: -1.0 }
+        } else {
+            GhostSpan { x: w.x.to_f64(), y: w.y.to_f64() + half, ux: 1.0, uy: 0.0, length: w.span, half, positive_left: 1.0 }
+        })
+    }
+    if b.angled is .Some(walls) {
+        for w in walls {
+            if w.id != host { continue }
+            let length = w.length()
+            return .Some(GhostSpan {
+                x: w.x.to_f64(), y: w.y.to_f64(), ux: (w.x2 - w.x).to_f64() / length, uy: (w.y2 - w.y).to_f64() / length,
+                length: length.floor().to_i64(), half: w.thickness.to_f64() * 0.5, positive_left: 1.0,
+            })
+        }
+    }
+    .None
+}
+
+priv fn GhostSpan.point(g: GhostSpan, along: f64, left: f64) -> hemaform.P2 {
+    hemaform.P2 { x: g.x + g.ux * along - g.uy * left, y: g.y + g.uy * along + g.ux * left }
+}
+
+priv fn ghost_door(mut out: Vec<SheetMark>, f: SheetFit, g: GhostSpan, a: hemaform.Aperture, side: f64, leaf: ui.canvas.StrokeStyle, swing: ui.canvas.StrokeStyle) {
+    for l in a.leaves() {
+        let hinge = sheet_place(f, g.point(l.hinge.to_f64(), side * g.half))
+        let tip = sheet_place(f, g.point(l.hinge.to_f64(), side * (g.half + l.reach.to_f64())))
+        let along = l.along.to_f64()
+        let jamb = (-g.uy * along).atan2(g.ux * along)
+        let open = (-side * g.ux).atan2(-side * g.uy)
+        let sweep = jamb - open
+        if sweep > SHEET_PI { sweep -= SHEET_PI * 2.0 }
+        if sweep < -SHEET_PI { sweep += SHEET_PI * 2.0 }
+        out.push(.Line { from: hinge, to: tip, st: leaf })
+        out.push(.Arc { center: hinge, radius: l.reach.to_f32() * f.scale, start: open.to_f32(), end: (open + sweep).to_f32(), st: swing })
+    }
+}
+
+priv fn ghost_word(mut words: Vec<SheetWord>, at: ui.canvas.Pt, text: str, ink: ui.Color) {
+    words.push(SheetWord { x: at.x, y: at.y, text: text.clone(), size: 11.0, face: 0, ink })
+}
+
+priv fn ghost_shape(mut out: Vec<SheetMark>, f: SheetFit, x: i64, y: i64, dx: i64, dy: i64, st: ui.canvas.StrokeStyle) {
+    let ring: [ui.canvas.Pt; 4] = [sheet_corner(f, x, y), sheet_corner(f, x + dx, y), sheet_corner(f, x + dx, y + dy), sheet_corner(f, x, y + dy)]
+    sheet_ring(mut out, ring, st)
+}
+
+priv fn ghost_opening_marks(mut out: Vec<SheetMark>, mut words: Vec<SheetWord>, s: Studio, f: SheetFit, point: MeasurePoint, ink: ui.Color) {
+    let .Some(g) = ghost_span(s.building, s.placing.host) else { return }
+    let a = try { ghost_opening(s, point, s.placing.host)? } catch { _ => return }
+    let from = a.offset.to_f64()
+    let to = (a.offset + a.width).to_f64()
+    let st = ui.canvas.StrokeStyle { width: 1.5, ink }
+    let quad: [ui.canvas.Pt; 4] = [sheet_place(f, g.point(from, -g.half)), sheet_place(f, g.point(to, -g.half)), sheet_place(f, g.point(to, g.half)), sheet_place(f, g.point(from, g.half))]
+    sheet_ring(mut out, quad, st)
+    if a.sill == 0 && !a.sliding() {
+        let side = g.positive_left * if a.swing ?? true { 1.0 } else { -1.0 }
+        ghost_door(mut out, f, g, a, side, st, ui.canvas.StrokeStyle { width: 0.75, ink })
+    } else {
+        out.push(.Line { from: sheet_place(f, g.point(from, 0.0)), to: sheet_place(f, g.point(to, 0.0)), st })
+    }
+    let away = -g.positive_left * if a.swing ?? true { 1.0 } else { -1.0 } * (g.half + 250.0)
+    for (start, end) in [(0i64, a.offset), (a.offset + a.width, g.length)] {
+        if end <= start { continue }
+        let one = sheet_place(f, g.point(start.to_f64(), away))
+        let two = sheet_place(f, g.point(end.to_f64(), away))
+        out.push(.Line { from: one, to: two, st: ui.canvas.StrokeStyle { width: 0.75, ink } })
+        ghost_word(mut words, ui.canvas.Pt.new((one.x + two.x) * 0.5, (one.y + two.y) * 0.5 - 8.0), "${end - start} mm", ink)
+    }
+    if s.placing.typed is .Some(typed) { ghost_word(mut words, ui.canvas.Pt.new(quad[0].x, quad[0].y - 24.0), "From start $typed mm, Enter to place", ink) }
+}
+
+priv fn ghost_marks(mut out: Vec<SheetMark>, mut words: Vec<SheetWord>, s: Studio, f: SheetFit, wide: f32) {
+    let .Some(point) = s.placing.at else { return }
+    let bad = !s.placing.reason.is_empty()
+    let ink = if bad { sheet_red() } else { sheet_ivory() }
+    let st = ui.canvas.StrokeStyle { width: 1.5, ink }
+    let cursor = sheet_corner(f, point.u, point.v)
+    if bad { ghost_word(mut words, if s.tool == .Stair { ui.canvas.Pt.new(wide * 0.5, 14.0) } else { ui.canvas.Pt.new(cursor.x, cursor.y + 22.0) }, s.placing.reason, sheet_red()) }
+    if s.tool == .Door || s.tool == .Window {
+        ghost_opening_marks(mut out, mut words, s, f, point, ink)
+        return
+    }
+    if s.tool == .Stair {
+        let stair = try { stair_element(s, point)? } catch { _ => return }
+        let (across, deep) = stair.footprint()
+        ghost_shape(mut out, f, stair.x, stair.y, across, deep, st)
+        let alone = hemaform.Building { version: 2, revision: 0, levels: [], walls: [], openings: [], plates: [], stairs: .Some([stair]) }
+        let level = try { current_level(s)? } catch { _ => return }
+        for line in alone.plan_detail(level).stairs {
+            out.push(.Line { from: sheet_corner(f, line.x, line.y), to: sheet_corner(f, line.to_x, line.to_y), st: ui.canvas.StrokeStyle { width: 1.0, ink } })
+        }
+        ghost_word(mut words, ui.canvas.Pt.new(wide * 0.5, 30.0), stair_note(s, stair), ink)
+        return
+    }
+    if s.tool == .Column {
+        let m = try { column_member(s, point)? } catch { _ => return }
+        ghost_shape(mut out, f, m.x, m.y, m.dx, m.dy, st)
+        return
+    }
+    let .Some(start) = s.anchor else {
+        if s.tool == .Wall || s.tool == .Beam {
+            let wide = if s.tool == .Wall { s.prefs.thickness } else { s.prefs.types.beam_width }
+            let from = if s.tool == .Wall { joined(s, point, wide) } else { point }
+            ghost_shape(mut out, f, from.u - wide / 2, from.v - wide / 2, wide, wide, st)
+        }
+        return
+    }
+    if s.tool == .Slab && s.polygon { return }
+    if s.tool == .Wall || s.tool == .Beam {
+        let wide = if s.tool == .Wall { s.prefs.thickness } else { s.prefs.types.beam_width }
+        let end = if s.tool == .Wall { joined(s, point, wide) } else { point }
+        if s.tool == .Beam || s.ortho {
+            if (end.u - start.u).abs() >= (end.v - start.v).abs() { end.v = start.v } else { end.u = start.u }
+        }
+        let du = (end.u - start.u).to_f64()
+        let dv = (end.v - start.v).to_f64()
+        let length = (du * du + dv * dv).sqrt()
+        if length < 1.0 { return }
+        let g = GhostSpan { x: start.u.to_f64(), y: start.v.to_f64(), ux: du / length, uy: dv / length, length: length.round().to_i64(), half: wide.to_f64() * 0.5, positive_left: 1.0 }
+        let quad: [ui.canvas.Pt; 4] = [sheet_place(f, g.point(0.0, -g.half)), sheet_place(f, g.point(length, -g.half)), sheet_place(f, g.point(length, g.half)), sheet_place(f, g.point(0.0, g.half))]
+        sheet_ring(mut out, quad, st)
+        ghost_word(mut words, ui.canvas.Pt.new(cursor.x, cursor.y - 16.0), "${g.length} mm, $wide thick", ink)
+        return
+    }
+    let x = std.num.min(start.u, point.u)
+    let y = std.num.min(start.v, point.v)
+    let dx = (point.u - start.u).abs()
+    let dy = (point.v - start.v).abs()
+    ghost_shape(mut out, f, x, y, dx, dy, st)
+    ghost_word(mut words, ui.canvas.Pt.new(cursor.x, cursor.y - 16.0), "$dx x $dy mm", ink)
+}
+
+priv fn ghost_overlay(s: Studio, mut v: ui.View<Msg>, side: bool, size: ui.Size) {
+    let cam = pane_camera(s, side)
+    if cam.mode != .Plan || !ghost_active(s) || s.placing.side != side { return }
+    let .Some(f) = sheet_fit(s.building, s.blocks.view_of(), s.solids.view_of(), cam, size.w, size.h) else { return }
+    let marks: Vec<SheetMark> = []
+    let words: Vec<SheetWord> = []
+    ghost_marks(mut marks, mut words, s, f, size.w)
+    if cam.sheet_paper {
+        for i in 0..marks.len() { marks[i] = sheet_paper_mark(marks[i]) }
+        for word in mut words { word.ink = sheet_papered(word.ink) }
+    }
+    let all = marks.view_of()
+    v.stack("ghost", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        v.canvas_static("ghost_lines", size) { mut c => sheet_emit(mut c, all, 0, std.num.min(all.len(), ui.canvas.CTX_STROKES)) }
+        v.stack("ghost_words", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+            for word in words {
+                let wide = hemaform.label_width(word.text, word.size.to_f64()).to_f32() + 24.0
+                let tall = word.size + 6.0
+                v.paint_text(word.text, ui.PaintText {
+                    at: ui.Rect.new(word.x - wide * 0.5, word.y - tall * 0.5, wide, tall),
+                    color: word.ink,
+                    font: ui.Font { size_pt: word.size, face: word.face, align: .Center },
+                })
+            }
+        }
+    }
+}
+
+priv fn ghost_keys(s: Studio, mut v: ui.View<Msg>) {
+    if !(s.tool == .Door || s.tool == .Window) || s.placing.host == 0 { return }
+    let digits = "0123456789"
+    for i in 0..digits.len() {
+        let ch = digits.byte(i).to_u32()
+        v.key(.Char(ch), ui.Mods {}, .Precise { event: .Type { ch } })
+    }
+    if s.placing.typed is .Some(_) {
+        v.key(.Backspace, ui.Mods {}, .Precise { event: .Back })
+        v.key(.Enter, ui.Mods {}, .Precise { event: .Commit })
+        v.key(.Escape, ui.Mods {}, .Precise { event: .Cancel })
+    }
+}

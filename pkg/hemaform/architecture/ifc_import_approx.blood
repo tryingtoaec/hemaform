@@ -1,0 +1,1151 @@
+namespace hemaform
+
+priv struct IfcCloud { points: Vec<V3f>, rings: Vec<Vec<P2>>, profile: str = "", clipped: bool = false, budget: u64 = 200000 }
+
+priv struct IfcBody { ring: Vec<P2>, z0: f64, z1: f64, lx: f64, ly: f64, hx: f64, hy: f64, flat: bool, column: bool }
+
+priv struct IfcLinks {
+    voids: Map<u64, Vec<u64>>,
+    fills: Map<u64, u64>,
+    materials: Map<u64, u64>,
+    types: Map<u64, u64>,
+    angle: f64,
+}
+
+@derive(Copy)
+priv struct IfcCut { wall: u64, hole: u64, fill: u64 }
+
+priv struct IfcSaid { step: u64, reason: str }
+
+priv struct IfcAdds {
+    cuts: Vec<IfcCut> = [],
+    said: Vec<IfcSaid> = [],
+    bodies: Vec<IfcBody>,
+    walls: Vec<AngledWall>,
+    holes: Vec<Aperture>,
+    plates: Vec<OutlinePlate>,
+    members: Vec<Member>,
+    objects: Vec<Item>,
+    rooms: Vec<Note>,
+    finishes: Vec<ElementFinish>,
+    source: Map<u64, u64>,
+}
+
+priv const IFC_TURN: f64 = 6.283185307179586
+
+priv fn ifc_unsupported(kind: str) -> bool {
+    kind.starts_with("IFCDISTRIBUTION") || kind.starts_with("IFCDUCT") || kind.starts_with("IFCPIPE") || kind.starts_with("IFCCABLE")
+        || kind.starts_with("IFCFLOW") || kind.starts_with("IFCREINFORCING") || kind.starts_with("IFCTENDON") || kind.starts_with("IFCSTRUCTURAL")
+        || kind == "IFCMECHANICALFASTENER" || kind == "IFCFASTENER" || kind == "IFCDISCRETEACCESSORY" || kind == "IFCVIRTUALELEMENT"
+        || kind == "IFCGRID" || kind == "IFCANNOTATION" || kind == "IFCSITE" || kind == "IFCAIRTERMINAL" || kind == "IFCVALVE"
+        || kind == "IFCJUNCTIONBOX" || kind == "IFCOUTLET" || kind == "IFCSWITCHINGDEVICE" || kind == "IFCALARM" || kind == "IFCSENSOR"
+        || kind == "IFCELEMENTASSEMBLY" || kind == "IFCROOF" || kind == "IFCSTAIR" || kind == "IFCRAMP" || kind == "IFCCURTAINWALL"
+}
+
+priv fn ifc_circle(frame: IfcSpace, radius: f64, from: f64, sweep: f64, mut out: Vec<V3f>) {
+    let steps = std.f64.max(1.0, std.f64.round(std.f64.abs(sweep) / (IFC_TURN / 24.0) + 0.49)).to_u64()
+    for i in 0..=std.num.min(steps, 48u64) {
+        let a = from + sweep * i.to_f64() / std.num.min(steps, 48u64).to_f64()
+        out.push(frame.apply(v3(radius * a.cos(), radius * a.sin(), 0.0)))
+    }
+}
+
+priv fn IfcSource.trim_angle(s: IfcSource, value: StepValue, frame: IfcSpace, unit: f64) -> Option<f64> {
+    if value is .List(entries) {
+        for entry in entries {
+            if entry is .Ref(id) {
+                let found = try s.vector(id)
+                if found is .Ok(p) {
+                    let d = v3_sub(p, frame.o)
+                    return .Some(std.f64.atan2(v3_dot(d, frame.y), v3_dot(d, frame.x)))
+                }
+            }
+        }
+        for entry in entries {
+            if entry.number() is .Some(n) { return .Some(n * unit) }
+        }
+    }
+    .None
+}
+
+priv fn IfcSource.curve(s: IfcSource, id: u64, mut out: Vec<V3f>, angle: f64, depth: u64) -> () fails { IfcSkip } {
+    if depth > 6 || out.len() > 4096 { fail .Why { reason: "curve is too complex" } }
+    let curve = s.file.record(id)
+    match curve.kind {
+        "IFCPOLYLINE" => { for point in curve.refs_at(0) { out.push(s.vector(point)?) } },
+        "IFCINDEXEDPOLYCURVE" => {
+            let list = s.follow(curve, 0)?
+            if list.args.len() > 0 && list.args[0] is .List(rows) {
+                for row in rows { out.push(s.values(row, s.unit / 1000000.0)?) }
+            }
+        },
+        "IFCCOMPOSITECURVE" => {
+            for segment in curve.refs_at(0) {
+                let part = s.file.record(segment)
+                let start = out.len()
+                if part.ref_at(2) is .Some(parent) { s.curve(parent, mut out, angle, depth + 1)? }
+                if part.word_at(1) == "F" {
+                    let tail: Vec<V3f> = [out[i] for i in start..out.len()]
+                    tail.reverse()
+                    for i in 0..tail.len() { out[start + i] = tail[i] }
+                }
+            }
+        },
+        "IFCCIRCLE" => {
+            let frame = s.space(curve.ref_at(0) ?? 0)?
+            ifc_circle(frame, s.length_at(curve, 1)?.to_f64() / 1000000.0, 0.0, IFC_TURN, mut out)
+        },
+        "IFCTRIMMEDCURVE" => {
+            let basis = s.follow(curve, 0)?
+            if basis.kind != "IFCCIRCLE" {
+                for value in [1u64, 2] {
+                    if value < curve.args.len() && curve.args[value] is .List(entries) {
+                        for entry in entries { if entry is .Ref(point) { out.push(s.vector(point)?) } }
+                    }
+                }
+                return
+            }
+            let frame = s.space(basis.ref_at(0) ?? 0)?
+            let radius = s.length_at(basis, 1)?.to_f64() / 1000000.0
+            if curve.args.len() < 4 { fail .Why { reason: "malformed curve" } }
+            let .Some(from) = s.trim_angle(curve.args[1], frame, angle) else { fail .Why { reason: "malformed curve" } }
+            let .Some(to) = s.trim_angle(curve.args[2], frame, angle) else { fail .Why { reason: "malformed curve" } }
+            let sweep = to - from
+            let forward = curve.word_at(3) != "F"
+            while forward && sweep <= 0.0 { sweep += IFC_TURN }
+            while !forward && sweep >= 0.0 { sweep -= IFC_TURN }
+            ifc_circle(frame, radius, from, sweep, mut out)
+        },
+        _ => fail .Why { reason: "unsupported curve ${curve.kind}" },
+    }
+}
+
+priv fn IfcSource.millimetres(s: IfcSource, record: StepRecord, at: u64) -> Option<f64> {
+    record.number_at(at).map { move n => n * s.unit / 1000000.0 }
+}
+
+priv fn IfcSource.profile_ring(s: IfcSource, id: u64, angle: f64, depth: u64) -> Vec<V3f> fails { IfcSkip } {
+    let profile = s.file.record(id)
+    let ring: Vec<V3f> = []
+    let kind = profile.kind.clone()
+    if kind == "IFCARBITRARYCLOSEDPROFILEDEF" || kind == "IFCARBITRARYPROFILEDEFWITHVOIDS" {
+        s.curve(profile.ref_at(2) ?? 0, mut ring, angle, 0)?
+        return ring
+    }
+    if depth < 3 && kind == "IFCCOMPOSITEPROFILEDEF" {
+        for part in profile.refs_at(2) {
+            for p in s.profile_ring(part, angle, depth + 1)? { ring.push(p) }
+        }
+        return ring
+    }
+    if depth < 3 && kind == "IFCDERIVEDPROFILEDEF" { return s.profile_ring(profile.ref_at(2) ?? 0, angle, depth + 1)? }
+    let frame = match profile.ref_at(2) { .Some(at) => s.space(at)?, .None => ifc_world() }
+    let size: Vec<Option<f64>> = [s.millimetres(profile, at) for at in 0..5u64]
+    if kind.starts_with("IFCCIRCLE") {
+        let .Some(radius) = size[3] else { fail .Why { reason: "unsupported profile $kind" } }
+        ifc_circle(frame, radius, 0.0, IFC_TURN, mut ring)
+        return ring
+    }
+    let (x, y) = match kind {
+        "IFCRECTANGLEPROFILEDEF" | "IFCROUNDEDRECTANGLEPROFILEDEF" | "IFCRECTANGLEHOLLOWPROFILEDEF"
+        | "IFCISHAPEPROFILEDEF" | "IFCASYMMETRICISHAPEPROFILEDEF" | "IFCCSHAPEPROFILEDEF" => (size[3], size[4]),
+        "IFCLSHAPEPROFILEDEF" => (if size[4] is .Some(_) { size[4] } else { size[3] }, size[3]),
+        "IFCTSHAPEPROFILEDEF" | "IFCUSHAPEPROFILEDEF" | "IFCZSHAPEPROFILEDEF" => (size[4], size[3]),
+        "IFCELLIPSEPROFILEDEF" => (size[3].map { move a => a * 2.0 }, size[4].map { move a => a * 2.0 }),
+        _ => fail .Why { reason: "unsupported profile $kind" },
+    }
+    let .Some(width) = x else { fail .Why { reason: "unsupported profile $kind" } }
+    let .Some(height) = y else { fail .Why { reason: "unsupported profile $kind" } }
+    let hx = width * 0.5
+    let hy = height * 0.5
+    for p in [v3(-hx, -hy, 0.0), v3(hx, -hy, 0.0), v3(hx, hy, 0.0), v3(-hx, hy, 0.0)] { ring.push(frame.apply(p)) }
+    ring
+}
+
+priv fn IfcSource.walk_points(s: IfcSource, id: u64, frame: IfcSpace, mut seen: Set<u64>, mut cloud: IfcCloud, depth: u64) -> () fails { IfcSkip } {
+    if depth > 8 || seen.contains(id) { return }
+    if cloud.budget == 0 { fail .Why { reason: "geometry is too detailed" } }
+    cloud.budget -= 1
+    seen.insert(id)
+    let record = s.file.record(id)
+    if record.kind == "IFCPOLYLOOP" {
+        for point in record.refs_at(0) { cloud.points.push(frame.apply(s.vector(point)?)) }
+        return
+    }
+    if record.kind == "IFCVERTEXPOINT" {
+        cloud.points.push(frame.apply(s.vector(record.ref_at(0) ?? 0)?))
+        return
+    }
+    for value in record.args {
+        if value is .Ref(next) { s.walk_points(next, frame, mut seen, mut cloud, depth + 1)? }
+        if value is .List(values) {
+            for v in values {
+                if v is .Ref(next) { s.walk_points(next, frame, mut seen, mut cloud, depth + 1)? }
+            }
+        }
+    }
+}
+
+priv fn IfcSource.cloud_item(s: IfcSource, id: u64, frame: IfcSpace, mut cloud: IfcCloud, angle: f64, depth: u64) -> () fails { IfcSkip } {
+    if depth > 8 { fail .Why { reason: "geometry nests too deeply" } }
+    let item = s.file.record(id)
+    match item.kind {
+        "IFCEXTRUDEDAREASOLID" | "IFCEXTRUDEDAREASOLIDTAPERED" => {
+            let profile = item.ref_at(0) ?? 0
+            let name = s.file.record(profile).text_at(1)
+            if !name.is_empty() && cloud.profile.is_empty() { cloud.profile = move name }
+            let ring = s.profile_ring(profile, angle, 0)?
+            let world = match item.ref_at(1) { .Some(at) => frame.compose(s.space(at)?), .None => frame }
+            let along = world.turn(v3_scale(v3_unit(s.vector(item.ref_at(2) ?? 0)?)?, s.length_at(item, 3)?.to_f64() / 1000000.0))
+            let flat: Vec<P2> = []
+            for p in ring {
+                let q = world.apply(p)
+                cloud.points.push(q)
+                cloud.points.push(v3_add(q, along))
+                flat.push(P2 { x: q.x, y: q.y })
+            }
+            if along.x.abs() + along.y.abs() < along.z.abs() * 0.001 && flat.len() >= 3 { cloud.rings.push(move flat) }
+        },
+        "IFCBOOLEANCLIPPINGRESULT" | "IFCBOOLEANRESULT" => {
+            cloud.clipped = true
+            s.cloud_item(item.ref_at(1) ?? 0, frame, mut cloud, angle, depth + 1)?
+        },
+        "IFCMAPPEDITEM" => {
+            let map = s.follow(item, 0)?
+            let target = s.follow(item, 1)?
+            let moved = ifc_world()
+            moved.o = s.vector(target.ref_at(2) ?? 0)?
+            if target.ref_at(0) is .Some(x) { moved.x = v3_unit(s.vector(x)?)? }
+            if target.ref_at(4) is .Some(z) { moved.z = v3_unit(s.vector(z)?)? }
+            moved.y = match target.ref_at(1) { .Some(y) => v3_unit(s.vector(y)?)?, .None => v3_cross(moved.z, moved.x) }
+            let scale = target.number_at(3) ?? 1.0
+            moved.x = v3_scale(moved.x, scale)
+            moved.y = v3_scale(moved.y, target.number_at(5) ?? scale)
+            moved.z = v3_scale(moved.z, target.number_at(6) ?? scale)
+            let origin = match map.ref_at(0) { .Some(at) => s.space(at)?, .None => ifc_world() }
+            let inner = frame.compose(moved.compose(origin))
+            for next in s.follow(map, 1)?.refs_at(3) { s.cloud_item(next, inner, mut cloud, angle, depth + 1)? }
+        },
+        "IFCTRIANGULATEDFACESET" | "IFCPOLYGONALFACESET" | "IFCTRIANGULATEDIRREGULARNETWORK" => {
+            let list = s.follow(item, 0)?
+            if list.args.len() > 0 && list.args[0] is .List(rows) {
+                for row in rows { cloud.points.push(frame.apply(s.values(row, s.unit / 1000000.0)?)) }
+            }
+        },
+        "IFCSWEPTDISKSOLID" => {
+            let path: Vec<V3f> = []
+            s.curve(item.ref_at(0) ?? 0, mut path, angle, 0)?
+            let radius = s.length_at(item, 1)?.to_f64() / 1000000.0
+            for p in path {
+                let q = frame.apply(p)
+                cloud.points.push(v3_add(q, v3(radius, radius, radius)))
+                cloud.points.push(v3_sub(q, v3(radius, radius, radius)))
+            }
+        },
+        "IFCBOUNDINGBOX" => {
+            let o = s.vector(item.ref_at(0) ?? 0)?
+            let x = s.length_at(item, 1)?.to_f64() / 1000000.0
+            let y = s.length_at(item, 2)?.to_f64() / 1000000.0
+            let z = s.length_at(item, 3)?.to_f64() / 1000000.0
+            for dx in [0.0f64, x] {
+                for dy in [0.0f64, y] {
+                    cloud.points.push(frame.apply(v3_add(o, v3(dx, dy, 0.0))))
+                    cloud.points.push(frame.apply(v3_add(o, v3(dx, dy, z))))
+                }
+            }
+        },
+        _ => {
+            let seen: Set<u64> = Set.new()
+            s.walk_points(id, frame, mut seen, mut cloud, 0)?
+        },
+    }
+}
+
+priv fn IfcSource.shape(s: IfcSource, id: u64, angle: f64) -> IfcCloud fails { IfcSkip } {
+    let record = s.file.record(id)
+    let .Some(shape) = record.ref_at(6) else { fail .Why { reason: "no body geometry" } }
+    let frame = s.placed(record)?
+    let parts = s.follow(record, 6)?.refs_at(2)
+    let cloud = IfcCloud { points: [], rings: [] }
+    for pass in 0..3u64 {
+        for part in parts {
+            let representation = s.file.record(part)
+            let name = representation.text_at(1)
+            let wanted = match pass {
+                0 => name == "Body" || name == "Facetation",
+                1 => name != "Axis" && name != "FootPrint" && name != "Box",
+                _ => name == "Box",
+            }
+            if !wanted { continue }
+            for item in representation.refs_at(3) { s.cloud_item(item, frame, mut cloud, angle, 0)? }
+        }
+        if cloud.points.len() > 0 { return cloud }
+    }
+    fail .Why { reason: "no body geometry" }
+}
+
+priv fn IfcSource.axis_path(s: IfcSource, id: u64, angle: f64) -> Vec<V3f> {
+    let record = s.file.record(id)
+    let path: Vec<V3f> = []
+    if record.ref_at(6) is .None { return path }
+    let placed = try s.placed(record)
+    let .Ok(frame) = placed else { return path }
+    for part in s.file.record(record.ref_at(6) ?? 0).refs_at(2) {
+        let representation = s.file.record(part)
+        if representation.text_at(1) != "Axis" { continue }
+        for item in representation.refs_at(3) {
+            let local: Vec<V3f> = []
+            let read = try s.curve(item, mut local, angle, 0)
+            if read.is_ok() { for p in local { path.push(frame.apply(p)) } }
+        }
+        break
+    }
+    path
+}
+
+priv fn ifc_hull(points: [V3f]) -> Vec<P2> {
+    let sorted: Vec<P2> = [P2 { x: p.x, y: p.y } for p in points]
+    sorted.sort_by { a, b => std.f64.round(a.x * 100.0).to_i64().cmp(std.f64.round(b.x * 100.0).to_i64()).then_with { => std.f64.round(a.y * 100.0).to_i64().cmp(std.f64.round(b.y * 100.0).to_i64()) } }
+    let hull: Vec<P2> = []
+    for pass in 0..2u64 {
+        let start = hull.len()
+        for i in 0..sorted.len() {
+            let p = sorted[if pass == 0 { i } else { sorted.len() - 1 - i }]
+            while hull.len() >= start + 2 {
+                let a = hull[hull.len() - 2]
+                let b = hull[hull.len() - 1]
+                if (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) > 0.01 { break }
+                hull.truncate(hull.len() - 1)
+            }
+            hull.push(p)
+        }
+        if hull.len() > start { hull.truncate(hull.len() - 1) }
+    }
+    hull
+}
+
+priv fn ifc_range(points: [V3f]) -> (V3f, V3f) {
+    let low = points[0]
+    let high = points[0]
+    for p in points {
+        low = v3(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z))
+        high = v3(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z))
+    }
+    (low, high)
+}
+
+priv fn ifc_span(points: [V3f], u: P2) -> (f64, f64, f64, f64) {
+    let a: f64 = 1000000000000.0
+    let b: f64 = -1000000000000.0
+    let c: f64 = 1000000000000.0
+    let d: f64 = -1000000000000.0
+    for p in points {
+        let along = p.x * u.x + p.y * u.y
+        let across = p.y * u.x - p.x * u.y
+        a = a.min(along)
+        b = b.max(along)
+        c = c.min(across)
+        d = d.max(across)
+    }
+    (a, b, c, d)
+}
+
+priv fn ifc_body_of(ring: [P2], z0: f64, z1: f64, flat: bool, column: bool) -> IfcBody {
+    let lx = ring[0].x
+    let ly = ring[0].y
+    let hx = lx
+    let hy = ly
+    for p in ring {
+        lx = lx.min(p.x)
+        ly = ly.min(p.y)
+        hx = hx.max(p.x)
+        hy = hy.max(p.y)
+    }
+    let turned: Vec<P2> = ring.to_vec()
+    if base_area(ring) < 0.0 { turned.reverse() }
+    IfcBody { ring: move turned, z0, z1, lx, ly, hx, hy, flat, column }
+}
+
+priv fn ifc_apart(a: [P2], b: [P2]) -> bool {
+    for i in 0..a.len() {
+        let p = a[i]
+        let q = a[(i + 1) % a.len()]
+        let nx = q.y - p.y
+        let ny = p.x - q.x
+        let size = (nx * nx + ny * ny).sqrt()
+        if size < 0.001 { continue }
+        let outside = true
+        for r in b {
+            if (r.x - p.x) * nx + (r.y - p.y) * ny < -0.5 * size {
+                outside = false
+                break
+            }
+        }
+        if outside { return true }
+    }
+    false
+}
+
+priv fn ifc_meets(a: IfcBody, b: IfcBody) -> bool {
+    a.z0 < b.z1 - 0.5 && b.z0 < a.z1 - 0.5 && a.lx < b.hx - 0.5 && b.lx < a.hx - 0.5 && a.ly < b.hy - 0.5 && b.ly < a.hy - 0.5
+        && !ifc_apart(a.ring.view_of(), b.ring.view_of()) && !ifc_apart(b.ring.view_of(), a.ring.view_of())
+}
+
+priv fn ifc_existing(b: Building) -> Vec<IfcBody> fails { BuildingError } {
+    let columns: Set<u64> = Set.new()
+    let slabs: Set<u64> = Set.new()
+    if b.members is .Some(members) { for m in members { if m.kind == "column" { columns.insert(m.id) } } }
+    for p in b.plates { slabs.insert(p.id) }
+    if b.outlines is .Some(plates) { for p in plates { slabs.insert(p.id) } }
+    let (blocks, solids) = b.geometry()?
+    let out: Vec<IfcBody> = []
+    for k in blocks {
+        let x = k.x.to_f64()
+        let y = k.y.to_f64()
+        let ring: Vec<P2> = [P2 { x, y }, P2 { x: x + k.dx.to_f64(), y }, P2 { x: x + k.dx.to_f64(), y: y + k.dy.to_f64() }, P2 { x, y: y + k.dy.to_f64() }]
+        out.push(ifc_body_of(ring.view_of(), k.z.to_f64(), (k.z + k.dz).to_f64(), slabs.contains(k.host), columns.contains(k.host)))
+    }
+    for s in solids {
+        if s.base.len() < 3 { continue }
+        let z0: f64 = 1000000000000.0
+        let z1: f64 = -1000000000000.0
+        for p in s.base {
+            z0 = z0.min(s.low.a * p.x + s.low.b * p.y + s.low.c)
+            z1 = z1.max(s.high.a * p.x + s.high.b * p.y + s.high.c)
+        }
+        out.push(ifc_body_of(s.base.view_of(), z0, z1, slabs.contains(s.host), false))
+    }
+    out
+}
+
+priv fn ifc_links(s: IfcSource) -> IfcLinks {
+    let out = IfcLinks { voids: Map.new(), fills: Map.new(), materials: Map.new(), types: Map.new(), angle: 1.0 }
+    for record in s.file.records {
+        match record.kind {
+            "IFCRELVOIDSELEMENT" => {
+                if record.ref_at(4) is .Some(host) && record.ref_at(5) is .Some(hole) {
+                    let holes = out.voids.lookup(host) ?? []
+                    holes.push(hole)
+                    out.voids.insert(host, move holes)
+                }
+            },
+            "IFCRELFILLSELEMENT" => {
+                if record.ref_at(4) is .Some(hole) && record.ref_at(5) is .Some(fill) { out.fills.insert(hole, fill) }
+            },
+            "IFCRELASSOCIATESMATERIAL" => {
+                if record.ref_at(5) is .Some(material) {
+                    for element in record.refs_at(4) { out.materials.insert(element, material) }
+                }
+            },
+            "IFCRELDEFINESBYTYPE" => {
+                if record.ref_at(5) is .Some(kind) {
+                    for element in record.refs_at(4) { out.types.insert(element, kind) }
+                }
+            },
+            "IFCCONVERSIONBASEDUNIT" => { if record.word_at(1) == "PLANEANGLEUNIT" { out.angle = IFC_TURN / 360.0 } },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn IfcSource.layers(s: IfcSource, id: u64, mut names: Vec<str>, depth: u64) {
+    if depth > 4 || names.len() >= 8 { return }
+    let record = s.file.record(id)
+    match record.kind {
+        "IFCMATERIAL" => {
+            let name = record.text_at(0)
+            if !name.is_empty() { names.push(move name) }
+        },
+        "IFCMATERIALLAYERSETUSAGE" | "IFCMATERIALPROFILESETUSAGE" => { if record.ref_at(0) is .Some(set) { s.layers(set, mut names, depth + 1) } },
+        "IFCMATERIALLAYER" => { if record.ref_at(0) is .Some(material) { s.layers(material, mut names, depth + 1) } },
+        "IFCMATERIALPROFILE" | "IFCMATERIALCONSTITUENT" => { if record.ref_at(2) is .Some(material) { s.layers(material, mut names, depth + 1) } },
+        "IFCMATERIALLAYERSET" | "IFCMATERIALLIST" => { for next in record.refs_at(0) { s.layers(next, mut names, depth + 1) } },
+        "IFCMATERIALPROFILESET" | "IFCMATERIALCONSTITUENTSET" => { for next in record.refs_at(2) { s.layers(next, mut names, depth + 1) } },
+        _ => {},
+    }
+}
+
+priv fn ifc_finish_of(names: [str]) -> str {
+    for name in names {
+        let text = std.text.lower(name)
+        for (word, finish) in [
+            ("glass", "glass"), ("glazing", "glass"), ("concrete", "concrete"), ("beton", "concrete"), ("brick", "stone"), ("masonry", "stone"),
+            ("stone", "stone"), ("wood", "wood"), ("timber", "wood"), ("holz", "wood"), ("steel", "metal"), ("metal", "metal"), ("alum", "metal"),
+            ("tile", "tile"), ("ceramic", "ceramic"), ("plaster", "plaster"), ("gypsum", "plaster"), ("fabric", "fabric"),
+        ] {
+            if text.contains(word) { return finish.clone() }
+        }
+    }
+    ""
+}
+
+priv fn IfcSource.operation(s: IfcSource, links: IfcLinks, fill: u64) -> str {
+    let record = s.file.record(fill)
+    let own = if record.kind.starts_with("IFCDOOR") { record.word_at(11) } else { "" }
+    if !own.is_empty() && own != "NOTDEFINED" { return own }
+    let .Some(kind) = links.types.lookup(fill) else { return "" }
+    let found = s.file.record(kind)
+    match found.kind {
+        "IFCDOORSTYLE" => found.word_at(8),
+        "IFCDOORTYPE" => found.word_at(10),
+        "IFCWINDOWSTYLE" => found.word_at(9),
+        "IFCWINDOWTYPE" => found.word_at(10),
+        _ => "",
+    }
+}
+
+priv fn ifc_aperture_kind(mut a: Aperture, operation: str) {
+    if a.sill != 0 { return }
+    if operation.starts_with("DOUBLE_DOOR") || operation.starts_with("DOUBLE_SWING") {
+        a.kind = .Some(.Double)
+    } else if operation.contains("SLIDING") {
+        a.kind = .Some(.Sliding)
+    } else if operation.contains("SWING") {
+        if a.width > 1300 { a.kind = .Some(.Swing) }
+        if operation.ends_with("RIGHT") { a.flip = .Some(true) }
+    }
+}
+
+priv fn IfcDraft.level_near(mut d: IfcDraft, owner: u64, base: u64, z: i64, height: i64) -> u64 {
+    let own = d.levels[base]
+    if (own.elevation - z).abs() <= 150 && (own.height - height).abs() <= 150 { return base }
+    let tall = std.num.max((height + 50) / 100 * 100, 100i64)
+    for i in 0..d.levels.len() {
+        if d.owners[i] == owner && (d.levels[i].elevation - z).abs() <= 150 && (d.levels[i].height - tall).abs() <= 150 { return i }
+    }
+    d.note("IFCBUILDINGSTOREY", "extra level added for walls with another base or height")
+    d.add_level(owner, z, tall)
+}
+
+priv fn ifc_mm(value: f64) -> i64 fails { IfcSkip } {
+    if !(value >= -100000.0 && value <= 100000.0) { fail .Why { reason: "outside the model range of 100000 mm" } }
+    std.f64.round(value).to_i64()
+}
+
+priv fn ifc_strip(a: P2, u: P2, from: f64, to: f64, h: f64) -> Vec<P2> {
+    [P2 { x: a.x + u.x * from + u.y * h, y: a.y + u.y * from - u.x * h }, P2 { x: a.x + u.x * to + u.y * h, y: a.y + u.y * to - u.x * h },
+     P2 { x: a.x + u.x * to - u.y * h, y: a.y + u.y * to + u.x * h }, P2 { x: a.x + u.x * from - u.y * h, y: a.y + u.y * from + u.x * h }]
+}
+
+priv fn IfcSource.approx_wall(s: IfcSource, mut d: IfcDraft, mut adds: IfcAdds, links: IfcLinks, id: u64, cloud: IfcCloud, move_by: V3f, storey: IfcStorey, base: u64) -> () fails { IfcSkip } {
+    let points: Vec<V3f> = [v3_sub(p, move_by) for p in cloud.points]
+    let (low, high) = ifc_range(points.view_of())
+    let z0 = ifc_mm(low.z)?
+    let height = ifc_mm(high.z - low.z)?
+    if height < 50 { fail .Why { reason: "wall is thinner than 50 mm in height" } }
+    let path = [v3_sub(p, move_by) for p in s.axis_path(id, links.angle)]
+    let lines: Vec<(P2, P2, f64)> = []
+    if path.len() > 2 {
+        let layers: f64 = 0.0
+        let (a, b, c) = (path[0], path[path.len() / 2], path[path.len() - 1])
+        let den = 2.0 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y))
+        if den.abs() > 1.0 {
+            let aa = a.x * a.x + a.y * a.y
+            let bb = b.x * b.x + b.y * b.y
+            let cc = c.x * c.x + c.y * c.y
+            let ox = (aa * (b.y - c.y) + bb * (c.y - a.y) + cc * (a.y - b.y)) / den
+            let oy = (aa * (c.x - b.x) + bb * (a.x - c.x) + cc * (b.x - a.x)) / den
+            let radius = ((a.x - ox) * (a.x - ox) + (a.y - oy) * (a.y - oy)).sqrt()
+            let near = radius
+            let far = radius
+            for p in points {
+                let r = ((p.x - ox) * (p.x - ox) + (p.y - oy) * (p.y - oy)).sqrt()
+                if (r - radius).abs() > 1000.0 { continue }
+                near = near.min(r)
+                far = far.max(r)
+            }
+            layers = far - near
+        }
+        let thick = if layers >= 20.0 && layers <= 1000.0 { layers } else { 200.0 }
+        let at: u64 = 0
+        for i in 1..path.len() {
+            let dx = path[i].x - path[at].x
+            let dy = path[i].y - path[at].y
+            if dx * dx + dy * dy < 250000.0 && i + 1 < path.len() { continue }
+            lines.push((P2 { x: path[at].x, y: path[at].y }, P2 { x: path[i].x, y: path[i].y }, thick))
+            at = i
+        }
+        adds.said.push(IfcSaid { step: id, reason: "curved or bent wall approximated by straight segments" })
+    } else {
+        let u = P2 { x: 1.0, y: 0.0 }
+        if path.len() == 2 {
+            let dx = path[1].x - path[0].x
+            let dy = path[1].y - path[0].y
+            let size = (dx * dx + dy * dy).sqrt()
+            if size > 1.0 { u = P2 { x: dx / size, y: dy / size } }
+        } else {
+            let frame = s.placed(s.file.record(id))?
+            let size = (frame.x.x * frame.x.x + frame.x.y * frame.x.y).sqrt()
+            if size > 0.5 { u = P2 { x: frame.x.x / size, y: frame.x.y / size } }
+        }
+        let (from, to, near, far) = ifc_span(points.view_of(), u)
+        if far - near > to - from {
+            u = P2 { x: -u.y, y: u.x }
+            let (f, t, n, m) = ifc_span(points.view_of(), u)
+            from = f
+            to = t
+            near = n
+            far = m
+        }
+        if far - near > 1500.0 { fail .Why { reason: "wall footprint is not a straight strip" } }
+        let middle = (near + far) * 0.5
+        lines.push((
+            P2 { x: u.x * from - u.y * middle, y: u.y * from + u.x * middle },
+            P2 { x: u.x * to - u.y * middle, y: u.y * to + u.x * middle },
+            far - near,
+        ))
+    }
+    let placed: u64 = 0
+    for (a, b, thick) in lines {
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let length = (dx * dx + dy * dy).sqrt()
+        if length < 150.0 { continue }
+        let u = P2 { x: dx / length, y: dy / length }
+        let thickness = std.num.max(ifc_mm(thick)?, 10)
+        let half = thickness.to_f64() * 0.5
+        let bottom = z0.to_f64()
+        let top = (z0 + height).to_f64()
+        let whole = ifc_body_of(ifc_strip(a, u, 0.0, length, half).view_of(), bottom, top, false, false)
+        let free: Vec<(f64, f64)> = [(0.0, length)]
+        for other in adds.bodies {
+            if other.column { continue }
+            whole.z0 = bottom
+            whole.z1 = top
+            if !ifc_meets(whole, other) { continue }
+            let overlap = top.min(other.z1) - bottom.max(other.z0)
+            if overlap < (top - bottom) * 0.5 {
+                if other.z0 + other.z1 < bottom + top { bottom = other.z1 } else { top = other.z0 }
+                continue
+            }
+            let ring = clip_base(other.ring.view_of(), -u.y, u.x, half - 0.5 - (-u.y * a.x + u.x * a.y))
+            ring = clip_base(ring.view_of(), u.y, -u.x, half - 0.5 + (-u.y * a.x + u.x * a.y))
+            if ring.len() < 3 || base_area(ring.view_of()).abs() < 1.0 { continue }
+            let from: f64 = 1000000000000.0
+            let to: f64 = -1000000000000.0
+            for p in ring {
+                let t = (p.x - a.x) * u.x + (p.y - a.y) * u.y
+                from = from.min(t)
+                to = to.max(t)
+            }
+            let rest: Vec<(f64, f64)> = []
+            for (f, t) in free {
+                if to <= f || from >= t {
+                    rest.push((f, t))
+                    continue
+                }
+                if from - f >= 150.0 { rest.push((f, from)) }
+                if t - to >= 150.0 { rest.push((to, t)) }
+            }
+            free = move rest
+        }
+        if top - bottom < 50.0 { continue }
+        let level = d.level_near(storey.id, base, ifc_mm(bottom)?, ifc_mm(top - bottom)?)
+        let band = d.levels[level]
+        for (from, to) in free {
+            let wall = AngledWall {
+                id: d.next, level: band.id,
+                x: ifc_mm(a.x + u.x * from)?, y: ifc_mm(a.y + u.y * from)?,
+                x2: ifc_mm(a.x + u.x * to)?, y2: ifc_mm(a.y + u.y * to)?,
+                thickness,
+            }
+            if wall.length() < 100.0 { continue }
+            d.next += 1
+            adds.bodies.push(ifc_body_of(ifc_strip(a, u, from, to, half).view_of(), band.elevation.to_f64(), (band.elevation + band.height).to_f64(), false, false))
+            adds.source.insert(wall.id, id)
+            adds.walls.push(wall)
+            placed += 1
+        }
+    }
+    if placed == 0 { fail .Why { reason: "overlaps imported elements" } }
+}
+
+priv fn IfcSource.approx_slab(s: IfcSource, mut d: IfcDraft, mut adds: IfcAdds, id: u64, cloud: IfcCloud, move_by: V3f, storey: IfcStorey, base: u64) -> () fails { IfcSkip } {
+    let points: Vec<V3f> = [v3_sub(p, move_by) for p in cloud.points]
+    let (low, high) = ifc_range(points.view_of())
+    let best: Vec<P2> = []
+    let most: f64 = 0.0
+    for ring in cloud.rings {
+        let area = base_area(ring.view_of()).abs()
+        if area > most {
+            most = area
+            best = [P2 { x: p.x - move_by.x, y: p.y - move_by.y } for p in ring]
+        }
+    }
+    if best.len() > 64 || best.len() < 3 {
+        best = ifc_hull(points.view_of())
+        adds.said.push(IfcSaid { step: id, reason: "outline approximated by its convex hull" })
+    }
+    if best.len() > 64 {
+        best = [P2 { x: low.x, y: low.y }, P2 { x: high.x, y: low.y }, P2 { x: high.x, y: high.y }, P2 { x: low.x, y: high.y }]
+        adds.said.push(IfcSaid { step: id, reason: "outline approximated by its bounding rectangle" })
+    }
+    if base_area(best.view_of()) < 0.0 { best.reverse() }
+    let thick = high.z - low.z
+    if thick > 1000.0 {
+        adds.said.push(IfcSaid { step: id, reason: "sloped or stepped slab flattened to 200 mm at mid height" })
+        low.z = (low.z + high.z) * 0.5 - 100.0
+        high.z = low.z + 200.0
+    }
+    let z0 = ifc_mm(low.z)?
+    let z1 = std.num.max(ifc_mm(high.z)?, z0 + 1)
+    let ring: Vec<OutlinePoint> = []
+    for p in best {
+        let point = OutlinePoint { x: ifc_mm(p.x)?, y: ifc_mm(p.y)? }
+        if ring.len() > 0 && ring[ring.len() - 1] == point { continue }
+        ring.push(point)
+    }
+    if ring.len() > 1 && ring[0] == ring[ring.len() - 1] { ring.truncate(ring.len() - 1) }
+    if ring.len() < 3 { fail .Why { reason: "empty slab outline" } }
+    let split = try convex_parts(ring.view_of())
+    let .Ok(parts) = split else { fail .Why { reason: "slab outline is not simple" } }
+    let bottom = z0.to_f64()
+    let top = z1.to_f64()
+    for part in parts {
+        let probe = ifc_body_of(part.view_of(), bottom, top, true, false)
+        for other in adds.bodies {
+            if other.column { continue }
+            probe.z0 = bottom
+            probe.z1 = top
+            if !ifc_meets(probe, other) { continue }
+            let overlap = top.min(other.z1) - bottom.max(other.z0)
+            if overlap >= top - bottom - 0.5 { fail .Why { reason: "overlaps imported elements" } }
+            if other.z0 + other.z1 > bottom + top { top = other.z0 } else { bottom = other.z1 }
+            if top - bottom < 1.0 { fail .Why { reason: "overlaps imported elements" } }
+        }
+    }
+    let roof = s.roofed(s.file.record(id))
+    let z = ifc_mm(bottom)?
+    let thickness = ifc_mm(top - bottom)?
+    let at = d.plate_level(storey.id, base, roof, Block { host: id, x: 0, y: 0, z, dx: 1, dy: 1, dz: thickness })
+    for part in parts { adds.bodies.push(ifc_body_of(part.view_of(), bottom, top, true, false)) }
+    let plate = OutlinePlate { id: d.claim(), level: d.levels[at].id, roof, points: move ring, thickness }
+    adds.source.insert(plate.id, id)
+    adds.plates.push(move plate)
+}
+
+priv fn ifc_add_member(mut d: IfcDraft, mut adds: IfcAdds, id: u64, part: str, level: u64, low: V3f, high: V3f) -> () fails { IfcSkip } {
+    let x = ifc_mm(low.x)?
+    let y = ifc_mm(low.y)?
+    let z = ifc_mm(low.z)?
+    let dx = std.num.max(ifc_mm(high.x)? - x, 1)
+    let dy = std.num.max(ifc_mm(high.y)? - y, 1)
+    let dz = std.num.max(ifc_mm(high.z)? - z, 1)
+    let fx = x.to_f64()
+    let fy = y.to_f64()
+    let ring: Vec<P2> = [P2 { x: fx, y: fy }, P2 { x: fx + dx.to_f64(), y: fy }, P2 { x: fx + dx.to_f64(), y: fy + dy.to_f64() }, P2 { x: fx, y: fy + dy.to_f64() }]
+    let column = part == "column"
+    let body = ifc_body_of(ring.view_of(), z.to_f64(), (z + dz).to_f64(), false, column)
+    for other in adds.bodies {
+        if column && !other.column { continue }
+        if ifc_meets(body, other) { fail .Why { reason: "overlaps imported elements" } }
+    }
+    adds.bodies.push(move body)
+    let member = Member { id: d.claim(), level: d.levels[level].id, kind: part.clone(), x, y, z, dx, dy, dz }
+    adds.source.insert(member.id, id)
+    adds.members.push(move member)
+}
+
+priv fn ifc_item_kind(record: StepRecord) -> str {
+    let tagged = record.text_at(4)
+    if item_spec(tagged) is .Some(_) { return tagged }
+    let text = std.text.lower("${record.text_at(2)} ${record.text_at(4)} ${record.word_at(8)}")
+    for (word, kind) in [
+        ("office chair", "office_chair"), ("armchair", "armchair"), ("coffee", "coffee_table"), ("dining", "dining_table"), ("desk", "desk"),
+        ("chair", "chair"), ("table", "dining_table"), ("sofa", "sofa"), ("couch", "sofa"), ("bunk", "bed_single"), ("bed", "bed_double"),
+        ("wardrobe", "wardrobe"), ("closet", "wardrobe"), ("bookcase", "bookshelf"), ("shelf", "bookshelf"), ("wall cabinet", "wall_cabinets"),
+        ("upper cabinet", "wall_cabinets"), ("island", "island"), ("cabinet", "kitchen_run"), ("counter", "kitchen_run"), ("toilet", "toilet"),
+        ("wc", "toilet"), ("washbasin", "washbasin"), ("washhandbasin", "washbasin"), ("lavator", "washbasin"), ("basin", "washbasin"),
+        ("sink", "sink"), ("bath", "bathtub"), ("shower", "shower"), ("fridge", "fridge"), ("refrigerator", "fridge"), ("oven", "hob_oven"),
+        ("cooker", "hob_oven"), ("range", "hob_oven"), ("washing", "washing_machine"), ("washer", "washing_machine"), ("lamp", "floor_lamp"),
+        ("conifer", "conifer"), ("tree", "tree"), ("hedge", "hedge"), ("planter", "planter"), ("car ", "car"), ("vehicle", "car"), ("tv", "tv_unit"),
+    ] {
+        if text.contains(word) { return kind.clone() }
+    }
+    ""
+}
+
+priv fn IfcSource.approx_item(s: IfcSource, mut d: IfcDraft, mut adds: IfcAdds, id: u64, kind: str, cloud: IfcCloud, move_by: V3f, level: u64) -> () fails { IfcSkip } {
+    let .Some(spec) = item_spec(kind) else { fail .Why { reason: "no Hemaform object of this kind" } }
+    let frame = s.placed(s.file.record(id))?
+    let size = (frame.x.x * frame.x.x + frame.x.y * frame.x.y).sqrt()
+    let u = if size > 0.5 { P2 { x: frame.x.x / size, y: frame.x.y / size } } else { P2 { x: 1.0, y: 0.0 } }
+    let points: Vec<V3f> = [v3_sub(p, move_by) for p in cloud.points]
+    let (low, high) = ifc_range(points.view_of())
+    let (from, to, near, far) = ifc_span(points.view_of(), u)
+    let along = (from + to) * 0.5
+    let across = (near + far) * 0.5
+    let degrees = std.f64.round(std.f64.atan2(u.y, u.x) * 36000.0 / IFC_TURN).to_i64()
+    let width = ifc_mm(to - from)?
+    let depth = ifc_mm(far - near)?
+    let height = ifc_mm(high.z - low.z)?
+    let item = Item {
+        id: d.next, level: d.levels[level].id, kind: kind.clone(),
+        x: ifc_mm(u.x * along - u.y * across)?, y: ifc_mm(u.y * along + u.x * across)?,
+        z: ifc_mm(low.z - d.levels[level].elevation.to_f64())?,
+        angle: (degrees + 36000) % 36000,
+        width: std.num.max(spec.min_width, std.num.min(spec.max_width, width)),
+        depth: std.num.max(spec.min_depth, std.num.min(spec.max_depth, depth)),
+        height: std.num.max(spec.min_height, std.num.min(spec.max_height, height)),
+    }
+    if !item_valid(item) { fail .Why { reason: "outside the model range of 100000 mm" } }
+    if item.width != width || item.depth != depth || item.height != height {
+        d.note(s.file.record(id).kind.clone(), "imported as a $kind object with its size limited to that kind")
+    } else {
+        d.note(s.file.record(id).kind.clone(), "imported as a $kind object")
+    }
+    d.next += 1
+    adds.source.insert(item.id, id)
+    adds.objects.push(move item)
+}
+
+priv fn IfcSource.approx_holes(s: IfcSource, mut d: IfcDraft, mut cut: Vec<Aperture>, mut made: Vec<IfcCut>, links: IfcLinks, step: u64, move_by: V3f, walls: [AngledWall]) {
+    for hole in links.voids.lookup(step) ?? [] {
+        if d.got.contains(hole) { continue }
+        let found = try s.shape(hole, links.angle)
+        let .Ok(cloud) = found else { continue }
+        let points: Vec<V3f> = [v3_sub(p, move_by) for p in cloud.points]
+        let (low, high) = ifc_range(points.view_of())
+        for wall in walls {
+            let length = wall.length()
+            let u = P2 { x: (wall.x2 - wall.x).to_f64() / length, y: (wall.y2 - wall.y).to_f64() / length }
+            let (from, to, near, far) = ifc_span(points.view_of(), u)
+            let start = wall.x.to_f64() * u.x + wall.y.to_f64() * u.y
+            let side = wall.y.to_f64() * u.x - wall.x.to_f64() * u.y
+            if near > side + 1.0 || far < side - 1.0 { continue }
+            let band = d.levels[0]
+            for level in d.levels { if level.id == wall.level { band = level } }
+            let offset = std.num.max(std.f64.round(from - start).to_i64(), 0)
+            let end = std.num.min(std.f64.round(to - start).to_i64(), length.floor().to_i64())
+            let sill = std.num.max(std.f64.round(low.z).to_i64() - band.elevation, 0)
+            let top = std.num.min(std.f64.round(high.z).to_i64() - band.elevation, band.height)
+            if end - offset < 50 || top - sill < 50 { continue }
+            let a = Aperture { id: d.next, host: wall.id, offset, width: end - offset, height: top - sill, sill }
+            let others = [o for o in cut if o.host == wall.id]
+            if ifc_clashes(others.view_of(), a) { continue }
+            d.next += 1
+            let fill = links.fills.lookup(hole) ?? 0
+            if fill != 0 { ifc_aperture_kind(mut a, s.operation(links, fill)) }
+            made.push(IfcCut { wall: wall.id, hole, fill })
+            cut.push(a)
+            break
+        }
+    }
+}
+
+priv fn IfcSource.accept_cut(s: IfcSource, mut d: IfcDraft, links: IfcLinks, cut: IfcCut) {
+    d.got.insert(cut.hole)
+    ifc_restore_opening(mut d)
+    if cut.fill == 0 { return }
+    d.got.insert(cut.fill)
+    let operation = s.operation(links, cut.fill)
+    if !operation.is_empty() && operation != "NOTDEFINED" { d.note(s.file.record(cut.fill).kind.clone(), "operation type $operation") }
+}
+
+priv fn IfcSource.cut_strict(s: IfcSource, mut d: IfcDraft, mut building: Building, links: IfcLinks, move_by: V3f) {
+    let walls: Map<u64, AngledWall> = Map.new()
+    if building.angled is .Some(angled) { for w in angled { walls.insert(w.id, w) } }
+    for w in building.walls {
+        let half = w.thickness / 2
+        let wall = if w.vertical {
+            AngledWall { id: w.id, level: w.level, x: w.x + half, y: w.y, x2: w.x + half, y2: w.y + w.span, thickness: w.thickness }
+        } else {
+            AngledWall { id: w.id, level: w.level, x: w.x, y: w.y + half, x2: w.x + w.span, y2: w.y + half, thickness: w.thickness }
+        }
+        walls.insert(w.id, wall)
+    }
+    let steps: Vec<u64> = [step for step in d.ids.keys()]
+    steps.sort()
+    let made: Vec<IfcCut> = []
+    for step in steps {
+        if !links.voids.contains(step) { continue }
+        let .Some(wall) = walls.lookup(d.ids.lookup(step) ?? 0) else { continue }
+        s.approx_holes(mut d, mut building.openings, mut made, links, step, move_by, [wall])
+    }
+    for cut in made { s.accept_cut(mut d, links, cut) }
+}
+
+priv fn IfcSource.approx_room(s: IfcSource, mut d: IfcDraft, mut adds: IfcAdds, id: u64, cloud: IfcCloud, move_by: V3f, level: u64) -> () fails { IfcSkip } {
+    let record = s.file.record(id)
+    let long = record.text_at(7)
+    let name = if long.is_empty() { record.text_at(2) } else { long }
+    let text = ""
+    for c in name.chars() {
+        if c < 32 || c == 127 { continue }
+        if text.len() >= 112 { break }
+        std.text.push_scalar(mut text, c)
+    }
+    if std.text.trim(text).is_empty() { fail .Why { reason: "unnamed space" } }
+    let (low, high) = ifc_range(cloud.points.view_of())
+    let at = P2 { x: (low.x + high.x) * 0.5, y: (low.y + high.y) * 0.5 }
+    if cloud.rings.len() > 0 && !ifc_inside(cloud.rings[0].view_of(), at) {
+        let ring = cloud.rings[0].view_of()
+        let sum = P2 { x: 0.0, y: 0.0 }
+        for p in ring {
+            sum.x += p.x / ring.len().to_f64()
+            sum.y += p.y / ring.len().to_f64()
+        }
+        at = sum
+    }
+    let note = Note {
+        id: d.next, level: d.levels[level].id, kind: "room",
+        points: [NotePoint { x: ifc_mm(at.x - move_by.x)?, y: ifc_mm(at.y - move_by.y)? }], text: .Some(move text),
+    }
+    d.next += 1
+    adds.source.insert(note.id, id)
+    adds.rooms.push(move note)
+}
+
+priv fn ifc_apply(mut b: Building, adds: IfcAdds, chosen: [u64]) {
+    let walls = adds.walls.len()
+    let plates = walls + adds.plates.len()
+    for at in chosen {
+        if at < walls {
+            let wall = adds.walls[at]
+            ifc_push(mut b.angled, wall)
+            for a in adds.holes { if a.host == wall.id { b.openings.push(a) } }
+        } else if at < plates {
+            ifc_push(mut b.outlines, adds.plates[at - walls].clone())
+        } else {
+            ifc_push(mut b.members, adds.members[at - plates].clone())
+        }
+    }
+}
+
+priv fn ifc_admit(mut b: Building, adds: IfcAdds, chosen: [u64], mut refused: Set<u64>, mut budget: u64) {
+    if chosen.len() == 0 { return }
+    let kept = b.openings.len()
+    let angled = if b.angled is .Some(v) { v.len() } else { 0 }
+    let outlines = if b.outlines is .Some(v) { v.len() } else { 0 }
+    let members = if b.members is .Some(v) { v.len() } else { 0 }
+    ifc_apply(mut b, adds, chosen)
+    if budget > 0 {
+        budget -= 1
+        if ifc_accepts(b) { return }
+    }
+    let walls = b.angled.take() ?? []
+    walls.truncate(angled)
+    b.angled = .Some(move walls)
+    let plates = b.outlines.take() ?? []
+    plates.truncate(outlines)
+    b.outlines = .Some(move plates)
+    let parts = b.members.take() ?? []
+    parts.truncate(members)
+    b.members = .Some(move parts)
+    b.openings.truncate(kept)
+    if chosen.len() == 1 || budget == 0 {
+        for at in chosen { refused.insert(at) }
+        return
+    }
+    let half = chosen.len() / 2
+    ifc_admit(mut b, adds, chosen[0..half], mut refused, mut budget)
+    ifc_admit(mut b, adds, chosen[half..], mut refused, mut budget)
+}
+
+priv fn ifc_rank(kind: str) -> u64 {
+    if kind.starts_with("IFCCOLUMN") { 0 } else if kind.starts_with("IFCSLAB") || kind == "IFCROOF" { 1 } else if ifc_is_wall(kind) { 2 } else { 3 }
+}
+
+priv fn ifc_storey_below(storeys: [IfcStorey], z: f64) -> u64 {
+    let best: u64 = 0
+    for i in 0..storeys.len() { if storeys[i].elevation.to_f64() <= z + 100.0 { best = i } }
+    best
+}
+
+fn IfcSource.approximate(s: IfcSource, mut d: IfcDraft, mut building: Building, storeys: [IfcStorey], primary: [u64], total: IfcVec) -> () fails { ImportError } {
+    let links = ifc_links(s)
+    let left: Vec<u64> = []
+    let spaces: Vec<u64> = []
+    for record in s.file.records {
+        if d.got.contains(record.id) || d.settled.contains(record.id) || record.args.len() < 7 { continue }
+        if (!s.is_product(record) && !s.contained.contains(record.id)) || ifc_is_bare_spatial(record) { continue }
+        if ifc_is_opening(record.kind) || ifc_is_fill(record.kind) { continue }
+        if record.ref_at(6) is .None && (record.kind == "IFCROOF" || record.kind == "IFCELEMENTASSEMBLY") { continue }
+        if record.kind == "IFCSPACE" { spaces.push(record.id) } else { left.push(record.id) }
+    }
+    let steps: Vec<u64> = [step for step in d.ids.keys()]
+    steps.sort()
+    for step in steps {
+        let finish = s.finish(links, step)
+        if !finish.is_empty() { ifc_push(mut building.finishes, ElementFinish { host: d.ids.lookup(step) ?? 0, finish: move finish }) }
+    }
+    let move_by = v3(total.x.to_f64() / 1000000.0, total.y.to_f64() / 1000000.0, total.z.to_f64() / 1000000.0)
+    s.cut_strict(mut d, mut building, links, move_by)
+    if left.len() == 0 && spaces.len() == 0 { return }
+    if building.walls.len() == 0 && building.plates.len() == 0 && total.x == 0 && total.y == 0 {
+        let xs: Vec<i64> = []
+        let ys: Vec<i64> = []
+        for id in left {
+            let found = try s.placed(s.file.record(id))
+            if found is .Ok(frame) && frame.o.x.abs() < 1000000000000.0 && frame.o.y.abs() < 1000000000000.0 {
+                xs.push(std.f64.round(frame.o.x).to_i64())
+                ys.push(std.f64.round(frame.o.y).to_i64())
+            }
+        }
+        move_by.x = ifc_axis_offset(mut xs, .None).to_f64()
+        move_by.y = ifc_axis_offset(mut ys, .None).to_f64()
+        if move_by.x != 0.0 || move_by.y != 0.0 {
+            d.note("IFC", "site offset subtracted from all coordinates: X ${move_by.x} Y ${move_by.y} mm")
+        }
+    }
+
+    let occupied = ifc_existing(building) catch { cause => fail .Invalid { cause } }
+    let adds = IfcAdds { bodies: move occupied, walls: [], holes: [], plates: [], members: [], objects: [], rooms: [], finishes: [], source: Map.new() }
+    let why: Map<u64, str> = Map.new()
+    let ranks: Map<u64, u64> = Map.new()
+    for id in left { ranks.insert(id, ifc_rank(s.file.record(id).kind)) }
+    left.sort_by { i, j => (ranks.lookup(i) ?? 3).cmp(ranks.lookup(j) ?? 3).then_with { => i.cmp(j) } }
+    for id in spaces { left.push(id) }
+    for id in left {
+        let record = s.file.record(id)
+        let kind = record.kind.clone()
+        if ifc_unsupported(kind) {
+            why.insert(id, if record.ref_at(6) is .None { "assembly; its parts are reported on their own" } else { "no Hemaform element for this type" })
+            continue
+        }
+        try {
+            let cloud = s.shape(id, links.angle)?
+            let (low, _) = ifc_range(cloud.points.view_of())
+            let home = ifc_storey_below(storeys, low.z - move_by.z)
+            if s.storey_of(id) is .Some(owner) {
+                for i in 0..storeys.len() { if storeys[i].id == owner { home = i } }
+            }
+            let storey = storeys[home]
+            let level = primary[home]
+            let first = adds.walls.len()
+            let part = ifc_member_kind(record) ?? match kind {
+                "IFCMEMBER" | "IFCMEMBERSTANDARDCASE" => "beam",
+                "IFCPILE" => "footing",
+                "IFCPLATE" | "IFCPLATESTANDARDCASE" | "IFCBUILDINGELEMENTPART" => "finish",
+                "IFCSTAIRFLIGHT" | "IFCRAMPFLIGHT" => "deck",
+                _ => "",
+            }
+            if kind == "IFCSPACE" {
+                s.approx_room(mut d, mut adds, id, cloud, move_by, level)?
+            } else if ifc_is_wall(kind) && record.word_at(8) != "PARAPET" {
+                s.approx_wall(mut d, mut adds, links, id, cloud, move_by, storey, level)?
+                let placed: Vec<AngledWall> = [adds.walls[i] for i in first..adds.walls.len()]
+                s.approx_holes(mut d, mut adds.holes, mut adds.cuts, links, id, move_by, placed.view_of())
+                adds.said.push(IfcSaid { step: id, reason: "approximated as a straight wall of the same footprint and height" })
+            } else if ifc_is_slab(kind) {
+                s.approx_slab(mut d, mut adds, id, cloud, move_by, storey, level)?
+                adds.said.push(IfcSaid { step: id, reason: "approximated as a flat outline plate" })
+                if links.voids.contains(id) { adds.said.push(IfcSaid { step: id, reason: "openings in this slab are not cut" }) }
+            } else if kind == "IFCFURNISHINGELEMENT" || kind == "IFCFURNITURE" || kind == "IFCSANITARYTERMINAL" || kind == "IFCELECTRICAPPLIANCE"
+                || kind == "IFCLIGHTFIXTURE" || kind == "IFCSYSTEMFURNITUREELEMENT" || kind == "IFCGEOGRAPHICELEMENT"
+                || (kind == "IFCBUILDINGELEMENTPROXY" && !ifc_item_kind(record).is_empty()) {
+                let found = ifc_item_kind(record)
+                let chosen = if !found.is_empty() { found } else if kind == "IFCFURNISHINGELEMENT" || kind == "IFCFURNITURE" || kind == "IFCSYSTEMFURNITUREELEMENT" { "kitchen_run" } else { "" }
+                s.approx_item(mut d, mut adds, id, chosen, cloud, move_by, level)?
+            } else if !part.is_empty() || kind == "IFCBUILDINGELEMENTPROXY" {
+                let points: Vec<V3f> = [v3_sub(p, move_by) for p in cloud.points]
+                let (a, b) = ifc_range(points.view_of())
+                let frame = s.placed(record)?
+                let u = P2 { x: frame.x.x, y: frame.x.y }
+                let size = (u.x * u.x + u.y * u.y).sqrt()
+                if size > 0.5 {
+                    let (from, to, near, far) = ifc_span(points.view_of(), P2 { x: u.x / size, y: u.y / size })
+                    if (b.x - a.x) * (b.y - a.y) > 3.0 * std.num.max((to - from) * (far - near), 10000.0) {
+                        fail IfcSkip.Why { reason: "rotated element; its bounding box would be misleading" }
+                    }
+                }
+                let chosen = if part.is_empty() { "finish" } else { part }
+                ifc_add_member(mut d, mut adds, id, chosen, level, a, b)?
+                adds.said.push(IfcSaid { step: id, reason: "approximated by its bounding box as a $chosen" })
+                if !cloud.profile.is_empty() { adds.said.push(IfcSaid { step: id, reason: "bounding section of profile ${cloud.profile}" }) }
+            } else {
+                fail IfcSkip.Why { reason: "no Hemaform element for this type" }
+            }
+        } catch {
+            IfcSkip.Why(reason) => { why.insert(id, reason) },
+        }
+    }
+
+    let count = adds.walls.len() + adds.plates.len() + adds.members.len()
+    let refused: Set<u64> = Set.new()
+    if count > 0 {
+        let angled = building.angled.take() ?? []
+        let outlines = building.outlines.take() ?? []
+        let members = building.members.take() ?? []
+        building.angled = .Some(move angled)
+        building.outlines = .Some(move outlines)
+        building.members = .Some(move members)
+    }
+    building.levels = d.levels.clone()
+    let budget: u64 = 4000
+    let order: Vec<u64> = [i for i in 0..count]
+    ifc_admit(mut building, adds, order.view_of(), mut refused, mut budget)
+
+    for i in 0..count {
+        let id = if i < adds.walls.len() { adds.walls[i].id }
+            else if i < adds.walls.len() + adds.plates.len() { adds.plates[i - adds.walls.len()].id }
+            else { adds.members[i - adds.walls.len() - adds.plates.len()].id }
+        let step = adds.source.lookup(id) ?? 0
+        if refused.contains(i) {
+            why.insert(step, "overlaps imported elements")
+            continue
+        }
+        d.got.insert(step)
+        let names = s.materials(links, step)
+        if ifc_is_wall(s.file.record(step).kind) && names.len() > 1 {
+            let list = ""
+            for name in names {
+                if !list.is_empty() { list.push(", ") }
+                list.push(name)
+            }
+            d.note(s.file.record(step).kind.clone(), "layers kept in this report only: $list")
+        }
+        let finish = s.finish(links, step)
+        if !finish.is_empty() { adds.finishes.push(ElementFinish { host: id, finish: move finish }) }
+    }
+    for item in adds.objects {
+        d.got.insert(adds.source.lookup(item.id) ?? 0)
+        ifc_push(mut building.objects, item.clone())
+    }
+    for note in adds.rooms {
+        d.got.insert(adds.source.lookup(note.id) ?? 0)
+        ifc_push(mut building.notes, note.clone())
+    }
+    for finish in adds.finishes { ifc_push(mut building.finishes, finish.clone()) }
+    if building.angled is .Some(walls) && walls.len() == 0 { building.angled = .None }
+    if building.outlines is .Some(plates) && plates.len() == 0 { building.outlines = .None }
+    if building.members is .Some(members) && members.len() == 0 { building.members = .None }
+
+    for id in left {
+        let kind = s.file.record(id).kind.clone()
+        if d.got.contains(id) {
+            if d.why.lookup(id) is .Some(reason) { let _ = d.restore(kind, reason) }
+        } else if why.lookup(id) is .Some(reason) {
+            if d.why.lookup(id) is .Some(strict) { let _ = d.restore(kind, strict) }
+            d.lose(kind, reason)
+        }
+    }
+    let dropped: Set<u64> = Set.new()
+    for i in 0..adds.walls.len() {
+        if refused.contains(i) { dropped.insert(adds.walls[i].id) }
+    }
+    for cut in adds.cuts {
+        if !dropped.contains(cut.wall) { s.accept_cut(mut d, links, cut) }
+    }
+    for said in adds.said {
+        if d.got.contains(said.step) { d.note(s.file.record(said.step).kind.clone(), said.reason.clone()) }
+    }
+}
+
+priv fn ifc_restore_opening(mut d: IfcDraft) {
+    for reason in ["host element was not imported", "host element was left out", "shape is not a vertical prism", "shape is not a single box", "not on a whole millimetre"] {
+        if d.restore("IFCOPENINGELEMENT", reason) { return }
+    }
+}
+
+priv fn IfcSource.materials(s: IfcSource, links: IfcLinks, step: u64) -> Vec<str> {
+    let names: Vec<str> = []
+    let material = links.materials.lookup(step) ?? links.materials.lookup(links.types.lookup(step) ?? 0) ?? 0
+    if material != 0 { s.layers(material, mut names, 0) }
+    names
+}
+
+priv fn IfcSource.finish(s: IfcSource, links: IfcLinks, step: u64) -> str {
+    ifc_finish_of(s.materials(links, step).view_of())
+}

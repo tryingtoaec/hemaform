@@ -1,0 +1,566 @@
+namespace studio
+
+priv const PRECISE_PI: f64 = 3.141592653589793
+priv const PRECISE_LIMIT: f64 = 1000000.0
+priv const PRECISE_TEXT: u64 = 24
+priv const PRECISE_HUD_W: f32 = 236.0
+priv const PRECISE_HUD_H: f32 = 70.0
+
+pub struct Entry { open: bool = false, first: str = "", second: str = "", tabbed: bool = false, exact: bool = false }
+
+@derive(Copy)
+pub enum PreciseEvent { Type { ch: u32 }, Back, Tab, Commit, Cancel }
+
+@derive(Copy, Eq)
+priv enum Shape { Line, Rect, Turn, Distance, Copies }
+
+priv fn precise_anchor(s: Studio) -> Option<MeasurePoint> {
+    if stretches(s.tool) { return s.anchor }
+    let based = s.tool == .Move || s.tool == .Copy || s.tool == .Mirror || s.tool == .Rotate || (s.tool == .Array && !s.polar)
+    if based && !s.trail.is_empty() { .Some(s.trail[0]) } else { .None }
+}
+
+priv fn precise_shape(s: Studio) -> Option<Shape> {
+    if s.cam.mode != .Plan { return .None }
+    if s.tool == .Offset { return if selection(s).is_empty() { .None } else { .Some(.Distance) } }
+    if precise_anchor(s) is .Some(_) {
+        return .Some(if precise_rectangle(s) { .Rect } else if s.tool == .Rotate { .Turn } else { .Line })
+    }
+    let again = s.tool == .Copy && s.repeat is .Some(last) && last.epoch == s.epoch
+    if again || (s.tool == .Array && s.polar && !selection(s).is_empty()) { .Some(.Copies) } else { .None }
+}
+
+priv fn precise_waiting(s: Studio) -> bool { precise_shape(s).is_some() }
+
+priv fn precise_active(s: Studio) -> bool { s.entry.open && precise_waiting(s) }
+
+priv fn precise_rectangle(s: Studio) -> bool { (s.tool == .Slab && !s.polygon) || s.tool == .Roof }
+
+priv fn precise_number(text: str) -> Option<f64> {
+    if text.len() == 0 || text.len() > 12 { return .None }
+    let digits = false
+    let dots: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' { digits = true }
+        else if c == '.' { dots += 1 }
+        else { return .None }
+    }
+    if !digits || dots > 1 { return .None }
+    .Some(std.num.parse_f64(text) catch { std.Malformed {} => return .None })
+}
+
+priv fn precise_imperial(text: str, mark: u64) -> Option<f64> {
+    let feet = precise_number(text[0..mark].trim())?
+    let rest = text[mark + 1..text.len()].trim()
+    if rest == "" { return .Some(feet * 304.8) }
+    if rest.ends_with("\"") { rest = rest[0..rest.len() - 1].trim() }
+    else if rest.ends_with("in") { rest = rest[0..rest.len() - 2].trim() }
+    .Some(feet * 304.8 + precise_number(rest)? * 25.4)
+}
+
+priv fn precise_metric(text: str) -> Option<f64> {
+    for (unit, scale) in [("mm", 1.0f64), ("cm", 10.0), ("ft", 304.8), ("in", 25.4), ("\"", 25.4), ("m", 1000.0)] {
+        if text.ends_with(unit) { return .Some(precise_number(text[0..text.len() - unit.len()].trim())? * scale) }
+    }
+    precise_number(text)
+}
+
+priv fn precise_length(text: str) -> Option<i64> {
+    let body = text.trim()
+    let negative = body.starts_with("-")
+    if negative { body = body[1..body.len()].trim() }
+    let mark: Option<u64> = .None
+    for i in 0..body.len() {
+        if body.byte(i) == '\'' {
+            mark = .Some(i)
+            break
+        }
+    }
+    let mm = if mark is .Some(at) { precise_imperial(body, at)? } else { precise_metric(body)? }
+    if mm > PRECISE_LIMIT { return .None }
+    let whole = mm.round().to_i64()
+    .Some(if negative { -whole } else { whole })
+}
+
+priv fn precise_angle(text: str) -> Option<f64> {
+    let body = text.trim()
+    let negative = body.starts_with("-")
+    if negative { body = body[1..body.len()].trim() }
+    let degrees = precise_number(body)?
+    if degrees > 360.0 { return .None }
+    .Some(if negative { -degrees } else { degrees })
+}
+
+priv fn precise_split(text: str, mark: u8) -> Option<(str, str)> {
+    for i in 0..text.len() {
+        if text.byte(i) == mark { return .Some((text[0..i].trim(), text[i + 1..text.len()].trim())) }
+    }
+    .None
+}
+
+priv fn precise_side(text: str, cursor: i64) -> Option<i64> {
+    if text == "" { return .Some(cursor) }
+    let mm = precise_length(text)?
+    .Some(if cursor < 0 { -mm } else { mm })
+}
+
+priv fn heading(d: i64) -> i64 { if d > 0 { 1 } else if d < 0 { -1 } else { 0 } }
+
+priv fn straight_taken(s: Studio, from: MeasurePoint, du: i64, dv: i64) -> bool {
+    for wall in s.building.walls {
+        if wall.level != s.cam.level || wall.vertical != (du == 0) { continue }
+        let across = if wall.vertical { from.u - wall.x } else { from.v - wall.y }
+        if across < 0 || across > wall.thickness { continue }
+        let reach = wall.thickness * 2
+        let along = if wall.vertical { from.v + dv * reach - wall.y } else { from.u + du * reach - wall.x }
+        if along >= 0 && along <= wall.span { return true }
+    }
+    false
+}
+
+priv fn straight_along(s: Studio, from: MeasurePoint, toward: MeasurePoint) -> bool {
+    let du = toward.u - from.u
+    let dv = toward.v - from.v
+    let along = du.abs() >= dv.abs()
+    if s.tool != .Wall || du == 0 || dv == 0 { return along }
+    let taken = straight_taken(s, from, if along { heading(du) } else { 0 }, if along { 0 } else { heading(dv) })
+    let other = straight_taken(s, from, if along { 0 } else { heading(du) }, if along { heading(dv) } else { 0 })
+    if taken && !other { !along } else { along }
+}
+
+priv fn precise_point(s: Studio, from: MeasurePoint, toward: MeasurePoint, text: str) -> Option<MeasurePoint> {
+    let body = text.trim()
+    if body == "" { return .None }
+    let du = toward.u - from.u
+    let dv = toward.v - from.v
+    if precise_rectangle(s) {
+        let (wide, deep) = precise_split(body, ',') ?? (body, "")
+        let width = precise_side(wide, du)?
+        let depth = precise_side(deep, dv)?
+        if width == 0 || depth == 0 { return .None }
+        return .Some(MeasurePoint { u: from.u + width, v: from.v + depth })
+    }
+    let target = if precise_split(body, ',') is .Some((dx, dy)) {
+        if dx == "" && dy == "" { return .None }
+        MeasurePoint {
+            u: from.u + (if dx == "" { du } else { precise_length(dx)? }),
+            v: from.v + (if dy == "" { dv } else { precise_length(dy)? }),
+        }
+    } else {
+        let (length, angle) = precise_split(body, '<') ?? (body, "")
+        if length == "" && angle == "" { return .None }
+        if angle == "" {
+            if (s.tool == .Wall && s.ortho) || s.tool == .Beam {
+                if straight_along(s, from, toward) { dv = 0 } else { du = 0 }
+            }
+            if du == 0 && dv == 0 { return .None }
+        }
+        let reach = (du.to_f64() * du.to_f64() + dv.to_f64() * dv.to_f64()).sqrt()
+        let along = if length == "" { reach } else { precise_length(length)?.to_f64() }
+        let (ux, uy) = if angle == "" {
+            (du.to_f64() / reach, dv.to_f64() / reach)
+        } else {
+            let radians = precise_angle(angle)? * PRECISE_PI / 180.0
+            (radians.cos(), radians.sin())
+        }
+        MeasurePoint { u: from.u + (along * ux).round().to_i64(), v: from.v + (along * uy).round().to_i64() }
+    }
+    if target.u == from.u && target.v == from.v { return .None }
+    if s.tool == .Beam && target.u != from.u && target.v != from.v { return .None }
+    .Some(target)
+}
+
+priv fn precise_text(s: Studio) -> str {
+    let first = s.entry.first
+    let second = s.entry.second
+    if second == "" { return first.clone() }
+    if precise_rectangle(s) { "$first,$second" } else { "$first<$second" }
+}
+
+priv fn precise_repeat(text: str) -> (str, Option<str>) {
+    if precise_split(text, 'x') is .Some((head, count)) { (head, .Some(count)) } else { (text.trim(), .None) }
+}
+
+priv fn precise_count(text: str) -> Option<i64> {
+    let n = std.num.parse_i64(text.trim()) catch { std.Malformed {} | std.Overflow {} => return .None }
+    if n >= 1 && n <= 64 { .Some(n) } else { .None }
+}
+
+priv fn precise_target(s: Studio) -> Option<MeasurePoint> {
+    let shape = precise_shape(s)?
+    if shape != .Line && shape != .Rect { return .None }
+    let anchor = precise_anchor(s)?
+    let toward = s.hover ?? anchor
+    let text = precise_repeat(precise_text(s)).0
+    let target = precise_point(s, anchor, toward, text)?
+    if s.tool != .Wall || (s.ortho && (target.u == anchor.u || target.v == anchor.v)) { return .Some(target) }
+    precise_point(s, joined(s, anchor, s.prefs.thickness), toward, text)
+}
+
+priv fn precise_degrees(text: str) -> Option<f64> {
+    let body = text.trim()
+    if body.starts_with("<") { body = body[1..body.len()].trim() }
+    let degrees = precise_angle(body)?
+    if degrees == 0.0 { .None } else { .Some(degrees) }
+}
+
+priv fn precise_offset(text: str) -> Option<i64> {
+    let mm = precise_length(text)?
+    if mm > 0 { .Some(mm) } else { .None }
+}
+
+priv fn precise_tip(s: Studio) -> Option<MeasurePoint> {
+    if !stretches(s.tool) || !precise_active(s) { return .None }
+    precise_target(s)
+}
+
+priv fn precise_preview(s: Studio) -> Option<MeasurePoint> {
+    if precise_active(s) && precise_target(s) is .Some(target) { return .Some(target) }
+    s.hover
+}
+
+priv fn precise_commit(mut s: Studio) -> () fails { hemaform.BuildingError } {
+    let .Some(shape) = precise_shape(s) else { return }
+    let text = precise_text(s)
+    let (head, tail) = precise_repeat(text)
+    let count: i64 = 0
+    if tail is .Some(digits) {
+        if s.tool != .Copy && s.tool != .Array {
+            s.notice = "Repeats apply to copy and array"
+            return
+        }
+        let .Some(n) = precise_count(digits) else {
+            s.notice = "Repeat from x1 to x64"
+            return
+        }
+        count = n
+    }
+    match shape {
+        .Copies => {
+            if head != "" || count == 0 {
+                s.notice = "Type a repeat count, like x4"
+                return
+            }
+            if s.tool == .Copy {
+                if !repeat_copy(mut s, count)? { return }
+            } else {
+                s.copies = count
+                s.notice = "Array of $count copies. Click the centre"
+            }
+        },
+        .Turn => {
+            let anchor = precise_anchor(s)
+            let .Some(degrees) = precise_degrees(head) else {
+                s.notice = "Type an angle in degrees, like 45"
+                return
+            }
+            let .Some(centre) = anchor else { return }
+            rotate_selection(mut s, centre, degrees * PRECISE_PI / 180.0)?
+            reset_transform(mut s)
+        },
+        .Distance => {
+            let .Some(mm) = precise_offset(head) else {
+                s.notice = "Type an offset distance, like 300"
+                return
+            }
+            let .Some(side) = s.hover else {
+                s.notice = "Move the cursor to the side to offset to"
+                return
+            }
+            let before = s.offset_mm
+            s.offset_mm = mm
+            defer { s.offset_mm = before }
+            modeling_click(mut s, side, 0)?
+        },
+        .Line | .Rect => {
+            if head == "" && count > 0 {
+                if s.tool == .Array {
+                    s.copies = count
+                    s.notice = "Array of $count copies. Pick the spacing"
+                    s.entry = Entry {}
+                } else {
+                    s.notice = "Place the copy first, then type x$count"
+                }
+                return
+            }
+            let .Some(point) = precise_target(s) else {
+                s.notice = if s.tool == .Beam { "Type a length along X or Y, like 3.5m" }
+                    else if shape == .Rect { "Type width,depth, like 8000,6000" }
+                    else if s.hover is .None { "Move the cursor to set a direction, or type length<angle" }
+                    else { "Type a length like 4200, 3.5m, 11'6\" or 4200<30" }
+                return
+            }
+            if s.tool == .Array && count > 0 { s.copies = count }
+            let copying = s.tool == .Copy
+            s.entry.exact = true
+            defer { s.entry.exact = false }
+            modeling_click(mut s, point, 0)?
+            if copying && count > 1 { repeat_copy(mut s, count)? }
+        },
+    }
+    s.entry = Entry {}
+    s.hover = .None
+}
+
+priv fn precise_update(mut s: Studio, event: PreciseEvent) -> () fails { hemaform.BuildingError } {
+    if !precise_waiting(s) {
+        s.entry = Entry {}
+        return
+    }
+    match event {
+        .Type { ch } => {
+            if ch < 32 || ch > 126 { return }
+            s.entry.open = true
+            let typed = std.text.from_scalar(ch)
+            if s.entry.tabbed {
+                if s.entry.second.len() < PRECISE_TEXT { s.entry.second.push(typed) }
+            } else if s.entry.first.len() < PRECISE_TEXT { s.entry.first.push(typed) }
+        },
+        .Back => {
+            if s.entry.tabbed {
+                if s.entry.second == "" { s.entry.tabbed = false }
+                else { s.entry.second = s.entry.second[0..s.entry.second.len() - 1].clone() }
+            } else if s.entry.first != "" {
+                s.entry.first = s.entry.first[0..s.entry.first.len() - 1].clone()
+            }
+            if s.entry.first == "" && s.entry.second == "" { s.entry = Entry {} }
+        },
+        .Tab => if precise_shape(s) is .Some(shape) && (shape == .Line || shape == .Rect) { s.entry.tabbed = !s.entry.tabbed },
+        .Cancel => s.entry = Entry {},
+        .Commit => {
+            precise_commit(mut s)?
+            return
+        },
+    }
+    if transforms(s.tool) { preview_transform(mut s, precise_preview(s), true) }
+}
+
+priv fn precise_keys(s: Studio, mut v: ui.View<Msg>) {
+    let .Some(shape) = precise_shape(s) else { return }
+    let open = s.entry.open
+    let repeats = s.tool == .Copy || s.tool == .Array
+    let typed = if open { "0123456789.,<-'\"mcftinx" }
+        else if shape == .Copies { "x" }
+        else if repeats { "0123456789.,<-x" }
+        else { "0123456789.,<-" }
+    for i in 0..typed.len() {
+        let ch = typed.byte(i).to_u32()
+        v.key(.Char(ch), ui.Mods {}, .Precise { event: .Type { ch } })
+        v.key(.Char(ch), ui.Mods { shift: true }, .Precise { event: .Type { ch } })
+    }
+    if open {
+        v.key(.Space, ui.Mods {}, .Precise { event: .Type { ch: 32 } })
+        v.key(.Backspace, ui.Mods {}, .Precise { event: .Back })
+        v.key(.Delete, ui.Mods {}, .Precise { event: .Back })
+        v.key(.Tab, ui.Mods {}, .Precise { event: .Tab })
+        v.key(.Enter, ui.Mods {}, .Precise { event: .Commit })
+        v.key(.Escape, ui.Mods {}, .Precise { event: .Cancel })
+    }
+}
+
+priv fn precise_labels(shape: Shape) -> (str, str) {
+    match shape {
+        .Line => ("Length", "Angle"),
+        .Rect => ("Width", "Depth"),
+        .Turn => ("Angle", ""),
+        .Distance => ("Distance", ""),
+        .Copies => ("Repeat", ""),
+    }
+}
+
+priv fn precise_readout(s: Studio, shape: Shape) -> Option<str> {
+    let (head, tail) = precise_repeat(precise_text(s))
+    let count: Option<i64> = if tail is .Some(digits) { precise_count(digits) } else { .None }
+    match shape {
+        .Copies => {
+            let n = count?
+            .Some("$n copies")
+        },
+        .Turn => {
+            let degrees = precise_degrees(head)?
+            .Some("Rotate $degrees°")
+        },
+        .Distance => {
+            let mm = precise_offset(head)?
+            .Some("Offset $mm mm")
+        },
+        .Line | .Rect => {
+            let anchor = precise_anchor(s)?
+            let target = precise_target(s)?
+            let du = target.u - anchor.u
+            let dv = target.v - anchor.v
+            let size = if shape == .Rect { "${du.abs()} × ${dv.abs()} mm" } else {
+                let degrees = (dv.to_f64().atan2(du.to_f64()) * 1800.0 / PRECISE_PI).round().to_i64()
+                if degrees < 0 { degrees += 3600 }
+                "${measure_mm(anchor, target)} mm · ${degrees / 10}.${degrees % 10}°"
+            }
+            .Some(if count is .Some(n) { "$size × $n" } else { size })
+        },
+    }
+}
+
+priv fn precise_screen(f: SheetFit, p: MeasurePoint) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(f.x + (p.u.to_f32() - f.mid_u) * f.scale, f.y - (p.v.to_f32() - f.mid_v) * f.scale)
+}
+
+priv fn precise_box(mut v: ui.View<Msg>, key: str, label: str, value: str, active: bool) {
+    let name = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xa1a1ab, 1.0)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let frame = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x09090b, 1.0)), radius: 4.0, border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(if active { 0xff4354u32 } else { 0x303035u32 }, 1.0)),
+    })
+    let ink = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xececef, 1.0)), font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO) })
+    let shown = if active { "$value|" } else { value.clone() }
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(22.0), gap: 4.0, align: .Center }) { mut v =>
+        v.text_box("label", label, .Hug, .Hug, name)
+        v.row("frame", ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center, style: frame }.with_pad_xy(5.0, 0.0)) { mut v =>
+            v.text_box("value", shown, .Fill, .Hug, ink)
+        }
+    }
+}
+
+priv fn precise_hud(s: Studio, mut v: ui.View<Msg>, size: ui.Size, cam: Camera) {
+    if !s.entry.open || cam.mode != .Plan { return }
+    let .Some(shape) = precise_shape(s) else { return }
+    let .Some(f) = sheet_fit(s.building, s.blocks.view_of(), s.solids.view_of(), cam, size.w, size.h) else { return }
+    let cursor = if precise_target(s) is .Some(target) { Option.Some(target) }
+        else if s.hover is .Some(point) { Option.Some(point) }
+        else { precise_anchor(s) }
+    let at = if cursor is .Some(point) { precise_screen(f, point) } else { ui.canvas.Pt.new(size.w * 0.5, size.h * 0.5) }
+    let x = std.num.clamp(at.x + 16.0, 4.0, std.num.max(4.0, size.w - PRECISE_HUD_W - 4.0))
+    let y = std.num.clamp(if at.y + 16.0 + PRECISE_HUD_H > size.h { at.y - PRECISE_HUD_H - 16.0 } else { at.y + 16.0 },
+        4.0, std.num.max(4.0, size.h - PRECISE_HUD_H - 4.0))
+    let card = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x151518, 1.0)), radius: 4.0, border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(0x303035, 1.0)),
+    })
+    let readout = precise_readout(s, shape)
+    let tone = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(if readout is .Some(_) { 0xececefu32 } else { 0xff4354u32 }, 1.0)),
+        font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO),
+    })
+    let status = match move readout {
+        .Some(text) => "→ $text",
+        .None => "Keep typing…",
+    }
+    let quiet = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xa1a1ab, 1.0)), font: ui.Font.sized(10.0, ui.FACE_REGULAR) })
+    let (one, two) = precise_labels(shape)
+    v.col("precise-hud", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        v.rect("above", ui.Box { h: .Fixed(y) })
+        v.row("line", ui.Box { w: .Fixed(size.w), h: .Fixed(PRECISE_HUD_H) }) { mut v =>
+            v.rect("before", ui.Box { w: .Fixed(x) })
+            v.col("card", ui.Box { w: .Fixed(PRECISE_HUD_W), h: .Fixed(PRECISE_HUD_H), gap: 3.0, style: card }.with_pad_all(5.0)) { mut v =>
+                v.row("fields", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 6.0 }) { mut v =>
+                    precise_box(mut v, "first", one, s.entry.first, !s.entry.tabbed)
+                    if two != "" { precise_box(mut v, "second", two, s.entry.second, s.entry.tabbed) }
+                }
+                v.text_box("result", status, .Fill, .Fixed(16.0), tone)
+                v.text_box("hint", if two != "" { "Enter place · Tab field · Esc cancel" } else { "Enter apply · Esc cancel" }, .Fill, .Fixed(14.0), quiet)
+            }
+        }
+    }
+}
+
+priv fn precise_reach(s: Studio, cam: Camera, w: f32, h: f32) -> i64 {
+    let .Some(f) = sheet_fit(s.building, s.blocks.view_of(), s.solids.view_of(), cam, w, h) else { return 0 }
+    (7.0 / f.scale).ceil().to_i64()
+}
+
+priv struct AlignHit { value: i64, gap: i64, side: i64, source: MeasurePoint }
+
+priv fn align_offer(mut best: Option<AlignHit>, value: i64, gap: i64, side: i64, reach: i64, source: MeasurePoint) {
+    if gap > reach || side == 0 { return }
+    if best is .Some(hit) && (hit.gap < gap || (hit.gap == gap && hit.side <= side)) { return }
+    best = .Some(AlignHit { value, gap, side, source })
+}
+
+priv fn align_sources(s: Studio) -> Vec<MeasurePoint> {
+    let out: Vec<MeasurePoint> = []
+    for wall in s.building.walls {
+        if wall.level != s.cam.level { continue }
+        let dx = if wall.vertical { wall.thickness } else { wall.span }
+        let dy = if wall.vertical { wall.span } else { wall.thickness }
+        for u in [wall.x, wall.x + dx] {
+            for v in [wall.y, wall.y + dy] { out.push(MeasurePoint { u, v }) }
+        }
+        if wall.vertical {
+            out.push(MeasurePoint { u: wall.x + wall.thickness / 2, v: wall.y })
+            out.push(MeasurePoint { u: wall.x + wall.thickness / 2, v: wall.y + dy })
+        } else {
+            out.push(MeasurePoint { u: wall.x, v: wall.y + wall.thickness / 2 })
+            out.push(MeasurePoint { u: wall.x + dx, v: wall.y + wall.thickness / 2 })
+        }
+    }
+    if s.building.angled is .Some(walls) {
+        for wall in walls {
+            if wall.level != s.cam.level { continue }
+            out.push(MeasurePoint { u: wall.x, v: wall.y })
+            out.push(MeasurePoint { u: wall.x2, v: wall.y2 })
+        }
+    }
+    for p in s.trail { out.push(p) }
+    if s.chain is .Some(first) { out.push(first) }
+    out
+}
+
+priv fn alignment(s: Studio, p: MeasurePoint, reach_mm: i64) -> (MeasurePoint, Vec<[MeasurePoint; 2]>) {
+    let across: Option<AlignHit> = .None
+    let up: Option<AlignHit> = .None
+    for c in align_sources(s) {
+        align_offer(mut across, c.u, (p.u - c.u).abs(), (p.v - c.v).abs(), reach_mm, c)
+        align_offer(mut up, c.v, (p.v - c.v).abs(), (p.u - c.u).abs(), reach_mm, c)
+    }
+    let out = p
+    if across is .Some(hit) { out.u = hit.value }
+    if up is .Some(hit) { out.v = hit.value }
+    let axis: Option<MeasurePoint> = .None
+    if (across is .None || up is .None) && s.building.angled is .Some(walls) {
+        let nearest = std.num.max(reach_mm, 1).to_f64()
+        for wall in walls {
+            if wall.level != s.cam.level { continue }
+            let length = wall.length()
+            let ux = (wall.x2 - wall.x).to_f64() / length
+            let uy = (wall.y2 - wall.y).to_f64() / length
+            let along = (p.u - wall.x).to_f64() * ux + (p.v - wall.y).to_f64() * uy
+            if along >= 0.0 && along <= length { continue }
+            let slid = if across is .Some(_) && ux.abs() > 0.001 {
+                (out.u - wall.x).to_f64() / ux
+            } else if up is .Some(_) && uy.abs() > 0.001 {
+                (out.v - wall.y).to_f64() / uy
+            } else { along }
+            let q = MeasurePoint {
+                u: wall.x + (slid * ux).round().to_i64(),
+                v: wall.y + (slid * uy).round().to_i64(),
+            }
+            let off = ((p.u - wall.x).to_f64() * uy - (p.v - wall.y).to_f64() * ux).abs()
+            let moved = std.num.max((q.u - p.u).abs(), (q.v - p.v).abs()).to_f64()
+            if off > nearest || moved > nearest { continue }
+            nearest = off
+            axis = .Some(if along < 0.0 { MeasurePoint { u: wall.x, v: wall.y } } else { MeasurePoint { u: wall.x2, v: wall.y2 } })
+            if across is .None { out.u = q.u }
+            if up is .None { out.v = q.v }
+        }
+    }
+    let guides: Vec<[MeasurePoint; 2]> = []
+    if across is .Some(hit) && hit.source.v != out.v { guides.push([hit.source, out]) }
+    if up is .Some(hit) && hit.source.u != out.u { guides.push([hit.source, out]) }
+    if axis is .Some(end) { guides.push([end, out]) }
+    (out, guides)
+}
+
+priv fn precise_guides(s: Studio, mut v: ui.View<Msg>, size: ui.Size, cam: Camera) {
+    if cam.mode != .Plan || !draws(s.tool) { return }
+    let .Some(p) = if precise_active(s) { precise_target(s) } else { s.hover } else { return }
+    let (_, guides) = alignment(s, p, 0)
+    if guides.is_empty() { return }
+    let .Some(f) = sheet_fit(s.building, s.blocks.view_of(), s.solids.view_of(), cam, size.w, size.h) else { return }
+    let lines = guides.view_of()
+    v.canvas_static("guides", size) { mut c =>
+        for line in lines {
+            c.line(precise_screen(f, line[0]), precise_screen(f, line[1]), ui.canvas.StrokeStyle {
+                width: 1.5, ink: ui.Color.from_rgb(0xff4354, 0.9), caps: ui.CAP_DASH, dash_period: 6.0, dash_duty: 0.3,
+            })
+        }
+    }
+}

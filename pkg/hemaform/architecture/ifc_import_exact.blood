@@ -1,0 +1,106 @@
+namespace hemaform
+
+priv const IFC_EXACT_DIGEST: str = "=IFCPROPERTYSINGLEVALUE('HemaformDigest'"
+priv const IFC_EXACT_CHUNK: u64 = 30000
+
+priv struct IfcExact { model: str = "", digest: str = "", placement: str = "", material: str = "" }
+
+priv fn ifc_digest(text: str) -> str {
+    let hash = std.hash.blake3(text)
+    let out = ""
+    for i in 0..32 {
+        let byte = hash[i].to_u64()
+        std.text.push_scalar(mut out, "0123456789abcdef".byte(byte >> 4).to_u32())
+        std.text.push_scalar(mut out, "0123456789abcdef".byte(byte & 15).to_u32())
+    }
+    out
+}
+
+priv fn ifc_property(mut f: IfcFile, name: str, value: str) -> u64 {
+    f.add("IFCPROPERTYSINGLEVALUE('$name',$$,IFCTEXT('${ifc_string(value)}'),$$)")
+}
+
+fn ifc_exact_write(mut f: IfcFile, b: Building, opt: IfcExport, building: u64) {
+    let digest = ifc_digest(f.text)
+    let refs = ""
+    ifc_append(mut refs, ifc_property(mut f, "HemaformDigest", digest))
+    ifc_append(mut refs, ifc_property(mut f, "HemaformPlacement", "${opt.x} ${opt.y} ${opt.turns}"))
+    ifc_append(mut refs, ifc_property(mut f, "HemaformMaterial", opt.material))
+    let model = std.json.encode(b)
+    let chunk = ""
+    for c in model.chars() {
+        std.text.push_scalar(mut chunk, c)
+        if chunk.len() >= IFC_EXACT_CHUNK {
+            ifc_append(mut refs, ifc_property(mut f, "HemaformModel", chunk))
+            chunk.clear()
+        }
+    }
+    if !chunk.is_empty() { ifc_append(mut refs, ifc_property(mut f, "HemaformModel", chunk)) }
+    let guid = f.guid("model", 0)
+    let set = f.add("IFCPROPERTYSET('${guid}',$$,'HemaformModel',$$,(${refs}))")
+    let relation = f.guid("model-relation", 0)
+    let _ = f.add("IFCRELDEFINESBYPROPERTIES('${relation}',$$,$$,$$,(#${building}),#${set})")
+}
+
+priv fn ifc_exact_read(file: StepFile) -> IfcExact {
+    let out = IfcExact {}
+    for record in file.records {
+        if record.kind != "IFCPROPERTYSINGLEVALUE" || record.args.len() < 3 { continue }
+        if record.args[2] is .Typed(parts) && parts.len() == 2 && parts[1] is .List(args) && args.len() == 1 && args[0] is .Text(value) {
+            match record.text_at(0) {
+                "HemaformModel" => out.model.push(value),
+                "HemaformDigest" => out.digest = value.clone(),
+                "HemaformPlacement" => out.placement = value.clone(),
+                "HemaformMaterial" => out.material = value.clone(),
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+priv fn ifc_untouched(text: str, digest: str) -> bool {
+    let at = try { text.find(IFC_EXACT_DIGEST)? } catch { std.NotFound {} => return false }
+    while at > 0 && text.byte(at - 1) != 10 { at -= 1 }
+    let before: view str = text[0..at]
+    ifc_digest(before) == digest
+}
+
+priv fn ifc_number(text: str) -> i64 {
+    std.num.parse_i64(text) catch { std.Malformed {} => 0, std.Overflow {} => 0 }
+}
+
+priv fn ifc_same_geometry(s: IfcSource, b: Building, exact: IfcExact) -> bool {
+    let parts = exact.placement.split(" ")
+    if parts.len() != 3 { return false }
+    let place = [ifc_number(part) for part in parts]
+    let opt = IfcExport {
+        key: "compare", timestamp: std.time.Timestamp { ns: 0 },
+        x: place[0], y: place[1], turns: place[2], material: exact.material.clone(),
+    }
+    let written = try ifc_text(b, opt)
+    let .Ok(text) = written else { return false }
+    let reopened = try ifc_open(text)
+    let .Ok(again) = reopened else { return false }
+    again.base = ifc_rotated_base(again)
+    let first = ifc_draft(false)
+    let second = ifc_draft(false)
+    let theirs = try ifc_build(s, mut first)
+    let ours = try ifc_build(again, mut second)
+    let .Ok(left) = theirs else { return false }
+    let .Ok(right) = ours else { return false }
+    std.json.encode(left) == std.json.encode(right)
+}
+
+priv fn ifc_exact_import(text: str, s: IfcSource) -> Option<IfcImport> {
+    let exact = ifc_exact_read(s.file)
+    if exact.model.is_empty() { return .None }
+    let decoded = try std.json.decode<Building>(exact.model)
+    let .Ok(building) = decoded else { return .None }
+    let valid = try building.blocks()
+    if valid.is_err() { return .None }
+    let untouched = ifc_untouched(text, exact.digest)
+    if !untouched && !ifc_same_geometry(s, building, exact) { return .None }
+    let reason = if untouched { "read from the Hemaform property set" } else { "rewritten by another tool with the same geometry; read from the Hemaform property set" }
+    .Some(IfcImport { building: move building, losses: [], notes: [IfcLoss { kind: "IFC", reason: reason.clone(), count: 1 }] })
+}

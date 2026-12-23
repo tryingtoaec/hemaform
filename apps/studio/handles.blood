@@ -58,7 +58,7 @@ priv fn handle_shown(cam: Camera, level: u64, low: [i64; 3], size: [i64; 3]) -> 
     match cam.mode {
         .Plan => level == cam.level,
         .Section => low[1] <= cam.cut && cam.cut < low[1] + size[1],
-        .Orbit => true,
+        .Orbit | .Elevation | .Layout => true,
     }
 }
 
@@ -223,6 +223,7 @@ priv fn outline_grips(mut out: Vec<Grip>, s: Studio, cam: Camera, plate: hemafor
 priv fn handle_grips(s: Studio, cam: Camera) -> Vec<Grip> {
     let out: Vec<Grip> = []
     let id = cam.selected
+    if s.picked.len() > 1 && s.picked.contains(id) { return out }
     if sheet_level(s.building, id) is .Some(level) {
         let left = i64.MAX
         let low = i64.MAX
@@ -422,6 +423,7 @@ priv fn handle_start(mut s: Studio, handle: Handle) -> Option<[i64; 2]> {
         return .Some([0, 0])
     }
     let .Some(first) = handle_value(mut s.building, handle.id, handle.field) else { return .None }
+    if join_grip(s.building, handle.id, handle.field, handle.field2) || grip_joint(s.building, handle) is .Some(_) { s.join_base = join_snapshot(s.building) }
     if handle.field2 == "" { return .Some([first, 0]) }
     let .Some(second) = handle_value(mut s.building, handle.id, handle.field2) else { return .None }
     .Some([first, second])
@@ -487,9 +489,56 @@ priv fn handle_slide(mut s: Studio, handle: Handle, dx: f32, dy: f32) -> () fail
     if apply_changes(mut s, changes.view_of(), mut previous)? { s.epoch += 1 }
 }
 
+priv fn grip_joint(b: hemaform.Building, handle: Handle) -> Option<(u64, bool)> {
+    if !handle.moves.is_empty() { return .None }
+    let walls = b.walls.view_of()
+    for i in 0..walls.len() {
+        let w = walls[i]
+        if w.id != handle.id { continue }
+        let along = if w.vertical { "y" } else { "x" }
+        let last = handle.field == "span" && handle.field2 == ""
+        if !last && !(handle.field == along && handle.field2 == "span") { return .None }
+        if joint_at(walls, i, last) is .Some(joint) {
+            let other = walls[joint.other]
+            let line = wall_mid(w)
+            let corner = logical_tip(walls, joint.other, false) == line || logical_tip(walls, joint.other, true) == line
+            return .Some((other.id, corner))
+        }
+        for j in 0..walls.len() {
+            if j == i || walls[j].vertical == w.vertical { continue }
+            if joint_at(walls, j, false) is .Some(a) && a.other == i && logical_tip(walls, i, last) == wall_mid(walls[j]) { return .Some((walls[j].id, true)) }
+            if joint_at(walls, j, true) is .Some(c) && c.other == i && logical_tip(walls, i, last) == wall_mid(walls[j]) { return .Some((walls[j].id, true)) }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn angled_held(b: hemaform.Building, handle: Handle) -> bool {
+    let .Some(angled) = b.angled else { return false }
+    for m in handle.moves {
+        for a in angled {
+            if a.id != m.id { continue }
+            let x = if m.field == "x2" || m.field == "y2" { a.x2 } else { a.x }
+            let y = if m.field == "x2" || m.field == "y2" { a.y2 } else { a.y }
+            for w in b.walls {
+                if w.level != a.level { continue }
+                let wide = if w.vertical { w.thickness } else { w.span }
+                let deep = if w.vertical { w.span } else { w.thickness }
+                if x >= w.x && x <= w.x + wide && y >= w.y && y <= w.y + deep { return true }
+            }
+        }
+    }
+    false
+}
+
 priv fn drag_handle(mut s: Studio, handle: Handle, start: [i64; 2], dx: f32, dy: f32) {
     try {
         if !handle.moves.is_empty() {
+            if angled_held(s.building, handle) {
+                s.notice = "This end is joined to a straight wall"
+                return
+            }
             handle_slide(mut s, handle, dx, dy)?
         } else {
             let length = handle.ax * handle.ax + handle.ay * handle.ay
@@ -497,9 +546,19 @@ priv fn drag_handle(mut s: Studio, handle: Handle, start: [i64; 2], dx: f32, dy:
             let moved = std.num.clamp((dx * handle.ax + dy * handle.ay) / length, -1000000.0, 1000000.0).round().to_i64()
             let value = handle_snapped(start[0], handle.sign * moved, s.prefs.snap)
             let second = start[1] + handle.sign2 * handle.sign * (value - start[0])
-            handle_put(mut s, handle, value, second)?
+            if join_grip(s.building, handle.id, handle.field, handle.field2) {
+                join_drag(mut s, handle.id, value - start[0])?
+            } else if grip_joint(s.building, handle) is .Some((other, corner)) {
+                if !corner {
+                    s.notice = "This end is joined to a wall"
+                    return
+                }
+                join_drag(mut s, other, value - start[0])?
+            } else {
+                handle_put(mut s, handle, value, second)?
+            }
         }
-        s.notice = "Preview"
+        s.notice = if handle.moves.is_empty() { field_notice(handle.field, handle_value(mut s.building, handle.id, handle.field) ?? 0) } else { "Moved" }
     } catch {
         hemaform.BuildingError.Collision => s.notice = "Elements overlap",
         hemaform.BuildingError.Opening => s.notice = "Opening outside its wall",
@@ -516,6 +575,10 @@ priv fn handle_change(mut s: Studio, mut changes: Vec<hemaform.Change>, mut prev
 }
 
 priv fn drop_handle(mut s: Studio, handle: Handle, start: [i64; 2]) {
+    if handle.moves.is_empty() && !s.join_base.is_empty() {
+        join_drop(mut s, handle.id)
+        return
+    }
     let changes: Vec<hemaform.Change> = []
     let previous: Vec<i64> = []
     if handle.moves.is_empty() {
@@ -528,8 +591,9 @@ priv fn drop_handle(mut s: Studio, handle: Handle, start: [i64; 2]) {
         }
     }
     if changes.len() == 0 { return }
+    let moved = if handle.moves.is_empty() { field_notice(handle.field, handle_value(mut s.building, handle.id, handle.field) ?? 0) } else { "Moved" }
     record(mut s, .Batch { changes: move changes, previous: move previous })
-    s.notice = "Preview"
+    s.notice = move moved
 }
 
 priv fn handle_square(mut mesh: Vec<ui.engine.TriInst>, x: f32, y: f32, half: f32, ink: ui.Color) {

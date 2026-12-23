@@ -1,0 +1,1875 @@
+namespace studio
+
+priv const FILES_RECENT_MAX: u64 = 10
+priv const FILES_ROWS: u64 = 12
+priv const FILES_ROW: f32 = 26.0
+priv const FILES_PLACE: u64 = 56
+priv const FILES_VERSION: str = "0.1.0"
+priv const FILES_SIDE: f32 = 260.0
+priv const FILES_GAP: f32 = 16.0
+priv const FILES_TOP: f32 = 20.0
+priv const FILES_HEADING: f32 = 38.0
+priv const FILES_ABOUT: f32 = 70.0
+priv const FILES_MARGIN: f32 = 32.0
+priv const FILES_MIN_CARD: f32 = 270.0
+priv const FILES_WIDE_CARD: f32 = 340.0
+priv const FILES_SHOT_W: u64 = 600
+priv const FILES_SHOT_H: u64 = 338
+priv const FILES_SHOT_SAMPLES: u64 = 2
+priv const FILES_PICTURE_NS: u64 = 30_000_000
+priv const FILES_LEVEL_HEIGHT: i64 = 2800
+priv const FILES_AUTOSAVE_NS: i64 = 30_000_000_000
+
+pub struct FileEntry { name: str, folder: bool, when: str = "" }
+
+pub struct FileCard { path: str, name: str, place: str, modified: i64, counts: str }
+
+pub struct FileShot { key: str, image: ui.ImageId, stale: bool = false }
+
+pub struct FileRecovery { slot: u64, card: FileCard }
+
+@derive(Copy)
+pub struct FileSlot { index: u64, raw: i32 }
+
+@derive(std.Json)
+pub struct FileSnapshot { path: str, source: str, dirty: bool, saved: str, model: str, title: str = "", origin: str = "" }
+
+pub enum FileIntent {
+    New,
+    Open { path: str },
+    Template { kind: Template },
+    Example { path: str },
+    Recover { slot: u64 },
+    Close,
+    Quit,
+}
+
+@derive(Copy, Eq)
+pub enum FileTask { Open, Import, Save, Choose }
+
+pub enum FileDialog {
+    Closed,
+    Browse { task: FileTask },
+    Folder { task: FileTask },
+    Unsaved,
+    Overwrite { path: str },
+    Conflict { missing: bool },
+    Report { title: str, lines: Vec<str>, round: bool },
+}
+
+pub struct Files {
+    home: bool = false,
+    dialog: FileDialog = .Closed,
+    recent: Vec<FileCard> = [],
+    examples: Vec<FileCard> = [],
+    recovered: Vec<FileRecovery> = [],
+    folder: str = "",
+    user: str = "",
+    zone: i64 = 0,
+    entries: Vec<FileEntry> = [],
+    filter: str = "",
+    name: str = "",
+    selected: Option<u64> = .None,
+    first: u64 = 0,
+    notice: str = "",
+    pending: Option<FileIntent> = .None,
+    source: str = "",
+    state: str = "",
+    slot: Option<FileSlot> = .None,
+    autosaved: Option<u64> = .None,
+    chosen: Option<str> = .None,
+    proposed: str = "",
+    name_field: ui.TextField = ui.TextField {},
+    clicked: Option<u64> = .None,
+    title: str = "",
+    origin: str = "",
+    now: i64 = 0,
+    width: f32 = 1280.0,
+    height: f32 = 820.0,
+    offset: f32 = 0.0,
+    shots: Vec<FileShot> = [],
+    shot: Vec<u8> = [],
+}
+
+pub enum FileEvent {
+    New,
+    Browse,
+    Save,
+    SaveAs,
+    ChooseFolder { from: str },
+    Close,
+    Quit,
+    Open { path: str },
+    Template { kind: Template },
+    Example { path: str },
+    Import,
+    Picture,
+    Recover { slot: u64 },
+    Forget { slot: u64 },
+    Autosave,
+    Type { text: str },
+    Name { text: str },
+    NameEdit { change: ui.FieldChange },
+    Move { dx: i64, dy: i64 },
+    Pan { dy: f32 },
+    Scroll { down: bool },
+    Pick { index: u64 },
+    Activate { index: u64 },
+    Parent,
+    GoHome,
+    NewFolder,
+    Accept,
+    Submit,
+    Confirm,
+    Reject,
+    Cancel,
+    Round,
+}
+
+priv fn files_lower_ends(name: str, suffix: str) -> bool {
+    std.text.ends_with(std.text.ascii_lower_str(name), suffix)
+}
+
+priv fn files_openable(name: str) -> bool {
+    files_lower_ends(name, ".ifc") || (files_lower_ends(name, ".json") && !files_lower_ends(name, ".scene.json"))
+}
+
+priv fn files_base(path: str) -> str {
+    std.path.file_name(path) ?? path.clone()
+}
+
+priv fn files_parent(path: str) -> str {
+    let up = std.path.parent(path) ?? "/"
+    if up == "" { "." } else { move up }
+}
+
+priv fn files_short(path: str, user: str) -> str {
+    if user != "" && path == user { return "~" }
+    if user != "" && std.path.is_under_in(std.path.PathFlavor.Posix, path, user) {
+        return "~${path[user.len()..]}"
+    }
+    path.clone()
+}
+
+priv fn files_elide(path: str, limit: u64) -> str {
+    if path.len() <= limit { return path.clone() }
+    let from = path.len() - limit
+    while from < path.len() && path.byte(from) != 47 { from += 1 }
+    if from == path.len() { return files_base(path) }
+    "…${path[from..]}"
+}
+
+priv fn files_expand(text: str, user: str, folder: str) -> str {
+    let trimmed = text.trim()
+    let full = if trimmed == "~" {
+        user.clone()
+    } else if std.text.starts_with(trimmed, "~/") {
+        std.path.normalize("$user/${trimmed[2..]}")
+    } else {
+        std.path.join(folder, trimmed)
+    }
+    std.path.normalize(full)
+}
+
+priv fn files_target(text: str, user: str, folder: str) -> Option<str> {
+    let trimmed = text.trim()
+    if trimmed == "" || std.text.ends_with(trimmed, "/") { return .None }
+    let path = files_expand(trimmed, user, folder)
+    if files_lower_ends(path, ".ifc") { path = "${path[..path.len() - 4]}.json" }
+    if !files_lower_ends(path, ".json") { path.push(".json") }
+    if files_base(path) == ".json" { return .None }
+    .Some(path)
+}
+
+priv fn files_entries(items: [std.sys.DirEntry]) -> Vec<FileEntry> {
+    let out: Vec<FileEntry> = []
+    for item in items {
+        let folder = item.kind == .Dir
+        if folder || files_openable(item.name) { out.push(FileEntry { name: item.name.clone(), folder }) }
+    }
+    out.sort_by { a, b =>
+        if a.folder == b.folder { std.text.cmp(std.text.lower(a.name), std.text.lower(b.name)) }
+        else if a.folder { .Less } else { .Greater }
+    }
+    out
+}
+
+priv fn files_matches(entries: [FileEntry], filter: str) -> Vec<u64> {
+    let typed = if std.text.starts_with(filter, "/") || std.text.starts_with(filter, "~") { "" } else { filter }
+    let needle = std.text.lower(typed)
+    let hidden = std.text.starts_with(needle, ".")
+    let out: Vec<u64> = []
+    for i in 0..entries.len() {
+        if !hidden && std.text.starts_with(entries[i].name, ".") { continue }
+        if needle == "" || std.text.contains(std.text.lower(entries[i].name), needle) { out.push(i) }
+    }
+    out
+}
+
+priv fn files_counted(count: u64, one: str, mut out: str) {
+    if count == 0 { return }
+    if out != "" { out.push(" · ") }
+    out.push("$count $one")
+    if count != 1 { out.push("s") }
+}
+
+priv fn files_counts(b: hemaform.Building) -> str {
+    let walls = b.walls.len()
+    if b.angled is .Some(list) { walls += list.len() }
+    let slabs: u64 = 0
+    let roofs: u64 = 0
+    for plate in b.plates { if plate.roof { roofs += 1 } else { slabs += 1 } }
+    if b.outlines is .Some(list) {
+        for plate in list { if plate.roof { roofs += 1 } else { slabs += 1 } }
+    }
+    if b.pitched is .Some(list) { roofs += list.len() }
+    let parts: u64 = 0
+    if b.stairs is .Some(list) { parts += list.len() }
+    if b.members is .Some(list) { parts += list.len() }
+    if b.objects is .Some(list) { parts += list.len() }
+    let out = ""
+    files_counted(b.levels.len(), "level", mut out)
+    files_counted(walls, "wall", mut out)
+    files_counted(b.openings.len(), "opening", mut out)
+    files_counted(slabs, "slab", mut out)
+    files_counted(roofs, "roof", mut out)
+    files_counted(parts, "part", mut out)
+    out
+}
+
+priv fn files_time(at: std.time.Timestamp, zone: i64) -> str {
+    std.time.format_civil(std.time.at_offset(at, zone), "%Y-%m-%d %H:%M")
+}
+
+priv fn files_ago(now: i64, at: i64, zone: i64) -> str {
+    let seconds = std.num.max(now - at, 0) / 1_000_000_000
+    if seconds < 60 { return "just now" }
+    let (count, unit) = if seconds < 3600 { (seconds / 60, "minute") }
+        else if seconds < 86400 { (seconds / 3600, "hour") }
+        else if seconds < 172800 { return "yesterday" }
+        else if seconds < 2592000 { (seconds / 86400, "day") }
+        else { return std.time.format_civil(std.time.at_offset(std.time.Timestamp { ns: at }, zone), "%Y-%m-%d") }
+    "$count ${unit}${if count == 1 { "" } else { "s" }} ago"
+}
+
+priv fn files_resolve(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(path) ?? std.path.normalize(path)
+}
+
+priv fn files_user() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? ""
+}
+
+priv fn files_state_dir() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if xdg.starts_with("/") { return "$xdg/hemaform" }
+    let user = files_user()
+    if user == "" { return "" }
+    "$user/.local/state/hemaform"
+}
+
+priv fn files_card(path: str, user: str) -> Option<FileCard> needs { std.sys.Fs } {
+    let modified = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => return .None }
+    let counts = if files_lower_ends(path, ".ifc") {
+        "IFC model · opens as a copy"
+    } else {
+        try { files_counts(std.json.decode<hemaform.Building>(std.sys.Fs.read_text(path)?)?) } catch {
+            std.sys.IoError { .. } | std.Malformed {} | std.json.Bad { .. } => "Not a Hemaform model",
+        }
+    }
+    .Some(FileCard { path: path.clone(), name: files_base(path), place: files_short(files_parent(path), user), modified, counts })
+}
+
+priv fn files_recent_paths() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = preferences_dir() else { return [] }
+    try { std.json.decode<Vec<str>>(std.sys.Fs.read_text("$dir/recent.json")?)? } catch {
+        std.sys.IoError { .. } | std.Malformed {} | std.json.Bad { .. } => [],
+    }
+}
+
+priv fn files_recent_write(mut s: Studio, paths: Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = preferences_dir() else { return }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let text = std.json.encode_pretty(paths)
+        text.push("\n")
+        std.sys.Fs.write_durable("$dir/recent.json", text, .Stable)?
+    } catch { std.sys.IoError { .. } => s.files.notice = "The recent list could not be saved" }
+}
+
+priv fn files_remember(mut s: Studio, path: str) needs { std.sys.Env, std.sys.Fs } {
+    let paths: Vec<str> = [path.clone()]
+    for old in files_recent_paths() {
+        if old != path && paths.len() < FILES_RECENT_MAX { paths.push(old.clone()) }
+    }
+    files_recent_write(mut s, paths)
+}
+
+priv fn files_refresh_recent(mut s: Studio) needs { std.sys.Env, std.sys.Fs } {
+    let paths = files_recent_paths()
+    let kept: Vec<str> = []
+    let cards: Vec<FileCard> = []
+    for path in paths {
+        if files_card(path, s.files.user) is .Some(card) {
+            kept.push(path.clone())
+            cards.push(move card)
+        }
+    }
+    s.files.recent = move cards
+    if kept.len() != paths.len() { files_recent_write(mut s, kept) }
+}
+
+priv fn files_examples(dirs: [str], user: str) -> Vec<FileCard> needs { std.sys.Fs } {
+    for dir in dirs {
+        let items = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => continue }
+        let cards: Vec<FileCard> = []
+        for item in items {
+            if item.kind != .File || !files_openable(item.name) || files_lower_ends(item.name, ".ifc") { continue }
+            let path = files_resolve(std.path.join(dir, item.name))
+            if files_card(path, user) is .Some(card) && card.counts != "Not a Hemaform model" {
+                card.place = ""
+                cards.push(move card)
+            }
+        }
+        if !cards.is_empty() { return cards }
+    }
+    []
+}
+
+priv fn files_lock(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .ReadWriteCreate)? } catch { std.sys.IoError { .. } => return .None }
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        },
+    }
+    .Some(move fd)
+}
+
+priv fn files_snapshot_path(state: str, slot: u64) -> str { "$state/autosave-$slot.json" }
+
+priv fn files_read_snapshot(path: str) -> Option<FileSnapshot> needs { std.sys.Fs } {
+    try { .Some(std.json.decode<FileSnapshot>(std.sys.Fs.read_text(path)?)?) } catch {
+        std.sys.IoError { .. } | std.Malformed {} | std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn files_claim_slot(mut s: Studio) needs { std.sys.Env, std.sys.Fs } {
+    if s.files.slot is .Some(_) { return }
+    s.files.state = files_state_dir()
+    if s.files.state == "" { return }
+    let state = s.files.state.clone()
+    try {
+        std.sys.Fs.make_dir_all(state)?
+        for item in std.sys.Fs.list(state)? {
+            let stem = std.text.strip_prefix(item.name, "autosave-") ?? continue
+            let digits = std.text.strip_suffix(stem, ".json") ?? continue
+            let index = std.num.parse_u64(digits) ?? continue
+            let .Some(fd) = files_lock("$state/autosave-$index.lock") else { continue }
+            defer std.sys.Fs.close_quiet(move fd)
+            let path = files_snapshot_path(state, index)
+            if files_read_snapshot(path) is .Some(snapshot) {
+                let counts = try { files_counts(std.json.decode<hemaform.Building>(snapshot.model)?) } catch {
+                    std.json.Bad { .. } => "",
+                }
+                let shown = if snapshot.path != "" { snapshot.path.clone() } else { snapshot.source.clone() }
+                s.files.recovered.push(FileRecovery { slot: index, card: FileCard {
+                    path: move path,
+                    name: if shown != "" { files_base(shown) } else if snapshot.title != "" { snapshot.title.clone() } else { "Untitled" },
+                    place: if shown == "" { "Never saved" } else { files_short(files_parent(shown), s.files.user) },
+                    modified: std.sys.Fs.stat(files_snapshot_path(state, index))?.modified.ns,
+                    counts,
+                } })
+            }
+        }
+        let index: u64 = 0
+        while index < 64 {
+            if !std.sys.Fs.exists(files_snapshot_path(state, index))? {
+                if files_lock("$state/autosave-$index.lock") is .Some(fd) {
+                    s.files.slot = .Some(FileSlot { index, raw: std.os.into_raw(move fd) })
+                    break
+                }
+            }
+            index += 1
+        }
+    } catch { std.sys.IoError { .. } => s.files.notice = "Autosave is not available" }
+}
+
+priv fn files_release_slot(mut s: Studio) needs { std.sys.Fs } {
+    files_drop_autosave(mut s)
+    if s.files.slot.take() is .Some(slot) { std.sys.Fs.close_quiet(std.os.from_raw(slot.raw)) }
+}
+
+priv fn files_drop_autosave(mut s: Studio) needs { std.sys.Fs } {
+    s.files.autosaved = .None
+    let .Some(slot) = s.files.slot else { return }
+    let index = slot.index
+    try {
+        let path = files_snapshot_path(s.files.state, index)
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    } catch { std.sys.IoError { .. } => s.files.notice = "The autosave could not be removed" }
+}
+
+priv fn files_unsaved(s: Studio) -> bool { s.dirty || (s.path == "" && s.files.source != "") }
+
+priv fn files_name(s: Studio) -> str {
+    if s.path != "" { return files_base(s.path) }
+    if s.files.source != "" { return "${files_base(s.files.source)} (imported)" }
+    if s.files.title != "" { return s.files.title.clone() }
+    "Untitled"
+}
+
+priv fn files_scene_path(s: Studio) -> str {
+    if s.path != "" { s.path.clone() } else { s.files.origin.clone() }
+}
+
+priv fn files_modal(s: Studio) -> bool { !(s.files.dialog is .Closed) }
+
+priv fn files_home(s: Studio) -> bool { s.files.home }
+
+priv fn files_autosave(mut s: Studio) needs { std.sys.Fs } {
+    if !files_unsaved(s) {
+        if s.files.autosaved is .Some(_) { files_drop_autosave(mut s) }
+        return
+    }
+    if s.files.autosaved == .Some(s.epoch) { return }
+    let .Some(slot) = s.files.slot else { return }
+    let index = slot.index
+    let snapshot = FileSnapshot {
+        path: s.path.clone(), source: s.files.source.clone(), dirty: s.dirty,
+        saved: s.saved.clone(), model: std.json.encode(s.building), title: s.files.title.clone(), origin: s.files.origin.clone(),
+    }
+    try {
+        std.sys.Fs.write_durable(files_snapshot_path(s.files.state, index), std.json.encode(snapshot), .Stable)?
+        s.files.autosaved = .Some(s.epoch)
+    } catch { std.sys.IoError { .. } => s.notice = "Autosave failed" }
+}
+
+priv fn files_blank() -> Studio {
+    let building = hemaform.Building {
+        version: 2,
+        revision: 0,
+        levels: [hemaform.Level { id: 1, elevation: 0, height: FILES_LEVEL_HEIGHT }],
+        walls: [],
+        openings: [],
+        plates: [],
+    }
+    let saved = std.json.encode_pretty(building)
+    saved.push("\n")
+    Studio {
+        path: "", saved: move saved, building: move building, blocks: [], solids: [],
+        cam: Camera { mode: .Plan, level: 1, cut: 0 }, history: [],
+    }
+}
+
+priv fn files_adopt(mut s: Studio, move fresh: Studio) needs { std.sys.Fs } {
+    files_drop_autosave(mut s)
+    fresh.prefs = s.prefs
+    fresh.step = s.prefs.step
+    fresh.cam.roofs = s.prefs.roofs
+    fresh.brand = s.brand
+    fresh.panel = s.panel
+    fresh.dock = s.dock
+    fresh.split = s.split
+    fresh.other = s.other
+    fresh.ortho = s.ortho
+    fresh.photo = s.photo
+    if fresh.path != "" { fresh.cam.mode = s.cam.mode }
+    if fresh.split && fresh.cam.mode == fresh.other { fresh.other = if fresh.cam.mode == .Orbit { .Plan } else { .Orbit } }
+    fresh.files = std.mem.replace(mut s.files, Files {})
+    fresh.files.home = false
+    fresh.files.dialog = .Closed
+    fresh.files.pending = .None
+    fresh.files.source = ""
+    fresh.files.notice = ""
+    fresh.files.folder = ""
+    fresh.files.title = ""
+    fresh.files.origin = ""
+    fresh.files.shot = []
+    s = move fresh
+}
+
+priv fn files_fail(mut s: Studio, notice: str) {
+    s.notice = notice.clone()
+    s.files.notice = notice.clone()
+}
+
+priv fn files_import(mut s: Studio, path: str, round: bool, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    let name = files_base(path)
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { files_fail(mut s, "Cannot read $name"); return },
+        std.Malformed {} => { files_fail(mut s, "Cannot import $name: the file is not valid UTF-8"); return },
+    }
+    let attempt = try hemaform.building_from_ifc(text, round)
+    let result = match move attempt {
+        .Err(error) => { files_fail(mut s, "Cannot import $name: ${error.message()}"); return },
+        .Ok(found) => move found,
+    }
+    let json = std.json.encode_pretty(result.building)
+    json.push("\n")
+    let fresh = try { load_model("", move json)? } catch {
+        std.json.Bad { .. } | hemaform.BuildingError.Conflict | hemaform.BuildingError.Collision
+        | hemaform.BuildingError.Opening | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel
+        | hemaform.BuildingError.MissingWall | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate
+        | hemaform.BuildingError.UnknownField => { files_fail(mut s, "Nothing in $name could be imported"); return },
+    }
+    files_adopt(mut s, move fresh)
+    s.files.source = path.clone()
+    s.files.folder = files_parent(path)
+    s.notice = "Imported $name. Save to keep it as a Hemaform model"
+    files_remember(mut s, path)
+    let lines: Vec<str> = []
+    let offer = false
+    for loss in result.losses { lines.push("Not imported: ${loss.count} × ${loss.kind}, ${loss.reason}") }
+    for note in result.notes {
+        if std.text.starts_with(note.reason, "--round would recover ") {
+            offer = true
+            lines.push("Rounding to whole millimetres would recover ${note.reason[22..]}")
+        } else {
+            lines.push("Note: ${note.count} × ${note.kind}, ${note.reason}")
+        }
+    }
+    s.files.dialog = .Report { title: "Imported $name", lines: move lines, round: offer }
+    cmds.focus(files_scrim_id())
+}
+
+priv fn files_load(mut s: Studio, path: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    let full = files_resolve(path)
+    if files_lower_ends(full, ".ifc") {
+        files_import(mut s, full, false, mut cmds)
+        return
+    }
+    let name = files_base(full)
+    let fresh = try { load_model(full, std.sys.Fs.read_text(full)?)? } catch {
+        std.sys.IoError { .. } => { files_fail(mut s, "Cannot read $name"); return },
+        std.Malformed {} | std.json.Bad { .. } => { files_fail(mut s, "$name is not a Hemaform model"); return },
+        hemaform.BuildingError.Conflict | hemaform.BuildingError.Collision | hemaform.BuildingError.Opening
+        | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel | hemaform.BuildingError.MissingWall
+        | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate | hemaform.BuildingError.UnknownField => {
+            files_fail(mut s, "$name has invalid geometry")
+            return
+        },
+    }
+    files_adopt(mut s, move fresh)
+    s.notice = "Opened $name"
+    files_remember(mut s, full)
+}
+
+priv fn files_from_template(mut s: Studio, kind: Template) needs { std.sys.Fs } {
+    if kind == .Empty {
+        files_adopt(mut s, files_blank())
+        s.notice = "New project"
+        return
+    }
+    let text = std.json.encode_pretty(template_building(kind))
+    text.push("\n")
+    let fresh = try { load_model("", move text)? } catch {
+        std.json.Bad { .. } | hemaform.BuildingError.Conflict | hemaform.BuildingError.Collision
+        | hemaform.BuildingError.Opening | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel
+        | hemaform.BuildingError.MissingWall | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate
+        | hemaform.BuildingError.UnknownField => { files_fail(mut s, "This template cannot be opened"); return },
+    }
+    files_adopt(mut s, move fresh)
+    s.files.title = template_name(kind)
+    s.notice = "New project from a template. Save to keep it"
+}
+
+priv fn files_copy(mut s: Studio, path: str) needs { std.sys.Fs } {
+    let name = files_base(path)
+    let fresh = try { load_model("", std.sys.Fs.read_text(path)?)? } catch {
+        std.sys.IoError { .. } => { files_fail(mut s, "Cannot read $name"); return },
+        std.Malformed {} | std.json.Bad { .. } | hemaform.BuildingError.Conflict | hemaform.BuildingError.Collision
+        | hemaform.BuildingError.Opening | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel
+        | hemaform.BuildingError.MissingWall | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate
+        | hemaform.BuildingError.UnknownField => { files_fail(mut s, "$name is not a Hemaform model"); return },
+    }
+    files_adopt(mut s, move fresh)
+    s.files.title = "${std.text.strip_suffix(name, ".json") ?? name.clone()} copy"
+    s.files.origin = path.clone()
+    s.notice = "Opened a copy of $name. The example stays unchanged"
+}
+
+priv fn files_recover(mut s: Studio, slot: u64) needs { std.sys.Fs } {
+    let state = s.files.state.clone()
+    let .Some(fd) = files_lock("$state/autosave-$slot.lock") else {
+        files_fail(mut s, "Another Studio window is using that autosave")
+        return
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let path = files_snapshot_path(state, slot)
+    let .Some(snapshot) = files_read_snapshot(path) else {
+        files_fail(mut s, "The autosave cannot be read")
+        return
+    }
+    let fresh = try { load_model(snapshot.path, snapshot.model.clone())? } catch {
+        std.json.Bad { .. } | hemaform.BuildingError.Conflict | hemaform.BuildingError.Collision
+        | hemaform.BuildingError.Opening | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel
+        | hemaform.BuildingError.MissingWall | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate
+        | hemaform.BuildingError.UnknownField => { files_fail(mut s, "The autosave holds an invalid model"); return },
+    }
+    fresh.saved = snapshot.saved.clone()
+    if snapshot.dirty {
+        fresh.dirty = true
+        fresh.saved_at = u64.MAX
+    }
+    files_adopt(mut s, move fresh)
+    s.files.source = snapshot.source.clone()
+    s.files.title = snapshot.title.clone()
+    s.files.origin = snapshot.origin.clone()
+    s.files.recovered.retain { r => r.slot != slot }
+    s.notice = "Recovered unsaved work. Save to keep it"
+    files_autosave(mut s)
+    if s.files.autosaved is .Some(_) || !files_unsaved(s) {
+        try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => s.notice = "The old autosave could not be removed" }
+    }
+}
+
+priv fn files_perform(mut s: Studio, move intent: FileIntent, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    s.files.dialog = .Closed
+    s.files.notice = ""
+    match move intent {
+        .New => {
+            files_adopt(mut s, files_blank())
+            s.notice = "New project"
+        },
+        .Open { path } => files_load(mut s, path, mut cmds),
+        .Template { kind } => files_from_template(mut s, kind),
+        .Example { path } => files_copy(mut s, path),
+        .Recover { slot } => files_recover(mut s, slot),
+        .Close => {
+            files_adopt(mut s, files_blank())
+            s.notice = "Ready"
+            s.files.home = true
+            s.files.selected = .None
+            s.files.offset = 0.0
+            files_refresh_recent(mut s)
+        },
+        .Quit => {
+            files_release_slot(mut s)
+            cmds.quit()
+        },
+    }
+}
+
+priv fn files_request(mut s: Studio, move intent: FileIntent, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    if files_unsaved(s) {
+        s.files.pending = .Some(move intent)
+        s.files.dialog = .Unsaved
+        s.files.notice = ""
+        cmds.focus(files_scrim_id())
+        return
+    }
+    files_perform(mut s, move intent, mut cmds)
+}
+
+priv fn files_saved(mut s: Studio, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    files_carry_scene(s)
+    s.files.source = ""
+    s.files.title = ""
+    s.files.origin = ""
+    s.files.dialog = .Closed
+    s.files.notice = ""
+    files_store_picture(mut s)
+    files_drop_autosave(mut s)
+    files_remember(mut s, files_resolve(s.path))
+    if s.files.pending.take() is .Some(intent) { files_perform(mut s, move intent, mut cmds) }
+}
+
+priv fn files_save(mut s: Studio, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    if s.path == "" {
+        files_browse(mut s, .Save, mut cmds)
+        return
+    }
+    try { save_model(mut s)? } catch {
+        hemaform.BuildingError.Conflict => {
+            s.files.dialog = .Conflict { missing: false }
+            cmds.focus(files_scrim_id())
+            return
+        },
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                s.files.dialog = .Conflict { missing: true }
+                cmds.focus(files_scrim_id())
+            } else { files_fail(mut s, "Cannot save ${files_base(s.path)}") }
+            return
+        },
+        std.Malformed {} | std.Overflow {} | hemaform.BuildingError.Collision | hemaform.BuildingError.Opening
+        | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel | hemaform.BuildingError.MissingWall
+        | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate | hemaform.BuildingError.UnknownField => {
+            files_fail(mut s, "Cannot save ${files_base(s.path)}")
+            return
+        },
+    }
+    files_saved(mut s, mut cmds)
+}
+
+priv fn files_write_as(mut s: Studio, path: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    let previous = s.building.revision
+    if s.dirty { s.building.revision = previous.checked_add(1) ?? previous }
+    let text = std.json.encode_pretty(s.building)
+    text.push("\n")
+    try {
+        if files_parent(path) == files_documents(s.files.user) { std.sys.Fs.make_dir_all(files_parent(path))? }
+        std.sys.Fs.with_lock("$path.lock", .Exclusive) { std.sys.Fs.write_durable(path, text, .Stable)? }?
+    } catch {
+        std.sys.IoError { .. } => {
+            s.building.revision = previous
+            s.files.dialog = .Browse { task: .Save }
+            files_fail(mut s, "Cannot write ${files_base(path)}")
+            return
+        },
+    }
+    s.path = path.clone()
+    s.saved = move text
+    s.dirty = false
+    s.saved_at = s.cursor
+    s.notice = "Saved ${files_base(path)}"
+    files_saved(mut s, mut cmds)
+}
+
+priv fn files_save_as(mut s: Studio, text: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = files_target(text, s.files.user, s.files.folder) else {
+        s.files.notice = "Enter a file name"
+        return
+    }
+    let taken = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => { s.files.notice = "Cannot write there"; return },
+    }
+    if !taken {
+        files_write_as(mut s, path, mut cmds)
+    } else if s.path != "" && path == files_resolve(s.path) {
+        s.files.dialog = .Closed
+        files_save(mut s, mut cmds)
+    } else {
+        s.files.dialog = .Overwrite { path: move path }
+        cmds.focus(files_scrim_id())
+    }
+}
+
+priv fn files_scan(mut s: Studio) needs { std.sys.Fs } {
+    let folder = s.files.folder.clone()
+    let items = try { std.sys.Fs.list(folder)? } catch {
+        std.sys.IoError { kind, .. } => {
+            s.files.entries = []
+            s.files.selected = .None
+            if !(kind is .NotFound) || folder != files_documents(s.files.user) { s.files.notice = "Cannot read this folder" }
+            return
+        },
+    }
+    for item in mut items {
+        if item.kind != .Symlink { continue }
+        try { item.kind = std.sys.Fs.stat(std.sys.Fs.resolve(std.path.join(folder, item.name))?)?.kind } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+    let entries = files_entries(items.view_of())
+    if s.files.dialog is .Browse { task: .Choose } { entries.retain { entry => entry.folder } }
+    if s.files.dialog is .Browse { task: .Import } { entries.retain { entry => entry.folder || files_lower_ends(entry.name, ".ifc") } }
+    for entry in mut entries {
+        if entry.folder { continue }
+        try { entry.when = files_time(std.sys.Fs.stat(std.path.join(folder, entry.name))?.modified, s.files.zone) } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+    s.files.entries = move entries
+    files_retype(mut s)
+}
+
+priv fn files_retype(mut s: Studio) {
+    let open = s.files.dialog is .Browse { task: .Open } || s.files.dialog is .Browse { task: .Import }
+    s.files.first = 0
+    s.files.clicked = .None
+    s.files.selected = if !open || files_matches(s.files.entries, s.files.filter).is_empty() { .None } else { .Some(0) }
+}
+
+priv fn files_enter(mut s: Studio, folder: str) needs { std.sys.Fs } {
+    s.files.folder = files_resolve(folder)
+    s.files.filter = ""
+    s.files.notice = ""
+    files_scan(mut s)
+    files_propose(mut s)
+    if s.files.dialog is .Browse { task: .Save } { files_select_name(mut s) }
+}
+
+priv fn files_documents(user: str) -> str { "$user/Documents/Hemaform" }
+
+priv fn files_start_folder(s: Studio) -> str needs { std.sys.Env, std.sys.Fs } {
+    if s.files.folder != "" { return s.files.folder.clone() }
+    if s.path != "" { return files_parent(files_resolve(s.path)) }
+    for path in files_recent_paths() {
+        let folder = files_parent(path)
+        if std.sys.Fs.exists(folder) ?? false { return folder }
+    }
+    if s.files.user != "" { return files_documents(s.files.user) }
+    files_resolve(".")
+}
+
+priv fn files_suggested(s: Studio) -> str {
+    if s.path != "" { return files_base(s.path) }
+    if s.files.origin != "" { return files_base(s.files.origin) }
+    for kind in TEMPLATES { if s.files.title == template_name(kind) { return template_file(kind) } }
+    if s.files.source == "" { return "house.json" }
+    let name = files_base(s.files.source)
+    if files_lower_ends(name, ".ifc") { "${name[..name.len() - 4]}.json" } else { name }
+}
+
+priv fn files_unique(folder: str, name: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(std.path.join(folder, name)) ?? false) { return name.clone() }
+    let stem = std.text.strip_suffix(name, ".json") ?? name.clone()
+    for number in 2..1000 {
+        let next = "$stem-$number.json"
+        if !(std.sys.Fs.exists(std.path.join(folder, next)) ?? false) { return next }
+    }
+    name.clone()
+}
+
+priv fn files_propose(mut s: Studio) needs { std.sys.Fs } {
+    if !(s.files.dialog is .Browse { task: .Save }) || s.path != "" || s.files.name != s.files.proposed { return }
+    s.files.proposed = files_unique(s.files.folder, files_suggested(s))
+    s.files.name = s.files.proposed.clone()
+}
+
+priv fn files_select_name(mut s: Studio) {
+    let name = s.files.name.clone()
+    s.files.name_field.set(name)
+    s.files.name_field.select(0, if files_lower_ends(name, ".json") { name.len() - 5 } else { name.len() })
+}
+
+priv fn files_field_text(field: ui.TextField) -> str {
+    let all = field.clone()
+    all.select_all()
+    all.selected()
+}
+
+priv fn files_dialog_field(task: FileTask) -> ui.Id {
+    files_card_id().child(if task == .Save { "name" } else { "filter" })
+}
+
+priv fn files_scrim_id() -> ui.Id { ui.key("studio").child("files").child("scrim") }
+
+priv fn files_card_id() -> ui.Id { files_scrim_id().child("center").child("middle").child("card") }
+
+priv fn files_show(mut s: Studio, task: FileTask, folder: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    s.files.dialog = .Browse { task }
+    s.files.name = if task == .Save && s.path != "" { files_suggested(s) } else { "" }
+    s.files.proposed = ""
+    files_enter(mut s, folder)
+    cmds.focus(files_dialog_field(task))
+}
+
+priv fn files_browse(mut s: Studio, task: FileTask, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    if s.files.user == "" { s.files.user = files_user() }
+    let folder = files_start_folder(s)
+    files_show(mut s, task, folder, mut cmds)
+}
+
+priv fn files_columns(width: f32) -> u64 {
+    let area = width - FILES_SIDE - FILES_MARGIN * 2.0
+    let least = if width < 1600.0 { FILES_MIN_CARD } else { FILES_WIDE_CARD }
+    std.num.max(1.0f32, (area + FILES_GAP) / (least + FILES_GAP)).to_u64()
+}
+
+priv fn files_grid_move(counts: [u64], columns: u64, at: Option<u64>, dx: i64, dy: i64) -> Option<u64> {
+    let starts: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    let total: u64 = 0
+    for count in counts {
+        let done: u64 = 0
+        while done < count {
+            let size = std.num.min(columns, count - done)
+            starts.push(total)
+            sizes.push(size)
+            done += size
+            total += size
+        }
+    }
+    if total == 0 { return .None }
+    let .Some(now) = at else { return .Some(0) }
+    if dx < 0 { return .Some(if now > 0 { now - 1 } else { 0 }) }
+    if dx > 0 { return .Some(std.num.min(now + 1, total - 1)) }
+    let row: u64 = 0
+    while row + 1 < starts.len() && starts[row + 1] <= now { row += 1 }
+    let column = now - starts[row]
+    if dy < 0 && row > 0 { row -= 1 }
+    if dy > 0 && row + 1 < starts.len() { row += 1 }
+    .Some(starts[row] + std.num.min(column, sizes[row] - 1))
+}
+
+priv fn files_sections(s: Studio) -> [u64; 3] { [s.files.recent.len(), TEMPLATES.len(), s.files.examples.len()] }
+
+@derive(Copy)
+pub struct FileLine { heading: bool, section: u64, from: u64, to: u64, base: u64, top: f32, height: f32 }
+
+priv fn files_card_width(w: f32) -> f32 {
+    let columns = files_columns(w)
+    let area = w - FILES_SIDE - FILES_MARGIN * 2.0
+    ((area - FILES_GAP * (columns - 1).to_f32()) / columns.to_f32()).floor()
+}
+
+priv fn files_picture_height(width: f32) -> f32 {
+    ((width - 2.0) * FILES_SHOT_H.to_f32() / FILES_SHOT_W.to_f32()).floor()
+}
+
+priv fn files_page(counts: [u64], width: f32) -> Vec<FileLine> {
+    let columns = files_columns(width)
+    let card = files_picture_height(files_card_width(width)) + FILES_ABOUT + FILES_GAP
+    let lines: Vec<FileLine> = []
+    let top = FILES_TOP
+    let base: u64 = 0
+    for section in 0..counts.len() {
+        if counts[section] > 0 {
+            lines.push(FileLine { heading: true, section, from: 0, to: 0, base, top, height: FILES_HEADING })
+            top += FILES_HEADING
+        }
+        let from: u64 = 0
+        while from < counts[section] {
+            let to = std.num.min(counts[section], from + columns)
+            lines.push(FileLine { heading: false, section, from, to, base, top, height: card })
+            top += card
+            from = to
+        }
+        base += counts[section]
+    }
+    lines
+}
+
+priv fn files_reveal(lines: [FileLine], index: u64, offset: f32, view: f32) -> f32 {
+    for line in lines {
+        if line.heading || index < line.base + line.from || index >= line.base + line.to { continue }
+        let above = if line.from == 0 { line.top - FILES_HEADING } else { line.top }
+        if above < offset { return if line.base == 0 && line.from == 0 { 0.0 } else { above } }
+        if line.top + line.height > offset + view { return line.top + line.height - view }
+        break
+    }
+    offset
+}
+
+priv fn files_reach(lines: [FileLine], view: f32) -> f32 {
+    if lines.is_empty() { return 0.0 }
+    let last = lines[lines.len() - 1]
+    std.num.max(0.0f32, last.top + last.height + FILES_TOP - view)
+}
+
+priv fn files_step(mut s: Studio, dx: i64, dy: i64) {
+    if s.files.home && s.files.dialog is .Closed {
+        let counts = files_sections(s)
+        s.files.selected = files_grid_move(counts, files_columns(s.files.width), s.files.selected, dx, dy)
+        if s.files.selected is .Some(at) {
+            s.files.offset = files_reveal(files_page(counts, s.files.width).view_of(), at, s.files.offset, s.files.height)
+        }
+        return
+    }
+    let count = files_matches(s.files.entries, s.files.filter).len()
+    if count == 0 { s.files.selected = .None; return }
+    let next = match s.files.selected {
+        .Some(at) => if dy > 0 { (at + 1) % count } else { (at + count - 1) % count },
+        .None => if dy > 0 { 0 } else { count - 1 },
+    }
+    s.files.selected = .Some(next)
+    if next < s.files.first { s.files.first = next }
+    if next >= s.files.first + FILES_ROWS { s.files.first = next + 1 - FILES_ROWS }
+}
+
+priv fn files_scroll(mut s: Studio, down: bool) {
+    let count = files_matches(s.files.entries, s.files.filter).len()
+    if down && s.files.first + FILES_ROWS < count { s.files.first += 1 }
+    if !down && s.files.first > 0 { s.files.first -= 1 }
+    if s.files.selected is .Some(at) {
+        if at < s.files.first { s.files.selected = .Some(s.files.first) }
+        if at >= s.files.first + FILES_ROWS { s.files.selected = .Some(s.files.first + FILES_ROWS - 1) }
+    }
+}
+
+priv fn files_card_intent(s: Studio, index: u64) -> Option<FileIntent> {
+    let at = index
+    if at < s.files.recent.len() { return .Some(.Open { path: s.files.recent[at].path.clone() }) }
+    at -= s.files.recent.len()
+    if at < TEMPLATES.len() { return .Some(.Template { kind: TEMPLATES[at] }) }
+    at -= TEMPLATES.len()
+    if at < s.files.examples.len() { return .Some(.Example { path: s.files.examples[at].path.clone() }) }
+    .None
+}
+
+priv fn files_activate(mut s: Studio, index: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    let matches = files_matches(s.files.entries, s.files.filter)
+    if index >= matches.len() { return }
+    let at = matches[index]
+    let name = s.files.entries[at].name.clone()
+    let path = std.path.join(s.files.folder, name)
+    if s.files.entries[at].folder {
+        files_enter(mut s, path)
+        if s.files.dialog is .Browse { task } { cmds.focus(files_dialog_field(task)) }
+    } else if s.files.dialog is .Browse { task: .Save } {
+        files_save_as(mut s, name, mut cmds)
+    } else {
+        files_request(mut s, .Open { path: move path }, mut cmds)
+    }
+}
+
+priv fn files_accept(mut s: Studio, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    if s.files.home && s.files.dialog is .Closed {
+        if s.files.selected is .Some(at) && files_card_intent(s, at) is .Some(intent) { files_request(mut s, move intent, mut cmds) }
+        return
+    }
+    let .Browse { task } = s.files.dialog else {
+        if s.files.dialog is .Folder { files_make_folder(mut s, mut cmds) }
+        return
+    }
+    let typed = s.files.filter.trim()
+    if std.text.starts_with(typed, "/") || std.text.starts_with(typed, "~") {
+        let path = files_expand(typed, s.files.user, s.files.folder)
+        let kind = try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind } catch {
+            std.sys.IoError { .. } => { s.files.notice = "No such file or folder"; return },
+        }
+        if kind == .Dir {
+            files_enter(mut s, path)
+        } else if (task == .Open || task == .Import) && files_openable(path) {
+            files_request(mut s, .Open { path: move path }, mut cmds)
+        }
+        return
+    }
+    if s.files.selected is .Some(at) {
+        let matches = files_matches(s.files.entries, s.files.filter)
+        if at < matches.len() && (task == .Open || task == .Import || s.files.entries[matches[at]].folder) {
+            files_activate(mut s, at, mut cmds)
+            return
+        }
+    }
+    match task {
+        .Save => files_save_as(mut s, s.files.name.clone(), mut cmds),
+        .Choose => files_choose(mut s),
+        .Open | .Import => {},
+    }
+}
+
+priv fn files_choose(mut s: Studio) needs { std.sys.Fs } {
+    if s.files.folder == files_documents(s.files.user) {
+        try { std.sys.Fs.make_dir_all(s.files.folder)? } catch {
+            std.sys.IoError { .. } => { s.files.notice = "Cannot create this folder"; return },
+        }
+    }
+    s.files.chosen = .Some(s.files.folder.clone())
+    s.files.dialog = .Closed
+}
+
+priv fn files_make_folder(mut s: Studio, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let .Folder { task } = s.files.dialog else { return }
+    let name = s.files.name.trim()
+    if name == "" || name == "." || name == ".." || std.text.contains(name, "/") {
+        s.files.notice = "Enter a folder name without slashes"
+        return
+    }
+    let path = std.path.join(s.files.folder, name)
+    try {
+        if s.files.folder == files_documents(s.files.user) { std.sys.Fs.make_dir_all(s.files.folder)? }
+        std.sys.Fs.create_dir(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            s.files.notice = if kind is .Exists { "$name already exists" } else { "Cannot create $name" }
+            return
+        },
+    }
+    files_show(mut s, task, path, mut cmds)
+}
+
+priv fn files_cancel(mut s: Studio, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    s.files.notice = ""
+    match s.files.dialog {
+        .Folder { task } => {
+            s.files.dialog = .Browse { task }
+            s.files.name = if task != .Save { "" } else if s.path == "" { s.files.proposed.clone() } else { files_suggested(s) }
+            if task == .Save { files_select_name(mut s) }
+            cmds.focus(files_dialog_field(task))
+        },
+        .Overwrite { .. } => {
+            s.files.dialog = .Browse { task: .Save }
+            cmds.focus(files_dialog_field(.Save))
+        },
+        .Closed => s.files.home = false,
+        _ => {
+            s.files.dialog = .Closed
+            s.files.pending = .None
+            s.files.selected = .None
+        },
+    }
+}
+
+priv fn files_confirm(mut s: Studio, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    match move s.files.dialog.clone() {
+        .Unsaved => {
+            s.files.dialog = .Closed
+            files_save(mut s, mut cmds)
+        },
+        .Overwrite { path } => {
+            s.files.dialog = .Closed
+            files_write_as(mut s, path, mut cmds)
+        },
+        .Conflict { .. } => files_browse(mut s, .Save, mut cmds),
+        .Report { .. } => s.files.dialog = .Closed,
+        _ => {},
+    }
+}
+
+priv fn files_update(mut s: Studio, move event: FileEvent, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    match move event {
+        .New => files_request(mut s, .New, mut cmds),
+        .Browse => files_browse(mut s, .Open, mut cmds),
+        .Save => files_save(mut s, mut cmds),
+        .SaveAs => files_browse(mut s, .Save, mut cmds),
+        .ChooseFolder { from } => {
+            s.files.chosen = .None
+            if s.files.user == "" { s.files.user = files_user() }
+            let folder = if from == "" { files_start_folder(s) } else { move from }
+            files_show(mut s, .Choose, folder, mut cmds)
+        },
+        .Close => files_request(mut s, .Close, mut cmds),
+        .Quit => files_request(mut s, .Quit, mut cmds),
+        .Open { path } => files_request(mut s, .Open { path: move path }, mut cmds),
+        .Template { kind } => files_request(mut s, .Template { kind }, mut cmds),
+        .Example { path } => files_request(mut s, .Example { path: move path }, mut cmds),
+        .Import => files_browse(mut s, .Import, mut cmds),
+        .Picture => {},
+        .Recover { slot } => files_request(mut s, .Recover { slot }, mut cmds),
+        .Forget { slot } => {
+            let state = s.files.state.clone()
+            if files_lock("$state/autosave-$slot.lock") is .Some(fd) {
+                try {
+                    std.sys.Fs.remove(files_snapshot_path(state, slot))?
+                    s.files.recovered.retain { r => r.slot != slot }
+                    s.files.selected = .None
+                } catch { std.sys.IoError { .. } => files_fail(mut s, "The autosave could not be removed") }
+                std.sys.Fs.close_quiet(move fd)
+            }
+        },
+        .Autosave => files_autosave(mut s),
+        .Type { text } => {
+            s.files.filter = move text
+            s.files.notice = ""
+            files_retype(mut s)
+        },
+        .Name { text } => {
+            s.files.name = move text
+            s.files.notice = ""
+            s.files.selected = .None
+        },
+        .NameEdit { change } => {
+            s.files.name_field.apply_change(change)
+            let text = files_field_text(s.files.name_field)
+            if text != s.files.name {
+                s.files.name = move text
+                s.files.notice = ""
+                s.files.selected = .None
+            }
+        },
+        .Move { dx, dy } => files_step(mut s, dx, dy),
+        .Pan { dy } => {
+            let reach = files_reach(files_page(files_sections(s), s.files.width).view_of(), s.files.height)
+            s.files.offset = std.num.clamp(s.files.offset + dy, 0.0, reach)
+        },
+        .Scroll { down } => files_scroll(mut s, down),
+        .Pick { index } => {
+            let again = s.files.clicked == .Some(index)
+            s.files.clicked = .Some(index)
+            s.files.selected = .Some(index)
+            if s.files.dialog is .Browse { task } {
+                let matches = files_matches(s.files.entries, s.files.filter)
+                if again && index < matches.len() && s.files.entries[matches[index]].folder {
+                    files_activate(mut s, index, mut cmds)
+                    return
+                }
+                if task == .Save && index < matches.len() && !s.files.entries[matches[index]].folder {
+                    s.files.name = s.files.entries[matches[index]].name.clone()
+                    files_select_name(mut s)
+                }
+                cmds.focus(files_dialog_field(task))
+            }
+        },
+        .Activate { index } => files_activate(mut s, index, mut cmds),
+        .Parent => if s.files.dialog is .Browse { .. } {
+            files_enter(mut s, files_parent(s.files.folder))
+        },
+        .GoHome => if s.files.dialog is .Browse { .. } && s.files.user != "" {
+            files_enter(mut s, s.files.user.clone())
+        },
+        .NewFolder => if s.files.dialog is .Browse { task } {
+            s.files.dialog = .Folder { task }
+            s.files.name = ""
+            s.files.notice = ""
+            cmds.focus(files_card_id().child("folder"))
+        },
+        .Accept => files_accept(mut s, mut cmds),
+        .Submit => match s.files.dialog {
+            .Browse { task: .Save } => files_save_as(mut s, s.files.name.clone(), mut cmds),
+            .Browse { task: .Choose } => files_choose(mut s),
+            _ => files_accept(mut s, mut cmds),
+        },
+        .Confirm => files_confirm(mut s, mut cmds),
+        .Reject => if s.files.dialog is .Unsaved {
+            s.files.dialog = .Closed
+            if s.files.pending.take() is .Some(intent) { files_perform(mut s, move intent, mut cmds) }
+        },
+        .Cancel => files_cancel(mut s, mut cmds),
+        .Round => if s.files.dialog is .Report { .. } && s.files.source != "" {
+            files_import(mut s, s.files.source.clone(), true, mut cmds)
+        },
+    }
+}
+
+priv fn files_cache_dir() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if xdg.starts_with("/") { return "$xdg/hemaform/previews" }
+    let user = files_user()
+    if user == "" { return "" }
+    "$user/.cache/hemaform/previews"
+}
+
+@overflow(wrap)
+priv fn files_hash(text: str) -> u64 {
+    let hash: u64 = 14695981039346656037
+    for i in 0..text.len() { hash = (hash ^ text.byte(i).to_u64()) * 1099511628211 }
+    hash
+}
+
+priv fn files_picture_path(dir: str, key: str) -> str { "$dir/${files_hash(key)}.rgba" }
+
+priv fn files_scale(rgba: [u8], width: u64, height: u64) -> Vec<u8> {
+    if width == 0 || height == 0 || rgba.len() != width * height * 4 { return [] }
+    let crop_w = width
+    let crop_h = height
+    if width * FILES_SHOT_H > height * FILES_SHOT_W { crop_w = height * FILES_SHOT_W / FILES_SHOT_H }
+    else { crop_h = width * FILES_SHOT_H / FILES_SHOT_W }
+    if crop_w == 0 || crop_h == 0 { return [] }
+    let left = (width - crop_w) / 2
+    let top = (height - crop_h) / 2
+    let out: Vec<u8> = []
+    for y in 0..FILES_SHOT_H {
+        let from_y = top + y * crop_h / FILES_SHOT_H
+        let to_y = std.num.max(top + (y + 1) * crop_h / FILES_SHOT_H, from_y + 1)
+        for x in 0..FILES_SHOT_W {
+            let from_x = left + x * crop_w / FILES_SHOT_W
+            let to_x = std.num.max(left + (x + 1) * crop_w / FILES_SHOT_W, from_x + 1)
+            let red: u64 = 0
+            let green: u64 = 0
+            let blue: u64 = 0
+            for sy in from_y..to_y {
+                for sx in from_x..to_x {
+                    let at = (sy * width + sx) * 4
+                    red += rgba[at].to_u64()
+                    green += rgba[at + 1].to_u64()
+                    blue += rgba[at + 2].to_u64()
+                }
+            }
+            let count = (to_x - from_x) * (to_y - from_y)
+            out.push((red / count).to_u8())
+            out.push((green / count).to_u8())
+            out.push((blue / count).to_u8())
+            out.push(255)
+        }
+    }
+    out
+}
+
+priv fn files_write_picture(key: str, pixels: [u8]) needs { std.sys.Env, std.sys.Fs } {
+    let dir = files_cache_dir()
+    if dir == "" { return }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(files_picture_path(dir, key), pixels)?
+    } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn files_cached_picture(key: str, since: i64) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
+    let dir = files_cache_dir()
+    if dir == "" { return [] }
+    let path = files_picture_path(dir, key)
+    try {
+        if std.sys.Fs.stat(path)?.modified.ns < since { return [] }
+        let pixels = std.sys.Fs.read(path)?
+        if pixels.len() == FILES_SHOT_W * FILES_SHOT_H * 4 { pixels } else { [] }
+    } catch { std.sys.IoError { .. } => [] }
+}
+
+priv fn files_mark_stale(mut s: Studio, key: str) {
+    for shot in mut s.files.shots { if shot.key == key { shot.stale = true } }
+}
+
+priv fn files_store_picture(mut s: Studio) needs { std.sys.Env, std.sys.Fs } {
+    if s.path == "" || s.files.shot.is_empty() { return }
+    let key = files_resolve(s.path)
+    files_write_picture(key, s.files.shot.view_of())
+    files_mark_stale(mut s, key)
+}
+
+priv fn files_keep_picture(mut s: Studio, rgba: [u8], width: u64, height: u64) needs { std.sys.Env, std.sys.Fs } {
+    let pixels = files_scale(rgba, width, height)
+    if pixels.is_empty() { return }
+    s.files.shot = move pixels
+    files_store_picture(mut s)
+}
+
+priv fn files_carry_scene(s: Studio) needs { std.sys.Fs } {
+    if s.files.origin == "" || s.path == "" { return }
+    let from = "${std.text.strip_suffix(s.files.origin, ".json") ?? s.files.origin.clone()}.scene.json"
+    let to = "${std.text.strip_suffix(s.path, ".json") ?? s.path.clone()}.scene.json"
+    try {
+        if std.sys.Fs.exists(from)? && !std.sys.Fs.exists(to)? {
+            std.sys.Fs.write_durable(to, std.sys.Fs.read_text(from)?, .Stable)?
+        }
+    } catch { std.sys.IoError { .. } | std.Malformed {} => () }
+}
+
+priv fn files_render(b: hemaform.Building, scene_path: str) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } {
+    let (blocks, solids) = try { b.geometry()? } catch {
+        hemaform.BuildingError.Conflict | hemaform.BuildingError.Collision | hemaform.BuildingError.Opening
+        | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel | hemaform.BuildingError.MissingWall
+        | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate | hemaform.BuildingError.UnknownField => return [],
+    }
+    if blocks.is_empty() && solids.is_empty() { return [] }
+    let framed: Option<hemaform.RenderScene> = .None
+    let sibling = "${std.text.strip_suffix(scene_path, ".json") ?? scene_path.clone()}.scene.json"
+    if scene_path != "" {
+        try { framed = .Some(std.json.decode<hemaform.RenderScene>(std.sys.Fs.read_text(sibling)?)?) } catch {
+            std.sys.IoError { .. } | std.Malformed {} | std.json.Bad { .. } => (),
+        }
+    }
+    let scene = if framed.take() is .Some(found) { found } else { default_scene(blocks.view_of(), solids.view_of()) }
+    try {
+        let tree = hemaform.prepare_solids(b, blocks.view_of(), solids.view_of(), scene, true)?
+        hemaform.draw_view(tree, scene, FILES_SHOT_W, FILES_SHOT_H, FILES_SHOT_SAMPLES, false, 0)?
+    } catch { std.Malformed {} => [] }
+}
+
+priv fn files_render_file(path: str) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        if files_lower_ends(path, ".ifc") {
+            let attempt = try hemaform.building_from_ifc(text, false)
+            match move attempt {
+                .Ok(found) => files_render(found.building, ""),
+                .Err(_) => [],
+            }
+        } else {
+            files_render(std.json.decode<hemaform.Building>(text)?, path)
+        }
+    } catch { std.sys.IoError { .. } | std.Malformed {} | std.json.Bad { .. } => [] }
+}
+
+priv fn files_template_key(kind: Template) -> str { "template:${template_name(kind)}" }
+
+priv fn files_shot_at(s: Studio, key: str) -> Option<u64> {
+    for i in 0..s.files.shots.len() { if s.files.shots[i].key == key { return .Some(i) } }
+    .None
+}
+
+priv fn files_image(s: Studio, key: str) -> ui.ImageId {
+    if files_shot_at(s, key) is .Some(at) { return s.files.shots[at].image }
+    ui.ImageId.none()
+}
+
+priv fn files_wanting(s: Studio, key: str) -> bool {
+    if files_shot_at(s, key) is .Some(at) { return s.files.shots[at].stale }
+    true
+}
+
+priv fn files_pictures_pending(s: Studio) -> bool {
+    if !s.files.home { return false }
+    for card in s.files.recent { if files_wanting(s, card.path) { return true } }
+    for card in s.files.examples { if files_wanting(s, card.path) { return true } }
+    for kind in TEMPLATES { if kind != .Empty && files_wanting(s, files_template_key(kind)) { return true } }
+    false
+}
+
+priv fn files_show_picture(mut s: Studio, mut window: ui.Window, key: str, pixels: [u8]) needs { ui.WindowHost } {
+    let at = files_shot_at(s, key)
+    let old = if at is .Some(i) { s.files.shots[i].image } else { ui.ImageId.none() }
+    let image = if pixels.is_empty() { old } else { window.replace_image(old, pixels, FILES_SHOT_W, FILES_SHOT_H) }
+    let shot = FileShot { key: key.clone(), image }
+    if at is .Some(i) { s.files.shots[i] = move shot } else { s.files.shots.push(move shot) }
+}
+
+priv fn files_release_pictures(mut s: Studio, mut window: ui.Window) needs { ui.WindowHost } {
+    for shot in s.files.shots { window.release_image(shot.image) }
+    s.files.shots = []
+}
+
+priv fn files_upload(mut s: Studio, mut window: ui.Window, width: f32, height: f32) needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    s.files.width = width
+    s.files.height = height
+    s.files.now = std.time.wall_ns()
+    if !s.files.home {
+        files_release_pictures(mut s, mut window)
+        return
+    }
+    let started = std.sys.Clock.now()
+    let cards: Vec<FileCard> = [card.clone() for card in s.files.recent]
+    for card in s.files.examples { cards.push(card.clone()) }
+    for card in cards {
+        if !files_wanting(s, card.path) { continue }
+        let pixels = files_cached_picture(card.path, card.modified)
+        if pixels.is_empty() {
+            if std.sys.Clock.now() - started > FILES_PICTURE_NS { return }
+            pixels = files_render_file(card.path)
+            if !pixels.is_empty() { files_write_picture(card.path, pixels.view_of()) }
+        }
+        files_show_picture(mut s, mut window, card.path, pixels.view_of())
+    }
+    for kind in TEMPLATES {
+        let key = files_template_key(kind)
+        if kind == .Empty || !files_wanting(s, key) { continue }
+        if std.sys.Clock.now() - started > FILES_PICTURE_NS { return }
+        let building = template_building(kind)
+        let stamp = "template:${files_hash(std.json.encode(building))}"
+        let pixels = files_cached_picture(stamp, 0)
+        if pixels.is_empty() {
+            pixels = files_render(building, "")
+            if !pixels.is_empty() { files_write_picture(stamp, pixels.view_of()) }
+        }
+        files_show_picture(mut s, mut window, key, pixels.view_of())
+    }
+}
+
+priv fn files_launch(mut s: Studio) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    s.files.user = files_user()
+    s.files.zone = std.sys.Clock.zone_offset(std.time.Timestamp { ns: std.time.wall_ns() }) ?? 0
+    s.files.now = std.time.wall_ns()
+    let dirs: Vec<str> = ["examples"]
+    try { dirs.push(std.path.join(std.path.parent(std.sys.Process.self_path()?)?, "examples")) } catch {
+        std.sys.IoError { .. } | std.NotFound {} => (),
+    }
+    s.files.examples = files_examples(dirs.view_of(), s.files.user)
+    files_claim_slot(mut s)
+    if s.path != "" {
+        s.path = files_resolve(s.path)
+        files_remember(mut s, s.path.clone())
+    }
+    files_refresh_recent(mut s)
+    s.files.home = s.path == "" || !s.files.recovered.is_empty()
+}
+
+priv struct FilesStyles {
+    st: InspectorStyles,
+    screen: ui.StyleId,
+    card: ui.StyleId,
+    scrim: ui.StyleId,
+    row: ui.StyleId,
+    picked: ui.StyleId,
+    primary: ui.StyleId,
+    plain: ui.StyleId,
+    input: ui.StyleId,
+    list: ui.StyleId,
+    right: ui.StyleId,
+    warn: ui.StyleId,
+    side: ui.StyleId,
+    nav: ui.StyleId,
+    tile: ui.StyleId,
+    tile_picked: ui.StyleId,
+    blank: ui.StyleId,
+    found: ui.StyleId,
+    name: ui.StyleId,
+    heading: ui.StyleId,
+    clip: ui.StyleId,
+}
+
+priv fn files_button(mut v: ui.View<Msg>, bg: u32, hover: u32, edge: u32, ink: u32, align: ui.TextAlign) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(bg, 1.0)),
+        hover_bg: .Some(ui.Color.from_rgb(hover, 1.0)),
+        pressed_bg: .Some(ui.Color.from_rgb(hover, 1.0)),
+        color: .Some(ui.Color.from_rgb(ink, 1.0)),
+        border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(edge, 1.0)),
+        hover_border: .Some(ui.Color.from_rgb(0x4a4a52, 1.0)),
+        radius: 4.0,
+        pad: ui.Insets.xy(8.0, 5.0),
+        text_align: .Some(align),
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+    })
+}
+
+priv fn files_tile_style(mut v: ui.View<Msg>, edge: u32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x131316, 1.0)),
+        hover_bg: .Some(ui.Color.from_rgb(0x1f1f24, 1.0)),
+        pressed_bg: .Some(ui.Color.from_rgb(0x2a1217, 1.0)),
+        border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(edge, 1.0)),
+        hover_border: .Some(ui.Color.from_rgb(0xff4354, 1.0)),
+        radius: 4.0,
+        clip_children: true,
+    })
+}
+
+priv fn files_styles(mut v: ui.View<Msg>) -> FilesStyles {
+    FilesStyles {
+        st: inspector_styles(mut v),
+        screen: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x09090b, 1.0)) }),
+        card: v.style(ui.Style {
+            overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x151518, 1.0)),
+            border_w: 1.0, border: .Some(ui.Color.from_rgb(0x9f1020, 1.0)), radius: 4.0,
+        }),
+        scrim: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.6)) }),
+        row: files_button(mut v, 0x101114, 0x1b1b1f, 0x101114, 0xececef, .Left),
+        picked: files_button(mut v, 0x2a1217, 0x361820, 0x9f1020, 0xffffff, .Left),
+        primary: files_button(mut v, 0x9f1020, 0xc01428, 0x9f1020, 0xffffff, .Center),
+        plain: files_button(mut v, 0x1b1b1f, 0x2a2a30, 0x2a2a30, 0xececef, .Center),
+        input: v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(0x09090b, 1.0)), color: .Some(ui.Color.from_rgb(0xececef, 1.0)),
+            border_w: 1.0, border: .Some(ui.Color.from_rgb(0x3a3a42, 1.0)), radius: 4.0,
+            pad: ui.Insets.xy(8.0, 6.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        }),
+        list: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x101114, 1.0)), radius: 4.0, clip_children: true }),
+        right: v.style(ui.Style {
+            color: .Some(ui.Color.from_rgb(0xa1a1ab, 1.0)), font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+            text_align: .Some(.Right),
+        }),
+        warn: inspector_text(mut v, 11.0, ui.FACE_SEMIBOLD, 0xff4354),
+        side: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0c0c0e, 1.0)) }),
+        nav: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0c0c0e, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0x1b1b1f, 1.0)), radius: 4.0 }),
+        tile: files_tile_style(mut v, 0x222227),
+        tile_picked: files_tile_style(mut v, 0xff4354),
+        blank: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0c0c0e, 1.0)) }),
+        found: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x151518, 1.0)), border_w: 1.0, border: .Some(ui.Color.from_rgb(0x9f1020, 1.0)), radius: 4.0 }),
+        name: inspector_text(mut v, 13.0, ui.FACE_SEMIBOLD, 0xececef),
+        heading: inspector_text(mut v, 13.0, ui.FACE_SEMIBOLD, 0xa1a1ab),
+        clip: v.style(ui.Style { clip_children: true }),
+    }
+}
+
+priv fn files_action(mut v: ui.View<Msg>, key: str, title: str, width: f32, style: ui.StyleId, move event: FileEvent) {
+    v.button_box(key, title, .Fixed { pt: width }, .Fixed { pt: 28.0 }, style, Msg.FileEvent { event: move event })
+}
+
+priv fn files_fit(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let out = ""
+    for part in text.split(" · ") {
+        if out.len() + part.len() + 4 > limit && out != "" { break }
+        if out != "" { out.push(" · ") }
+        out.push(part)
+    }
+    out
+}
+
+priv fn files_tile(mut v: ui.View<Msg>, look: FilesStyles, index: u64, width: f32, name: str, when: str, detail: str,
+    place: str, image: ui.ImageId, icon: Icon, picked: bool, move event: FileEvent) {
+    let inner = width - 2.0
+    let tall = files_picture_height(width)
+    let letters = std.num.max(16.0, (width - 24.0) / 6.0).to_u64()
+    let box = ui.Box { style: if picked { look.tile_picked } else { look.tile }, w: .Fixed { pt: width }, h: .Fixed { pt: tall + FILES_ABOUT }, pad: ui.Insets.all(1.0) }
+    v.col_at("card", index, box) { mut v =>
+        v.on_click(.FileEvent { event: move event })
+        if !image.is_none() {
+            v.image("picture", ui.Size { w: inner, h: tall }, image)
+        } else {
+            v.col("blank", ui.Box { w: .Fixed { pt: inner }, h: .Fixed { pt: tall }, style: look.blank, align: .Center, justify: .Center }) { mut v =>
+                draw_icon(mut v, "icon", icon, 48.0, ui.Color.from_rgb(0x5c5c66, 1.0), ui.Color.from_rgb(0x9f1020, 1.0))
+            }
+        }
+        v.col("about", ui.Box { gap: 2.0, pad: ui.Insets.xy(11.0, 9.0) }) { mut v =>
+            v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("name", name, .Fill, .Hug, look.name)
+                v.text_box("when", when, .Fixed { pt: 100.0 }, .Hug, look.right)
+            }
+            v.text("detail", files_fit(detail, letters), look.st.context)
+            v.text("place", files_elide(place, letters), look.st.unit)
+        }
+    }
+}
+
+priv fn files_heading(mut v: ui.View<Msg>, look: FilesStyles, key: str, title: str) {
+    v.row(key, ui.Box { h: .Fixed { pt: 22.0 }, align: .Center }) { mut v => v.text("title", title, look.heading) }
+}
+
+priv fn files_side_action(mut v: ui.View<Msg>, look: FilesStyles, key: str, icon: Icon, title: str, primary: bool, move event: FileEvent) {
+    let box = ui.Box { style: if primary { look.primary } else { look.nav }, h: .Fixed { pt: 36.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }
+    v.row(key, box) { mut v =>
+        v.on_click(.FileEvent { event: move event })
+        let ink = ui.Color.from_rgb(if primary { 0xffffff } else { 0xd8d8de }, 1.0)
+        draw_icon(mut v, "icon", icon, 20.0, ink, ui.Color.from_rgb(if primary { 0xffffff } else { 0xff4354 }, 1.0))
+        v.text("title", title, if primary { look.st.picked_name } else { look.st.name })
+    }
+}
+
+priv fn files_side(s: Studio, mut v: ui.View<Msg>, look: FilesStyles, h: f32) {
+    v.col("side", ui.Box { w: .Fixed { pt: FILES_SIDE }, h: .Fixed { pt: h }, style: look.side, gap: 4.0, pad: ui.Insets.xy(20.0, 24.0) }) { mut v =>
+        v.row("brand", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => wordmark(mut v, s.brand) }
+        v.rect("gap", ui.Box { h: .Fixed { pt: 16.0 } })
+        files_side_action(mut v, look, "new", .New, "New project", true, .New)
+        files_side_action(mut v, look, "open", .Open, "Open…", false, .Browse)
+        files_side_action(mut v, look, "import", .Layers, "Import IFC…", false, .Import)
+        if !s.files.recovered.is_empty() {
+            v.rect("recovery-gap", ui.Box { h: .Fixed { pt: 16.0 } })
+            files_heading(mut v, look, "found", "Unsaved work")
+            v.scroll("recovered", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                for i in 0..s.files.recovered.len() {
+                    let slot = s.files.recovered[i].slot
+                    let card = s.files.recovered[i].card
+                    v.col_at("recovery", i, ui.Box { style: look.found, gap: 3.0, pad: ui.Insets.all(10.0) }) { mut v =>
+                        v.text("name", files_elide(card.name, 30), look.name)
+                        v.text("when", files_ago(s.files.now, card.modified, s.files.zone), look.st.context)
+                        v.text("counts", files_fit(card.counts, 34), look.st.unit)
+                        v.rect("space", ui.Box { h: .Fixed { pt: 4.0 } })
+                        v.row("actions", ui.Box { h: .Fixed { pt: 28.0 }, gap: 6.0 }) { mut v =>
+                            files_action(mut v, "recover", "Recover", 96.0, look.primary, .Recover { slot })
+                            files_action(mut v, "discard", "Discard", 90.0, look.plain, .Forget { slot })
+                        }
+                    }
+                }
+            }
+        } else {
+            v.rect("spring", ui.Box { h: .Fill })
+        }
+        v.text_box("notice", s.files.notice, .Fill, .Hug, look.warn)
+        v.col("foot", ui.Box { gap: 2.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.text("keys", "Ctrl+N new, Ctrl+O open", look.st.context)
+            v.text("version", "Version $FILES_VERSION", look.st.unit)
+        }
+    }
+}
+
+priv fn files_home_view(s: Studio, mut v: ui.View<Msg>, look: FilesStyles, w: f32, h: f32) {
+    let width = files_card_width(w)
+    let selected: Option<u64> = if files_modal(s) { .None } else { s.files.selected }
+    let counts = files_sections(s)
+    let lines = files_page(counts, w)
+    let heights: Vec<i64> = [ui.engine.units(FILES_TOP)]
+    let heads: Vec<bool> = [false]
+    for line in lines {
+        heights.push(ui.engine.units(line.height))
+        heads.push(false)
+    }
+    heights.push(ui.engine.units(FILES_TOP))
+    heads.push(false)
+    let count = heights.len()
+    let page = ui.VList.from(count, 0, heights, heads, h, 1000000.0)
+    page.scroll_to(ui.engine.units(std.num.min(s.files.offset, files_reach(lines.view_of(), h))))
+    v.row("home", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: look.screen }) { mut v =>
+        files_side(s, mut v, look, h)
+        v.col("main", ui.Box { w: .Fixed { pt: w - FILES_SIDE }, h: .Fixed { pt: h }, style: look.clip }) { mut v =>
+            v.list("grid", ui.Box { w: .Fixed { pt: w - FILES_SIDE }, h: .Fixed { pt: h } }, page.shown()) { mut v =>
+                v.rect("top", ui.Box { h: .Fixed { pt: FILES_TOP } })
+                for n in 0..lines.len() {
+                    let line = lines[n]
+                    let inset = ui.Box { h: .Fixed { pt: line.height }, gap: FILES_GAP, pad: ui.Insets.xy(FILES_MARGIN, 0.0) }
+                    v.row_at("line", n, inset) { mut v =>
+                        if line.heading {
+                            let heading = if line.section == 0 { "Recent" } else if line.section == 1 { "Start from a template" } else { "Examples" }
+                            v.col("heading", ui.Box { h: .Fill, justify: .Center }) { mut v => v.text("title", heading, look.heading) }
+                        } else {
+                            for at in line.from..line.to {
+                                let index = line.base + at
+                                let picked = selected == .Some(index)
+                                if line.section == 1 {
+                                    let kind = TEMPLATES[at]
+                                    files_tile(mut v, look, index, width, template_name(kind), "", template_summary(kind), "Template",
+                                        files_image(s, files_template_key(kind)), .New, picked, .Template { kind })
+                                } else {
+                                    let card = if line.section == 0 { s.files.recent[at] } else { s.files.examples[at] }
+                                    files_tile(mut v, look, index, width, card.name, if line.section == 0 { files_ago(s.files.now, card.modified, s.files.zone) } else { "" },
+                                        card.counts, if line.section == 0 { card.place.clone() } else { "Example · opens as a copy" },
+                                        files_image(s, card.path), .Render, picked,
+                                        if line.section == 0 { .Open { path: card.path.clone() } } else { .Example { path: card.path.clone() } })
+                                }
+                            }
+                        }
+                    }
+                }
+                v.rect("bottom", ui.Box { h: .Fixed { pt: FILES_TOP } })
+            }
+        }
+        v.on_input { move e =>
+            match move e.kind {
+                .Wheel { dy, precise, .. } => if dy == 0.0 { .Pass } else {
+                    .Send(Msg.FileEvent { event: .Pan { dy: if precise { dy } else if dy > 0.0 { 80.0 } else { -80.0 } } })
+                },
+                _ => .Pass,
+            }
+        }
+    }
+}
+
+priv fn files_field(mut v: ui.View<Msg>, look: FilesStyles, key: str, label: str, value: str, send: |move str| -> Msg) {
+    let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: look.input }
+    v.field(key, label, value, spec, send)
+}
+
+priv fn files_list_view(s: Studio, mut v: ui.View<Msg>, look: FilesStyles, rows: u64) {
+    let matches = files_matches(s.files.entries, s.files.filter)
+    let count = matches.len()
+    let first = std.num.min(s.files.first, if count > rows { count - rows } else { 0 })
+    if s.files.selected is .Some(at) && at >= first + rows { first = at + 1 - rows }
+    let height = rows.to_f32() * FILES_ROW
+    v.col("list", ui.Box { h: .Fixed { pt: height }, style: look.list }) { mut v =>
+        if count == 0 {
+            v.row("none", ui.Box { h: .Fixed { pt: FILES_ROW }, align: .Center }.with_pad_xy(8.0, 0.0)) { mut v =>
+                let empty = if !s.files.entries.is_empty() { "Nothing matches" }
+                    else if s.files.dialog is .Browse { task: .Choose } { "No folders here" }
+                    else { "No folders or model files here" }
+                v.text("label", empty, look.st.context)
+            }
+        }
+        for row in first..std.num.min(count, first + rows) {
+            let entry = s.files.entries[matches[row]]
+            let picked = s.files.selected == .Some(row)
+            let box = ui.Box { style: if picked { look.picked } else { look.row }, h: .Fixed { pt: FILES_ROW }, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }
+            v.row_at("entry", row, box) { mut v =>
+                let name = if entry.folder { "${entry.name}/" } else { entry.name.clone() }
+                v.text_box("name", name, .Fill, .Hug, if entry.folder || picked { look.st.picked_name } else { look.st.name })
+                v.text_box("when", entry.when, .Fixed { pt: 130.0 }, .Hug, look.right)
+            }
+            v.on_input { move e =>
+                match move e.kind {
+                    .Down { button, clicks } => if button is .Left {
+                        .Send(Msg.FileEvent { event: if clicks == 2 { .Activate { index: row } } else { .Pick { index: row } } })
+                    } else { .Pass },
+                    .Wheel { dy, .. } => if dy == 0.0 { .Pass } else {
+                        .Send(Msg.FileEvent { event: .Scroll { down: dy > 0.0 } })
+                    },
+                    _ => .Pass,
+                }
+            }
+        }
+    }
+}
+
+priv fn files_browse_card(s: Studio, mut v: ui.View<Msg>, look: FilesStyles, task: FileTask, h: f32) {
+    let save = task == .Save
+    let ctrl_alt = ui.Mods { opt: true }
+    v.key(.Up, ui.Mods {}, .FileEvent { event: .Move { dx: 0, dy: -1 } })
+    v.key(.Down, ui.Mods {}, .FileEvent { event: .Move { dx: 0, dy: 1 } })
+    v.key(.Enter, ui.Mods {}, .FileEvent { event: .Accept })
+    v.key(.Up, ctrl_alt, .FileEvent { event: .Parent })
+    v.key(.Home, ctrl_alt, .FileEvent { event: .GoHome })
+    let (title, action) = match task {
+        .Open => ("Open", "Open"),
+        .Save => ("Save as", "Save"),
+        .Choose => ("Choose a folder", "Choose folder"),
+        .Import => ("Import IFC", "Import"),
+    }
+    v.text("title", title, look.st.title)
+    v.row("path", ui.Box { h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center }) { mut v =>
+        files_action(mut v, "parent", "Up", 44.0, look.plain, .Parent)
+        files_action(mut v, "user", "Home", 56.0, look.plain, .GoHome)
+        v.text_box("folder", files_elide(files_short(s.files.folder, s.files.user), FILES_PLACE), .Fill, .Hug, look.st.meta)
+    }
+    files_field(mut v, look, "filter", "Filter, or type a path", s.files.filter) { move text => Msg.FileEvent { event: .Type { text } } }
+    if s.files.filter == "" { v.on_key(.Backspace, ui.Mods {}, .FileEvent { event: .Parent }) }
+    let rows = std.num.clamp((h - 280.0) / FILES_ROW, 3.0, FILES_ROWS.to_f32()).to_u64()
+    files_list_view(s, mut v, look, rows)
+    if save {
+        v.text("label", "File name", look.st.context)
+        let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: look.input }
+        v.text_field("name", "File name", s.files.name_field, spec) { move change => Msg.FileEvent { event: .NameEdit { change } } }
+    }
+    v.text("notice", s.files.notice, look.warn)
+    v.row("actions", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center }) { mut v =>
+        files_action(mut v, "new-folder", "New folder", 96.0, look.plain, .NewFolder)
+        v.text_box("hint", "Alt+Up parent · Alt+Home home", .Fill, .Hug, look.st.unit)
+        files_action(mut v, "cancel", "Cancel", 80.0, look.plain, .Cancel)
+        files_action(mut v, "accept", action, if task == .Choose { 112.0 } else { 80.0 }, look.primary, .Submit)
+    }
+}
+
+priv fn files_question(mut v: ui.View<Msg>, look: FilesStyles, title: str, body: str, move enter: FileEvent) {
+    v.key(.Enter, ui.Mods {}, .FileEvent { event: move enter })
+    v.text_box("title", title, .Fill, .Hug, look.st.title)
+    v.text_box("body", body, .Fill, .Hug, look.st.context)
+}
+
+priv fn files_dialog_view(s: Studio, mut v: ui.View<Msg>, look: FilesStyles, w: f32, h: f32) {
+    let width = std.num.min(match s.files.dialog { .Browse { .. } => 620.0, .Report { .. } => 620.0, _ => 440.0 }, w - 32.0)
+    v.stack("scrim", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: look.scrim }) { mut v =>
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.rect("top", ui.Box { h: .Fixed { pt: std.num.clamp(h * 0.08, 8.0, 80.0) } })
+            v.row("middle", ui.Box { w: .Hug }) { mut v =>
+                v.col("card", ui.Box { w: .Fixed { pt: width }, gap: 8.0, style: look.card }.with_pad_all(16.0)) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, .FileEvent { event: .Cancel })
+                    match s.files.dialog {
+                        .Browse { task } => files_browse_card(s, mut v, look, task, h),
+                        .Folder { .. } => {
+                            files_question(mut v, look, "New folder", files_short(s.files.folder, s.files.user), .Accept)
+                            files_field(mut v, look, "folder", "Folder name", s.files.name) { move text => Msg.FileEvent { event: .Name { text } } }
+                            v.text("notice", s.files.notice, look.warn)
+                            v.row("actions", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0 }) { mut v =>
+                                v.rect("spring", ui.Box { w: .Fill })
+                                files_action(mut v, "cancel", "Cancel", 80.0, look.plain, .Cancel)
+                                files_action(mut v, "create", "Create", 80.0, look.primary, .Accept)
+                            }
+                        },
+                        .Unsaved => {
+                            files_question(mut v, look, "Save changes?", "${files_name(s)} has unsaved changes.", .Confirm)
+                            v.row("actions", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0 }) { mut v =>
+                                files_action(mut v, "reject", "Don't save", 96.0, look.plain, .Reject)
+                                v.rect("spring", ui.Box { w: .Fill })
+                                files_action(mut v, "cancel", "Cancel", 80.0, look.plain, .Cancel)
+                                files_action(mut v, "confirm", "Save", 80.0, look.primary, .Confirm)
+                            }
+                        },
+                        .Overwrite { path } => {
+                            files_question(mut v, look, "Replace file?", "${files_base(path)} already exists in ${files_short(files_parent(path), s.files.user)}.", .Cancel)
+                            v.row("actions", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0 }) { mut v =>
+                                v.rect("spring", ui.Box { w: .Fill })
+                                files_action(mut v, "cancel", "Cancel", 80.0, look.plain, .Cancel)
+                                files_action(mut v, "confirm", "Replace", 80.0, look.primary, .Confirm)
+                            }
+                        },
+                        .Conflict { missing } => {
+                            let title = if missing { "File is missing" } else { "File changed on disk" }
+                            let body = if missing { "It was moved or deleted. Save a copy to keep your work." }
+                                else { "Another program saved this file. Save a copy to keep both versions." }
+                            files_question(mut v, look, title, body, .Confirm)
+                            v.row("actions", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0 }) { mut v =>
+                                v.rect("spring", ui.Box { w: .Fill })
+                                files_action(mut v, "cancel", "Cancel", 80.0, look.plain, .Cancel)
+                                files_action(mut v, "confirm", "Save a copy…", 112.0, look.primary, .Confirm)
+                            }
+                        },
+                        .Report { title, lines, round } => {
+                            files_question(mut v, look, title, "The .ifc file is not changed. Save writes a new .json model.", .Confirm)
+                            v.scroll("lines", ui.Box { h: .Fixed { pt: std.num.clamp(h - 260.0, 80.0, 280.0) }, gap: 6.0 }) { mut v =>
+                                for i in 0..lines.len() {
+                                    v.row_at("line", i, ui.Box {}) { mut v => v.text_box("text", lines[i], .Fill, .Hug, look.st.label) }
+                                }
+                            }
+                            v.row("actions", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0 }) { mut v =>
+                                if round { files_action(mut v, "round", "Import rounded", 128.0, look.plain, .Round) }
+                                v.rect("spring", ui.Box { w: .Fill })
+                                files_action(mut v, "confirm", "Continue", 96.0, look.primary, .Confirm)
+                            }
+                        },
+                        .Closed => {},
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn files_view(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let home = files_home(s)
+    let modal = files_modal(s)
+    if !modal {
+        let ctrl = ui.Mods { cmd: true }
+        v.key(.Char(110), ctrl, .FileEvent { event: .New })
+        v.key(.Char(111), ctrl, .FileEvent { event: .Browse })
+        v.key(.Char(115), ui.Mods { cmd: true, shift: true }, .FileEvent { event: .SaveAs })
+        v.key(.Char(119), ctrl, .FileEvent { event: .Close })
+        v.key(.Char(113), ctrl, .FileEvent { event: .Quit })
+    }
+    if !home && !modal { return }
+    let look = files_styles(mut v)
+    if home && !modal {
+        v.key(.Up, ui.Mods {}, .FileEvent { event: .Move { dx: 0, dy: -1 } })
+        v.key(.Down, ui.Mods {}, .FileEvent { event: .Move { dx: 0, dy: 1 } })
+        v.key(.Left, ui.Mods {}, .FileEvent { event: .Move { dx: -1, dy: 0 } })
+        v.key(.Right, ui.Mods {}, .FileEvent { event: .Move { dx: 1, dy: 0 } })
+        v.key(.Enter, ui.Mods {}, .FileEvent { event: .Accept })
+        v.key(.Escape, ui.Mods {}, .FileEvent { event: .Cancel })
+    }
+    v.stack("files", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: if home { h } else { 0.0 } } }) { mut v =>
+        if home { files_home_view(s, mut v, look, w, h) }
+        if modal { files_dialog_view(s, mut v, look, w, h) }
+    }
+}

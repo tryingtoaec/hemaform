@@ -14,7 +14,32 @@ priv struct RWide {
     link: [u32; 8],
 }
 
-pub struct RayIndex { boxes: Vec<RBox>, nodes: Vec<RWide>, tilts: Vec<RTilt> }
+pub struct RayIndex { boxes: Vec<RBox>, nodes: Vec<RWide>, tilts: Vec<RTilt>, live: Option<RLive> = .None }
+
+pub struct RayPatch { rebuilt: bool = false, boxes: Vec<u32> = [], nodes: Vec<u32> = [], tilts: Vec<u32> = [] }
+
+priv struct RLive {
+    input: Vec<RBox>,
+    slots: Vec<u32>,
+    parents: Vec<u32>,
+    counts: Vec<u32>,
+    leaves: Vec<u32>,
+    extras: Vec<RBox>,
+    extra_tilts: Vec<RTilt>,
+    main_boxes: u64,
+    main_nodes: u64,
+    main_tilts: u64,
+    vacated: u64 = 0,
+    forked: bool = false,
+}
+
+priv const RAY_AWAY: f32 = 3.0e38
+
+priv const RAY_ROOT: u32 = 4294967295
+
+priv const RAY_SPARE: u64 = 4096
+
+priv const RAY_AHEAD: u64 = 512
 
 priv const TILT_EDGES: u64 = 8
 
@@ -80,19 +105,14 @@ priv fn ray_center(b: RBox, axis: u32) -> f32 {
     }
 }
 
+priv fn ray_rank(value: f32) -> u32 {
+    let bits = (value + 0.0).to_bits()
+    if value < 0.0 { bits ^ 4294967295u32 } else { bits ^ 2147483648u32 }
+}
+
 priv fn ray_sort(mut boxes: Vec<RBox>, first: u64, end: u64, axis: u32) {
-    let i = first + 1
-    while i < end {
-        let held = boxes[i]
-        let key = ray_center(held, axis)
-        let j = i
-        while j > first && ray_center(boxes[j - 1], axis) > key {
-            boxes[j] = boxes[j - 1]
-            j = j - 1
-        }
-        boxes[j] = held
-        i = i + 1
-    }
+    let part = boxes.items.slice_mut(first, end)
+    part.sort_by_key { p => ray_rank(ray_center(p, axis)) }
 }
 
 priv fn ray_split(mut boxes: Vec<RBox>, mut areas: Vec<f32>, first: u64, end: u64) -> u64 {
@@ -321,14 +341,24 @@ priv fn ray_index_tilted(move boxes: Vec<RBox>, move tilts: Vec<RTilt>) -> RayIn
     let sorted = move boxes
     let binary = ray_binary(mut sorted)
     let nodes: Vec<RWide> = []
-    let away = R3 { x: 3.0e38, y: 3.0e38, z: 3.0e38 }
-    let vacant = ray_pack([away; 8], [away; 8], [0u32; 8])
+    ray_widen(binary.view_of(), sorted.view_of(), mut nodes, 0)
+    RayIndex { boxes: move sorted, nodes: move nodes, tilts: move tilts }
+}
+
+priv fn ray_vacant() -> RWide {
+    let away = R3 { x: RAY_AWAY, y: RAY_AWAY, z: RAY_AWAY }
+    ray_pack([away; 8], [away; 8], [0u32; 8])
+}
+
+priv fn ray_widen(binary: [RNode], sorted: [RBox], mut nodes: Vec<RWide>, shift: u64) {
+    let away = R3 { x: RAY_AWAY, y: RAY_AWAY, z: RAY_AWAY }
+    let vacant = ray_vacant()
     let sources: Vec<u64> = []
     let slots: Vec<u64> = []
     if binary.len() > 0 {
-        nodes.push(vacant)
         sources.push(0)
-        slots.push(0)
+        slots.push(nodes.len())
+        nodes.push(vacant)
     }
     let next: u64 = 0
     while next < sources.len() {
@@ -365,13 +395,381 @@ priv fn ray_index_tilted(move boxes: Vec<RBox>, move tilts: Vec<RTilt>) -> RayIn
                 nodes.push(vacant)
             } else {
                 link[i] = nodes.len().to_u32() | 2147483648u32
-                nodes.push(ray_leaf(sorted.view_of(), node.first.to_u64(), node.count.to_u64()))
+                let leaf = ray_leaf(sorted, node.first.to_u64(), node.count.to_u64())
+                leaf.link[0] += shift.to_u32()
+                nodes.push(leaf)
             }
         }
         nodes[slots[next]] = ray_pack(lows, highs, link)
         next = next + 1
     }
-    RayIndex { boxes: move sorted, nodes: move nodes, tilts: move tilts }
+}
+
+priv fn ray_same_tilt(a: RTilt, b: RTilt) -> bool {
+    if a.count != b.count { return false }
+    for i in 0..a.count.to_u64() {
+        for k in 0..4u64 {
+            if a.planes[i][k] != b.planes[i][k] { return false }
+        }
+    }
+    true
+}
+
+priv fn ray_same_shape(a: RBox, b: RBox) -> bool {
+    a.lo.x == b.lo.x && a.lo.y == b.lo.y && a.lo.z == b.lo.z && a.hi.x == b.hi.x && a.hi.y == b.hi.y && a.hi.z == b.hi.z
+        && a.surface == b.surface && a.host == b.host && (a.tilt == 0u32) == (b.tilt == 0u32)
+}
+
+priv fn ray_identical(a: RBox, held: [RTilt], b: RBox, tilts: [RTilt]) -> bool {
+    ray_same_shape(a, b) && (a.tilt == 0u32 || ray_same_tilt(held[(a.tilt - 1u32).to_u64()], tilts[(b.tilt - 1u32).to_u64()]))
+}
+
+priv fn ray_adopt(tree: RayIndex, boxes: [RBox], tilts: [RTilt]) -> (Vec<RBox>, Vec<u32>) {
+    let groups: Map<u64, u64> = Map.new()
+    let heads: Vec<u64> = []
+    let chains: Vec<Vec<u64>> = []
+    for slot in 0..tree.boxes.len() {
+        let host = tree.boxes[slot].host
+        let group = match groups.lookup(host) {
+            .Some(found) => found,
+            .None => {
+                groups.insert(host, chains.len())
+                heads.push(0)
+                chains.push([])
+                chains.len() - 1
+            },
+        }
+        chains[group].push(slot)
+    }
+    let none = RAY_ROOT
+    let slots: Vec<u32> = [none for _ in 0..boxes.len()]
+    let taken: Vec<bool> = [false for _ in 0..tree.boxes.len()]
+    for i in 0..boxes.len() {
+        let .Some(group) = groups.lookup(boxes[i].host) else { continue }
+        let size = chains[group].len()
+        for n in 0..size {
+            let at = (heads[group] + n) % size
+            let slot = chains[group][at]
+            if taken[slot] || !ray_identical(tree.boxes[slot], tree.tilts.view_of(), boxes[i], tilts) { continue }
+            taken[slot] = true
+            slots[i] = slot.to_u32()
+            heads[group] = at + 1
+            break
+        }
+    }
+    for i in 0..boxes.len() {
+        if slots[i] != none { continue }
+        let .Some(group) = groups.lookup(boxes[i].host) else { continue }
+        for slot in chains[group] {
+            if taken[slot] || (tree.boxes[slot].tilt == 0u32) != (boxes[i].tilt == 0u32) { continue }
+            taken[slot] = true
+            slots[i] = slot.to_u32()
+            break
+        }
+    }
+    let input: Vec<RBox> = []
+    let held: Vec<u32> = []
+    for i in 0..boxes.len() {
+        if slots[i] == none { continue }
+        input.push(tree.boxes[slots[i].to_u64()])
+        held.push(slots[i])
+    }
+    for slot in 0..tree.boxes.len() {
+        if taken[slot] { continue }
+        input.push(tree.boxes[slot])
+        held.push(slot.to_u32())
+    }
+    (move input, move held)
+}
+
+priv fn ray_live(tree: RayIndex, move input: Vec<RBox>, move slots: Vec<u32>) -> RLive {
+    let parents: Vec<u32> = [RAY_ROOT for _ in 0..tree.nodes.len()]
+    let counts: Vec<u32> = [0u32 for _ in 0..tree.nodes.len()]
+    let leaves: Vec<u32> = [0u32 for _ in 0..tree.boxes.len()]
+    let queue: Vec<u64> = []
+    if !tree.nodes.is_empty() { queue.push(0) }
+    let next: u64 = 0
+    while next < queue.len() {
+        let at = queue[next]
+        next += 1
+        let node = tree.nodes[at]
+        let lx = std.simd.f32x8.to_array(node.lx)
+        for lane in 0..8u64 {
+            if lx[lane] >= RAY_AWAY { continue }
+            let link = node.link[lane]
+            let child = (link & 2147483647u32).to_u64()
+            parents[child] = (at * 8 + lane).to_u32()
+            if link < 2147483648u32 {
+                queue.push(child)
+                continue
+            }
+            let held = std.simd.f32x8.to_array(tree.nodes[child].lx)
+            let first = tree.nodes[child].link[0].to_u64()
+            for i in 0..8u64 {
+                if held[i] >= RAY_AWAY { break }
+                leaves[first + i] = child.to_u32()
+                counts[child] += 1
+            }
+        }
+    }
+    RLive {
+        input: move input, slots: move slots, parents: move parents, counts: move counts, leaves: move leaves,
+        extras: [], extra_tilts: [], main_boxes: tree.boxes.len(), main_nodes: tree.nodes.len(), main_tilts: tree.tilts.len(),
+    }
+}
+
+priv fn ray_bounds(node: RWide) -> (R3, R3) {
+    let lx = std.simd.f32x8.to_array(node.lx)
+    let ly = std.simd.f32x8.to_array(node.ly)
+    let lz = std.simd.f32x8.to_array(node.lz)
+    let hx = std.simd.f32x8.to_array(node.hx)
+    let hy = std.simd.f32x8.to_array(node.hy)
+    let hz = std.simd.f32x8.to_array(node.hz)
+    let lo = R3 { x: RAY_AWAY, y: RAY_AWAY, z: RAY_AWAY }
+    let hi = lo
+    let empty = true
+    for i in 0..8u64 {
+        if lx[i] >= RAY_AWAY { continue }
+        let low = R3 { x: lx[i], y: ly[i], z: lz[i] }
+        let high = R3 { x: hx[i], y: hy[i], z: hz[i] }
+        lo = if empty { low } else { ray_low(lo, low) }
+        hi = if empty { high } else { ray_high(hi, high) }
+        empty = false
+    }
+    (lo, hi)
+}
+
+priv fn ray_place(node: RWide, lane: u64, lo: R3, hi: R3, link: u32) -> RWide {
+    let lx = std.simd.f32x8.to_array(node.lx)
+    let ly = std.simd.f32x8.to_array(node.ly)
+    let lz = std.simd.f32x8.to_array(node.lz)
+    let hx = std.simd.f32x8.to_array(node.hx)
+    let hy = std.simd.f32x8.to_array(node.hy)
+    let hz = std.simd.f32x8.to_array(node.hz)
+    let links = node.link
+    lx[lane] = lo.x
+    ly[lane] = lo.y
+    lz[lane] = lo.z
+    hx[lane] = hi.x
+    hy[lane] = hi.y
+    hz[lane] = hi.z
+    links[lane] = link
+    RWide {
+        lx: std.simd.f32x8.from_array(lx), ly: std.simd.f32x8.from_array(ly), lz: std.simd.f32x8.from_array(lz),
+        hx: std.simd.f32x8.from_array(hx), hy: std.simd.f32x8.from_array(hy), hz: std.simd.f32x8.from_array(hz),
+        link: links,
+    }
+}
+
+priv fn ray_refit(mut nodes: Vec<RWide>, parents: [u32], from: u64, mut changed: Vec<u32>) {
+    let at = from
+    while parents[at] != RAY_ROOT {
+        let up = (parents[at] >> 3u32).to_u64()
+        let lane = (parents[at] & 7u32).to_u64()
+        let (lo, hi) = ray_bounds(nodes[at])
+        let parent = nodes[up]
+        let lx = std.simd.f32x8.to_array(parent.lx)
+        let ly = std.simd.f32x8.to_array(parent.ly)
+        let lz = std.simd.f32x8.to_array(parent.lz)
+        let hx = std.simd.f32x8.to_array(parent.hx)
+        let hy = std.simd.f32x8.to_array(parent.hy)
+        let hz = std.simd.f32x8.to_array(parent.hz)
+        if lx[lane] == lo.x && ly[lane] == lo.y && lz[lane] == lo.z && hx[lane] == hi.x && hy[lane] == hi.y && hz[lane] == hi.z { return }
+        nodes[up] = ray_place(parent, lane, lo, hi, parent.link[lane])
+        changed.push(up.to_u32())
+        at = up
+    }
+}
+
+priv fn ray_fork(mut tree: RayIndex, mut live: RLive) {
+    if live.forked { return }
+    let moved = live.main_nodes
+    let root = tree.nodes[0]
+    tree.nodes.truncate(moved)
+    tree.nodes.push(root)
+    live.parents.truncate(moved)
+    live.counts.truncate(moved)
+    live.parents.push(0u32)
+    live.counts.push(0u32)
+    let lx = std.simd.f32x8.to_array(root.lx)
+    for lane in 0..8u64 {
+        if lx[lane] >= RAY_AWAY { continue }
+        let child = (root.link[lane] & 2147483647u32).to_u64()
+        live.parents[child] = (moved * 8 + lane).to_u32()
+    }
+    let (lo, hi) = ray_bounds(root)
+    tree.nodes[0] = ray_place(ray_vacant(), 0, lo, hi, moved.to_u32())
+    live.main_nodes = moved + 1
+    live.forked = true
+}
+
+priv fn ray_graft(mut tree: RayIndex, mut live: RLive, move extras: Vec<RBox>, move tilts: Vec<RTilt>, mut patch: RayPatch) {
+    let same = extras.len() == live.extras.len() && tilts.len() == live.extra_tilts.len()
+    for i in 0..extras.len() {
+        if same && !ray_identical(live.extras[i], live.extra_tilts.view_of(), extras[i], tilts.view_of()) { same = false }
+    }
+    if same { return }
+    if !extras.is_empty() { ray_fork(mut tree, mut live) }
+    tree.boxes.truncate(live.main_boxes)
+    tree.tilts.truncate(live.main_tilts)
+    if live.forked {
+        tree.nodes.truncate(live.main_nodes)
+        let (lo, hi) = ray_bounds(tree.nodes[live.main_nodes - 1])
+        let top = ray_place(ray_vacant(), 0, lo, hi, (live.main_nodes - 1).to_u32())
+        if !extras.is_empty() {
+            let sorted = extras.clone()
+            for i in 0..sorted.len() {
+                if sorted[i].tilt != 0u32 {
+                    tree.tilts.push(tilts[(sorted[i].tilt - 1u32).to_u64()])
+                    patch.tilts.push((tree.tilts.len() - 1).to_u32())
+                    sorted[i].tilt = tree.tilts.len().to_u32()
+                }
+            }
+            let binary = ray_binary(mut sorted)
+            let at = tree.nodes.len()
+            ray_widen(binary.view_of(), sorted.view_of(), mut tree.nodes, live.main_boxes)
+            for i in 0..sorted.len() {
+                tree.boxes.push(sorted[i])
+                patch.boxes.push((live.main_boxes + i).to_u32())
+            }
+            let (low, high) = ray_bounds(tree.nodes[at])
+            top = ray_place(top, 1, low, high, at.to_u32())
+            for i in live.main_nodes..tree.nodes.len() { patch.nodes.push(i.to_u32()) }
+        }
+        tree.nodes[0] = top
+        patch.nodes.push((live.main_nodes - 1).to_u32())
+        patch.nodes.push(0u32)
+    }
+    live.extras = move extras
+    live.extra_tilts = move tilts
+}
+
+priv fn ray_revise(mut tree: RayIndex, mut live: RLive, boxes: [RBox], tilts: [RTilt], mut patch: RayPatch) -> bool {
+    let slots: Vec<u32> = Vec.with_capacity(boxes.len())
+    let extras: Vec<RBox> = []
+    let extra_tilts: Vec<RTilt> = []
+    let dirty: Vec<u32> = []
+    let gone = RBox {
+        lo: R3 { x: RAY_AWAY, y: RAY_AWAY, z: RAY_AWAY }, hi: R3 { x: RAY_AWAY, y: RAY_AWAY, z: RAY_AWAY },
+        surface: .Plaster, host: 0,
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < live.input.len() || j < boxes.len() {
+        let drop = false
+        let add = false
+        if i == live.input.len() {
+            add = true
+        } else if j == boxes.len() {
+            drop = true
+        } else if live.input[i].host != boxes[j].host || (live.input[i].tilt == 0u32) != (boxes[j].tilt == 0u32) {
+            drop = true
+            add = true
+            let reach: u64 = 1
+            while reach <= RAY_AHEAD {
+                if i + reach < live.input.len() && live.input[i + reach].host == boxes[j].host {
+                    add = false
+                    break
+                }
+                if j + reach < boxes.len() && boxes[j + reach].host == live.input[i].host {
+                    drop = false
+                    break
+                }
+                reach += 1
+            }
+        }
+        if drop {
+            let slot = live.slots[i].to_u64()
+            if slot < live.main_boxes {
+                tree.boxes[slot] = gone
+                dirty.push(live.leaves[slot])
+                patch.boxes.push(slot.to_u32())
+                live.vacated += 1
+            }
+            i += 1
+        }
+        if add {
+            let part = boxes[j]
+            slots.push(RAY_ROOT)
+            if part.tilt != 0u32 {
+                extra_tilts.push(tilts[(part.tilt - 1u32).to_u64()])
+                part.tilt = extra_tilts.len().to_u32()
+            }
+            extras.push(part)
+            j += 1
+        }
+        if drop || add { continue }
+        let slot = live.slots[i].to_u64()
+        let part = boxes[j]
+        i += 1
+        j += 1
+        if slot >= live.main_boxes {
+            slots.push(RAY_ROOT)
+            if part.tilt != 0u32 {
+                extra_tilts.push(tilts[(part.tilt - 1u32).to_u64()])
+                part.tilt = extra_tilts.len().to_u32()
+            }
+            extras.push(part)
+            continue
+        }
+        slots.push(slot.to_u32())
+        if ray_identical(tree.boxes[slot], tree.tilts.view_of(), part, tilts) { continue }
+        if part.tilt != 0u32 {
+            let held = (tree.boxes[slot].tilt - 1u32).to_u64()
+            tree.tilts[held] = tilts[(part.tilt - 1u32).to_u64()]
+            patch.tilts.push(held.to_u32())
+            part.tilt = tree.boxes[slot].tilt
+        }
+        tree.boxes[slot] = part
+        dirty.push(live.leaves[slot])
+        patch.boxes.push(slot.to_u32())
+    }
+    let spare = std.num.max(RAY_SPARE, live.main_boxes / 8)
+    if extras.len() > spare || live.vacated > spare * 2 || live.main_boxes == 0 { return false }
+    ray_sort_slots(mut dirty)
+    for leaf in dirty {
+        let at = leaf.to_u64()
+        let first = tree.nodes[at].link[0].to_u64()
+        tree.nodes[at] = ray_leaf(tree.boxes.view_of(), first, live.counts[at].to_u64())
+        patch.nodes.push(leaf)
+        ray_refit(mut tree.nodes, live.parents.view_of(), at, mut patch.nodes)
+    }
+    ray_graft(mut tree, mut live, move extras, move extra_tilts, mut patch)
+    live.slots = move slots
+    ray_sort_slots(mut patch.boxes)
+    ray_sort_slots(mut patch.nodes)
+    ray_sort_slots(mut patch.tilts)
+    true
+}
+
+priv fn ray_sort_slots(mut list: Vec<u32>) {
+    if list.len() < 2 { return }
+    list.sort()
+    let kept: u64 = 1
+    for i in 1..list.len() {
+        if list[i] == list[kept - 1] { continue }
+        list[kept] = list[i]
+        kept += 1
+    }
+    list.truncate(kept)
+}
+
+priv fn ray_update(mut tree: RayIndex, move boxes: Vec<RBox>, move tilts: Vec<RTilt>) -> RayPatch {
+    let held = tree.live.take()
+    let live = if move held is .Some(found) {
+        found
+    } else {
+        let (input, slots) = ray_adopt(tree, boxes.view_of(), tilts.view_of())
+        ray_live(tree, move input, move slots)
+    }
+    let patch = RayPatch {}
+    if ray_revise(mut tree, mut live, boxes.view_of(), tilts.view_of(), mut patch) {
+        live.input = move boxes
+        tree.live = .Some(move live)
+        return move patch
+    }
+    tree = ray_index_tilted(move boxes, move tilts)
+    RayPatch { rebuilt: true }
 }
 
 priv fn ray_span(lo: R3, hi: R3, origin: R3, inverse: R3) -> RSpan {

@@ -1,0 +1,590 @@
+namespace studio
+
+priv const NOTE_BASE: u64 = 1000000000000
+priv const NOTE_SLOP: f32 = 6.0
+priv const NOTE_NAME_PT: f32 = 12.0
+priv const NOTE_AREA_PT: f32 = 11.0
+priv const NOTE_FIELD_W: f32 = 180.0
+priv const NOTE_FIELD_H: f32 = 26.0
+priv const NOTE_CHAIN_POINTS: u64 = 64
+priv const CUT_REACH: f32 = 5.0
+priv const CUT_MARGIN: f32 = 44.0
+priv const CUT_CHAINED: f32 = 84.0
+
+pub struct NoteGrab { before: hemaform.Note, index: u64, again: bool, moved: bool = false }
+
+priv fn note_index(b: hemaform.Building, id: u64) -> Option<u64> {
+    if b.notes is .Some(notes) {
+        for i in 0..notes.len() {
+            if notes[i].id == id { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn note_copy(b: hemaform.Building, index: u64) -> Option<hemaform.Note> {
+    let .Some(notes) = b.notes else { return .None }
+    notes.get_cloned(index)
+}
+
+priv fn note_next(b: hemaform.Building) -> u64 {
+    let top = NOTE_BASE
+    if b.notes is .Some(notes) {
+        for n in notes { top = std.num.max(top, n.id) }
+    }
+    top + 1
+}
+
+priv fn note_count(b: hemaform.Building) -> u64 {
+    if b.notes is .Some(notes) { notes.len() } else { 0 }
+}
+
+priv fn note_put(mut b: hemaform.Building, index: u64, replaces: bool, move next: Option<hemaform.Note>) {
+    let notes: Vec<hemaform.Note> = b.notes.take().unwrap_or([])
+    try {
+        match move next {
+            .Some(note) => {
+                if replaces && index < notes.len() { notes[index] = move note }
+                else { notes.insert(std.num.min(index, notes.len()), move note)? }
+            },
+            .None => if index < notes.len() { let _ = notes.remove(index)? },
+        }
+    } catch {
+        std.NotFound {} => { assert false },
+    }
+    if !notes.is_empty() { b.notes = .Some(move notes) }
+}
+
+priv fn note_record(mut s: Studio, index: u64, move before: Option<hemaform.Note>, move after: Option<hemaform.Note>) {
+    note_put(mut s.building, index, before.is_some(), after.clone())
+    record(mut s, .Note { index, before: move before, after: move after })
+}
+
+priv fn annotate_travel(mut s: Studio, index: u64, move before: Option<hemaform.Note>, move after: Option<hemaform.Note>, forward: bool) {
+    let replaces = before.is_some() && after.is_some()
+    let next = if forward { move after } else { move before }
+    let id = if next is .Some(note) { note.id } else { 0u64 }
+    note_put(mut s.building, index, replaces, move next)
+    s.note_open = .None
+    pick_only(mut s, id)
+}
+
+priv fn annotate_delete(mut s: Studio) -> bool {
+    let .Some(index) = note_index(s.building, s.cam.selected) else { return false }
+    note_record(mut s, index, note_copy(s.building, index), .None)
+    s.note_open = .None
+    pick_only(mut s, 0)
+    s.notice = "Deleted"
+    true
+}
+
+priv fn annotate_begin(mut s: Studio, move note: hemaform.Note) {
+    if note.kind == "dimension" { return }
+    s.editing = "note"
+    s.draft = if note.text is .Some(text) { text.clone() } else { "" }
+    s.notice = if note.kind == "room" { "Type the room name and press Enter" } else { "Type the text and press Enter" }
+    s.note_draft = .Some(move note)
+}
+
+priv fn annotate_apply(mut s: Studio) -> () fails { hemaform.BuildingError } {
+    if s.editing != "note" { return }
+    let slot = s.note_draft.take()
+    let .Some(draft) = move slot else { clear_input(mut s); return }
+    let text = std.text.trim(s.draft)
+    let after = draft.clone()
+    after.text = if text.is_empty() { .None } else { .Some(text.clone()) }
+    if !text.is_empty() && !after.valid() {
+        s.note_draft = .Some(move draft)
+        fail .Dimensions
+    }
+    clear_input(mut s)
+    let id = draft.id
+    if note_index(s.building, id) is .Some(index) {
+        let before = note_copy(s.building, index)
+        if text.is_empty() {
+            note_record(mut s, index, move before, .None)
+            pick_only(mut s, 0)
+            s.notice = "Deleted"
+            return
+        }
+        if before is .Some(old) && old.text == after.text { return }
+        note_record(mut s, index, move before, .Some(move after))
+    } else {
+        if text.is_empty() { s.notice = "Ready"; return }
+        note_record(mut s, note_count(s.building), .None, .Some(move after))
+    }
+    pick_only(mut s, id)
+    s.notice = if draft.kind == "room" { "Room named" } else { "Text saved" }
+}
+
+priv fn note_fresh(s: Studio, level: u64, kind: str, move points: Vec<hemaform.NotePoint>) -> hemaform.Note {
+    hemaform.Note { id: note_next(s.building), level, kind: kind.clone(), points: move points }
+}
+
+priv fn annotate_label(mut s: Studio, level: u64, point: MeasurePoint) {
+    let at = hemaform.P2 { x: point.u.to_f64(), y: point.v.to_f64() }
+    let room = hemaform.room_note(s.building, level, at) == .Some(0)
+    let note = note_fresh(s, level, if room { "room" } else { "text" }, [hemaform.NotePoint { x: point.u, y: point.v }])
+    pick_only(mut s, 0)
+    annotate_begin(mut s, move note)
+}
+
+priv fn annotate_extend(mut s: Studio, level: u64, anchor: hemaform.NotePoint) -> bool fails { hemaform.BuildingError } {
+    let .Some(id) = s.note_open else { return false }
+    let .Some(index) = note_index(s.building, id) else { return false }
+    let .Some(before) = note_copy(s.building, index) else { return false }
+    if before.level != level || before.kind != "dimension" { return false }
+    for p in before.points {
+        if p.x == anchor.x && p.y == anchor.y { return true }
+    }
+    let after = before.clone()
+    after.points.push(anchor)
+    if !after.valid() { fail .Dimensions }
+    note_record(mut s, index, .Some(move before), .Some(move after))
+    pick_only(mut s, id)
+    s.notice = "Click corners to extend. Esc ends"
+    true
+}
+
+priv fn annotate_place(mut s: Studio, level: u64, at: hemaform.P2) -> () fails { hemaform.BuildingError } {
+    let points: Vec<hemaform.P2> = [hemaform.P2 { x: t.u.to_f64(), y: t.v.to_f64() } for t in s.trail]
+    let .Some((angle, offset)) = hemaform.dimension_layout(points.view_of(), at) else { fail .Dimensions }
+    let anchors: Vec<hemaform.NotePoint> = [hemaform.note_anchor(s.building, level, t.u, t.v) for t in s.trail]
+    let note = note_fresh(s, level, "dimension", move anchors)
+    if angle != 0 { note.angle = .Some(angle) }
+    if offset != 0 { note.offset = .Some(offset) }
+    if !note.valid() { fail .Dimensions }
+    let id = note.id
+    note_record(mut s, note_count(s.building), .None, .Some(move note))
+    s.trail.clear()
+    s.note_open = .Some(id)
+    pick_only(mut s, id)
+    s.notice = "Click corners to extend. Esc ends"
+}
+
+priv fn annotate_dimension(mut s: Studio, level: u64, point: MeasurePoint) -> () fails { hemaform.BuildingError } {
+    let anchor = hemaform.note_anchor(s.building, level, point.u, point.v)
+    if s.trail.is_empty() {
+        if anchor.host is .Some(_) && annotate_extend(mut s, level, anchor)? { return }
+        s.note_open = .None
+        pick_only(mut s, 0)
+    }
+    if s.trail.len() >= 2 && anchor.host is .None {
+        annotate_place(mut s, level, hemaform.P2 { x: point.u.to_f64(), y: point.v.to_f64() })?
+        return
+    }
+    for t in s.trail {
+        if t.u == point.u && t.v == point.v { s.notice = "Click empty space to place"; return }
+    }
+    if s.trail.len() < NOTE_CHAIN_POINTS { s.trail.push(point) }
+    s.notice = if s.trail.len() < 2 { "Pick the next point" } else { "Add corners or click to place" }
+}
+
+priv fn annotate_click(mut s: Studio, cam: Camera, w: f32, h: f32, x: f32, y: f32) -> () fails { hemaform.BuildingError } {
+    let .Some(point) = sheet_point(s.building, s.blocks.view_of(), s.solids.view_of(), cam, w, h, x, y, s.prefs.snap) else { return }
+    if s.tool == .Label { annotate_label(mut s, cam.level, point) }
+    else if s.tool == .Dimension { annotate_dimension(mut s, cam.level, point)? }
+}
+
+priv fn note_takes(tool: Tool, kind: str) -> bool {
+    match tool {
+        .Navigate => true,
+        .Label => kind != "dimension",
+        .Dimension => kind == "dimension",
+        _ => false,
+    }
+}
+
+priv fn note_snapped(value: f64, grid: i64) -> i64 {
+    let step = std.num.max(grid, 1)
+    (value / step.to_f64()).round().to_i64() * step
+}
+
+priv fn note_moved(before: hemaform.Note, du: f64, dv: f64, grid: i64) -> hemaform.Note {
+    let after = before.clone()
+    if before.kind == "dimension" {
+        let u = hemaform.dimension_direction(before.angle ?? 0)
+        let offset = note_snapped((before.offset ?? 0).to_f64() + dv * u.x - du * u.y, grid)
+        after.offset = if offset == 0 { .None } else { .Some(offset) }
+    } else if after.points.len() == 1 {
+        let p = before.points[0]
+        after.points[0] = hemaform.NotePoint { x: note_snapped(p.x.to_f64() + du, grid), y: note_snapped(p.y.to_f64() + dv, grid) }
+    }
+    after
+}
+
+priv fn note_grabbed(mut s: Studio, cam: Camera, w: f32, h: f32, x: f32, y: f32) -> Option<NoteGrab> {
+    if !s.trail.is_empty() { return .None }
+    let .Some(f) = sheet_fit(s.building, s.blocks.view_of(), s.solids.view_of(), cam, w, h) else { return .None }
+    let id = if s.tool == .Navigate {
+        sheet_pick_plan(s.building, s.blocks.view_of(), s.solids.view_of(), cam, f, x, y)
+    } else {
+        annotate_hit(s.building, cam, f, x, y)
+    }
+    let .Some(index) = note_index(s.building, id) else { return .None }
+    let .Some(before) = note_copy(s.building, index) else { return .None }
+    if !note_takes(s.tool, before.kind) { return .None }
+    .Some(NoteGrab { before: move before, index, again: s.cam.selected == id })
+}
+
+priv fn annotate_drag(mut s: Studio, cam: Camera, event: ui.DragEvent) -> bool fails { hemaform.BuildingError } {
+    let marking = s.tool == .Label || s.tool == .Dimension
+    if cam.mode != .Plan || (!marking && s.tool != .Navigate) { return false }
+    let r = event.rect
+    let x = event.x - r.x
+    let y = event.y - r.y
+    let still = event.dx * event.dx + event.dy * event.dy < 16.0
+    if event.kind is .Start {
+        s.note_grab = .None
+        if s.editing == "note" { annotate_apply(mut s)? }
+        s.note_grab = note_grabbed(mut s, cam, r.w, r.h, x, y)
+        return marking || s.note_grab is .Some(_)
+    }
+    let slot = s.note_grab.take()
+    let .Some(grab) = move slot else {
+        if !marking { return false }
+        if event.kind is .End && still { annotate_click(mut s, cam, r.w, r.h, x, y)? }
+        return true
+    }
+    match event.kind {
+        .Move => {
+            if !still { grab.moved = true }
+            if grab.moved && sheet_fit(s.building, s.blocks.view_of(), s.solids.view_of(), cam, r.w, r.h) is .Some(f) {
+                let next = note_moved(grab.before, (event.dx / f.scale).to_f64(), (-event.dy / f.scale).to_f64(), s.prefs.snap)
+                if next.valid() { note_put(mut s.building, grab.index, true, .Some(move next)) }
+            }
+            s.note_grab = .Some(move grab)
+        },
+        .End => {
+            let NoteGrab { before, index, again, moved } = move grab
+            let id = before.id
+            pick_only(mut s, id)
+            if s.tool == .Dimension { s.note_open = .Some(id) }
+            if moved {
+                let .Some(after) = note_copy(s.building, index) else { return true }
+                if after.offset != before.offset || after.points[0].x != before.points[0].x || after.points[0].y != before.points[0].y {
+                    record(mut s, .Note { index, before: .Some(move before), after: .Some(move after) })
+                    s.notice = "Note moved"
+                }
+            } else if again || s.tool == .Label {
+                annotate_begin(mut s, move before)
+            }
+        },
+        .Cancel => note_put(mut s.building, grab.index, true, .Some(grab.before.clone())),
+        .Start => {},
+    }
+    true
+}
+
+priv fn cut_span(cam: Camera, f: SheetFit, w: f32, h: f32) -> (f32, f32) {
+    let reach = if cam.auto_dimensions { CUT_CHAINED } else { CUT_MARGIN }
+    if cam.cut_x {
+        let top = sheet_corner(f, 0, f.extent.high).y - reach
+        let bottom = sheet_corner(f, 0, f.extent.low).y + reach
+        return (std.num.max(top, 16.0), std.num.min(bottom, h - 16.0))
+    }
+    let left = sheet_corner(f, f.extent.left, 0).x - reach
+    let right = sheet_corner(f, f.extent.right, 0).x + reach
+    (std.num.max(left, 8.0), std.num.min(right, w - 8.0))
+}
+
+priv fn cut_at(cam: Camera, f: SheetFit) -> f32 {
+    if cam.cut_x { sheet_corner(f, cam.cut, 0).x } else { sheet_corner(f, 0, cam.cut).y }
+}
+
+priv fn section_line_hit(b: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], cam: Camera, w: f32, h: f32, x: f32, y: f32) -> bool {
+    if cam.mode != .Plan { return false }
+    let .Some(f) = sheet_fit(b, blocks, solids, cam, w, h) else { return false }
+    let (from, to) = cut_span(cam, f, w, h)
+    let across = if cam.cut_x { x } else { y }
+    let along = if cam.cut_x { y } else { x }
+    (across - cut_at(cam, f)).abs() <= CUT_REACH && along >= from - CUT_REACH && along <= to + CUT_REACH
+}
+
+priv fn section_drag(mut s: Studio, cam: Camera, event: ui.DragEvent) -> bool {
+    if cam.mode != .Plan || s.tool != .Navigate { return false }
+    let r = event.rect
+    if event.kind is .Start {
+        let hit = section_line_hit(s.building, s.blocks.view_of(), s.solids.view_of(), cam, r.w, r.h, event.x - r.x, event.y - r.y)
+        s.cut_grab = if hit { .Some(cam.cut) } else { .None }
+        return hit
+    }
+    let .Some(start) = s.cut_grab else { return false }
+    let still = event.dx * event.dx + event.dy * event.dy < 16.0
+    match event.kind {
+        .Move => if !still && sheet_fit(s.building, s.blocks.view_of(), s.solids.view_of(), cam, r.w, r.h) is .Some(f) {
+            let moved = if cam.cut_x { event.dx } else { -event.dy }
+            let cut = note_snapped(start.to_f64() + (moved / f.scale).to_f64(), s.prefs.snap)
+            s.cam.cut = std.num.clamp(cut, -100000, 200000)
+            s.notice = "Section at ${if cam.cut_x { "X" } else { "Y" }} ${s.cam.cut} mm"
+        },
+        .End => {
+            s.cut_grab = .None
+            return !still || s.cam.cut != start
+        },
+        .Cancel => {
+            s.cam.cut = start
+            s.cut_grab = .None
+        },
+        .Start => {},
+    }
+    true
+}
+
+priv fn annotate_field(viewport: ui.Id) -> ui.Id {
+    viewport.child("annotate").child("line").child("name")
+}
+
+priv fn annotate_editor(s: Studio, mut v: ui.View<Msg>, cam: Camera, size: ui.Size) {
+    if s.editing != "note" || cam.mode != .Plan { return }
+    let .Some(note) = s.note_draft else { return }
+    if note.level != cam.level || note.points.is_empty() { return }
+    let .Some(f) = sheet_fit(s.building, s.blocks.view_of(), s.solids.view_of(), cam, size.w, size.h) else { return }
+    let at = sheet_place(f, hemaform.note_point(s.building, note.points[0]))
+    let x = std.num.clamp(at.x - NOTE_FIELD_W * 0.5, 4.0, std.num.max(size.w - NOTE_FIELD_W - 4.0, 4.0))
+    let y = std.num.clamp(at.y - NOTE_FIELD_H * 0.5, 4.0, std.num.max(size.h - NOTE_FIELD_H - 4.0, 4.0))
+    let input = inspector_button(mut v, 0x09090b, 0x09090b, 0xff4354, 0xececef, .Left, ui.FACE_REGULAR)
+    let label = if note.kind == "room" { "Room name" } else { "Text" }
+    v.col("annotate", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        v.rect("above", ui.Box { h: .Fixed(y) })
+        v.row("line", ui.Box { h: .Fixed(NOTE_FIELD_H) }) { mut v =>
+            v.rect("before", ui.Box { w: .Fixed(x) })
+            let spec = ui.FieldSpec { w: .Fixed { pt: NOTE_FIELD_W }, h: .Fixed { pt: NOTE_FIELD_H }, style: input }
+            v.field("name", label, s.draft, spec) { move text => Msg.TypeValue { text } }
+            v.on_key(.Enter, ui.Mods {}, Msg.ApplyValue)
+            v.on_key(.Escape, ui.Mods {}, Msg.CancelValue)
+        }
+    }
+}
+
+priv fn note_width(text: str, size: f32) -> f32 { hemaform.label_width(text, size.to_f64()).to_f32() }
+
+priv fn sheet_dimension(mut out: Vec<SheetMark>, mut words: Vec<SheetWord>, from: ui.canvas.Pt, to: ui.canvas.Pt, a: ui.canvas.Pt, b: ui.canvas.Pt, value: i64, ink: ui.Color) {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let length = (dx * dx + dy * dy).sqrt()
+    if length < 1.0 { return }
+    let ux = dx / length
+    let uy = dy / length
+    sheet_stroke(mut out, from.x, from.y, to.x, to.y, 0.75, ink)
+    for (end, source) in [(from, a), (to, b)] {
+        let wx = end.x - source.x
+        let wy = end.y - source.y
+        let reach = (wx * wx + wy * wy).sqrt()
+        if reach > 6.0 {
+            let near = 4.0 / reach
+            let past = 3.0 / reach
+            sheet_stroke(mut out, source.x + wx * near, source.y + wy * near, end.x + wx * past, end.y + wy * past, 0.75, sheet_edge())
+        }
+        sheet_tick(mut out, end.x, end.y)
+    }
+    let x = (from.x + to.x) * 0.5
+    let y = (from.y + to.y) * 0.5
+    let text = "$value"
+    if uy.abs() > ux.abs() {
+        if length < 14.0 { return }
+        let out_by = text.len().to_f32() * 3.3 + 5.0
+        let side: f32 = if a.x >= from.x { -out_by } else { out_by }
+        sheet_label(mut words, move text, [(x + side, y), (x - side, y), (x + side, y - length * 0.3), (x + side, y + length * 0.3)], ink)
+    } else if (sheet_digits(value) * 7).to_f32() <= length {
+        let lean = if ux.abs() > 0.001 { uy / ux } else { 0.0f32 }
+        sheet_label(mut words, move text, [(x + lean * 9.0, y - 9.0), (x - lean * 9.0, y + 9.0), (x - length * 0.25, y - 9.0 - lean * length * 0.25), (x + length * 0.25, y - 9.0 + lean * length * 0.25)], ink)
+    }
+}
+
+priv fn sheet_chains(mut out: Vec<SheetMark>, mut words: Vec<SheetWord>, b: hemaform.Building, cam: Camera, f: SheetFit, w: f32) -> bool {
+    let chains = hemaform.exterior_chains(b, cam.level)
+    let e = f.extent
+    let low = sheet_corner(f, e.left, e.low)
+    let high = sheet_corner(f, e.right, e.high)
+    for chain in chains {
+        let flat = chain.side % 2 == 0
+        let tier = chain.tier.to_f32()
+        let away: f32 = match chain.side { 0 => 16.0 + tier * 20.0, 2 => 10.0, _ => 8.0 + tier * 44.0 }
+        let edge = match chain.side { 0 => low.y, 1 => low.x, 2 => high.y, _ => high.x }
+        let line = if chain.side == 0 || chain.side == 3 { edge + away } else { edge - away }
+        for i in 1..chain.marks.len() {
+            let first = chain.marks[i - 1]
+            let second = chain.marks[i]
+            let p = if flat { sheet_corner(f, first, 0).x } else { sheet_corner(f, 0, first).y }
+            let q = if flat { sheet_corner(f, second, 0).x } else { sheet_corner(f, 0, second).y }
+            let (from, to, a, c) = if flat {
+                (ui.canvas.Pt.new(p, line), ui.canvas.Pt.new(q, line), ui.canvas.Pt.new(p, edge), ui.canvas.Pt.new(q, edge))
+            } else {
+                (ui.canvas.Pt.new(line, p), ui.canvas.Pt.new(line, q), ui.canvas.Pt.new(edge, p), ui.canvas.Pt.new(edge, q))
+            }
+            sheet_dimension(mut out, mut words, from, to, a, c, second - first, sheet_steel())
+        }
+    }
+    !chains.is_empty()
+}
+
+priv fn sheet_compass(mut out: Vec<SheetMark>, mut words: Vec<SheetWord>, f: SheetFit, h: f32) {
+    if !(f.scale > 0.0) || h < 120.0 { return }
+    let x: f32 = 18.0
+    let y = h - 10.0
+    let ink = sheet_steel()
+    sheet_stroke(mut out, x, y, x, y - 18.0, 1.0, ink)
+    sheet_stroke(mut out, x - 4.0, y - 11.0, x, y - 18.0, 1.0, ink)
+    sheet_stroke(mut out, x + 4.0, y - 11.0, x, y - 18.0, 1.0, ink)
+    note_word(mut words, x, y - 26.0, "N", 11.0, ui.FACE_SEMIBOLD, ink)
+    for step in [100i64, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000] {
+        let long = step.to_f32() * f.scale
+        if long < 50.0 { continue }
+        let left = x + 16.0
+        sheet_stroke(mut out, left, y - 2.0, left + long * 0.5, y - 2.0, 3.0, ink)
+        sheet_stroke(mut out, left + long * 0.5, y - 2.0, left + long, y - 2.0, 1.0, ink)
+        for tick in [left, left + long * 0.5, left + long] { sheet_stroke(mut out, tick, y - 6.0, tick, y + 1.0, 1.0, ink) }
+        let label = if step >= 1000 { "${step / 1000} m" } else { "0.${step / 100} m" }
+        note_word(mut words, left + long * 0.5, y - 13.0, move label, 11.0, ui.FACE_TABULAR_MONO, ink)
+        break
+    }
+}
+
+pub fn sheet_hover(mut v: ui.View<Msg>, size: ui.Size, b: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], cam: Camera, id: u64) {
+    if id == 0 || id == cam.selected || cam.mode != .Plan { return }
+    let .Some(f) = sheet_fit(b, blocks, solids, cam, size.w, size.h) else { return }
+    let marks: Vec<SheetMark> = []
+    let st = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(0xff4354, 0.75) }
+    if hemaform.element_footprint(b, id) is .Some(found) && found.level == cam.level {
+        let ring: Vec<ui.canvas.Pt> = [sheet_place(f, found.points[i]) for i in 0..found.ring]
+        sheet_ring(mut marks, ring.view_of(), st)
+    } else if b.objects is .Some(items) {
+        for item in items {
+            if item.id != id || item.level != cam.level { continue }
+            let ring: Vec<ui.canvas.Pt> = [sheet_place(f, p) for p in hemaform.item_footprint(item)]
+            sheet_ring(mut marks, ring.view_of(), st)
+        }
+    }
+    if note_index(b, id) is .Some(index) && note_copy(b, index) is .Some(n) && n.level == cam.level && n.kind != "dimension" && n.points.len() == 1 {
+        let at = sheet_place(f, hemaform.note_point(b, n.points[0]))
+        let width = if n.text is .Some(text) { note_width(text, NOTE_NAME_PT) } else { 0.0 }
+        sheet_chosen(mut marks, at, width + 14.0, 20.0)
+    }
+    if marks.is_empty() { return }
+    let all = marks.view_of()
+    v.stack("hover", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        v.canvas_static("outline", size) { mut c => sheet_emit(mut c, all, 0, all.len()) }
+    }
+}
+
+priv fn note_word(mut words: Vec<SheetWord>, x: f32, y: f32, move text: str, size: f32, face: u8, ink: ui.Color) {
+    words.push(SheetWord { x, y, text: move text, size, face, ink })
+}
+
+priv fn note_covers(words: [SheetWord], at: ui.canvas.Pt, width: f32) -> bool {
+    for word in words {
+        if (word.x - at.x).abs() * 2.0 < note_width(word.text, word.size) + width && (word.y - at.y).abs() < (word.size + NOTE_NAME_PT) * 0.5 { return true }
+    }
+    false
+}
+
+priv fn sheet_rooms(mut out: Vec<SheetMark>, mut words: Vec<SheetWord>, b: hemaform.Building, cam: Camera, f: SheetFit) {
+    let tags = hemaform.room_tags(b, cam.level)
+    if tags.is_empty() { return }
+    let obstacles = hemaform.label_obstacles(b, cam.level)
+    for tag in tags {
+        let across = std.num.max(note_width(tag.name, NOTE_NAME_PT), if tag.area >= 0 { 56.0 } else { 0.0 })
+        let down: f32 = if tag.name.is_empty() || tag.area < 0 { 14.0 } else { 30.0 }
+        let at = sheet_place(f, hemaform.label_spot(obstacles.view_of(), tag, (across / f.scale).to_f64(), (down / f.scale).to_f64()))
+        let wide = tag.wide.to_f32() * f.scale - 4.0
+        let tall = tag.tall.to_f32() * f.scale
+        let area = if tag.area >= 0 { hemaform.room_area_text(tag.area) } else { "" }
+        let fits = !area.is_empty() && note_width(area, NOTE_AREA_PT) <= wide
+        let chosen = tag.note != 0 && tag.note == cam.selected
+        if tag.name.is_empty() {
+            if fits && tall >= 13.0 { note_word(mut words, at.x, at.y, move area, NOTE_AREA_PT, ui.FACE_TABULAR_MONO, sheet_muted()) }
+            continue
+        }
+        if wide < 16.0 || tall < 9.0 {
+            if chosen { sheet_chosen(mut out, at, 16.0, 16.0) }
+            continue
+        }
+        let (lines, fitted) = hemaform.label_fit(tag.name, NOTE_NAME_PT.to_f64(), wide.to_f64())
+        let size = std.num.max(fitted.to_f32(), 7.0)
+        let step = size + 2.0
+        let under = fits && tall >= step * lines.len().to_f32() + 14.0
+        let high = step * lines.len().to_f32() + if under { 14.0f32 } else { 0.0 }
+        let top = at.y - high * 0.5 + step * 0.5
+        if chosen { sheet_chosen(mut out, at, std.num.min(wide, note_width(tag.name, NOTE_NAME_PT)) + 12.0, high + 4.0) }
+        for row in 0..lines.len() {
+            note_word(mut words, at.x, top + row.to_f32() * step, lines[row].clone(), size, ui.FACE_SEMIBOLD, if chosen { sheet_red() } else { sheet_ivory() })
+        }
+        if under { note_word(mut words, at.x, top + lines.len().to_f32() * step, move area, NOTE_AREA_PT, ui.FACE_TABULAR_MONO, sheet_steel()) }
+    }
+}
+
+priv fn sheet_chosen(mut out: Vec<SheetMark>, at: ui.canvas.Pt, w: f32, h: f32) {
+    sheet_outline(mut out, SheetBox { left: at.x - w * 0.5, top: at.y - h * 0.5, w, h }, ui.canvas.StrokeStyle { width: 1.0, ink: sheet_red() })
+}
+
+priv fn sheet_cut_line(mut out: Vec<SheetMark>, mut words: Vec<SheetWord>, cam: Camera, f: SheetFit, w: f32, h: f32) {
+    let at = cut_at(cam, f)
+    if at < 0.0 || at > (if cam.cut_x { w } else { h }) { return }
+    let (from, to) = cut_span(cam, f, w, h)
+    if from >= to { return }
+    let look: f32 = if cam.cut_x == cam.flip { -1.0 } else { 1.0 }
+    let ink = sheet_cut_ink()
+    let st = ui.canvas.StrokeStyle { width: 1.25, ink, caps: ui.CAP_DASH, dash_period: 14.0, dash_duty: 0.65 }
+    if cam.cut_x { sheet_style(mut out, at, from, at, to, st) } else { sheet_style(mut out, from, at, to, at, st) }
+    for end in [from, to] {
+        let x = if cam.cut_x { at } else { end }
+        let y = if cam.cut_x { end } else { at }
+        let dx = if cam.cut_x { look } else { 0.0f32 }
+        let dy = if cam.cut_x { 0.0f32 } else { look }
+        let tip = ui.canvas.Pt.new(x + dx * 15.0, y + dy * 15.0)
+        sheet_stroke(mut out, x, y, tip.x, tip.y, 1.5, ink)
+        out.push(.Tri { a: tip, b: ui.canvas.Pt.new(tip.x - dx * 7.0 - dy * 4.0, tip.y - dy * 7.0 - dx * 4.0), c: ui.canvas.Pt.new(tip.x - dx * 7.0 + dy * 4.0, tip.y - dy * 7.0 + dx * 4.0), ink })
+        note_word(mut words, x - dx * 9.0, y - dy * 9.0, "A", 11.0, ui.FACE_SEMIBOLD, ink)
+    }
+}
+
+priv fn annotate_marks(mut out: Vec<SheetMark>, mut words: Vec<SheetWord>, b: hemaform.Building, cam: Camera, f: SheetFit, w: f32, h: f32) {
+    if b.has_solids() || !b.walls.is_empty() || !b.plates.is_empty() { sheet_cut_line(mut out, mut words, cam, f, w, h) }
+    sheet_rooms(mut out, mut words, b, cam, f)
+    let .Some(notes) = b.notes else { return }
+    let widest = (f.extent.right - f.extent.left).to_f32() * f.scale + CUT_MARGIN * 2.0
+    for n in notes {
+        if n.level != cam.level || !n.valid() { continue }
+        let chosen = n.id == cam.selected
+        if n.kind == "dimension" {
+            for run in hemaform.dimension_runs(b, n) {
+                sheet_dimension(mut out, mut words, sheet_place(f, run.from), sheet_place(f, run.to), sheet_place(f, run.start), sheet_place(f, run.end), run.value,
+                    if chosen { sheet_red() } else { sheet_steel() })
+            }
+        } else if n.kind == "text" && n.text is .Some(text) {
+            let width = note_width(text, NOTE_NAME_PT)
+            let at = sheet_place(f, hemaform.note_point(b, n.points[0]))
+            if !chosen && (width > widest || note_covers(words.view_of(), at, width)) { continue }
+            if chosen { sheet_chosen(mut out, at, width + 12.0, 18.0) }
+            note_word(mut words, at.x, at.y, text.clone(), NOTE_NAME_PT, ui.FACE_REGULAR, if chosen { sheet_red() } else { sheet_ivory() })
+        }
+    }
+}
+
+priv fn note_under(b: hemaform.Building, n: hemaform.Note, f: SheetFit, x: f32, y: f32) -> bool {
+    if n.kind == "dimension" {
+        for run in hemaform.dimension_runs(b, n) {
+            let from = sheet_place(f, run.from)
+            let to = sheet_place(f, run.to)
+            if sheet_apart(from, to, x, y) <= NOTE_SLOP * NOTE_SLOP { return true }
+            if (x - (from.x + to.x) * 0.5).abs() <= 14.0 && (y - (from.y + to.y) * 0.5).abs() <= 12.0 { return true }
+        }
+        return false
+    }
+    if n.points.len() != 1 { return false }
+    let at = sheet_place(f, hemaform.note_point(b, n.points[0]))
+    let width = if n.text is .Some(text) { note_width(text, NOTE_NAME_PT) } else { 0.0 }
+    let half = std.num.max(width, if n.kind == "room" { note_width("00.00 m2", NOTE_AREA_PT) } else { 0.0 }) * 0.5 + 4.0
+    let tall: f32 = if n.kind == "room" { 15.0 } else { 9.0 }
+    (x - at.x).abs() <= half && (y - at.y).abs() <= tall
+}
+
+priv fn annotate_hit(b: hemaform.Building, cam: Camera, f: SheetFit, x: f32, y: f32) -> u64 {
+    let .Some(notes) = b.notes else { return 0 }
+    for i in 0..notes.len() {
+        let j = notes.len() - 1 - i
+        if notes[j].level == cam.level && notes[j].valid() && note_under(b, notes[j], f, x, y) { return notes[j].id }
+    }
+    0
+}

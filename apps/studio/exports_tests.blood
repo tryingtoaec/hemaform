@@ -1,0 +1,228 @@
+namespace studio
+
+priv fn export_send(mut s: Studio, move event: ExportEvent) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, trace.Gpu } {
+    let cmds = ui.Cmds.new<Msg>()
+    export_update(mut s, move event, mut cmds)
+}
+
+priv fn export_drain(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, trace.Gpu } {
+    while s.exports.run is .Some(_) { export_send(mut s, .Tick) }
+}
+
+priv fn export_staging() -> str needs { std.sys.Process } { "out/.hemaform-export-${std.sys.Process.pid()}" }
+
+priv fn export_studio(sample: str) -> Studio needs { std.sys.Env, std.sys.Fs } fails { std.json.Bad, hemaform.BuildingError } {
+    let s = load_model("model/house.json", sample.clone())?
+    export_open(mut s)
+    s.exports.folder = "out"
+    s.exports.no_gpu = true
+    s
+}
+
+test "export files are named after the base name, level and elevation side" {
+    provide { std.sys.Host } {
+        let sample = std.sys.Fs.read_text("examples/courtyard.json")?
+        provide { std.sys.MemFs } {
+            let s = export_studio(sample)?
+            assert s.exports.base == "house"
+            s.exports.base = "  casa "
+            s.exports.picks = export_bit(.Dxf) | export_bit(.Elevation) | export_bit(.Render)
+            let names: Vec<str> = []
+            for file in export_files(s.exports, s.building) { names.push(file.name.clone()) }
+            assert std.text.join(names, " ") == "casa-level-1.dxf casa-level-2.dxf casa-elevation-north.svg casa-elevation-south.svg casa-elevation-east.svg casa-elevation-west.svg casa-render.png"
+            assert export_key("/tmp/Casa \"A\": 2.json") == "Casa A 2"
+            for bad in ["", "..", "a/b", "a\\b"] { assert !export_name_valid(bad) }
+        }
+    }
+}
+
+test "existing files are replaced only after confirmation" {
+    provide { std.sys.Host } {
+        let sample = std.sys.Fs.read_text("examples/courtyard.json")?
+        provide { std.sys.MemFs, std.tasks.PoolTasks, trace.Gpu } {
+            std.sys.Fs.make_dir_all("out")?
+            std.sys.write_text("out/house-rooms.csv", "old")?
+            let s = export_studio(sample)?
+            s.exports.picks = export_bit(.Rooms) | export_bit(.Schedule)
+            export_send(mut s, .Start { aspect: 1.5 })
+            assert s.exports.run is .None
+            assert s.exports.replacing.len() == 1
+            assert std.sys.Fs.read_text("out/house-rooms.csv")? == "old"
+            assert !std.sys.Fs.exists("out/house-openings.csv")?
+            export_send(mut s, .Replace { aspect: 1.5 })
+            export_drain(mut s)
+            assert std.sys.Fs.read_text("out/house-rooms.csv")? == hemaform.rooms_csv(s.building)?
+            assert std.sys.Fs.read_text("out/house-openings.csv")? == hemaform.schedule_csv(s.building)
+            assert !std.sys.Fs.exists(export_staging())?
+            assert s.exports.notice == "Exported 2 files"
+        }
+    }
+}
+
+test "unsaved edits are exported and a failing format is reported without stopping the others" {
+    provide { std.sys.Host } {
+        let sample = std.sys.Fs.read_text("examples/courtyard.json")?
+        provide { std.sys.MemFs, std.tasks.PoolTasks, trace.Gpu } {
+            std.sys.Fs.make_dir_all("model")?
+            std.sys.write_text("model/house.json", sample)?
+            let s = export_studio(sample)?
+            adjust(mut s, 302, "width", 1000)?
+            s.cam.cut = 150000
+            s.exports.picks = export_bit(.Section) | export_bit(.Schedule)
+            export_send(mut s, .Start { aspect: 1.5 })
+            export_drain(mut s)
+            assert s.exports.results.len() == 2
+            assert s.exports.results[0].error.starts_with("Nothing to draw at section cut")
+            assert !std.sys.Fs.exists("out/house-section.svg")?
+            let written = std.sys.Fs.read_text("out/house-openings.csv")?
+            assert written == hemaform.schedule_csv(s.building)
+            assert written.len() == s.exports.results[1].bytes
+            assert s.exports.notice == "Exported 1 file, 1 failed"
+            assert s.dirty
+            assert std.sys.Fs.read_text("model/house.json")? == sample
+        }
+    }
+}
+
+test "an unusable destination is reported before anything runs" {
+    provide { std.sys.Host } {
+        let sample = std.sys.Fs.read_text("examples/courtyard.json")?
+        provide { std.sys.MemFs, std.tasks.PoolTasks, trace.Gpu } {
+            std.sys.write_text("out", "a file")?
+            let s = export_studio(sample)?
+            export_send(mut s, .Start { aspect: 1.5 })
+            assert s.exports.run is .None
+            assert s.exports.notice == "Cannot write to out"
+            s.exports.base = "a/b"
+            export_send(mut s, .Start { aspect: 1.5 })
+            assert s.exports.notice == "Enter a file name without slashes."
+        }
+    }
+}
+
+test "cancel and quit remove staged files and leave the folder unchanged" {
+    provide { std.sys.Host } {
+        let sample = std.sys.Fs.read_text("examples/courtyard.json")?
+        provide { std.sys.MemFs, std.tasks.PoolTasks, trace.Gpu } {
+            let s = export_studio(sample)?
+            s.exports.picks = export_bit(.Rooms) | export_bit(.Schedule)
+            export_send(mut s, .Start { aspect: 1.5 })
+            export_send(mut s, .Tick)
+            assert std.sys.Fs.exists("${export_staging()}/house-rooms.csv")?
+            export_send(mut s, .Cancel)
+            assert s.exports.run is .None
+            assert !std.sys.Fs.exists(export_staging())?
+            assert !std.sys.Fs.exists("out/house-rooms.csv")?
+            export_send(mut s, .Start { aspect: 1.5 })
+            export_send(mut s, .Tick)
+            export_close(mut s)
+            assert !std.sys.Fs.exists(export_staging())?
+            assert !std.sys.Fs.exists("out/house-rooms.csv")?
+        }
+    }
+}
+
+test "the render has the view's aspect and camera and reports its file size" {
+    provide { std.sys.Host } {
+        let sample = std.sys.Fs.read_text("examples/courtyard.json")?
+        provide { std.sys.MemFs, std.tasks.PoolTasks, trace.Gpu } {
+            let s = export_studio(sample)?
+            s.photo_nav.parallel = true
+            s.photo_nav.turn = 0.4
+            let (width, height) = export_size(1920, 1.5)
+            assert width == 1920 && height == 1280
+            let scene = export_scene(s, width, height)?
+            assert scene.parallel is .Some(true)
+            s.exports.picks = export_bit(.Render)
+            s.exports.width = 96
+            s.exports.samples = 2
+            export_send(mut s, .Start { aspect: 1.5 })
+            export_drain(mut s)
+            let png = std.sys.Fs.read("out/house-render.png")?
+            assert png[1] == 'P' && png[19] == 96 && png[23] == 64
+            assert s.exports.results[0].bytes == png.len()
+            s.photo = false
+            export_send(mut s, .Replace { aspect: 1.5 })
+            export_drain(mut s)
+            let clay = std.sys.Fs.read("out/house-render.png")?
+            assert std.sys.decode_utf8_lossy(clay) != std.sys.decode_utf8_lossy(png)
+            s.cam.roofs = false
+            export_send(mut s, .Replace { aspect: 1.5 })
+            export_drain(mut s)
+            assert std.sys.decode_utf8_lossy(std.sys.Fs.read("out/house-render.png")?) != std.sys.decode_utf8_lossy(clay)
+        }
+    }
+}
+
+test "the sliced PNG encoder writes one zlib stream that decodes to the filtered rows" {
+    provide { std.sys.Host } {
+        let width: u64 = 640
+        let height: u64 = 90
+        let rgb: Vec<u8> = Vec.with_capacity(width * height * 3)
+        for i in 0..width * height * 3 {
+            let noise = ((i * 2654435761) >> 13u32) & 255
+            rgb.push(if i < width * height { noise.to_u8() } else { (i / 4096).to_u8() })
+        }
+        let png = export_png(width, height, rgb.clone())
+        let steps: u64 = 1
+        while !export_encode(mut png, 0) { steps += 1 }
+        assert steps > 1
+        let file = png.out.view_of()
+        let data: Vec<u8> = []
+        let at: u64 = 8
+        while at < file.len() {
+            let size = (file[at].to_u64() << 24u32) | (file[at + 1].to_u64() << 16u32) | (file[at + 2].to_u64() << 8u32) | file[at + 3].to_u64()
+            if file[at + 4] == 'I' && file[at + 5] == 'D' && file[at + 6] == 'A' {
+                for i in 0..size { data.push(file[at + 8 + i]) }
+            }
+            at += size + 12
+        }
+        let lines = std.compress.deflate.inflate_zlib(data.view_of(), std.compress.deflate.Options.default())?
+        let stride = width * 3
+        assert lines.len() == height * (stride + 1)
+        for y in 0..height {
+            assert lines[y * (stride + 1)] == 2
+            for i in 0..stride {
+                let above: u8 = if y == 0 { 0u8 } else { rgb[(y - 1) * stride + i] }
+                assert lines[y * (stride + 1) + 1 + i].wrapping_add(above) == rgb[y * stride + i]
+            }
+        }
+    }
+}
+
+test "the folder picked in the browser is used until another model is opened" {
+    provide { std.sys.Host } {
+        let sample = std.sys.Fs.read_text("examples/courtyard.json")?
+        provide { std.sys.MemFs, std.tasks.PoolTasks, trace.Gpu } {
+            let s = export_studio(sample)?
+            s.files.chosen = .Some("picked")
+            s.exports.picks = export_bit(.Rooms)
+            export_send(mut s, .Start { aspect: 1.5 })
+            export_drain(mut s)
+            assert std.sys.Fs.exists("picked/house-rooms.csv")?
+            assert !std.sys.Fs.exists("out/house-rooms.csv")?
+            s.path = "other/villa.json"
+            export_open(mut s)
+            assert s.exports.base == "villa"
+            assert s.files.chosen is .None
+        }
+    }
+}
+
+test "an unsaved project exports to the documents folder, creating it" {
+    provide { std.sys.Host } {
+        let sample = std.sys.Fs.read_text("examples/courtyard.json")?
+        provide { std.sys.MemFs, std.tasks.PoolTasks, trace.Gpu } {
+            let s = export_studio(sample)?
+            s.path = ""
+            s.files.user = "/home/ana"
+            export_open(mut s)
+            assert s.exports.folder == "/home/ana/Documents/Hemaform"
+            assert files_short(export_folder(s), s.files.user) == "~/Documents/Hemaform"
+            s.exports.picks = export_bit(.Rooms)
+            export_send(mut s, .Start { aspect: 1.5 })
+            export_drain(mut s)
+            assert std.sys.Fs.exists("/home/ana/Documents/Hemaform/house-rooms.csv")?
+        }
+    }
+}

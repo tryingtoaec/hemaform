@@ -1,0 +1,856 @@
+namespace studio
+
+priv const EXPORT_TICK_NS: i64 = 10_000_000
+priv const EXPORT_SLICE_NS: u64 = 40_000_000
+priv const EXPORT_ROWS: u64 = 32
+priv const EXPORT_NAME_BYTES: u64 = 120
+priv const EXPORT_CARD: f32 = 580.0
+priv const EXPORT_TILE: u64 = 1024
+priv const EXPORT_RAYS: u64 = 8_388_608
+priv const EXPORT_STRIP: u64 = 16_384
+priv const EXPORT_RENDERED: f32 = 0.9
+priv const EXPORT_LINE: f32 = 28.0
+
+@derive(Copy, Eq)
+pub enum ExportKind { Pdf, Dxf, Plan, Section, Elevation, Ifc, Glb, Obj, Quantities, Rooms, Schedule, Render }
+
+priv const EXPORT_KINDS: [ExportKind; 12] = [
+    .Pdf, .Dxf, .Plan, .Section, .Elevation, .Ifc, .Glb, .Obj, .Quantities, .Rooms, .Schedule, .Render,
+]
+
+priv struct ExportFile { kind: ExportKind, level: u64 = 0, side: str = "", name: str }
+
+pub struct ExportResult { name: str, bytes: u64 = 0, error: str = "" }
+
+pub struct ExportRender {
+    gpu: Option<trace.Tracer> = .None,
+    tree: hemaform.RayIndex,
+    scene: hemaform.RenderScene,
+    width: u64,
+    height: u64,
+    samples: u64,
+    clay: bool,
+    exposure: Option<hemaform.Exposure> = .None,
+    rgb: Vec<u8> = [],
+    tile: u64 = 0,
+    traced: u64 = 0,
+}
+
+pub struct ExportPng {
+    width: u64,
+    height: u64,
+    rgb: Vec<u8>,
+    out: Vec<u8>,
+    row: u64 = 0,
+    adler: u32 = 1,
+}
+
+pub struct ExportRun {
+    folder: str,
+    staging: str,
+    building: hemaform.Building,
+    blocks: Vec<hemaform.Block>,
+    solids: Vec<hemaform.Solid>,
+    cut: i64,
+    key: str,
+    files: Vec<ExportFile>,
+    next: u64 = 0,
+    render: Option<ExportRender> = .None,
+    png: Option<ExportPng> = .None,
+}
+
+pub struct Exports {
+    open: bool = false,
+    folder: str = "",
+    base: str = "",
+    picks: u64 = 0b1000_0000_0001,
+    width: u64 = 1920,
+    samples: u64 = 128,
+    source: Option<str> = .None,
+    no_gpu: bool = false,
+    replacing: Vec<str> = [],
+    notice: str = "",
+    report: bool = false,
+    results: Vec<ExportResult> = [],
+    progress: f32 = 0.0,
+    run: Option<ExportRun> = .None,
+}
+
+pub enum ExportEvent {
+    Open,
+    Quick { kind: ExportKind },
+    Close,
+    Back,
+    Browse,
+    Name { text: str },
+    Pick { kind: ExportKind },
+    PickAll { on: bool },
+    Width { px: u64 },
+    Samples { count: u64 },
+    Start { aspect: f32 },
+    Replace { aspect: f32 },
+    Keep,
+    Cancel,
+    Tick,
+    Reveal,
+}
+
+priv fn export_bit(kind: ExportKind) -> u64 {
+    for i in 0..EXPORT_KINDS.len() {
+        if EXPORT_KINDS[i] == kind { return 1u64 << i.to_u32() }
+    }
+    0
+}
+
+priv fn export_picked(e: Exports, kind: ExportKind) -> bool { e.picks & export_bit(kind) != 0 }
+
+priv fn export_title(kind: ExportKind) -> str {
+    match kind {
+        .Pdf => "PDF drawing set",
+        .Dxf => "DXF per level",
+        .Plan => "SVG plans",
+        .Section => "SVG section",
+        .Elevation => "SVG elevations",
+        .Ifc => "IFC4 model",
+        .Glb => "GLB model",
+        .Obj => "OBJ model",
+        .Quantities => "Quantities CSV",
+        .Rooms => "Rooms CSV",
+        .Schedule => "Door and window schedule",
+        .Render => "PNG render of the 3D view",
+    }
+}
+
+priv fn export_names(mut files: Vec<ExportFile>, b: hemaform.Building, kind: ExportKind, base: str) {
+    match kind {
+        .Pdf => files.push(ExportFile { kind, name: "$base-drawings.pdf" }),
+        .Dxf => for level in b.levels { files.push(ExportFile { kind, level: level.id, name: "$base-level-${level.id}.dxf" }) },
+        .Plan => for level in b.levels { files.push(ExportFile { kind, level: level.id, name: "$base-level-${level.id}-plan.svg" }) },
+        .Section => files.push(ExportFile { kind, name: "$base-section.svg" }),
+        .Elevation => for side in ["north", "south", "east", "west"] {
+            files.push(ExportFile { kind, side: side.clone(), name: "$base-elevation-$side.svg" })
+        },
+        .Ifc => files.push(ExportFile { kind, name: "$base.ifc" }),
+        .Glb => files.push(ExportFile { kind, name: "$base.glb" }),
+        .Obj => files.push(ExportFile { kind, name: "$base.obj" }),
+        .Quantities => files.push(ExportFile { kind, name: "$base-quantities.csv" }),
+        .Rooms => files.push(ExportFile { kind, name: "$base-rooms.csv" }),
+        .Schedule => files.push(ExportFile { kind, name: "$base-openings.csv" }),
+        .Render => files.push(ExportFile { kind, name: "$base-render.png" }),
+    }
+}
+
+priv fn export_files(e: Exports, b: hemaform.Building) -> Vec<ExportFile> {
+    let files: Vec<ExportFile> = []
+    for kind in EXPORT_KINDS {
+        if export_picked(e, kind) { export_names(mut files, b, kind, e.base.trim()) }
+    }
+    files
+}
+
+priv fn export_name_valid(name: str) -> bool {
+    if name == "" || name == "." || name == ".." || name.len() > EXPORT_NAME_BYTES { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 32 || c == '/' || c == '\\' || c == 127 { return false }
+    }
+    true
+}
+
+priv fn export_stem(path: str) -> str {
+    let file = std.path.file_name(path) catch { _ => "house" }
+    let stem = std.text.strip_suffix(file, ".json") ?? file
+    stem.clone()
+}
+
+priv fn export_parent(path: str) -> str needs { std.sys.Fs } {
+    let parent = std.path.parent(path) catch { _ => "." }
+    let folder = if parent == "" { "." } else { move parent }
+    std.sys.Fs.resolve(folder) catch { _ => folder.clone() }
+}
+
+priv fn export_key(path: str) -> str {
+    let stem = export_stem(path)
+    let out: Vec<u8> = []
+    for i in 0..stem.len() {
+        let c = stem.byte(i)
+        if c >= 32 && c < 127 && c != '"' && c != '\'' && c != ':' && c != '\\' { out.push(c) }
+    }
+    if out.is_empty() { return "hemaform-project" }
+    std.sys.decode_utf8_lossy(out)
+}
+
+priv fn export_folder(s: Studio) -> str {
+    if s.files.chosen is .Some(folder) { return folder.clone() }
+    s.exports.folder.clone()
+}
+
+priv fn export_open(mut s: Studio) needs { std.sys.Env, std.sys.Fs } {
+    s.exports.open = true
+    if s.exports.run is .Some(_) { return }
+    s.exports.report = false
+    s.exports.replacing.clear()
+    s.exports.notice = ""
+    let same = if s.exports.source is .Some(path) { path == s.path } else { false }
+    if !same {
+        s.exports.source = .Some(s.path.clone())
+        if s.files.user == "" { s.files.user = files_user() }
+        s.exports.folder = if s.path == "" { files_start_folder(s) } else { export_parent(s.path) }
+        s.exports.base = export_stem(s.path)
+        s.files.chosen = .None
+    }
+}
+
+priv fn export_update(mut s: Studio, move event: ExportEvent, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, trace.Gpu } {
+    match move event {
+        .Open => export_open(mut s),
+        .Quick { kind } => {
+            export_open(mut s)
+            if s.exports.run is .Some(_) { return }
+            s.exports.picks = export_bit(kind)
+            if kind != .Render { export_start(mut s, mut cmds, 1.0, false) }
+        },
+        .Close => if s.exports.run is .None { s.exports.open = false },
+        .Back => if s.exports.run is .None { s.exports.report = false; s.exports.notice = "" },
+        .Browse => if s.exports.run is .None {
+            s.exports.folder = export_folder(s)
+            s.exports.replacing.clear()
+            files_update(mut s, .ChooseFolder { from: s.exports.folder.clone() }, mut cmds)
+        },
+        .Name { text } => { s.exports.base = move text; s.exports.replacing.clear() },
+        .Pick { kind } => { s.exports.picks = s.exports.picks ^ export_bit(kind); s.exports.replacing.clear() },
+        .PickAll { on } => {
+            s.exports.picks = if on { (1u64 << EXPORT_KINDS.len().to_u32()) - 1 } else { 0 }
+            s.exports.replacing.clear()
+        },
+        .Width { px } => s.exports.width = px,
+        .Samples { count } => s.exports.samples = count,
+        .Start { aspect } => export_start(mut s, mut cmds, aspect, false),
+        .Replace { aspect } => export_start(mut s, mut cmds, aspect, true),
+        .Keep => s.exports.replacing.clear(),
+        .Cancel => if s.exports.run is .Some(_) {
+            export_abandon(mut s)
+            s.exports.results.clear()
+            s.exports.report = false
+            s.exports.progress = 0.0
+            s.exports.notice = "Export cancelled. No files were changed."
+        },
+        .Tick => export_tick(mut s, mut cmds),
+        .Reveal => export_reveal(mut s),
+    }
+}
+
+priv fn export_close(mut s: Studio) needs { std.sys.Fs, trace.Gpu } {
+    export_abandon(mut s)
+}
+
+priv fn export_release(mut render: ExportRender) needs { trace.Gpu } {
+    if move render.gpu.take() is .Some(tracer) { tracer.close() }
+}
+
+priv fn export_abandon(mut s: Studio) needs { std.sys.Fs, trace.Gpu } {
+    let slot = s.exports.run.take()
+    let .Some(run) = move slot else { return }
+    if move run.render.take() is .Some(render) { export_release(mut render) }
+    export_discard(run.staging)
+}
+
+priv fn export_discard(staging: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(staging)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn export_wait(mut cmds: ui.Cmds<Msg>) {
+    cmds.after(std.time.Duration { ns: EXPORT_TICK_NS }, Msg.ExportEvent { event: .Tick })
+}
+
+priv fn export_start(mut s: Studio, mut cmds: ui.Cmds<Msg>, aspect: f32, replace: bool) needs { std.sys.Fs, std.sys.Process, trace.Gpu } {
+    if s.exports.run is .Some(_) { return }
+    s.exports.notice = ""
+    let base = s.exports.base.trim()
+    if !export_name_valid(base) {
+        s.exports.notice = "Enter a file name without slashes."
+        return
+    }
+    let folder = export_folder(s)
+    if folder == "" {
+        s.exports.notice = "Choose a destination folder."
+        return
+    }
+    let files = export_files(s.exports, s.building)
+    if files.is_empty() {
+        s.exports.notice = "Pick at least one format."
+        return
+    }
+    let existing: Vec<str> = []
+    let staging = std.path.join(folder, ".hemaform-export-${std.sys.Process.pid()}")
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        for file in files {
+            if std.sys.Fs.exists(std.path.join(folder, file.name))? { existing.push(file.name.clone()) }
+        }
+        if !replace && !existing.is_empty() {
+            s.exports.replacing = move existing
+            s.exports.report = false
+            return
+        }
+        if std.sys.Fs.exists(staging)? { std.sys.Fs.remove_tree(staging)? }
+        std.sys.Fs.create_dir(staging)?
+    } catch {
+        std.sys.IoError { .. } => {
+            s.exports.report = false
+            s.exports.notice = "Cannot write to ${files_short(folder, s.files.user)}"
+            return
+        },
+    }
+    s.exports.replacing.clear()
+    s.exports.results.clear()
+    s.exports.report = true
+    s.exports.progress = 0.0
+    let run = ExportRun {
+        folder: move folder, staging: move staging, building: s.building.clone(), blocks: s.blocks.clone(),
+        solids: s.solids.clone(), cut: s.cam.cut, key: export_key(s.path), files: move files,
+    }
+    for file in run.files {
+        if file.kind == .Render {
+            try { run.render = .Some(export_prepare(mut s, aspect)?) } catch {
+                std.sys.IoError { .. } | std.json.Bad { .. } => s.exports.notice = "Cannot read the scene file beside the model.",
+                std.Malformed {} => s.exports.notice = "The scene file or geometry cannot be rendered.",
+                trace.TraceError.Adapter | trace.TraceError.Device | trace.TraceError.Pipeline
+                | trace.TraceError.Scene | trace.TraceError.Frame | trace.TraceError.Gpu => s.exports.notice = "The GPU could not render this scene.",
+            }
+        }
+    }
+    s.exports.run = .Some(move run)
+    export_wait(mut cmds)
+}
+
+priv fn export_size(width: u64, aspect: f32) -> (u64, u64) {
+    let ratio = if aspect > 0.0 { std.num.clamp(aspect, 0.25, 4.0) } else { 16.0f32 / 9.0 }
+    (width, std.num.max((width.to_f32() / ratio + 0.5).to_u64(), 1u64))
+}
+
+priv fn export_scene(s: Studio, width: u64, height: u64) -> hemaform.RenderScene needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let scene = view_scene(s, width, height)?
+    if shows(s, .Orbit) && s.lens_scene is .Some(shown) {
+        scene.eye = shown.eye
+        scene.target = shown.target
+        scene.sun = shown.sun
+        scene.lens = shown.lens
+        scene.parallel = shown.parallel
+    }
+    scene
+}
+
+priv fn export_tracer(mut s: Studio, tree: hemaform.RayIndex) -> Option<trace.Tracer> needs { trace.Gpu } fails { trace.TraceError } {
+    if s.exports.no_gpu { return .None }
+    let opened: Option<trace.Tracer> = try { .Some(trace.Tracer.open()?) } catch { trace.TraceError.Adapter | trace.TraceError.Device => .None, _ => ? }
+    let .Some(tracer) = move opened else {
+        s.exports.no_gpu = true
+        return .None
+    }
+    let ready = false
+    try {
+        tracer.load(tree)?
+        tracer.light(hemaform.view_lamps(s.building).view_of())?
+        ready = true
+    } catch { _ => () }
+    if !ready {
+        tracer.close()
+        fail trace.TraceError.Gpu
+    }
+    .Some(move tracer)
+}
+
+priv fn export_prepare(mut s: Studio, aspect: f32) -> ExportRender needs { std.sys.Fs, trace.Gpu } fails { std.sys.IoError, std.Malformed, std.json.Bad, trace.TraceError } {
+    let (width, height) = export_size(s.exports.width, aspect)
+    let scene = export_scene(s, width, height)?
+    let tree = hemaform.prepare_solids(s.building, s.blocks.view_of(), s.solids.view_of(), scene, s.cam.roofs)?
+    let gpu = export_tracer(mut s, tree)?
+    if gpu is .None && height > 4096 {
+        width = width * 4096 / height
+        height = 4096
+    }
+    let exposure: Option<hemaform.Exposure> = if gpu is .None { .Some(hemaform.Exposure.new(width, height)?) } else { .None }
+    let rgb: Vec<u8> = if gpu is .None { Vec.new() } else { Vec.filled(width * height * 3, 0u8) }
+    ExportRender {
+        gpu: move gpu, tree: move tree, scene: move scene, width, height, samples: s.exports.samples,
+        clay: !s.photo, exposure: move exposure, rgb: move rgb,
+    }
+}
+
+priv fn export_tiles(width: u64, height: u64) -> (u64, u64) {
+    ((width + EXPORT_TILE - 1) / EXPORT_TILE, (height + EXPORT_TILE - 1) / EXPORT_TILE)
+}
+
+priv fn export_trace(mut render: ExportRender) -> bool needs { std.sys.Clock, trace.Gpu } fails { trace.TraceError } {
+    let (across, down) = export_tiles(render.width, render.height)
+    let slot = render.gpu.take()
+    let .Some(tracer) = move slot else { fail trace.TraceError.Gpu }
+    let deadline = std.sys.Clock.now() + EXPORT_SLICE_NS
+    let broken = false
+    while render.tile < across * down {
+        let x = render.tile % across * EXPORT_TILE
+        let y = render.tile / across * EXPORT_TILE
+        let w = std.num.min(EXPORT_TILE, render.width - x)
+        let h = std.num.min(EXPORT_TILE, render.height - y)
+        let count = std.num.min(std.num.clamp(EXPORT_RAYS / (w * h), 1u64, 8u64), render.samples - render.traced)
+        let drawn: Option<Vec<u8>> = try {
+            .Some(tracer.draw_tile(render.scene, render.width, render.height, x, y, w, h, render.traced, count, render.clay, 0)?)
+        } catch { _ => .None }
+        let .Some(rgba) = move drawn else {
+            broken = true
+            break
+        }
+        render.traced += count
+        if render.traced >= render.samples {
+            for row in 0..h {
+                let to = ((y + row) * render.width + x) * 3
+                let from = row * w * 4
+                for col in 0..w {
+                    for k in 0u64..3 { render.rgb[to + col * 3 + k] = rgba[from + col * 4 + k] }
+                }
+            }
+            render.traced = 0
+            render.tile += 1
+        }
+        if std.sys.Clock.now() >= deadline { break }
+    }
+    render.gpu = .Some(move tracer)
+    if broken { fail trace.TraceError.Gpu }
+    render.tile == across * down
+}
+
+priv fn export_expose(mut render: ExportRender) -> bool needs { std.sys.Clock, std.tasks.Tasks } fails { std.Malformed } {
+    let slot = render.exposure.take()
+    let .Some(exposure) = move slot else { fail std.Malformed { at: 0 } }
+    let deadline = std.sys.Clock.now() + EXPORT_SLICE_NS
+    while exposure.count < render.samples {
+        let _ = hemaform.expose_view(render.tree, render.scene, mut exposure, render.clay, 0, EXPORT_ROWS)?
+        if std.sys.Clock.now() >= deadline { break }
+    }
+    let done = exposure.count >= render.samples
+    if done {
+        let rgba = exposure.develop()
+        let pixels = render.width * render.height
+        render.rgb.reserve(pixels * 3)
+        for i in 0..pixels {
+            for k in 0u64..3 { render.rgb.push(rgba[i * 4 + k]) }
+        }
+    }
+    render.traced = exposure.count
+    render.exposure = .Some(move exposure)
+    done
+}
+
+priv fn export_progress(render: ExportRender) -> f32 {
+    if render.exposure is .Some(held) {
+        return (held.count * held.height + held.row).to_f32() / (render.samples * held.height).to_f32()
+    }
+    let (across, down) = export_tiles(render.width, render.height)
+    (render.tile * render.samples + render.traced).to_f32() / (across * down * render.samples).to_f32()
+}
+
+priv fn export_chunk(mut out: Vec<u8>, kind: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let start = out.len()
+    for i in 0..kind.len() { out.push(kind.byte(i)) }
+    for value in data { out.push(value) }
+    let crc = std.hash.crc32(out.view_of()[start..out.len()])
+    out.push_u32_be(crc)
+}
+
+priv fn export_png(width: u64, height: u64, move rgb: Vec<u8>) -> ExportPng {
+    let header: Vec<u8> = Vec.with_capacity(13)
+    header.push_u32_be(width.to_u32())
+    header.push_u32_be(height.to_u32())
+    for value in [8u8, 2u8, 0u8, 0u8, 0u8] { header.push(value) }
+    let out: Vec<u8> = []
+    for value in [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8] { out.push(value) }
+    export_chunk(mut out, "IHDR", header.view_of())
+    ExportPng { width, height, rgb: move rgb, out: move out }
+}
+
+priv fn export_joins(mut packed: Vec<u8>, length: u64, zeros: u64) -> bool {
+    let start = packed.len()
+    for _ in 0..zeros { packed.push(0u8) }
+    packed.push(255u8)
+    packed.push(255u8)
+    let end = packed.len()
+    for value in [1u8, 0u8, 0u8, 255u8, 255u8] { packed.push(value) }
+    let back: Vec<u8> = Vec.with_capacity(length)
+    let joins = try {
+        let got = std.compress.deflate.inflate_consumed_into(packed.view_of(), std.compress.deflate.Options.default(), 32768, mut back)?
+        got.written == length && got.consumed == packed.len()
+    } catch { _ => false }
+    packed.truncate(if joins { end } else { start })
+    joins
+}
+
+priv fn export_deflate(lines: [u8], mut out: Vec<u8>) {
+    let packed = std.compress.deflate.deflate_level(lines, 1u8)
+    packed[0] = packed[0] & 254u8
+    if export_joins(mut packed, lines.len(), 2) || export_joins(mut packed, lines.len(), 3) {
+        for value in packed { out.push(value) }
+        return
+    }
+    let half = lines.len() / 2
+    export_deflate(lines[..half], mut out)
+    export_deflate(lines[half..], mut out)
+}
+
+priv fn export_encode(mut png: ExportPng, budget_ns: u64) -> bool needs { std.sys.Clock } {
+    let stride = png.width * 3
+    let strip = std.num.max(1u64, EXPORT_STRIP / (stride + 1))
+    let data: Vec<u8> = []
+    if png.row == 0 {
+        data.push(120u8)
+        data.push(156u8)
+    }
+    let lines: Vec<u8> = Vec.with_capacity(strip * (stride + 1))
+    let deadline = std.sys.Clock.now() + budget_ns
+    while png.row < png.height {
+        lines.truncate(0)
+        let last = std.num.min(png.height, png.row + strip)
+        for y in png.row..last {
+            lines.push(2u8)
+            for i in y * stride..(y + 1) * stride {
+                let above: u8 = if y == 0 { 0u8 } else { png.rgb[i - stride] }
+                lines.push(png.rgb[i].wrapping_sub(above))
+            }
+        }
+        png.adler = std.compress.deflate.adler32_from(png.adler, lines.view_of())
+        export_deflate(lines.view_of(), mut data)
+        png.row = last
+        if std.sys.Clock.now() >= deadline { break }
+    }
+    let done = png.row == png.height
+    if done {
+        for value in [1u8, 0u8, 0u8, 255u8, 255u8] { data.push(value) }
+        data.push_u32_be(png.adler)
+    }
+    export_chunk(mut png.out, "IDAT", data.view_of())
+    if done { export_chunk(mut png.out, "IEND", b"") }
+    done
+}
+
+priv fn export_write(run: ExportRun, file: ExportFile, path: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hemaform.BuildingError, hemaform.MeshError, std.Overflow } {
+    let b = run.building
+    let blocks = run.blocks.view_of()
+    if file.kind == .Glb {
+        let boxes = hemaform.render_boxes(b, blocks)
+        let bytes = hemaform.building_glb_solids(b, boxes.view_of(), run.solids.view_of())
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        return bytes.len()
+    }
+    let text = match file.kind {
+        .Pdf => hemaform.drawing_pdf(b, blocks, run.cut)?,
+        .Dxf => hemaform.level_dxf(b, blocks, file.level)?,
+        .Plan => hemaform.level_svg(b, blocks, file.level)?,
+        .Section => hemaform.section_svg(b, blocks, run.cut)?,
+        .Elevation => hemaform.elevation_svg(b, blocks, file.side)?,
+        .Ifc => hemaform.building_ifc(b, hemaform.IfcExport { key: run.key.clone(), timestamp: std.sys.Clock.wall() })?,
+        .Obj => hemaform.model_obj(b, blocks)?,
+        .Quantities => hemaform.building_csv(b, blocks)?,
+        .Rooms => hemaform.rooms_csv(b)?,
+        .Schedule => hemaform.schedule_csv(b),
+        .Glb | .Render => "",
+    }
+    std.sys.Fs.write_atomic(path, text)?
+    text.len()
+}
+
+priv fn export_tick(mut s: Studio, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, trace.Gpu } {
+    let slot = s.exports.run.take()
+    let .Some(run) = move slot else { return }
+    if run.next == run.files.len() {
+        export_commit(mut s, run)
+        return
+    }
+    let file = run.files[run.next].clone()
+    if file.kind == .Render {
+        if !export_picture(mut s, mut run) {
+            s.exports.run = .Some(move run)
+            export_wait(mut cmds)
+            return
+        }
+    } else {
+        let result = ExportResult { name: file.name.clone() }
+        try { result.bytes = export_write(run, file, std.path.join(run.staging, file.name))? } catch {
+            hemaform.BuildingError.Dimensions => result.error = match file.kind {
+                .Section | .Pdf => "Nothing to draw at section cut Y ${run.cut} mm",
+                .Dxf | .Plan => "Level ${file.level} has nothing to draw",
+                _ => "Nothing to export",
+            },
+            hemaform.BuildingError.Collision => result.error = "Elements overlap",
+            hemaform.BuildingError.Opening => result.error = "An opening does not fit its wall",
+            hemaform.BuildingError.MissingWall | hemaform.BuildingError.MissingLevel
+            | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate | hemaform.BuildingError.UnknownField
+            | hemaform.BuildingError.Conflict => result.error = "The building is not valid for this format",
+            hemaform.MeshError.NonpositiveDimension | std.Overflow {} => result.error = "Geometry is out of range",
+            std.sys.IoError { .. } => result.error = "Cannot write the file",
+        }
+        s.exports.results.push(move result)
+    }
+    run.next += 1
+    s.exports.progress = run.next.to_f32() / run.files.len().to_f32()
+    s.exports.run = .Some(move run)
+    export_wait(mut cmds)
+}
+
+priv fn export_picture(mut s: Studio, mut run: ExportRun) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, trace.Gpu } {
+    let name = run.files[run.next].name.clone()
+    let base = run.next.to_f32()
+    let total = run.files.len().to_f32()
+    let slot = run.png.take()
+    if move slot is .Some(png) {
+        let result = ExportResult { name: name.clone() }
+        if !export_encode(mut png, EXPORT_SLICE_NS) {
+            let part = EXPORT_RENDERED + (1.0 - EXPORT_RENDERED) * png.row.to_f32() / png.height.to_f32()
+            s.exports.progress = (base + part) / total
+            run.png = .Some(move png)
+            return false
+        }
+        try {
+            std.sys.Fs.write_atomic(std.path.join(run.staging, name), png.out.view_of())?
+            result.bytes = png.out.len()
+        } catch { std.sys.IoError { .. } => result.error = "Cannot write the file" }
+        s.exports.results.push(move result)
+        return true
+    }
+    let drawn = run.render.take()
+    let .Some(render) = move drawn else {
+        let reason = if s.exports.notice == "" { "The 3D view could not be rendered" } else { s.exports.notice.clone() }
+        s.exports.results.push(ExportResult { name: move name, error: move reason })
+        return true
+    }
+    let failure = ""
+    let done = false
+    if render.gpu is .Some(_) {
+        try { done = export_trace(mut render)? } catch {
+            trace.TraceError.Adapter | trace.TraceError.Device | trace.TraceError.Pipeline
+            | trace.TraceError.Scene | trace.TraceError.Frame | trace.TraceError.Gpu => failure = "The GPU render failed",
+        }
+    } else {
+        try { done = export_expose(mut render)? } catch {
+            std.Malformed {} => failure = "Invalid camera in the scene file",
+        }
+    }
+    if failure != "" {
+        export_release(mut render)
+        s.exports.results.push(ExportResult { name: move name, error: failure.clone() })
+        return true
+    }
+    s.exports.progress = (base + EXPORT_RENDERED * export_progress(render)) / total
+    if done {
+        export_release(mut render)
+        run.png = .Some(export_png(render.width, render.height, std.mem.replace(mut render.rgb, [])))
+    } else {
+        run.render = .Some(move render)
+    }
+    false
+}
+
+priv fn export_commit(mut s: Studio, run: ExportRun) needs { std.sys.Fs } {
+    let failed: u64 = 0
+    for i in 0..s.exports.results.len() {
+        if s.exports.results[i].error == "" {
+            let name = s.exports.results[i].name.clone()
+            try { std.sys.Fs.rename(std.path.join(run.staging, name), std.path.join(run.folder, name))? } catch {
+                std.sys.IoError { .. } => {
+                    s.exports.results[i].error = "Cannot replace the file"
+                    s.exports.results[i].bytes = 0
+                },
+            }
+        }
+        if s.exports.results[i].error != "" { failed += 1 }
+    }
+    export_discard(run.staging)
+    let written = s.exports.results.len() - failed
+    let noun = if written == 1 { "file" } else { "files" }
+    s.exports.progress = 1.0
+    s.exports.notice = if failed == 0 { "Exported $written $noun" } else { "Exported $written $noun, $failed failed" }
+    s.notice = s.exports.notice.clone()
+}
+
+priv fn export_reveal(mut s: Studio) needs { std.sys.Env, std.sys.Process } {
+    let command = std.sys.command("xdg-open")
+    std.sys.arg(mut command, export_folder(s))
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    options.stderr = .Null
+    options.detached = true
+    try {
+        let child = std.sys.spawn_io(command, options)?
+        match move child.detach() {
+            .Ok { .. } => (),
+            .Err { error } => {
+                let std.sys.IoDetachError { child: left, error: _ } = move error
+                left.abort()
+            },
+        }
+    } catch {
+        std.sys.IoError { .. } => s.exports.notice = "Could not start xdg-open. Open the folder by hand.",
+    }
+}
+
+priv fn export_bytes_label(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    if bytes < 1_000_000 { return "${(bytes + 500) / 1000} kB" }
+    let tenths = (bytes + 50_000) / 100_000
+    "${tenths / 10}.${tenths % 10} MB"
+}
+
+priv fn export_checkbox(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, box_on: ui.StyleId, box_off: ui.StyleId, index: u64) {
+    let kind = EXPORT_KINDS[index]
+    let on = export_picked(s.exports, kind)
+    let row = ui.Box { w: .Fill, h: .Fixed { pt: EXPORT_LINE }, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st.item }
+    v.row_at("kind", index, row) { mut v =>
+        v.on_click(.ExportEvent { event: .Pick { kind } })
+        v.rect("box", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: if on { box_on } else { box_off } })
+        v.text_box("title", export_title(kind), .Fill, .Hug, if on { st.label } else { st.context })
+    }
+}
+
+priv fn export_segments(mut v: ui.View<Msg>, st: InspectorStyles, key: str, label: str, values: [u64], current: u64, event: (u64) -> ExportEvent) {
+    v.row(key, ui.Box { h: .Fixed { pt: EXPORT_LINE }, gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("label", label, .Fixed { pt: 92.0 }, .Hug, st.label)
+        v.row("segments", ui.Box { style: st.segments, w: .Hug, h: .Hug, gap: 2.0, pad: ui.Insets.all(2.0) }) { mut v =>
+            for value in values {
+                v.button_box("$value", "$value", .Fixed { pt: 52.0 }, .Fixed { pt: 22.0 },
+                    if current == value { st.segment_on } else { st.segment }, Msg.ExportEvent { event: event(value) })
+            }
+        }
+    }
+}
+
+priv fn export_setup(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, input: ui.StyleId, aspect: f32) {
+    let box_on = inspector_fill(mut v, 0xff4354, 2.0)
+    let box_off = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x09090b, 1.0)), border_w: 1.0, border: .Some(ui.Color.from_rgb(0x4a4a52, 1.0)), radius: 2.0 })
+    v.row("folder", ui.Box { h: .Fixed { pt: EXPORT_LINE }, gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("label", "Folder", .Fixed { pt: 92.0 }, .Hug, st.label)
+        v.text_box("value", files_short(export_folder(s), s.files.user), .Fill, .Hug, st.dims)
+        v.button_box("browse", "Browse…", .Fixed { pt: 80.0 }, .Fixed { pt: INSPECTOR_STEP }, st.cancel, Msg.ExportEvent { event: .Browse })
+    }
+    v.row("name", ui.Box { h: .Fixed { pt: EXPORT_LINE }, gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("label", "Base name", .Fixed { pt: 92.0 }, .Hug, st.label)
+        let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: INSPECTOR_STEP }, style: input }
+        v.field("value", "Base name", s.exports.base, spec) { move text => Msg.ExportEvent { event: .Name { text } } }
+    }
+    inspector_rule(mut v, st, "formats-rule")
+    v.row("formats", ui.Box { h: .Fixed { pt: INSPECTOR_STEP }, gap: 4.0, align: .Center }) { mut v =>
+        v.text_box("label", "Formats", .Fill, .Hug, st.heading)
+        v.button_box("all", "All", .Fixed { pt: 52.0 }, .Fixed { pt: 22.0 }, st.cancel, Msg.ExportEvent { event: .PickAll { on: true } })
+        v.button_box("none", "None", .Fixed { pt: 52.0 }, .Fixed { pt: 22.0 }, st.cancel, Msg.ExportEvent { event: .PickAll { on: false } })
+    }
+    v.row("columns", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        let half = EXPORT_KINDS.len() / 2
+        for column in 0u64..2 {
+            v.col_ix(column, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                for i in column * half..(column + 1) * half { export_checkbox(s, mut v, st, box_on, box_off, i) }
+            }
+        }
+    }
+    if export_picked(s.exports, .Render) {
+        inspector_rule(mut v, st, "render-rule")
+        export_segments(mut v, st, "width", "PNG width", [1920u64, 2560, 3840], s.exports.width) { px => .Width { px } }
+        export_segments(mut v, st, "samples", "Samples", [96u64, 128, 256], s.exports.samples) { count => .Samples { count } }
+        let (w, h) = export_size(s.exports.width, aspect)
+        let style = if s.photo { "Rendered" } else { "Clay" }
+        let projection = if s.photo_nav.parallel { "parallel" } else { "perspective" }
+        let roofs = if s.cam.roofs { "roofs shown" } else { "roofs hidden" }
+        v.text("camera", "$w × $h · $style, $projection, $roofs, framed as the 3D view", st.context)
+    }
+}
+
+priv fn export_report(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, list: f32) {
+    let track = inspector_fill(mut v, 0x09090b, 4.0)
+    let bar = inspector_fill(mut v, 0xff4354, 4.0)
+    let percent = (s.exports.progress * 100.0).to_u64()
+    let status = if s.exports.run is .Some(run) {
+        if run.next < run.files.len() { "${run.files[run.next].name} · $percent%" } else { "Finishing · $percent%" }
+    } else { "To ${files_short(export_folder(s), s.files.user)}" }
+    v.text("status", status, st.dims)
+    if s.exports.no_gpu && s.exports.run is .Some(_) { v.text("device", "No GPU found. Rendering on the CPU.", st.context) }
+    v.row("progress", ui.Box { h: .Fixed { pt: 6.0 }, style: track }) { mut v =>
+        let filled = std.num.clamp(s.exports.progress, 0.0, 1.0) * (std.num.min(EXPORT_CARD, v.width() - 32.0) - 32.0)
+        v.rect("bar", ui.Box { w: .Fixed { pt: filled }, h: .Fill, style: bar })
+    }
+    let rows = if s.exports.run is .Some(run) { run.files.len() } else { s.exports.results.len() }
+    v.scroll("results", ui.Box { h: .Fixed { pt: std.num.min(list, rows.to_f32() * 22.0) }, gap: 2.0 }) { mut v =>
+        for i in 0..s.exports.results.len() {
+            let result = s.exports.results.view_of()[i]
+            v.row_at("result", i, ui.Box { h: .Fixed { pt: 20.0 }, gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("name", result.name, .Fill, .Hug, st.name)
+                if result.error == "" {
+                    v.text("size", export_bytes_label(result.bytes), st.meta)
+                } else {
+                    v.text("error", result.error, st.picked_meta)
+                }
+            }
+        }
+    }
+}
+
+priv fn export_view(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32, aspect: f32) {
+    if !s.exports.open || files_modal(s) { return }
+    let st = inspector_styles(mut v)
+    let input = inspector_button(mut v, 0x09090b, 0x101114, 0x303035, 0xececef, .Left, ui.FACE_TABULAR_MONO)
+    let title = inspector_text(mut v, 16.0, ui.FACE_SEMIBOLD, 0xececef)
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.55)) })
+    let card = v.style(ui.Style {
+        overlay: true, blocks_input: true,
+        bg: .Some(ui.Color.from_rgb(0x151518, 1.0)),
+        border_w: 1.0, border: .Some(ui.Color.from_rgb(0x9f1020, 1.0)),
+        radius: 4.0,
+    })
+    let running = s.exports.run is .Some(_)
+    v.stack("export", ui.Box { h: .Fixed { pt: 0.0 } }) { mut v =>
+        v.stack("scrim", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: scrim }) { mut v =>
+            v.rect("backdrop", ui.Box { w: .Fill, h: .Fill })
+            v.decorative()
+            v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.row("middle", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                    let width = std.num.min(EXPORT_CARD, w - 32.0)
+                    v.col("card", ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 8.0, style: card }.with_pad_all(16.0)) { mut v =>
+                        v.describe_dialog()
+                        v.key(.Escape, ui.Mods {}, .ExportEvent { event: .Close })
+                        v.text("title", "Export", title)
+                        if s.exports.report {
+                            export_report(s, mut v, st, std.num.clamp(h - 240.0, 80.0, 440.0))
+                        } else {
+                            export_setup(s, mut v, st, input, aspect)
+                        }
+                        if !s.exports.replacing.is_empty() {
+                            let count = s.exports.replacing.len()
+                            let more = if count > 3 { " and ${count - 3} more" } else { "" }
+                            let names: Vec<str> = []
+                            for i in 0..std.num.min(count, 3u64) { names.push(s.exports.replacing[i].clone()) }
+                            v.text("replace", "Already in the folder: ${std.text.join(names, ", ")}$more", st.picked_meta)
+                        }
+                        if s.exports.notice != "" { v.text("notice", s.exports.notice, if s.exports.report { st.dims } else { st.picked_meta }) }
+                        v.row("actions", ui.Box { h: .Fixed { pt: EXPORT_LINE }, gap: 4.0, align: .Center }) { mut v =>
+                            let tall: ui.Sizing = .Fixed { pt: INSPECTOR_STEP }
+                            if s.exports.report && !running {
+                                v.button_box("reveal", "Open folder", .Fixed { pt: 100.0 }, tall, st.cancel, Msg.ExportEvent { event: .Reveal })
+                            }
+                            v.rect("spring", ui.Box { w: .Fill })
+                            if running {
+                                v.button_box("cancel", "Cancel", .Fixed { pt: 80.0 }, tall, st.cancel, Msg.ExportEvent { event: .Cancel })
+                            } else if s.exports.report {
+                                v.button_box("back", "Back", .Fixed { pt: 72.0 }, tall, st.cancel, Msg.ExportEvent { event: .Back })
+                                v.button_box("done", "Close", .Fixed { pt: 80.0 }, tall, st.apply, Msg.ExportEvent { event: .Close })
+                            } else if !s.exports.replacing.is_empty() {
+                                v.button_box("keep", "Keep files", .Fixed { pt: 88.0 }, tall, st.cancel, Msg.ExportEvent { event: .Keep })
+                                v.button_box("overwrite", "Replace", .Fixed { pt: 80.0 }, tall, st.apply, Msg.ExportEvent { event: .Replace { aspect } })
+                            } else {
+                                v.button_box("close", "Close", .Fixed { pt: 72.0 }, tall, st.cancel, Msg.ExportEvent { event: .Close })
+                                v.button_box("start", "Export", .Fixed { pt: 80.0 }, tall, st.apply, Msg.ExportEvent { event: .Start { aspect } })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

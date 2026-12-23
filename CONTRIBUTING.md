@@ -51,7 +51,7 @@ Set `eye` and `target` in millimetres, `lens` in 35 mm equivalent focal length, 
 
 Keep the project key stable across revisions and distinct across projects. The optional site transform is X and Y in millimetres followed by 0–3 counterclockwise quarter turns. The optional material applies to every wall and slab. Use plain ASCII without quotes, colons or backslashes.
 
-The file contains storeys, typed walls and slabs, quantities and hosted openings. Doors and windows are simple panels. It does not carry edit history or constraints.
+The file contains storeys, typed walls, slabs, roofs, stairs and furniture, quantities, hosted openings and named spaces. A property set carries the Hemaform model so the file can be opened again without loss.
 
 ## Exchange and schedules
 
@@ -61,11 +61,11 @@ The file contains storeys, typed walls and slabs, quantities and hosted openings
 ./hemaform building house.json schedule > openings.csv
 ```
 
-Import reads straight walls at any angle, polygon slabs, gable, hip and shed roofs and axis-aligned members. It lists everything it could not convert on stderr. Add `--round` to move faces that fall between millimetres by up to 0.5 mm.
+Files exported by Hemaform come back unchanged. For other files, import keeps what fits the model exactly, approximates the rest with straight walls, plates and boxes, and lists every loss on stderr. Pipes, ducts and rebar are not imported. Add `--round` to move faces that fall between millimetres by up to 0.5 mm.
 
 ## Connect an agent
 
-`./hemaform mcp house.json` serves the model over MCP on stdio. Agents can inspect, preview, apply, create and delete. Writes require the current revision and are refused if the file has changed.
+`./hemaform mcp house.json` serves the model over MCP on stdio. Agents can lay out and furnish rooms, add stairs and roofs, check a design, render a view, and inspect, preview, apply, create and delete. Writes require the current revision and are refused if the file has changed.
 
 ## Start from a layout
 
@@ -81,7 +81,7 @@ Rows run south to north. Width includes two 200 mm outside walls. Depth is clear
 
 ## Review a change
 
-`ask` sends your prompt and a compact description of the building to DeepSeek Flash. It needs `/usr/bin/curl` and `DEEPSEEK_API_KEY` in the environment. Never put the key in a command argument or project file. Each invocation allows up to eight model calls. The model can inspect elements and preview batches of up to 64 changes. It cannot save files.
+`ask` sends your prompt and a compact description of the building to DeepSeek Flash. It needs `/usr/bin/curl` and `DEEPSEEK_API_KEY` in the environment. Never put the key in a command argument or project file. Each invocation allows up to 24 model calls. The model can inspect elements and preview batches of up to 64 changes. It cannot save files.
 
 ```sh
 ./hemaform ask house.json "Make door 302 one metre wide" > review.json
@@ -90,21 +90,40 @@ Rows run south to north. Width includes two 200 mm outside walls. Depth is clear
 
 For a local preview without a key, use `./hemaform propose house.json '{"changes":[{"id":302,"field":"width","value":1000}]}' > review.json`. Use a separate output file: shell redirection truncates it before launch. Studio rejects reviews if the source file has changed. Choose Save to commit the preview or Discard to return to the original.
 
-Press 1 for 3D, 2 for plan, 3 for section or 4 for split. Split shows two views: click a view to make it active, then choose what it shows. In 3D, press 5 to switch between Rendered and Clay and 6 to switch between Perspective and Parallel. Run `./studio examples/umbral.json compare` to edit the plan beside a live perspective view. Studio reads camera and finishes from `umbral.scene.json` beside the model. Without a scene file, it frames the building automatically.
+## Model in Studio
 
-Drag the 3D view to orbit and change eye height. Scroll to zoom. Escape returns to selection. F fits, Home resets the camera, R toggles the roof and I toggles the inspector. Ctrl+K searches every command.
+`./studio` opens recent projects, templates and examples. `./studio house.json` opens one file. Studio autosaves unsaved work and offers it back after a crash.
 
-Select an element and drag its grips in any view to move or resize it. The construction tools draw in Plan: W wall, D door, N window, S slab, O roof, C column, B beam and T stair. F8 frees walls from the axes: each click continues the chain and clicking the first point closes the room. Roof offers flat, gable, hip and shed; Slab offers a rectangle or a polygon that Enter closes. P pans and M measures. Ctrl+D duplicates, Delete removes, Ctrl+Z undoes, Ctrl+Shift+Z redoes and Ctrl+S saves.
+| Key | View | Key | Tool |
+|---|---|---|---|
+| 1 | 3D | V, P, M | Select, pan, measure |
+| 2 | Plan | W, D, N | Wall, door, window |
+| 3 | Section | S, O, T | Slab, roof, stair |
+| 4 | Split | C, B | Column, beam |
+| 5, 6 | Clay, parallel | U | Push and pull a face in 3D |
+| 7 | Elevation | G, K, Q, X | Move, copy, rotate, mirror |
+| 8 | Sheet layout | A, E, J, Y | Array, offset, trim, split wall |
+| F, Home | Fit, reset the camera | L, H | Room name, dimension |
 
-Click a dimension in Inspect to type it, or pick a material. Settings controls wall thickness, snap spacing, nudge distance and roof visibility. Studio reloads the file when another program changes it, unless you have unsaved edits.
+Ctrl+K searches every command.
 
-Studio traces the 3D view on the GPU through wgpu and falls back to the CPU when no adapter is available.
+- Walls follow their centreline and chain until Escape or a click on the first point. Type a length such as `5000`, `3.5m`, `11'6"` or `4200<30` and press Enter. F8 frees walls from the axes.
+- Double-click inside closed walls with Slab or Roof to cover the whole outline.
+- R turns a stair, F mirrors it and Tab changes its shape. Tab also changes the door type.
+- With Push and pull, drag a wall face to move the wall. Joined walls, slabs and roofs follow. Hold Ctrl to change its thickness. Digits set the distance while dragging.
+- Drag with the middle button to orbit in 3D and pan in 2D. Right-click for actions. Shift+click adds to the selection.
+- The side panels hold properties and the model tree, furniture, time and weather, AI chat and settings.
+- Ctrl+E exports PDF, DXF, SVG, IFC, GLB, OBJ, CSV and a PNG of the 3D view.
+
+On Linux, right-click and middle drag need [blood#299](https://github.com/anomalyco/blood/pull/299). Until it is released, use the Edit menu and P to pan.
+
+Studio traces the 3D view on the GPU through wgpu and falls back to the CPU when no adapter is available. It reads camera, finishes and weather from `NAME.scene.json` beside the model. It reloads the model when another program changes it, unless you have unsaved edits.
 
 AI chat runs `hemaform ask` from the same directory as Studio. Set `DEEPSEEK_API_KEY` before launch. Each message starts a separate request against the saved model. Preview a proposal to inspect it, then Save or Discard.
 
 ## Build Studio on Linux x86-64
 
-Blood 0.0.19 rejects the Linux UI host's inline assembly in external packages. Build the pinned SDK as local workspace members in a temporary directory. Install Clang, Vulkan, Wayland, XKB, XCB, FreeType, HarfBuzz and Fontconfig development files first.
+Blood 0.0.19 rejects the Linux UI host's inline assembly in external packages. Build the pinned SDK as local workspace members in a temporary directory. The recipe also fixes the keyboard on niri ([blood#745](https://github.com/anomalyco/blood/issues/745)) and Shift+click ([blood#561](https://github.com/anomalyco/blood/issues/561)). Install Clang, Vulkan, Wayland, XKB, XCB, FreeType, HarfBuzz and Fontconfig development files first.
 
 ```sh
 set -e
@@ -121,6 +140,8 @@ done
     echo 'Workspace { members: ["apps/*", "pkg/*", "pkg/ui/*"] }' > workspace.blood
     sed -i 's/, source: \.Blood//; s/, allow_callbacks: \[[^]]*\]//' apps/studio/package.blood
     sed -i 's/name: "verify"/name: "verify", source: .Blood/; s/"linux\/third_party", "mac"\]/"linux\/third_party", "mac", "include"]\n            lib_dirs: ["lib"]/' pkg/ui/package.blood
+    sed -i -e "s/if (memchr(str, '.0', (size_t)size) != NULL) {/{/" -e 's/xkb_keymap_new_from_string(s->xkb_ctx, str, /xkb_keymap_new_from_buffer(s->xkb_ctx, str, strnlen(str, (size_t)size), /' pkg/ui/linux/wayland_linux.c
+    sed -i 's/\.kind = kind, \.a = clamp_fp16(x_pt)/.kind = kind, .mods = s->xkb_st ? xkb_mods(s->xkb_st) : 0u, .a = clamp_fp16(x_pt)/' pkg/ui/linux/shell_linux.c
     curl -fsSL https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip -o wgpu.zip
     echo '95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  wgpu.zip' | sha256sum -c -
     unzip -q wgpu.zip 'include/*' lib/libwgpu_native.a -d pkg/ui

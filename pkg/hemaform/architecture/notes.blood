@@ -1,0 +1,651 @@
+namespace hemaform
+
+priv const NOTE_REACH: i64 = 1000000
+priv const NOTE_TEXT_BYTES: u64 = 120
+priv const NOTE_POINTS: u64 = 64
+
+@derive(std.Json, Copy)
+pub struct NotePoint {
+    x: i64, y: i64,
+    @std.Json(omit_empty)
+    host: Option<u64> = .None,
+    @std.Json(omit_empty)
+    corner: Option<u64> = .None,
+}
+
+@derive(std.Json)
+pub struct Note {
+    id: u64, level: u64, kind: str,
+    points: Vec<NotePoint>,
+    @std.Json(omit_empty)
+    text: Option<str> = .None,
+    @std.Json(omit_empty)
+    offset: Option<i64> = .None,
+    @std.Json(omit_empty)
+    angle: Option<i64> = .None,
+}
+
+@derive(Copy)
+pub struct DimensionRun { from: P2, to: P2, start: P2, end: P2, value: i64 }
+
+pub struct Footprint { level: u64, ring: u64, points: Vec<P2> }
+
+pub struct RoomTag { at: P2, name: str, area: i64, note: u64, wide: f64, tall: f64 }
+
+pub struct ExteriorChain { side: u64, tier: u64, face: i64, marks: Vec<i64> }
+
+@derive(Copy)
+priv struct DimensionStop { t: f64, at: P2 }
+
+@derive(Copy)
+priv struct Facade { rect: LevelExtent, flat: bool, wall: u64 }
+
+@derive(Copy)
+priv struct NoteLine { from: P2, to: P2 }
+
+priv struct NoteWord { layer: str, at: P2, text: str, size: f64, turn: f64, muted: bool = false, bold: bool = false }
+
+priv struct NoteSheet { lines: Vec<NoteLine> = [], words: Vec<NoteWord> = [] }
+
+priv fn note_within(value: i64) -> bool { value >= -NOTE_REACH && value <= NOTE_REACH }
+
+pub fn Note.valid(n: Note) -> bool {
+    if n.id == 0 || n.points.is_empty() || n.points.len() > NOTE_POINTS { return false }
+    for p in n.points {
+        if !note_within(p.x) || !note_within(p.y) { return false }
+    }
+    let angle = n.angle ?? 0
+    if !note_within(n.offset ?? 0) || angle < 0 || angle >= 36000 { return false }
+    let words = false
+    if n.text is .Some(text) {
+        if text.len() > NOTE_TEXT_BYTES { return false }
+        for c in text.chars() {
+            if c < 32 || c == 127 { return false }
+        }
+        words = !std.text.trim(text).is_empty()
+    }
+    match n.kind {
+        "room" | "text" => words && n.points.len() == 1,
+        "dimension" => {
+            let points: Vec<P2> = [P2 { x: p.x.to_f64(), y: p.y.to_f64() } for p in n.points]
+            dimension_span(points.view_of(), angle) >= 0.5
+        },
+        _ => false,
+    }
+}
+
+pub fn dimension_direction(angle: i64) -> P2 {
+    match angle {
+        0 => P2 { x: 1.0, y: 0.0 },
+        9000 => P2 { x: 0.0, y: 1.0 },
+        _ => {
+            let turn = angle.to_f64() * std.f64.PI / 18000.0
+            P2 { x: turn.cos(), y: turn.sin() }
+        },
+    }
+}
+
+priv fn dimension_span(points: [P2], angle: i64) -> f64 {
+    let u = dimension_direction(angle)
+    let low = f64.MAX
+    let high = f64.MIN
+    for p in points {
+        let t = p.x * u.x + p.y * u.y
+        low = low.min(t)
+        high = high.max(t)
+    }
+    high - low
+}
+
+priv fn dimension_aligned(a: P2, b: P2) -> i64 {
+    let turn = ((b.y - a.y).atan2(b.x - a.x) * 18000.0 / std.f64.PI).round().to_i64()
+    if turn < 0 { turn += 18000 }
+    if turn >= 18000 { turn -= 18000 }
+    turn
+}
+
+pub fn dimension_layout(points: [P2], at: P2) -> Option<(i64, i64)> {
+    if points.len() < 2 { return .None }
+    let low_x = f64.MAX
+    let low_y = f64.MAX
+    let high_x = f64.MIN
+    let high_y = f64.MIN
+    for p in points {
+        low_x = low_x.min(p.x)
+        low_y = low_y.min(p.y)
+        high_x = high_x.max(p.x)
+        high_y = high_y.max(p.y)
+    }
+    let beside = at.x < low_x || at.x > high_x
+    let beyond = at.y < low_y || at.y > high_y
+    let angle = if beside && !beyond { 9000i64 } else if beyond && !beside { 0i64 } else { dimension_aligned(points[0], points[1]) }
+    if dimension_span(points, angle) < 0.5 { angle = dimension_aligned(points[0], points[1]) }
+    if dimension_span(points, angle) < 0.5 { return .None }
+    let u = dimension_direction(angle)
+    let offset = ((at.y - points[0].y) * u.x - (at.x - points[0].x) * u.y).round().to_i64()
+    .Some((angle, offset))
+}
+
+priv fn runs_along(points: [P2], u: P2, base: f64) -> Vec<DimensionRun> {
+    let stops: Vec<DimensionStop> = [DimensionStop { t: p.x * u.x + p.y * u.y, at: p } for p in points]
+    stops.sort_by { a, b => level_order(a.t, b.t) }
+    let runs: Vec<DimensionRun> = []
+    let previous: u64 = 0
+    for i in 1..stops.len() {
+        let a = stops[previous]
+        let b = stops[i]
+        if b.t - a.t < 0.5 { continue }
+        runs.push(DimensionRun {
+            from: P2 { x: u.x * a.t - u.y * base, y: u.y * a.t + u.x * base },
+            to: P2 { x: u.x * b.t - u.y * base, y: u.y * b.t + u.x * base },
+            start: a.at, end: b.at, value: (b.t - a.t).round().to_i64(),
+        })
+        previous = i
+    }
+    runs
+}
+
+priv fn rect_points(x: i64, y: i64, dx: i64, dy: i64) -> Footprint {
+    Footprint { level: 0, ring: 4, points: rect_ring(x, y, dx, dy) }
+}
+
+priv fn angled_points(w: AngledWall, from: f64, to: f64) -> Vec<P2> {
+    let a = wall_axis(w)
+    [axis_point(a, from, -a.half), axis_point(a, to, -a.half), axis_point(a, to, a.half), axis_point(a, from, a.half)]
+}
+
+priv fn footprint_on(level: u64, move found: Footprint) -> Option<Footprint> {
+    found.level = level
+    .Some(move found)
+}
+
+priv fn opening_footprint(b: Building, a: Aperture) -> Option<Footprint> {
+    for w in b.walls {
+        if w.id != a.host { continue }
+        let found = if w.vertical {
+            rect_points(w.x, w.y + a.offset, w.thickness, a.width)
+        } else {
+            rect_points(w.x + a.offset, w.y, a.width, w.thickness)
+        }
+        return footprint_on(w.level, move found)
+    }
+    if b.angled is .Some(walls) {
+        for w in walls {
+            if w.id != a.host { continue }
+            return .Some(Footprint { level: w.level, ring: 4, points: angled_points(w, a.offset.to_f64(), (a.offset + a.width).to_f64()) })
+        }
+    }
+    .None
+}
+
+pub fn element_footprint(b: Building, id: u64) -> Option<Footprint> {
+    for a in b.openings {
+        if a.id == id { return opening_footprint(b, a) }
+    }
+    for w in b.walls {
+        if w.id != id { continue }
+        let found = if w.vertical { rect_points(w.x, w.y, w.thickness, w.span) } else { rect_points(w.x, w.y, w.span, w.thickness) }
+        return footprint_on(w.level, move found)
+    }
+    for p in b.plates {
+        if p.id == id { return footprint_on(p.level, rect_points(p.x, p.y, p.width, p.depth)) }
+    }
+    if b.angled is .Some(walls) {
+        for w in walls {
+            if w.id != id { continue }
+            let points = angled_points(w, 0.0, w.length())
+            points.push(P2 { x: w.x.to_f64(), y: w.y.to_f64() })
+            points.push(P2 { x: w.x2.to_f64(), y: w.y2.to_f64() })
+            return .Some(Footprint { level: w.level, ring: 4, points: move points })
+        }
+    }
+    if b.outlines is .Some(plates) {
+        for p in plates {
+            if p.id != id { continue }
+            return .Some(Footprint { level: p.level, ring: p.points.len(), points: [P2 { x: q.x.to_f64(), y: q.y.to_f64() } for q in p.points] })
+        }
+    }
+    if b.members is .Some(parts) {
+        for m in parts {
+            if m.id == id { return footprint_on(m.level, rect_points(m.x, m.y, m.dx, m.dy)) }
+        }
+    }
+    if b.stairs is .Some(stairs) {
+        for a in stairs {
+            if a.id != id { continue }
+            return footprint_on(a.level, rect_points(a.x, a.y, a.width * 2 + STAIR_GAP, (a.risers / 2 - 1) * a.going + a.width))
+        }
+    }
+    if b.pitched is .Some(roofs) {
+        for r in roofs {
+            if r.id != id { continue }
+            let eaves: Vec<Vec<P2>> = []
+            let ridges: Vec<PlanSegment> = []
+            level_roof(mut eaves, mut ridges, r)
+            return .Some(Footprint { level: r.level, ring: 4, points: eaves[0].clone() })
+        }
+    }
+    .None
+}
+
+priv fn anchor_try(b: Building, level: u64, id: u64, x: i64, y: i64) -> Option<NotePoint> {
+    let .Some(found) = element_footprint(b, id) else { return .None }
+    if found.level != level { return .None }
+    for i in 0..found.points.len() {
+        let p = found.points[i]
+        if p.x.round().to_i64() == x && p.y.round().to_i64() == y { return .Some(NotePoint { x, y, host: .Some(id), corner: .Some(i) }) }
+    }
+    .None
+}
+
+pub fn note_anchor(b: Building, level: u64, x: i64, y: i64) -> NotePoint {
+    for a in b.openings { if anchor_try(b, level, a.id, x, y) is .Some(p) { return p } }
+    for w in b.walls { if anchor_try(b, level, w.id, x, y) is .Some(p) { return p } }
+    if b.angled is .Some(walls) { for w in walls { if anchor_try(b, level, w.id, x, y) is .Some(p) { return p } } }
+    for q in b.plates { if anchor_try(b, level, q.id, x, y) is .Some(p) { return p } }
+    if b.outlines is .Some(plates) { for q in plates { if anchor_try(b, level, q.id, x, y) is .Some(p) { return p } } }
+    if b.members is .Some(parts) { for q in parts { if anchor_try(b, level, q.id, x, y) is .Some(p) { return p } } }
+    NotePoint { x, y }
+}
+
+pub fn note_point(b: Building, p: NotePoint) -> P2 {
+    if p.host is .Some(host) && p.corner is .Some(corner) && element_footprint(b, host) is .Some(found) && corner < found.points.len() {
+        return found.points[corner]
+    }
+    P2 { x: p.x.to_f64(), y: p.y.to_f64() }
+}
+
+pub fn dimension_runs(b: Building, n: Note) -> Vec<DimensionRun> {
+    let points: Vec<P2> = [note_point(b, p) for p in n.points]
+    if points.len() < 2 { return [] }
+    let u = dimension_direction(n.angle ?? 0)
+    runs_along(points.view_of(), u, points[0].y * u.x - points[0].x * u.y + (n.offset ?? 0).to_f64())
+}
+
+priv fn note_inside(outline: [Vec<P2>], p: P2) -> bool {
+    let inside = false
+    for ring in outline {
+        for i in 0..ring.len() {
+            let a = ring[i]
+            let b = ring[(i + 1) % ring.len()]
+            if (a.y <= p.y) != (b.y <= p.y) && a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y) > p.x { inside = !inside }
+        }
+    }
+    inside
+}
+
+priv fn note_clear(outline: [Vec<P2>], p: P2) -> (f64, f64) {
+    let west: f64 = -1.0e9
+    let east: f64 = 1.0e9
+    let south: f64 = -1.0e9
+    let north: f64 = 1.0e9
+    for ring in outline {
+        for i in 0..ring.len() {
+            let a = ring[i]
+            let b = ring[(i + 1) % ring.len()]
+            if (a.y <= p.y) != (b.y <= p.y) {
+                let x = a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y)
+                if x > p.x { east = east.min(x) } else { west = west.max(x) }
+            }
+            if (a.x <= p.x) != (b.x <= p.x) {
+                let y = a.y + (b.y - a.y) * (p.x - a.x) / (b.x - a.x)
+                if y > p.y { north = north.min(y) } else { south = south.max(y) }
+            }
+        }
+    }
+    ((p.x - west).min(east - p.x) * 2.0, (p.y - south).min(north - p.y) * 2.0)
+}
+
+pub fn room_note(b: Building, level: u64, p: P2) -> Option<u64> {
+    for found in room_regions(b, level) {
+        if !note_inside(found.outline.view_of(), p) { continue }
+        if b.notes is .Some(notes) {
+            for n in notes {
+                if n.level == level && n.kind == "room" && n.valid() && note_inside(found.outline.view_of(), note_point(b, n.points[0])) { return .Some(n.id) }
+            }
+        }
+        return .Some(0)
+    }
+    .None
+}
+
+pub fn room_tags(b: Building, level: u64) -> Vec<RoomTag> {
+    let regions = room_regions(b, level)
+    let used: Vec<bool> = [false for _ in 0..regions.len()]
+    let tags: Vec<RoomTag> = []
+    if b.notes is .Some(notes) {
+        for n in notes {
+            if n.level != level || n.kind != "room" || !n.valid() { continue }
+            let at = note_point(b, n.points[0])
+            let name = if n.text is .Some(text) { text.clone() } else { "" }
+            let tag = RoomTag { at, name: move name, area: -1, note: n.id, wide: 1.0e9, tall: 1.0e9 }
+            for i in 0..regions.len() {
+                if !note_inside(regions[i].outline.view_of(), at) { continue }
+                let (wide, tall) = note_clear(regions[i].outline.view_of(), at)
+                tag.wide = wide
+                tag.tall = tall
+                if !used[i] { tag.area = regions[i].area }
+                used[i] = true
+                break
+            }
+            tags.push(move tag)
+        }
+    }
+    for i in 0..regions.len() {
+        if used[i] { continue }
+        let at = regions[i].label
+        let (wide, tall) = note_clear(regions[i].outline.view_of(), at)
+        tags.push(RoomTag { at, name: "", area: regions[i].area, note: 0, wide, tall })
+    }
+    tags
+}
+
+pub fn room_area_text(area: i64) -> str { "${plot_square_metres(area)} m2" }
+
+pub fn label_width(text: str, size: f64) -> f64 {
+    let em: f64 = 0.0
+    for c in text.chars() {
+        em += match c {
+            32 | 46 | 44 => 0.278,
+            105 | 106 | 108 | 116 | 102 | 114 | 73 => 0.32,
+            109 | 77 | 87 | 119 => 0.85,
+            x if x >= 48 && x <= 57 => 0.556,
+            x if x >= 65 && x <= 90 => 0.69,
+            _ => 0.54,
+        }
+    }
+    em * size
+}
+
+pub fn label_fit(name: str, size: f64, wide: f64) -> (Vec<str>, f64) {
+    let whole = label_width(name, size)
+    if whole <= wide { return ([name.clone()], size) }
+    let words = name.split(" ")
+    let lines: Vec<str> = [name.clone()]
+    let widest = whole
+    for cut in 1..words.len() {
+        let first = std.text.join(words.slice(0, cut), " ")
+        let second = std.text.join(words.slice(cut, words.len()), " ")
+        let across = label_width(first, size).max(label_width(second, size))
+        if across < widest {
+            widest = across
+            lines = [move first, move second]
+        }
+    }
+    (move lines, size * (wide / widest).min(1.0))
+}
+
+pub fn label_obstacles(b: Building, level: u64) -> Vec<[f64; 4]> {
+    let boxes: Vec<[f64; 4]> = []
+    if b.objects is .Some(items) {
+        for item in items {
+            if item.level == level { boxes.push(label_bounds(item_footprint(item).view_of(), 0.0)) }
+        }
+    }
+    for found in b.levels {
+        if found.id != level { continue }
+        for m in b.plan_detail(found).members { boxes.push([m.x.to_f64(), m.y.to_f64(), (m.x + m.dx).to_f64(), (m.y + m.dy).to_f64()]) }
+    }
+    for a in b.openings {
+        if a.sill != 0 || a.sliding() { continue }
+        if opening_footprint(b, a) is .Some(found) && found.level == level { boxes.push(label_bounds(found.points.view_of(), a.width.to_f64())) }
+    }
+    if b.stairs is .Some(stairs) {
+        for stair in stairs {
+            if (stair.level == level || stair.upper == level) && element_footprint(b, stair.id) is .Some(found) { boxes.push(label_bounds(found.points.view_of(), 0.0)) }
+        }
+    }
+    boxes
+}
+
+priv fn label_bounds(points: [P2], grow: f64) -> [f64; 4] {
+    let out: [f64; 4] = [f64.MAX, f64.MAX, f64.MIN, f64.MIN]
+    for p in points {
+        out[0] = out[0].min(p.x)
+        out[1] = out[1].min(p.y)
+        out[2] = out[2].max(p.x)
+        out[3] = out[3].max(p.y)
+    }
+    let flat = out[2] - out[0] >= out[3] - out[1]
+    if flat {
+        out[1] = out[1] - grow
+        out[3] = out[3] + grow
+    } else {
+        out[0] = out[0] - grow
+        out[2] = out[2] + grow
+    }
+    out
+}
+
+pub fn label_spot(boxes: [[f64; 4]], tag: RoomTag, width: f64, height: f64) -> P2 {
+    let slack_x = ((tag.wide - width) * 0.5).max(0.0).min(width * 2.0)
+    let slack_y = ((tag.tall - height) * 0.5).max(0.0).min(height * 3.0)
+    let best = tag.at
+    let least = u64.MAX
+    for (sx, sy) in [(0.0f64, 0.0f64), (0.0, 0.5), (0.0, -0.5), (0.0, 1.0), (0.0, -1.0), (1.0, 0.0), (-1.0, 0.0), (1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+        let at = P2 { x: tag.at.x + sx * slack_x, y: tag.at.y + sy * slack_y }
+        let hits: u64 = 0
+        for r in boxes {
+            if at.x + width * 0.5 > r[0] && at.x - width * 0.5 < r[2] && at.y + height * 0.5 > r[1] && at.y - height * 0.5 < r[3] { hits += 1 }
+        }
+        if hits < least {
+            least = hits
+            best = at
+        }
+        if hits == 0 { break }
+    }
+    best
+}
+
+priv fn facade_blocked(walls: [Facade], side: u64, own: LevelExtent, middle: i64) -> bool {
+    for w in walls {
+        let r = w.rect
+        let spans = if side % 2 == 0 { r.left < middle && middle < r.right } else { r.south < middle && middle < r.north }
+        let beyond = match side {
+            0 => r.south < own.south,
+            1 => r.left < own.left,
+            2 => r.north > own.north,
+            _ => r.right > own.right,
+        }
+        if spans && beyond { return true }
+    }
+    false
+}
+
+priv fn facade_marks(mut marks: Vec<i64>) -> Vec<i64> {
+    marks.sort()
+    let kept: Vec<i64> = []
+    for mark in marks {
+        if kept.is_empty() || kept[kept.len() - 1] != mark { kept.push(mark) }
+    }
+    kept
+}
+
+pub fn exterior_chains(b: Building, level: u64) -> Vec<ExteriorChain> {
+    let walls: Vec<Facade> = []
+    let extent = empty_extent()
+    for w in b.walls {
+        if w.level != level { continue }
+        let dx = if w.vertical { w.thickness } else { w.span }
+        let dy = if w.vertical { w.span } else { w.thickness }
+        walls.push(Facade { rect: LevelExtent { left: w.x, south: w.y, right: w.x + dx, north: w.y + dy }, flat: !w.vertical, wall: w.id })
+    }
+    if b.angled is .Some(angled) {
+        for w in angled {
+            if w.level != level { continue }
+            let points = angled_points(w, 0.0, w.length())
+            let own = empty_extent()
+            cover_points(mut own, points.view_of())
+            if w.x == w.x2 || w.y == w.y2 {
+                walls.push(Facade { rect: own, flat: w.y == w.y2, wall: w.id })
+            } else {
+                cover_extent(mut extent, own.left, own.south, own.right - own.left, own.north - own.south)
+            }
+        }
+    }
+    for w in walls {
+        let r = w.rect
+        cover_extent(mut extent, r.left, r.south, r.right - r.left, r.north - r.south)
+    }
+    if level_extent(b, level) is .Some(whole) { extent = LevelExtent { left: whole[0], south: whole[1], right: whole[2], north: whole[3] } }
+    let chains: Vec<ExteriorChain> = []
+    if extent.left >= extent.right || extent.south >= extent.north { return chains }
+    let openings: Vec<Footprint> = []
+    let hosts: Vec<u64> = []
+    for a in b.openings {
+        if opening_footprint(b, a) is .Some(found) && found.level == level {
+            openings.push(move found)
+            hosts.push(a.host)
+        }
+    }
+    for side in 0..4u64 {
+        let flat = side % 2 == 0
+        let low = if flat { extent.left } else { extent.south }
+        let high = if flat { extent.right } else { extent.north }
+        let face = match side { 0 => extent.south, 1 => extent.left, 2 => extent.north, _ => extent.right }
+        let marks: Vec<i64> = []
+        for i in 0..openings.len() {
+            for w in walls {
+                if w.wall != hosts[i] || w.flat != flat { continue }
+                let jambs = empty_extent()
+                cover_points(mut jambs, openings[i].points.view_of())
+                let from = if flat { jambs.left } else { jambs.south }
+                let to = if flat { jambs.right } else { jambs.north }
+                if !facade_blocked(walls.view_of(), side, w.rect, (from + to) / 2) {
+                    marks.push(from)
+                    marks.push(to)
+                }
+            }
+        }
+        let pierced = !marks.is_empty()
+        if pierced {
+            marks.push(low)
+            marks.push(high)
+            chains.push(ExteriorChain { side, tier: 0, face, marks: facade_marks(mut marks) })
+        }
+        if side < 2 {
+            chains.push(ExteriorChain { side, tier: if pierced { 1u64 } else { 0u64 }, face, marks: [low, high] })
+        }
+    }
+    chains
+}
+
+priv fn note_reading(u: P2) -> (f64, P2) {
+    let turn = u.y.atan2(u.x) * 180.0 / std.f64.PI
+    if turn > 90.001 { turn -= 180.0 }
+    if turn <= -89.999 { turn += 180.0 }
+    let radians = turn * std.f64.PI / 180.0
+    (turn, P2 { x: -radians.sin(), y: radians.cos() })
+}
+
+priv fn note_line(mut sheet: NoteSheet, from: P2, to: P2) {
+    sheet.lines.push(NoteLine { from, to })
+}
+
+priv fn note_runs(mut sheet: NoteSheet, runs: [DimensionRun], size: f64) {
+    for i in 0..runs.len() {
+        let run = runs[i]
+        let dx = run.to.x - run.from.x
+        let dy = run.to.y - run.from.y
+        let length = (dx * dx + dy * dy).sqrt()
+        if length < 0.5 { continue }
+        let (turn, up) = note_reading(P2 { x: dx / length, y: dy / length })
+        note_line(mut sheet, run.from, run.to)
+        let shared = i > 0 && (runs[i - 1].to.x - run.from.x).abs() < 0.5 && (runs[i - 1].to.y - run.from.y).abs() < 0.5
+        for end in (if shared { 1u64 } else { 0u64 })..2u64 {
+            let at = if end == 0 { run.from } else { run.to }
+            let source = if end == 0 { run.start } else { run.end }
+            let wx = at.x - source.x
+            let wy = at.y - source.y
+            let reach = (wx * wx + wy * wy).sqrt()
+            if reach > size * 0.5 {
+                let near = size * 0.5 / reach
+                let past = size * 0.4 / reach
+                note_line(mut sheet, P2 { x: source.x + wx * near, y: source.y + wy * near }, P2 { x: at.x + wx * past, y: at.y + wy * past })
+            }
+            let tx = (up.y + up.x) * size * 0.3
+            let ty = (up.y - up.x) * size * 0.3
+            note_line(mut sheet, P2 { x: at.x - tx, y: at.y - ty }, P2 { x: at.x + tx, y: at.y + ty })
+        }
+        let text = "${run.value}"
+        let raise = if i % 2 == 1 && label_width(text, size) > length { size * 1.9 } else { size * 0.7 }
+        sheet.words.push(NoteWord {
+            layer: "dimensions",
+            at: P2 { x: (run.from.x + run.to.x) * 0.5 + up.x * raise, y: (run.from.y + run.to.y) * 0.5 + up.y * raise },
+            text: move text, size, turn,
+        })
+    }
+}
+
+priv fn note_rooms(mut sheet: NoteSheet, b: Building, level: u64, size: f64) {
+    let obstacles = label_obstacles(b, level)
+    for tag in room_tags(b, level) {
+        let across = label_width(tag.name, size * 1.15).max(if tag.area >= 0 { size * 4.6 } else { 0.0 })
+        let at = label_spot(obstacles.view_of(), tag, across, size * if tag.name.is_empty() || tag.area < 0 { 1.2 } else { 2.6 })
+        let area = if tag.area >= 0 { room_area_text(tag.area) } else { "" }
+        let fits = !area.is_empty() && label_width(area, size) <= tag.wide
+        if tag.name.is_empty() {
+            if fits && size * 1.2 <= tag.tall { sheet.words.push(NoteWord { layer: "rooms", at, text: move area, size, turn: 0.0, muted: true }) }
+            continue
+        }
+        let (lines, fitted) = label_fit(tag.name, size * 1.15, tag.wide)
+        let big = fitted.max(size * 0.6)
+        let rows = lines.len() + if fits { 1u64 } else { 0 }
+        let top = at.y + (rows - 1).to_f64() * big * 0.6
+        for row in 0..lines.len() {
+            sheet.words.push(NoteWord { layer: "rooms", at: P2 { x: at.x, y: top - row.to_f64() * big * 1.2 }, text: lines[row].clone(), size: big, turn: 0.0, bold: true })
+        }
+        if fits { sheet.words.push(NoteWord { layer: "rooms", at: P2 { x: at.x, y: top - lines.len().to_f64() * big * 1.2 }, text: move area, size, turn: 0.0 }) }
+    }
+}
+
+priv fn level_items(b: Building, level: u64) -> Vec<[P2; 2]> {
+    let lines: Vec<[P2; 2]> = []
+    if b.objects is .Some(items) {
+        for item in items {
+            if item.level != level { continue }
+            for line in item_symbol(item) { lines.push(line) }
+        }
+    }
+    lines
+}
+
+priv fn note_sheet(b: Building, level: u64, size: f64) -> NoteSheet {
+    let sheet = NoteSheet {}
+    note_rooms(mut sheet, b, level, size)
+    if b.notes is .Some(notes) {
+        for n in notes {
+            if n.level != level || !n.valid() { continue }
+            if n.kind == "dimension" {
+                note_runs(mut sheet, dimension_runs(b, n).view_of(), size)
+            } else if n.kind == "text" && n.text is .Some(text) {
+                sheet.words.push(NoteWord { layer: "notes", at: note_point(b, n.points[0]), text: text.clone(), size, turn: 0.0 })
+            }
+        }
+    }
+    sheet
+}
+
+priv fn note_extent(mut extent: LevelExtent, sheet: NoteSheet) {
+    for line in sheet.lines { cover_points(mut extent, [line.from, line.to]) }
+    for word in sheet.words {
+        let half = if word.turn == 0.0 { label_width(word.text, word.size) * 0.5 } else { word.size * 0.5 }
+        cover_points(mut extent, [P2 { x: word.at.x - half, y: word.at.y - word.size * 0.5 }, P2 { x: word.at.x + half, y: word.at.y + word.size * 0.5 }])
+    }
+}
+
+priv fn note_chains(mut sheet: NoteSheet, b: Building, level: u64, around: LevelExtent, size: f64) -> bool {
+    let chains = exterior_chains(b, level)
+    let gap = size * 2.6
+    for chain in chains {
+        let away = gap * (chain.tier + 1).to_f64()
+        let flat = chain.side % 2 == 0
+        let edge = (match chain.side { 0 => around.south, 1 => around.left, 2 => around.north, _ => around.right }).to_f64()
+        let outward = if chain.side < 2 { -away } else { away }
+        let points: Vec<P2> = [if flat { P2 { x: mark.to_f64(), y: edge } } else { P2 { x: edge, y: mark.to_f64() } } for mark in chain.marks]
+        let u = dimension_direction(if flat { 0i64 } else { 9000 })
+        let base = if flat { edge + outward } else { -(edge + outward) }
+        note_runs(mut sheet, runs_along(points.view_of(), u, base).view_of(), size)
+    }
+    !chains.is_empty()
+}

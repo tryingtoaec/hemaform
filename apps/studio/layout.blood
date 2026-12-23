@@ -1,0 +1,551 @@
+namespace studio
+
+priv const LAYOUT_PAD: f32 = 20.0
+priv const LAYOUT_CORNER: f32 = 10.0
+priv const LAYOUT_SNAP: i64 = 4
+priv const LAYOUT_ACROSS: u64 = 1280
+priv const LAYOUT_DOWN: u64 = 720
+priv const LAYOUT_KINDS: [(str, str); 10] = [
+    ("plan", "Plan"), ("section", "Section"), ("south", "South"), ("east", "East"), ("north", "North"),
+    ("west", "West"), ("3d", "3D"), ("render", "Render"), ("openings", "Doors"), ("rooms", "Rooms"),
+]
+
+@derive(Copy)
+pub struct FrameGrab { index: u64, resize: bool, chosen: bool, start: FramePlace }
+
+@derive(Copy, Eq)
+pub struct FramePlace { x: i64, y: i64, width: i64, height: i64, pan_x: i64, pan_y: i64 }
+
+@derive(Copy)
+pub struct Guide { upright: bool, at: i64 }
+
+pub struct SheetImage { rgb: Vec<u8>, rgba: Vec<u8>, image: ui.ImageId = ui.ImageId.none() }
+
+priv fn page_ink(ink: hemaform.Ink, tone: u8) -> ui.Color {
+    let cut = tone == hemaform.TONE_CUT
+    let beyond = tone == hemaform.TONE_BEYOND
+    let shade = tone == hemaform.TONE_SHADE
+    let rgb: u32 = match ink {
+        .Wall => if cut { 0x1f1f1f } else if beyond { 0xf5f5f5 } else if shade { 0xb4b4b4 } else { 0xeeeeee },
+        .Slab => if cut { 0x595959 } else if beyond { 0xededed } else if shade { 0x9e9e9e } else { 0xd1d1d1 },
+        .Roof => if cut { 0x404040 } else if beyond { 0xe5e5e5 } else if shade { 0x858585 } else { 0xb8b8b8 },
+        .Window => if shade { 0x9e9e9e } else { 0xdbdbdb },
+        .Door => if shade { 0x808080 } else if beyond { 0xebebeb } else { 0xc7c7c7 },
+        .Furniture => if shade { 0xa6a6a6 } else { 0xe8e8e8 },
+        .Glass => 0xbfbfbf,
+        .Line => 0x1a1a1a,
+        .Faint => 0x6f6f6f,
+        .Ground => 0x000000,
+        .Accent => 0xb01020,
+        .Paper => 0xffffff,
+    }
+    ui.Color.from_rgb(rgb, 1.0)
+}
+
+priv fn layout_copy(sheet: hemaform.Sheet) -> hemaform.Sheet {
+    hemaform.Sheet { name: sheet.name.clone(), paper: sheet.paper.clone(), landscape: sheet.landscape, frames: sheet.frames.clone() }
+}
+
+priv fn layout_copies(sheets: [hemaform.Sheet]) -> Vec<hemaform.Sheet> {
+    let out: Vec<hemaform.Sheet> = []
+    for sheet in sheets { out.push(layout_copy(sheet)) }
+    out
+}
+
+priv fn layout_default(s: Studio) -> Vec<hemaform.Sheet> {
+    hemaform.sheet_set(s.building, s.blocks.view_of(), s.solids.view_of(), s.cam.cut) catch {
+        _ => {
+            let empty: Vec<hemaform.Sheet> = [hemaform.Sheet { name: "Sheet", paper: "A3", landscape: true, frames: [] }]
+            empty
+        },
+    }
+}
+
+priv fn layout_sheets(s: Studio) -> Vec<hemaform.Sheet> {
+    if s.views.draft is .Some(draft) { return layout_copies(draft.view_of()) }
+    if s.building.sheets is .Some(sheets) && !sheets.is_empty() { return layout_copies(sheets.view_of()) }
+    layout_default(s)
+}
+
+priv fn layout_index(s: Studio, count: u64) -> u64 { std.num.min(s.views.sheet, std.num.max(count, 1) - 1) }
+
+priv fn layout_sheet(s: Studio) -> hemaform.Sheet {
+    let sheets = layout_sheets(s)
+    layout_copy(sheets[layout_index(s, sheets.len())])
+}
+
+priv fn layout_frame_key(f: hemaform.SheetFrame) -> str {
+    "frame ${f.view} ${f.level} ${f.cut} ${f.across_x} ${f.flip}"
+}
+
+priv fn layout_refresh(mut s: Studio) {
+    if s.building.sheets is .None && s.views.draft is .None { s.views.draft = .Some(layout_default(s)) }
+    let sheet = layout_sheet(s)
+    for f in sheet.frames {
+        let key = layout_frame_key(f)
+        let held = false
+        for entry in s.views.cache {
+            if entry.epoch == s.epoch && entry.key == key { held = true; break }
+        }
+        if held { continue }
+        let drawing = hemaform.frame_view(s.building, s.blocks.view_of(), s.solids.view_of(), f) catch { _ => hemaform.Drawing { items: [] } }
+        cache_put(mut s.views, move key, s.epoch, move drawing)
+    }
+}
+
+priv fn layout_views(s: Studio, sheet: hemaform.Sheet) -> Vec<hemaform.Drawing> {
+    let out: Vec<hemaform.Drawing> = []
+    for f in sheet.frames {
+        let key = layout_frame_key(f)
+        let found = false
+        for entry in s.views.cache {
+            if entry.epoch == s.epoch && entry.key == key {
+                out.push(hemaform.Drawing { items: entry.drawing.items.clone() })
+                found = true
+                break
+            }
+        }
+        if !found { out.push(hemaform.frame_view(s.building, s.blocks.view_of(), s.solids.view_of(), f) catch { _ => hemaform.Drawing { items: [] } }) }
+    }
+    out
+}
+
+priv fn layout_page(s: Studio, sheet: hemaform.Sheet, index: u64) -> hemaform.Drawing fails { hemaform.BuildingError } {
+    let views = layout_views(s, sheet)
+    let name = files_name(s)
+    hemaform.page_drawing(s.building, sheet, views.view_of(), std.text.strip_suffix(name, ".json") ?? name.clone(), s.views.date, index + 1)?
+}
+
+priv fn layout_fit(sheet: hemaform.Sheet, cam: Camera, w: f32, h: f32) -> Option<SheetFit> {
+    let (width, height) = hemaform.sheet_size(sheet.paper, sheet.landscape) catch { _ => return .None }
+    let scale = std.num.max(std.num.min((w - LAYOUT_PAD * 2.0) / width.to_f32(), (h - LAYOUT_PAD * 2.0) / height.to_f32()), 0.1) * cam.zoom
+    .Some(SheetFit {
+        scale, mid_u: width.to_f32() * 0.5, mid_v: height.to_f32() * 0.5,
+        x: w * 0.5 + cam.pan_x, y: h * 0.5 + cam.pan_y,
+        extent: SheetExtent { left: 0, low: 0, right: width, high: height },
+    })
+}
+
+priv fn layout_marks(s: Studio, cam: Camera, size: ui.Size) -> (Vec<SheetMark>, Vec<SheetWord>, Vec<SheetBox>) {
+    let marks: Vec<SheetMark> = []
+    let words: Vec<SheetWord> = []
+    let pictures: Vec<SheetBox> = []
+    sheet_fill(mut marks, SheetBox { left: 0.0, top: 0.0, w: size.w, h: size.h }, sheet_ground())
+    let sheets = layout_sheets(s)
+    let index = layout_index(s, sheets.len())
+    let sheet = layout_copy(sheets[index])
+    let .Some(f) = layout_fit(sheet, cam, size.w, size.h) else { return (move marks, move words, move pictures) }
+    sheet_fill(mut marks, sheet_box(f, 0, 0, f.extent.right, f.extent.high), ui.Color.from_rgb(0xfbfbfa, 1.0))
+    let page = layout_page(s, sheet, index) catch { _ => hemaform.Drawing { items: [] } }
+    facade_marks(mut marks, mut words, page.items.view_of(), f, true)
+    for item in page.items {
+        if item is .Picture { low, high } {
+            let from = sheet_place(f, low)
+            let to = sheet_place(f, high)
+            let box = SheetBox { left: from.x, top: to.y, w: to.x - from.x, h: from.y - to.y }
+            if s.views.render is .None {
+                sheet_fill(mut marks, box, ui.Color.from_rgb(0xe9e9e7, 1.0))
+                words.push(SheetWord { x: box.left + box.w * 0.5, y: box.top + box.h * 0.5, text: "Press + with Render selected to trace this view", size: 11.0, face: ui.FACE_REGULAR, ink: ui.Color.from_rgb(0x6f6f6f, 1.0) })
+            }
+            pictures.push(box)
+        }
+    }
+    for i in 0..sheet.frames.len() {
+        let frame = sheet.frames[i]
+        let r = sheet_box(f, frame.x, frame.y, frame.width, frame.height)
+        let chosen = s.views.frame == .Some(i)
+        let inside = s.views.inside == .Some(i)
+        if chosen || s.views.grab is .Some(_) {
+            let st = if chosen {
+                ui.canvas.StrokeStyle { width: if inside { 2.5f32 } else { 1.25 }, ink: sheet_red() }
+            } else {
+                ui.canvas.StrokeStyle { width: 0.75, ink: ui.Color.from_rgb(0xbdbdbd, 1.0), caps: ui.CAP_DASH, dash_period: 7.0, dash_duty: 0.5 }
+            }
+            sheet_outline(mut marks, r, st)
+        }
+        if chosen && !inside { sheet_fill(mut marks, SheetBox { left: r.left + r.w - 4.0, top: r.top + r.h - 4.0, w: 8.0, h: 8.0 }, sheet_red()) }
+    }
+    for guide in s.views.guides {
+        let st = ui.canvas.StrokeStyle { width: 1.0, ink: sheet_red(), caps: ui.CAP_DASH, dash_period: 6.0, dash_duty: 0.5 }
+        if guide.upright {
+            let at = sheet_place(f, hemaform.P2 { x: guide.at.to_f64(), y: 0.0 })
+            sheet_style(mut marks, at.x, 0.0, at.x, size.h, st)
+        } else {
+            let at = sheet_place(f, hemaform.P2 { x: 0.0, y: guide.at.to_f64() })
+            sheet_style(mut marks, 0.0, at.y, size.w, at.y, st)
+        }
+    }
+    (move marks, move words, move pictures)
+}
+
+priv fn views_upload(mut s: Studio, mut window: ui.Window) needs { ui.WindowHost } {
+    let .Some(held) = s.views.render.take() else { return }
+    let render = move held
+    if !render.rgba.is_empty() {
+        render.image = window.upload_image(render.rgba.view_of(), LAYOUT_ACROSS, LAYOUT_DOWN)
+        render.rgba.clear()
+    }
+    s.views.render = .Some(move render)
+}
+
+priv fn layout_view(s: Studio, mut v: ui.View<Msg>, size: ui.Size, cam: Camera) {
+    let (marks, words, pictures) = layout_marks(s, cam, size)
+    sheet_present(mut v, size, marks.view_of(), words.view_of())
+    let .Some(render) = s.views.render else { return }
+    if render.image.is_none() { return }
+    for i in 0..pictures.len() {
+        let box = pictures[i]
+        v.stack("picture$i", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+            v.col("place", ui.Box { w: .Hug, h: .Hug }.with_pad(ui.Insets { left: std.num.max(box.left, 0.0), top: std.num.max(box.top, 0.0), right: 0.0, bottom: 0.0 })) { mut v =>
+                v.image("render", ui.Size { w: box.w, h: box.h }, render.image)
+            }
+        }
+    }
+}
+
+priv fn layout_store(mut s: Studio, move after: Vec<hemaform.Sheet>) {
+    let before = s.building.sheets.clone()
+    let held = s.epoch
+    s.building.sheets = .Some(after.clone())
+    s.views.draft = .None
+    record(mut s, .Sheets { before: move before, after: .Some(move after) })
+    for entry in mut s.views.cache {
+        if entry.epoch == held { entry.epoch = s.epoch }
+    }
+}
+
+priv fn layout_commit(mut s: Studio, move sheet: hemaform.Sheet) {
+    let sheets = layout_sheets(s)
+    let at = layout_index(s, sheets.len())
+    let after: Vec<hemaform.Sheet> = []
+    for i in 0..sheets.len() { after.push(if i == at { layout_copy(sheet) } else { layout_copy(sheets[i]) }) }
+    layout_store(mut s, move after)
+}
+
+priv fn layout_place(f: hemaform.SheetFrame) -> FramePlace {
+    FramePlace { x: f.x, y: f.y, width: f.width, height: f.height, pan_x: f.pan_x, pan_y: f.pan_y }
+}
+
+priv fn layout_put(mut f: hemaform.SheetFrame, p: FramePlace) {
+    f.x = p.x
+    f.y = p.y
+    f.width = p.width
+    f.height = p.height
+    f.pan_x = p.pan_x
+    f.pan_y = p.pan_y
+}
+
+priv fn layout_pull(edges: [i64], lines: [i64], mut guides: Vec<Guide>, upright: bool) -> i64 {
+    let best = LAYOUT_SNAP
+    let shift: i64 = 0
+    let at: Option<i64> = .None
+    for edge in edges {
+        for line in lines {
+            let gap = (line - edge).abs()
+            if gap < best {
+                best = gap
+                shift = line - edge
+                at = .Some(line)
+            }
+        }
+    }
+    if at is .Some(line) { guides.push(Guide { upright, at: line }) }
+    shift
+}
+
+priv fn layout_snap(sheet: hemaform.Sheet, index: u64, p: FramePlace, resize: bool, mut guides: Vec<Guide>) -> FramePlace {
+    guides.clear()
+    let area = hemaform.sheet_area(sheet) catch { _ => return p }
+    let xs: Vec<i64> = [area[0], area[2], (area[0] + area[2]) / 2]
+    let ys: Vec<i64> = [area[1], area[3], (area[1] + area[3]) / 2]
+    for i in 0..sheet.frames.len() {
+        if i == index { continue }
+        let o = sheet.frames[i]
+        for x in [o.x, o.x + o.width, o.x + o.width / 2] { xs.push(x) }
+        for y in [o.y, o.y + o.height, o.y + o.height / 2] { ys.push(y) }
+    }
+    let out = p
+    if resize {
+        out.width += layout_pull([p.x + p.width], xs.view_of(), mut guides, true)
+        let low = layout_pull([p.y], ys.view_of(), mut guides, false)
+        out.y += low
+        out.height -= low
+    } else {
+        out.x += layout_pull([p.x, p.x + p.width, p.x + p.width / 2], xs.view_of(), mut guides, true)
+        out.y += layout_pull([p.y, p.y + p.height, p.y + p.height / 2], ys.view_of(), mut guides, false)
+    }
+    out
+}
+
+priv fn layout_drag(mut s: Studio, side: bool, event: ui.DragEvent) {
+    let cam = pane_camera(s, side)
+    let r = event.rect
+    match event.kind {
+        .Start => {
+            s.views.grab = .None
+            s.views.guides.clear()
+            let sheets = layout_sheets(s)
+            let sheet = layout_copy(sheets[layout_index(s, sheets.len())])
+            let .Some(f) = layout_fit(sheet, cam, r.w, r.h) else { return }
+            let x = event.x - r.x
+            let y = event.y - r.y
+            let was = s.views.frame
+            s.views.frame = .None
+            for i in 0..sheet.frames.len() {
+                let j = sheet.frames.len() - 1 - i
+                let frame = sheet.frames[j]
+                let box = sheet_box(f, frame.x, frame.y, frame.width, frame.height)
+                let corner = (x - box.left - box.w).abs() <= LAYOUT_CORNER && (y - box.top - box.h).abs() <= LAYOUT_CORNER
+                if !corner && !sheet_inside(box, x, y) { continue }
+                s.views.frame = .Some(j)
+                if s.views.inside != .Some(j) { s.views.inside = .None }
+                s.views.grab = .Some(FrameGrab { index: j, resize: corner, chosen: was == .Some(j), start: layout_place(frame) })
+                return
+            }
+            s.views.inside = .None
+        },
+        .Move | .End => {
+            let .Some(grab) = s.views.grab else { return }
+            let sheets = layout_sheets(s)
+            let next = layout_copy(sheets[layout_index(s, sheets.len())])
+            if grab.index >= next.frames.len() { return }
+            let still = event.dx * event.dx + event.dy * event.dy < 9.0
+            if layout_fit(next, cam, r.w, r.h) is .Some(f) && !still {
+                let du = (event.dx / f.scale).round().to_i64()
+                let dv = (-event.dy / f.scale).round().to_i64()
+                let p = grab.start
+                if s.views.inside == .Some(grab.index) {
+                    p.pan_x += du
+                    p.pan_y += dv
+                } else if grab.resize {
+                    p.width += du
+                    p.height -= dv
+                    p.y += dv
+                    p = layout_snap(next, grab.index, p, true, mut s.views.guides)
+                } else {
+                    p.x += du
+                    p.y += dv
+                    p = layout_snap(next, grab.index, p, false, mut s.views.guides)
+                }
+                layout_put(mut next.frames[grab.index], p)
+            }
+            let fits = hemaform.sheet_frame_fits(next, next.frames[grab.index]) catch { _ => false }
+            let moved = layout_place(next.frames[grab.index]) != grab.start
+            if !fits { s.notice = "Frames stay inside the page border, at least ${hemaform.SHEET_FRAME_MIN} mm" }
+            if event.kind is .Move {
+                if fits {
+                    let all: Vec<hemaform.Sheet> = []
+                    let at = layout_index(s, sheets.len())
+                    for i in 0..sheets.len() { all.push(if i == at { layout_copy(next) } else { layout_copy(sheets[i]) }) }
+                    s.views.draft = .Some(move all)
+                }
+                return
+            }
+            s.views.grab = .None
+            s.views.guides.clear()
+            if fits && moved {
+                layout_commit(mut s, move next)
+                return
+            }
+            if s.building.sheets is .Some(_) { s.views.draft = .None }
+            else if s.views.draft.take() is .Some(draft) {
+                let kept = move draft
+                let at = layout_index(s, kept.len())
+                if grab.index < kept[at].frames.len() { layout_put(mut kept[at].frames[grab.index], grab.start) }
+                s.views.draft = .Some(move kept)
+            }
+            if still && grab.chosen && s.views.inside == .None {
+                s.views.inside = .Some(grab.index)
+                s.notice = "Drag to move the drawing inside its frame"
+            }
+        },
+        .Cancel => {
+            s.views.grab = .None
+            s.views.guides.clear()
+            if s.building.sheets is .Some(_) { s.views.draft = .None }
+        },
+    }
+}
+
+priv fn layout_paper(mut s: Studio, paper: str, turn: bool) -> () fails { hemaform.BuildingError } {
+    let old = layout_sheet(s)
+    let landscape = if turn { !old.landscape } else { old.landscape }
+    old.paper = paper.clone()
+    old.landscape = landscape
+    let next = hemaform.sheet_arrange(s.building, s.blocks.view_of(), s.solids.view_of(), old, true)?
+    s.views.frame = .None
+    s.views.inside = .None
+    s.notice = "$paper ${if landscape { "landscape" } else { "portrait" }}"
+    layout_commit(mut s, move next)
+}
+
+priv fn layout_reset(mut s: Studio) -> () fails { hemaform.BuildingError } {
+    let next = hemaform.sheet_arrange(s.building, s.blocks.view_of(), s.solids.view_of(), layout_sheet(s), false)?
+    s.views.frame = .None
+    s.views.inside = .None
+    s.notice = "Arranged on ${next.paper}"
+    layout_commit(mut s, move next)
+}
+
+priv fn layout_scale(mut s: Studio, scale: i64) -> () fails { hemaform.BuildingError } {
+    let .Some(index) = s.views.frame else { s.notice = "Pick a drawing first"; return }
+    let next = layout_sheet(s)
+    if index >= next.frames.len() || !hemaform.sheet_scaled(next.frames[index].view) || next.frames[index].scale == scale { return }
+    next.frames[index].scale = scale
+    s.notice = "1:$scale"
+    layout_commit(mut s, move next)
+}
+
+priv fn layout_add(mut s: Studio, view: str) -> () fails { hemaform.BuildingError } {
+    let next = layout_sheet(s)
+    let area = hemaform.sheet_area(next)?
+    let w = std.num.min((area[2] - area[0]) / 2, 180)
+    let h = std.num.min((area[3] - area[1]) / 2, 120)
+    let step = (next.frames.len() % 6).to_i64() * 6
+    next.frames.push(hemaform.SheetFrame {
+        view: view.clone(), scale: if hemaform.sheet_scaled(view) { 100 } else { 0 }, x: (area[0] + area[2] - w) / 2 + step, y: (area[1] + area[3] - h) / 2 - step,
+        width: w, height: h, level: s.cam.level, cut: s.cam.cut, across_x: s.cam.cut_x, flip: s.cam.flip, pan_x: 0, pan_y: 0,
+    })
+    if view == "render" {
+        let last = next.frames.len() - 1
+        for i in 0..last {
+            if next.frames[i].view != "3d" { continue }
+            let model = next.frames[i].clone()
+            let upper = model.height / 2
+            next.frames[i].height = model.height - upper - 4
+            next.frames[last].x = model.x
+            next.frames[last].y = model.y + model.height - upper
+            next.frames[last].width = model.width
+            next.frames[last].height = upper
+            break
+        }
+    }
+    s.views.frame = .Some(next.frames.len() - 1)
+    s.notice = "View added"
+    layout_commit(mut s, move next)
+}
+
+priv fn layout_remove(mut s: Studio) {
+    let .Some(index) = s.views.frame else { s.notice = "Pick a drawing first"; return }
+    let next = layout_sheet(s)
+    if index >= next.frames.len() { return }
+    let kept: Vec<hemaform.SheetFrame> = []
+    for i in 0..next.frames.len() { if i != index { kept.push(next.frames[i].clone()) } }
+    next.frames = move kept
+    s.views.frame = .None
+    s.views.inside = .None
+    s.notice = "View removed"
+    layout_commit(mut s, move next)
+}
+
+priv fn layout_go(mut s: Studio, index: u64) {
+    s.views.sheet = index
+    s.views.frame = .None
+    s.views.inside = .None
+}
+
+priv fn layout_sheet_add(mut s: Studio, copy: bool) {
+    let sheets = layout_sheets(s)
+    let at = layout_index(s, sheets.len())
+    let after: Vec<hemaform.Sheet> = []
+    for i in 0..sheets.len() {
+        after.push(layout_copy(sheets[i]))
+        if i != at { continue }
+        let made = layout_copy(sheets[i])
+        if copy { made.name = "${made.name} copy" }
+        else {
+            made.name = "Sheet ${sheets.len() + 1}"
+            made.frames = []
+        }
+        after.push(move made)
+    }
+    layout_go(mut s, at + 1)
+    s.notice = if copy { "Sheet duplicated" } else { "Sheet added" }
+    layout_store(mut s, move after)
+}
+
+priv fn layout_sheet_delete(mut s: Studio) {
+    let sheets = layout_sheets(s)
+    if sheets.len() < 2 { s.notice = "A drawing set keeps at least one sheet"; return }
+    let at = layout_index(s, sheets.len())
+    let after: Vec<hemaform.Sheet> = []
+    for i in 0..sheets.len() { if i != at { after.push(layout_copy(sheets[i])) } }
+    layout_go(mut s, std.num.min(at, after.len() - 1))
+    s.notice = "Sheet deleted"
+    layout_store(mut s, move after)
+}
+
+priv fn layout_rename(mut s: Studio) {
+    if s.editing != "sheet-name" { return }
+    let next = layout_sheet(s)
+    let name = s.draft.trim()
+    if name.is_empty() { s.notice = "A sheet needs a name"; return }
+    let changed = name != next.name
+    next.name = name.clone()
+    clear_input(mut s)
+    if changed { layout_commit(mut s, move next) }
+}
+
+priv fn layout_export_path(path: str, number: u64) -> str {
+    let name = if path.is_empty() { "untitled" } else { path }
+    let stem = std.text.strip_suffix(name, ".json") ?? name.clone()
+    "$stem-A-${if number < 10 { "0" } else { "" }}$number.pdf"
+}
+
+priv fn layout_export(mut s: Studio) -> () needs { std.sys.Fs } fails { hemaform.BuildingError, std.sys.IoError } {
+    let sheets = layout_sheets(s)
+    let index = layout_index(s, sheets.len())
+    let sheet = layout_copy(sheets[index])
+    let (width, height) = hemaform.sheet_size(sheet.paper, sheet.landscape)?
+    let pictured = false
+    for f in sheet.frames { if f.view == "render" { pictured = true } }
+    if pictured && s.views.render is .None { s.notice = "Trace the render before exporting this sheet"; return }
+    let page = layout_page(s, sheet, index)?
+    let target = layout_export_path(s.path, index + 1)
+    let text = if s.views.render is .Some(image) {
+        hemaform.page_pdf(page, width, height, LAYOUT_ACROSS, LAYOUT_DOWN, image.rgb.view_of())
+    } else { hemaform.page_pdf(page, width, height, 0, 0, []) }
+    std.sys.Fs.write_durable(target, text, .Stable)?
+    s.notice = "Saved $target"
+}
+
+priv fn layout_options(s: Studio, mut v: ui.View<Msg>) {
+    let sheets = layout_sheets(s)
+    let index = layout_index(s, sheets.len())
+    let sheet = layout_copy(sheets[index])
+    let number = index + 1
+    let label = "A-${if number < 10 { "0" } else { "" }}$number ${sheet.name}"
+    tool(mut v, "previous", "‹", 24.0, false, .View { event: .Sheet { index: if index == 0 { sheets.len() - 1 } else { index - 1 } } })
+    if s.editing == "sheet-name" {
+        let input = inspector_button(mut v, 0x09090b, 0x09090b, 0xff4354, 0xececef, .Left, ui.FACE_REGULAR)
+        let spec = ui.FieldSpec { w: .Fixed { pt: 150.0 }, h: .Fixed { pt: 26.0 }, style: input }
+        v.field("sheet-name", "Sheet name", s.draft, spec) { move text => Msg.View { event: .Type { text } } }
+        v.on_key(.Enter, ui.Mods {}, Msg.View { event: .Named })
+        v.on_key(.Escape, ui.Mods {}, Msg.CancelValue)
+    } else {
+        tool(mut v, "title", label, 150.0, false, .View { event: .Rename })
+    }
+    tool(mut v, "next", "›", 24.0, false, .View { event: .Sheet { index: (index + 1) % sheets.len() } })
+    tool(mut v, "new", "+", 24.0, false, .View { event: .NewSheet { copy: false } })
+    tool(mut v, "copy", "Copy", 50.0, false, .View { event: .NewSheet { copy: true } })
+    tool(mut v, "delete", "Delete", 58.0, false, .View { event: .DeleteSheet })
+    shell_rule(mut v, "paper-rule", true)
+    let paper = 0u64
+    for i in 0..hemaform.SHEET_PAPERS.len() { if hemaform.SHEET_PAPERS[i] == sheet.paper { paper = i } }
+    tool(mut v, "paper", sheet.paper, 34.0, false, .View { event: .Paper { name: hemaform.SHEET_PAPERS[(paper + 1) % hemaform.SHEET_PAPERS.len()].clone() } })
+    tool(mut v, "turn", if sheet.landscape { "Wide" } else { "Tall" }, 52.0, false, .View { event: .Orientation })
+    let scale: i64 = 0
+    if s.views.frame is .Some(i) && i < sheet.frames.len() { scale = sheet.frames[i].scale }
+    let next: i64 = hemaform.SHEET_SCALES[0]
+    for candidate in hemaform.SHEET_SCALES {
+        if candidate > scale { next = candidate; break }
+    }
+    tool(mut v, "scale", if scale > 0 { "1:$scale" } else { "1:–" }, 46.0, false, .View { event: .Scale { scale: next } })
+    shell_rule(mut v, "add-rule", true)
+    let (view, title) = LAYOUT_KINDS[s.views.kind % LAYOUT_KINDS.len()]
+    tool(mut v, "kind", title, 58.0, false, .View { event: .NextKind })
+    tool(mut v, "add", "+", 24.0, false, .View { event: .Add { view: view.clone() } })
+    tool(mut v, "remove", "Remove", 68.0, false, .View { event: .Remove })
+    tool(mut v, "arrange", "Arrange", 72.0, false, .View { event: .Arrange })
+    tool(mut v, "export", "PDF", 38.0, false, .View { event: .Export })
+}
