@@ -5,7 +5,12 @@ priv const PHOTO_SETTLE_TICKS: u64 = 6
 priv const PHOTO_STILL_MS: f32 = 45.0
 priv const PHOTO_GPU_SAMPLES: u64 = 96
 priv const PHOTO_GPU_RAYS: u64 = 3000000
-priv const PHOTO_GPU_PIXELS: f32 = 2090000.0
+priv const PHOTO_GPU_PIXELS: f32 = 3686400.0
+priv const PHOTO_BALANCED_PIXELS: f32 = 940000.0
+
+priv enum PhotoOrder { Open { software: bool }, Compile { job: trace.Build } }
+
+priv enum PhotoMade { Opened { tracer: Option<trace.Tracer> }, Compiled { program: trace.Built } }
 
 @derive(Copy, Eq)
 priv struct PhotoKey {
@@ -44,7 +49,10 @@ priv struct PhotoCache {
     quiet: u64 = 0,
     gpu: Option<trace.Tracer> = .None,
     traced: u64 = 0,
+    rough: bool = false,
+    deferred: bool = false,
     warming: bool = false,
+    building: bool = false,
     slots: Vec<PhotoSlot> = [],
     seat: u64 = 1,
     drew: u64 = 0,
@@ -99,58 +107,125 @@ priv fn photo_park(mut cache: PhotoCache, pane: u64) {
     }
 }
 
-priv fn photo_open(software: bool) -> Option<trace.Tracer> needs { trace.Gpu } {
+priv fn photo_compile(job: trace.Build) -> trace.Built needs { trace.Gpu, std.tasks.Tasks } {
+    let build = job
+    build.prepare()
+    let made = scope {
+        let traced = fork { build.stage(0) }
+        let posted = fork { build.stage(1) }
+        let gleamed = fork { build.stage(2) }
+        let settled = fork { build.stage(3) }
+        let upscaled = fork { build.stage(4) }
+        [traced.join_ok(), posted.join_ok(), gleamed.join_ok(), settled.join_ok(), upscaled.join_ok()]
+    }
+    build.finish(made)
+}
+
+priv fn photo_open(software: bool) -> Option<trace.Tracer> needs { trace.Gpu, std.tasks.Tasks } {
     let opened: Option<trace.Tracer> = try { .Some(trace.Tracer.open()?) } catch { _ => .None }
     let built: Option<trace.Tracer> = .None
     if move opened is .Some(tracer) {
         if !software && tracer.software() {
             tracer.close()
         } else {
-            let warmed = try { tracer.warm()?; true } catch { _ => false }
-            if warmed { built = .Some(move tracer) } else { tracer.close() }
+            tracer.compile_later()
+            if tracer.wanted() is .Some(job) { tracer.adopt(photo_compile(job)) }
+            if tracer.compiled() { built = .Some(move tracer) } else { tracer.close() }
         }
     }
     trace.trim_heap()
     move built
 }
 
-priv fn photo_build(wanted: std.sync.Channel<bool>, move out: std.sync.Sink<Option<trace.Tracer>>) needs { trace.Gpu } {
+priv fn photo_warm() -> u8 needs { std.sys.Stdio, std.tasks.Tasks, trace.Gpu } {
+    try {
+        let tracer = trace.Tracer.open()?
+        if tracer.software() {
+            std.sys.Stdio.eprintln("No GPU: nothing to warm")
+        } else {
+            tracer.compile_later()
+            loop {
+                let .Some(job) = tracer.wanted() else { break }
+                tracer.adopt(photo_compile(job))
+            }
+            if !tracer.compiled() {
+                std.sys.Stdio.eprintln("Shaders did not compile")
+                tracer.close()
+                return 1u8
+            }
+            std.sys.Stdio.eprintln("Shaders compiled")
+        }
+        tracer.close()
+        0u8
+    } catch {
+        _ => { std.sys.Stdio.eprintln("No GPU: nothing to warm"); 0u8 },
+    }
+}
+
+priv fn photo_build(wanted: std.sync.Channel<PhotoOrder>, move out: std.sync.Sink<PhotoMade>) needs { trace.Gpu, std.tasks.Tasks } {
     loop {
         let received = try wanted.recv()
-        let .Ok(software) = move received else { break }
-        let _ = out.send(photo_open(software))
+        let .Ok(order) = move received else { break }
+        let made = match move order {
+            .Open { software } => PhotoMade.Opened { tracer: photo_open(software) },
+            .Compile { job } => {
+                let program = photo_compile(job)
+                trace.trim_heap()
+                PhotoMade.Compiled { program: move program }
+            },
+        }
+        let _ = out.send(move made)
     }
     out.release()
 }
 
-priv fn photo_request(mut s: Studio, mut cache: PhotoCache, wanted: std.sync.Channel<bool>) needs { trace.Gpu } {
+priv fn photo_request(mut s: Studio, mut cache: PhotoCache, wanted: std.sync.Channel<PhotoOrder>) needs { trace.Gpu } {
     if panes_want_trace(s) {
         if !cache.asked && !s.files.home {
-            let _ = wanted.send(s.chrome.look.quality != .Auto)
+            let _ = wanted.send(.Open { software: s.chrome.look.quality != .Auto })
             cache.asked = true
             cache.warming = true
+        }
+        if move cache.gpu.take() is .Some(tracer) {
+            if tracer.wanted() is .Some(job) {
+                let _ = wanted.send(.Compile { job: move job })
+                cache.building = true
+            }
+            cache.gpu = .Some(move tracer)
         }
     } else if !(cache.gpu is .None) {
         photo_close(mut cache)
         cache.asked = false
+        cache.building = false
         trace.trim_heap()
     }
 }
 
-priv fn photo_arrive(mut s: Studio, mut cache: PhotoCache, ready: std.sync.Channel<Option<trace.Tracer>>) -> bool needs { trace.Gpu } {
-    if !cache.warming { return false }
-    let .Ok(built) = ready.try_recv() else { return false }
-    cache.warming = false
-    cache.gpu = move built
-    cache.timed = 0
-    if cache.gpu is .None {
-        if s.chrome.look.quality == .Auto {
-            s.chrome.look.measured = .Software
-            s.chrome.look.judged = true
-            s.chrome.look_dirty = true
-        }
-    } else {
-        photo_load(mut cache)
+priv fn photo_arrive(mut s: Studio, mut cache: PhotoCache, ready: std.sync.Channel<PhotoMade>) -> bool needs { trace.Gpu } {
+    if !cache.warming && !cache.building { return false }
+    let .Ok(made) = ready.try_recv() else { return false }
+    match move made {
+        .Opened { tracer } => {
+            cache.warming = false
+            cache.gpu = move tracer
+            cache.timed = 0
+            if cache.gpu is .None {
+                if s.chrome.look.quality == .Auto {
+                    s.chrome.look.measured = .Software
+                    s.chrome.look.judged = true
+                    s.chrome.look_dirty = true
+                }
+            } else {
+                photo_load(mut cache)
+            }
+        },
+        .Compiled { program } => {
+            cache.building = false
+            if move cache.gpu.take() is .Some(tracer) {
+                tracer.adopt(move program)
+                cache.gpu = .Some(move tracer)
+            }
+        },
     }
     cache.key = PhotoKey {}
     for i in 0..cache.slots.len() { cache.slots[i].key = PhotoKey {} }
@@ -164,29 +239,56 @@ priv fn photo_close(mut cache: PhotoCache) needs { trace.Gpu } {
 priv fn photo_trace(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, scene: hemaform.RenderScene, width: u64, height: u64, restart: bool) -> bool needs { ui.WindowHost, std.sys.Clock, trace.Gpu } {
     let slot = cache.gpu.take()
     let .Some(tracer) = move slot else { return false }
+    if tracer.waits(scene) && !s.photo.nav.dragging {
+        cache.gpu = .Some(move tracer)
+        s.photo.refining = false
+        return !s.photo.image.is_none()
+    }
     let budget = std.num.clamp(PHOTO_GPU_RAYS / (width * height), 1u64, 8u64)
-    let first = if restart || cache.traced <= 1 { 0u64 } else { cache.traced }
-    let samples = if restart { 1u64 } else if first == 0 { std.num.max(2u64, budget) } else { budget }
+    let first = if restart || cache.traced == 0 || cache.rough { 0u64 } else { cache.traced }
+    let samples = if restart { 1u64 } else { budget }
+    tracer.settle(!restart)
+    let live = cache.alone && !s.photo.image.is_none()
+    if live && tracer.busy() {
+        cache.gpu = .Some(move tracer)
+        cache.deferred = true
+        s.photo.refining = true
+        return true
+    }
+    if live && !restart && !cache.rough && cache.traced >= quality_samples(quality(s)) && tracer.pending() {
+        let last: Option<Option<Vec<u8>>> = try { .Some(tracer.flush()?) } catch { _ => .None }
+        let .Some(late) = move last else {
+            tracer.close()
+            return false
+        }
+        cache.gpu = .Some(move tracer)
+        s.photo.refining = false
+        if move late is .Some(rgba) { photo_show(mut s, mut window, mut cache, move rgba, width, height) }
+        return true
+    }
     tracer.hover(s.draw.under)
     let started = std.sys.Clock.now()
-    let live = cache.alone && !s.photo.image.is_none()
     let drawn: Option<Option<Vec<u8>>> = try {
         if !live {
             .Some(.Some(tracer.view(scene, width, height, first, samples, !s.photo.on, s.cam.selected)?))
         } else {
-            let earlier = tracer.stream(scene, width, height, first, samples, !s.photo.on, s.cam.selected)?
-            if first + samples >= quality_samples(quality(s)) { .Some(tracer.flush()?) } else { .Some(move earlier) }
+            .Some(tracer.stream(scene, width, height, first, samples, !s.photo.on, s.cam.selected)?)
         }
     } catch { _ => .None }
     let .Some(shown) = move drawn else {
         tracer.close()
         return false
     }
+    let tracer_us = tracer.spent()
+    let queued = live && tracer.pending()
     cache.gpu = .Some(move tracer)
     cache.traced = first + samples
+    cache.rough = restart
+    s.photo.traced_us = tracer_us
     cache.drew = cache.seat
-    quality_note(mut s, mut cache, (std.sys.Clock.now() - started).to_f32() * 0.000001, samples)
-    s.photo.refining = cache.traced < quality_samples(quality(s))
+    let took = (std.sys.Clock.now() - started).to_f32() * 0.000001
+    quality_note(mut s, mut cache, std.num.max(took, tracer_us.to_f32() * 0.001), samples)
+    s.photo.refining = queued || cache.traced < quality_samples(quality(s))
     if move shown is .Some(rgba) { photo_show(mut s, mut window, mut cache, move rgba, width, height) }
     true
 }
@@ -532,11 +634,12 @@ priv fn photo_pane(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, 
         let marks = cache.key
         marks.selected = key.selected
         marks.hover = key.hover
+        cache.deferred = false
         if !reload && marks == key && cache.key != key && cache.traced > 1 && photo_trace(mut s, mut window, mut cache, scene, width, height, false) {
-            cache.key = key
+            if !cache.deferred { cache.key = key }
         } else if reload || cache.key != key {
             photo_preview(mut s, mut window, mut cache, scene, width, height)?
-            cache.key = key
+            if !cache.deferred { cache.key = key }
         } else if tick && s.photo.refining {
             photo_refine(mut s, mut window, mut cache, scene, width, height)?
         }
