@@ -1,0 +1,494 @@
+namespace hemaform
+
+priv const EXPAND_TOUCH: i64 = 60
+priv const EXPAND_JOIN: i64 = 30
+priv const EXPAND_NEAR: i64 = 450
+priv const EXPAND_LARGE: i64 = 1500000
+priv const EXPAND_SHORT: i64 = 600
+priv const EXPAND_UNEVEN: f64 = 50.0
+
+@derive(Copy)
+priv struct ExpandBand { low: i64, high: i64 }
+
+priv struct ExpandAxis { low: i64, high: i64, bands: Vec<ExpandBand>, gaps: i64, extra: i64 }
+
+priv struct ExpandPlan { x: ExpandAxis, y: ExpandAxis, solid: Vec<[i64; 4]> }
+
+priv struct ExpandItem { box: [i64; 4], back: u64, indoor: bool, block: u64, dx: Option<i64>, dy: Option<i64> }
+
+pub fn expand_plan(mut b: Building, percent: i64) -> () fails { HouseError } {
+    if percent < 1 || percent > 100 { fail HouseError { message: "a plan grows by 1 to 100 percent per side, not $percent" } }
+    let level = expand_storey(b)?
+    expand_supported(b)?
+    let (blocks, solids) = b.geometry() catch { _ => fail HouseError { message: "the model has geometry errors; fix them before growing it" } }
+    let before = expand_overlaps(b, blocks.view_of(), solids.view_of())
+    let plan = expand_measure(b, level, percent)?
+    plan.check_site(b)?
+    plan.move_openings(mut b)
+    plan.move_items(mut b)
+    for w in mut b.walls {
+        let (x, y) = (w.x, w.y)
+        w.x = plan.x.at(x)
+        w.y = plan.y.at(y)
+        w.span = if w.vertical { plan.y.at(y + w.span) - w.y } else { plan.x.at(x + w.span) - w.x }
+    }
+    plan.move_covers(mut b)
+    plan.move_parts(mut b)
+    plan.move_marks(mut b)
+    expand_verify(b, before.view_of())?
+}
+
+priv fn expand_storey(b: Building) -> u64 fails { HouseError } {
+    if b.walls.is_empty() { fail HouseError { message: "there are no straight walls to grow" } }
+    let level = b.walls[0].level
+    let used: Vec<u64> = []
+    for p in b.placed() { if p.element.level() is .Some(on) { used.push(on) } }
+    if b.notes is .Some(notes) { for n in notes { used.push(n.level) } }
+    for on in used {
+        if on != level {
+            fail HouseError { message: "only a one-storey plan can grow; ${b.level_title(level)} and ${b.level_title(on)} both have work on them" }
+        }
+    }
+    level
+}
+
+priv fn expand_supported(b: Building) -> () fails { HouseError } {
+    if b.angled is .Some(walls) && !walls.is_empty() { fail HouseError { message: "wall #${walls[0].id} is angled or curved; only plans with straight walls along x and y can grow" } }
+    if b.pitched is .Some(roofs) {
+        for r in roofs { if r.angle % 9000 != 0 { fail HouseError { message: "roof #${r.id} is not square to the walls" } } }
+    }
+    if b.axes is .Some(axes) {
+        for g in axes { if !g.upright() && !g.level_line() { fail HouseError { message: "grid axis ${g.name} is not along x or y" } } }
+    }
+    for p in b.procedures {
+        if !p.made.is_empty() { fail HouseError { message: "procedure ${p.name} generates part of the plan and would undo the change; drop it first" } }
+    }
+    for o in b.options {
+        if o.level is .Some(_) { fail HouseError { message: "option ${o.name} replaces a storey at its present size; accept or drop it first" } }
+    }
+    if b.objects is .Some(items) {
+        for item in items {
+            if item.kind == "curtain" && item.angle % 9000 != 0 { fail HouseError { message: "curtain wall #${item.id} is not along x or y" } }
+            if item.bounds is .Some(true) && !expand_long(item) { fail HouseError { message: "item #${item.id} closes a room and cannot be stretched" } }
+        }
+    }
+}
+
+priv fn expand_axis(move bands: Vec<ExpandBand>, percent: i64, side: str) -> ExpandAxis fails { HouseError } {
+    let out = ExpandAxis { low: i64.MAX, high: i64.MIN, bands: [], gaps: 0, extra: 0 }
+    bands.sort_by { a, c => a.low.cmp(c.low) }
+    for band in bands {
+        if out.bands.is_empty() { out.low = band.low } else {
+            let last = out.bands.len() - 1
+            if band.low <= out.bands[last].high {
+                out.bands[last].high = std.num.max(out.bands[last].high, band.high)
+                continue
+            }
+            out.gaps += band.low - out.bands[last].high
+        }
+        out.bands.push(band)
+    }
+    if out.gaps <= 0 { fail HouseError { message: "there is no clear space to grow $side" } }
+    out.high = out.bands[out.bands.len() - 1].high
+    out.extra = ((out.high - out.low) * percent + 50) / 100
+    out
+}
+
+priv fn ExpandAxis.shift(a: ExpandAxis, value: i64) -> i64 {
+    let v = std.num.clamp(value, a.low, a.high)
+    let open: i64 = 0
+    let from = a.low
+    for band in a.bands {
+        if v <= band.low { break }
+        open += band.low - from
+        from = band.high
+    }
+    a.extra * (open + std.num.max(v - from, 0)) / a.gaps - a.extra / 2
+}
+
+priv fn ExpandAxis.at(a: ExpandAxis, value: i64) -> i64 { value + a.shift(value) }
+
+priv fn ExpandPlan.shift(p: ExpandPlan, side: u64, value: i64) -> i64 { if side % 2 == 0 { p.x.shift(value) } else { p.y.shift(value) } }
+
+priv fn expand_measure(b: Building, level: u64, percent: i64) -> ExpandPlan fails { HouseError } {
+    let solid: Vec<[i64; 4]> = []
+    let across: Vec<ExpandBand> = []
+    let along: Vec<ExpandBand> = []
+    let west = i64.MAX
+    let south = i64.MAX
+    let east = i64.MIN
+    let north = i64.MIN
+    for w in b.walls {
+        let r = expand_wall(w)
+        solid.push(r)
+        west = std.num.min(west, r[0])
+        south = std.num.min(south, r[1])
+        east = std.num.max(east, r[2])
+        north = std.num.max(north, r[3])
+        if w.vertical { across.push(ExpandBand { low: r[0], high: r[2] }) } else { along.push(ExpandBand { low: r[1], high: r[3] }) }
+    }
+    let rigid: Vec<[i64; 4]> = []
+    if b.stairs is .Some(flights) {
+        for s in flights {
+            let (wide, deep) = s.footprint()
+            rigid.push([s.x, s.y, s.x + wide, s.y + deep])
+        }
+    }
+    if b.members is .Some(parts) { for m in parts { if m.kind == "column" { rigid.push([m.x, m.y, m.x + m.dx, m.y + m.dy]) } } }
+    for r in rigid {
+        solid.push(r)
+        if r[2] > west && r[0] < east { across.push(ExpandBand { low: std.num.max(r[0], west), high: std.num.min(r[2], east) }) }
+        if r[3] > south && r[1] < north { along.push(ExpandBand { low: std.num.max(r[1], south), high: std.num.min(r[3], north) }) }
+    }
+    for edge in [west, east] { across.push(ExpandBand { low: edge, high: edge }) }
+    for edge in [south, north] { along.push(ExpandBand { low: edge, high: edge }) }
+    ExpandPlan { x: expand_axis(move across, percent, "along x")?, y: expand_axis(move along, percent, "along y")?, solid: move solid }
+}
+
+priv fn expand_wall(w: Partition) -> [i64; 4] {
+    if w.vertical { [w.x, w.y, w.x + w.thickness, w.y + w.span] } else { [w.x, w.y, w.x + w.span, w.y + w.thickness] }
+}
+
+priv fn ExpandPlan.check_site(p: ExpandPlan, b: Building) -> () fails { HouseError } {
+    let .Some(t) = b.terrain else { return }
+    let old: [i64; 4] = [p.x.low, p.y.low, p.x.high, p.y.high]
+    let new: [i64; 4] = [p.x.at(old[0]), p.y.at(old[1]), p.x.at(old[2]), p.y.at(old[3])]
+    let (low, high) = expand_ground(t, old)
+    let (deep, tall) = expand_ground(t, new)
+    if deep < low - EXPAND_UNEVEN || tall > high + EXPAND_UNEVEN { fail HouseError { message: "the ground around the house is not level enough to grow over; level a larger pad first" } }
+    if t.boundary.len() < 3 { return }
+    let boundary: Vec<P2> = [P2 { x: q.x.to_f64(), y: q.y.to_f64() } for q in t.boundary]
+    for i in 0..4u64 {
+        let x = if i % 2 == 0 { 0u64 } else { 2u64 }
+        let y = if i < 2 { 1u64 } else { 3u64 }
+        if ring_contains(boundary.view_of(), P2 { x: old[x].to_f64(), y: old[y].to_f64() }) && !ring_contains(boundary.view_of(), P2 { x: new[x].to_f64(), y: new[y].to_f64() }) {
+            fail HouseError { message: "the larger house would cross the site boundary" }
+        }
+    }
+}
+
+priv fn expand_ground(t: Terrain, r: [i64; 4]) -> (f64, f64) {
+    let low = f64.MAX
+    let high = -f64.MAX
+    for i in 0..33i64 {
+        for j in 0..33i64 {
+            let z = t.height_at((r[0] + (r[2] - r[0]) * i / 32).to_f64(), (r[1] + (r[3] - r[1]) * j / 32).to_f64())
+            low = low.min(z)
+            high = high.max(z)
+        }
+    }
+    (low, high)
+}
+
+priv fn ExpandPlan.move_openings(p: ExpandPlan, mut b: Building) {
+    let cursor: u64 = 0
+    for i in 0..b.openings.len() {
+        let a = b.openings[i]
+        let .Some(w) = b.wall_after(a.host, mut cursor) else { continue }
+        let axis: u64 = if w.vertical { 1 } else { 0 }
+        let from = if w.vertical { w.y } else { w.x }
+        b.openings[i].offset += p.shift(axis, from + a.offset + a.width / 2) - p.shift(axis, from)
+    }
+}
+
+priv fn ExpandPlan.move_covers(p: ExpandPlan, mut b: Building) {
+    for q in mut b.plates {
+        let (x, y) = (q.x, q.y)
+        q.x = p.x.at(x)
+        q.y = p.y.at(y)
+        q.width = p.x.at(x + q.width) - q.x
+        q.depth = p.y.at(y + q.depth) - q.y
+    }
+    if move b.outlines.take() is .Some(plates) {
+        for q in mut plates {
+            for point in mut q.points { p.move_point(mut point) }
+            for hole in mut q.holes { for point in mut hole { p.move_point(mut point) } }
+        }
+        b.outlines = .Some(move plates)
+    }
+    if move b.pitched.take() is .Some(roofs) {
+        for r in mut roofs { p.refit_roof(mut r) }
+        b.pitched = .Some(move roofs)
+    }
+}
+
+priv fn ExpandPlan.move_point(p: ExpandPlan, mut point: OutlinePoint) {
+    point.x = p.x.at(point.x)
+    point.y = p.y.at(point.y)
+}
+
+priv fn ExpandPlan.refit_roof(p: ExpandPlan, mut r: PitchedRoof) {
+    let turn = Turn { angle: r.angle, x: r.x, y: r.y }
+    let eave = r.overhang
+    let (ax, ay) = turn.point(r.x + eave, r.y + eave)
+    let (cx, cy) = turn.point(r.x + r.width - eave, r.y + r.depth - eave)
+    let x = p.x.at(ax)
+    let y = p.y.at(ay)
+    let across = (p.x.at(cx) - x).abs()
+    let along = (p.y.at(cy) - y).abs()
+    let turned = r.angle % 18000 != 0
+    let wide = if turned { along } else { across }
+    let deep = if turned { across } else { along }
+    let was = if r.along_y { r.width } else { r.depth } - 2 * eave
+    let now = if r.along_y { wide } else { deep }
+    if was > 0 { r.rise = (r.rise * now + was / 2) / was }
+    let (left, low) = Turn { x, y, ..turn }.point(x - eave, y - eave)
+    r.x = left
+    r.y = low
+    r.width = wide + 2 * eave
+    r.depth = deep + 2 * eave
+}
+
+priv fn ExpandPlan.move_parts(p: ExpandPlan, mut b: Building) {
+    if move b.stairs.take() is .Some(flights) {
+        for s in mut flights {
+            let (wide, deep) = s.footprint()
+            s.x += p.x.shift(s.x + wide / 2)
+            s.y += p.y.shift(s.y + deep / 2)
+        }
+        b.stairs = .Some(move flights)
+    }
+    if move b.members.take() is .Some(parts) {
+        for m in mut parts {
+            let box: [i64; 4] = [m.x, m.y, m.x + m.dx, m.y + m.dy]
+            let rigid = m.kind == "column" || m.kind == "basin" || m.kind == "lintel"
+            let (x, dx) = p.part_run(box, 0, rigid)
+            let (y, dy) = p.part_run(box, 1, rigid)
+            m.x = x
+            m.dx = dx
+            m.y = y
+            m.dy = dy
+        }
+        b.members = .Some(move parts)
+    }
+    if move b.axes.take() is .Some(axes) {
+        for g in mut axes {
+            g.x = p.x.at(g.x)
+            g.y = p.y.at(g.y)
+            g.x2 = p.x.at(g.x2)
+            g.y2 = p.y.at(g.y2)
+        }
+        b.axes = .Some(move axes)
+    }
+}
+
+priv fn ExpandPlan.part_run(p: ExpandPlan, box: [i64; 4], axis: u64, rigid: bool) -> (i64, i64) {
+    let from = box[axis]
+    let to = box[axis + 2]
+    if rigid || to - from <= EXPAND_SHORT {
+        let by = p.contact(box, axis) ?? p.contact(box, axis + 2) ?? p.shift(axis, from + (to - from) / 2)
+        return (from + by, to - from)
+    }
+    let start = from + p.shift(axis, from)
+    (start, to + p.shift(axis, to) - start)
+}
+
+priv fn ExpandPlan.move_marks(p: ExpandPlan, mut b: Building) {
+    if move b.notes.take() is .Some(notes) {
+        for n in mut notes {
+            for q in mut n.points {
+                q.x = p.x.at(q.x)
+                q.y = p.y.at(q.y)
+                if q.host is .None { continue }
+                let held = note_point(b, q)
+                q.x = held.x.round().to_i64()
+                q.y = held.y.round().to_i64()
+            }
+        }
+        b.notes = .Some(move notes)
+    }
+    if move b.sheets.take() is .Some(sheets) {
+        for sheet in mut sheets {
+            for f in mut sheet.frames { if f.view == "section" { f.cut = if f.across_x { p.x.at(f.cut) } else { p.y.at(f.cut) } } }
+        }
+        b.sheets = .Some(move sheets)
+    }
+}
+
+priv fn expand_long(item: Item) -> bool {
+    item.angle % 9000 == 0 && (item.kind == "curtain" || item.kind == "railing" || item.kind == "terrace")
+}
+
+priv fn expand_item(item: Item, index: u64) -> ExpandItem {
+    let box: [i64; 4] = [0; 4]
+    let back: u64 = 4
+    if item.angle % 9000 == 0 {
+        let turned = item.angle % 18000 != 0
+        let wide = if turned { item.depth } else { item.width }
+        let deep = if turned { item.width } else { item.depth }
+        box = [item.x - wide / 2, item.y - deep / 2, item.x - wide / 2 + wide, item.y - deep / 2 + deep]
+        back = match item.angle / 9000 { 0 => 3, 1 => 0, 2 => 1, _ => 2 }
+    } else {
+        let found = access_box(item_footprint(item).view_of())
+        box = [found[0].round().to_i64(), found[1].round().to_i64(), found[2].round().to_i64(), found[3].round().to_i64()]
+    }
+    let indoor = false
+    if item_spec(item.kind) is .Some(spec) {
+        if !spec.backed { back = 4 }
+        indoor = spec.group != "Outdoor" && spec.group != "Site"
+    }
+    ExpandItem { box, back, indoor, block: index, dx: .None, dy: .None }
+}
+
+priv fn expand_gap(a: [i64; 4], c: [i64; 4]) -> i64 {
+    std.num.max(std.num.max(a[0] - c[2], c[0] - a[2]), std.num.max(a[1] - c[3], c[1] - a[3]))
+}
+
+priv fn ExpandPlan.contact(p: ExpandPlan, box: [i64; 4], side: u64) -> Option<i64> {
+    let cross = 1 - side % 2
+    let nearest = EXPAND_TOUCH + 1
+    let found: Option<i64> = .None
+    for r in p.solid {
+        let face = r[(side + 2) % 4]
+        let away = (face - box[side]).abs()
+        if away >= nearest || r[cross + 2] <= box[cross] || r[cross] >= box[cross + 2] { continue }
+        nearest = away
+        found = .Some(p.shift(side, face))
+    }
+    found
+}
+
+priv fn ExpandPlan.apart(p: ExpandPlan, a: [i64; 4], c: [i64; 4]) -> bool {
+    let from = P2 { x: (a[0] + a[2]).to_f64() / 2.0, y: (a[1] + a[3]).to_f64() / 2.0 }
+    let to = P2 { x: (c[0] + c[2]).to_f64() / 2.0, y: (c[1] + c[3]).to_f64() / 2.0 }
+    for r in p.solid {
+        if site_clip(from, to, P2 { x: r[0].to_f64(), y: r[1].to_f64() }, P2 { x: r[2].to_f64(), y: r[3].to_f64() }) is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn expand_first(choices: [Option<i64>; 3]) -> Option<i64> {
+    for choice in choices { if choice is .Some(_) { return choice } }
+    .None
+}
+
+priv fn ExpandPlan.settle(p: ExpandPlan, mut held: Vec<ExpandItem>) {
+    for i in 0..held.len() {
+        if !held[i].indoor { continue }
+        for j in 0..i {
+            if !held[j].indoor || held[j].block == held[i].block || expand_gap(held[i].box, held[j].box) > EXPAND_JOIN { continue }
+            let from = held[j].block
+            let into = held[i].block
+            for one in mut held { if one.block == from { one.block = into } }
+        }
+    }
+    for block in 0..held.len() {
+        let around: [i64; 4] = [i64.MAX, i64.MAX, i64.MIN, i64.MIN]
+        let sides: [Option<i64>; 4] = [.None, .None, .None, .None]
+        let backs: [Option<i64>; 2] = [.None, .None]
+        let count: u64 = 0
+        let indoor = true
+        for one in held {
+            if one.block != block { continue }
+            count += 1
+            indoor = one.indoor
+            for side in 0..4u64 {
+                around[side] = if side < 2 { std.num.min(around[side], one.box[side]) } else { std.num.max(around[side], one.box[side]) }
+                let touch = p.contact(one.box, side)
+                if sides[side] is .None { sides[side] = touch }
+                if side == one.back && backs[side % 2] is .None { backs[side % 2] = touch }
+            }
+        }
+        if count == 0 { continue }
+        let x = expand_first([backs[0], sides[0], sides[2]])
+        let y = expand_first([backs[1], sides[1], sides[3]])
+        if x is .None && y is .None && indoor && (around[2] - around[0]) * (around[3] - around[1]) < EXPAND_LARGE { continue }
+        for one in mut held {
+            if one.block != block { continue }
+            let own = if one.back < 4 { p.contact(one.box, one.back) } else { Option<i64>.None }
+            let across = if one.back % 2 == 0 { own } else { x }
+            let along = if one.back % 2 == 1 { own } else { y }
+            one.dx = .Some(across ?? x ?? p.x.shift((around[0] + around[2]) / 2))
+            one.dy = .Some(along ?? y ?? p.y.shift((around[1] + around[3]) / 2))
+        }
+    }
+    p.follow(mut held)
+}
+
+priv fn ExpandPlan.follow(p: ExpandPlan, mut held: Vec<ExpandItem>) {
+    while true {
+        let nearest = EXPAND_NEAR + 1
+        let pair: Option<(u64, u64)> = .None
+        for i in 0..held.len() {
+            if held[i].dx is .Some(_) { continue }
+            for j in 0..held.len() {
+                if held[j].dx is .None || !held[j].indoor { continue }
+                let gap = expand_gap(held[i].box, held[j].box)
+                if gap >= nearest || p.apart(held[i].box, held[j].box) { continue }
+                nearest = gap
+                pair = .Some((i, j))
+            }
+        }
+        let .Some((i, j)) = pair else { break }
+        let block = held[i].block
+        let (dx, dy) = (held[j].dx, held[j].dy)
+        for one in mut held { if one.block == block { one.dx = dx; one.dy = dy } }
+    }
+    for one in mut held {
+        if one.dx is .Some(_) { continue }
+        one.dx = .Some(p.x.shift((one.box[0] + one.box[2]) / 2))
+        one.dy = .Some(p.y.shift((one.box[1] + one.box[3]) / 2))
+    }
+}
+
+priv fn ExpandPlan.move_items(p: ExpandPlan, mut b: Building) {
+    let .Some(items) = move b.objects.take() else { return }
+    let filled: Vec<[i64; 4]> = []
+    let cursor: u64 = 0
+    for a in b.openings {
+        if b.wall_after(a.host, mut cursor) is .Some(w) { filled.push(expand_wall(w)) }
+    }
+    let held: Vec<ExpandItem> = []
+    for i in 0..items.len() { held.push(expand_item(items[i], i)) }
+    p.settle(mut held)
+    for i in 0..items.len() {
+        let one = held[i]
+        let inset = items[i].kind == "curtain" && filled.any({ r => expand_gap(one.box, r) < 0 })
+        if expand_long(items[i]) && !inset {
+            p.stretch(mut items[i], one.box)
+        } else {
+            items[i].x += one.dx ?? 0
+            items[i].y += one.dy ?? 0
+        }
+    }
+    b.objects = .Some(move items)
+}
+
+priv fn ExpandPlan.stretch(p: ExpandPlan, mut item: Item, box: [i64; 4]) {
+    let turned = item.angle % 18000 != 0
+    let whole = item.kind == "terrace"
+    let (x, wide) = p.part_run(box, 0, turned && !whole)
+    let (y, deep) = p.part_run(box, 1, !turned && !whole)
+    item.x = x + wide / 2
+    item.y = y + deep / 2
+    let was = item.width
+    item.width = if turned { deep } else { wide }
+    item.depth = if turned { wide } else { deep }
+    if move item.grid.take() is .Some(grid) {
+        for u in mut grid.u { u = u * item.width / was }
+        item.grid = .Some(move grid)
+    }
+}
+
+priv fn expand_overlaps(b: Building, blocks: [Block], solids: [Solid]) -> Vec<Vec<u64>> {
+    let .Some(items) = b.objects else { return [] }
+    [item_overlaps(b, item, blocks, solids) for item in items]
+}
+
+priv fn expand_verify(b: Building, before: [Vec<u64>]) -> () fails { HouseError } {
+    let (blocks, solids) = b.geometry() catch { _ => fail HouseError { message: "the plan does not fit together at the larger size" } }
+    let after = expand_overlaps(b, blocks.view_of(), solids.view_of())
+    if b.objects is .Some(items) {
+        for i in 0..after.len() {
+            for id in after[i] {
+                if before[i].contains(id) { continue }
+                fail HouseError { message: "${param_word_of(b, .Item(items[i].clone()))} #${items[i].id} would run into #$id at the larger size; move it first" }
+            }
+        }
+    }
+    if b.parametric is .Some(table) {
+        let d = Driver.build(table, b)
+        let held = d.sync(b)
+        if !held.is_empty() { fail HouseError { message: "a parameter holds ${held[0].at.field} of #${held[0].at.id}; release it before growing the plan" } }
+    }
+}
