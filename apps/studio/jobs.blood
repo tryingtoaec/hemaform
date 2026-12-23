@@ -1,0 +1,132 @@
+namespace studio
+
+priv const JOBS_TICK_NS: i64 = 8000000
+
+pub struct WantedView { key: str, spec: ViewSpec }
+
+pub enum ViewSpec {
+    Frame { frame: hemaform.SheetFrame },
+    Upright { side: str, cut: Option<i64>, shadows: bool, planting: hemaform.Planting },
+}
+
+pub enum Work {
+    Views { model: hemaform.Building, blocks: Vec<hemaform.Block>, solids: Vec<hemaform.Solid>, views: Vec<WantedView> },
+    Sheets { model: hemaform.Building, blocks: Vec<hemaform.Block>, solids: Vec<hemaform.Solid>, cut: i64 },
+}
+
+pub enum Done {
+    View { key: str, drawing: hemaform.Drawing },
+    Sheets { sheets: Vec<hemaform.Sheet> },
+    Finished,
+}
+
+pub struct Job { key: str, revision: u64, ticket: u64, work: Work }
+
+pub struct JobResult { key: str, revision: u64, ticket: u64, done: Done }
+
+pub struct Jobs {
+    queue: Vec<Job> = [],
+    live: Map<str, u64> = Map.new(),
+    asked: Map<str, u64> = Map.new(),
+    next: u64 = 0,
+}
+
+priv fn jobs_submit(mut jobs: Jobs, key: str, revision: u64, move work: Work) {
+    jobs.next += 1
+    jobs.live.insert(key.clone(), jobs.next)
+    jobs.asked.insert(key.clone(), revision)
+    jobs.queue.retain { j => j.key != key }
+    jobs.queue.push(Job { key: key.clone(), revision, ticket: jobs.next, work: move work })
+}
+
+priv fn jobs_pending(jobs: Jobs, key: str, revision: u64) -> bool {
+    jobs.asked.lookup(key.clone()) == .Some(revision)
+}
+
+priv fn jobs_cancel(mut jobs: Jobs, key: str) {
+    jobs.live.remove(key.clone())
+    jobs.asked.remove(key.clone())
+    jobs.queue.retain { j => j.key != key }
+}
+
+priv fn jobs_reset(mut jobs: Jobs) {
+    jobs.queue.clear()
+    jobs.live = Map.new()
+    jobs.asked = Map.new()
+}
+
+priv fn jobs_busy(jobs: Jobs) -> bool { !jobs.asked.is_empty() }
+
+priv fn jobs_accept(mut jobs: Jobs, result: JobResult) -> bool {
+    if jobs.live.lookup(result.key.clone()) != .Some(result.ticket) { return false }
+    if result.done is .Finished {
+        jobs.live.remove(result.key.clone())
+        jobs.asked.remove(result.key.clone())
+        return false
+    }
+    true
+}
+
+priv fn jobs_draw(model: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], spec: ViewSpec) -> hemaform.Drawing {
+    let drawn = match spec {
+        .Frame(frame) => try { hemaform.frame_view(model, blocks, solids, frame)? },
+        .Upright { side, cut, shadows, planting } => try { hemaform.upright_view_planted(model, blocks, solids, side, cut, shadows, planting)? },
+    }
+    match move drawn {
+        .Ok(drawing) => move drawing,
+        .Err(_) => hemaform.Drawing { items: [] },
+    }
+}
+
+priv fn jobs_sheets(model: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], cut: i64) -> Vec<hemaform.Sheet> {
+    hemaform.sheet_set(model, blocks, solids, cut) catch {
+        _ => [hemaform.Sheet { name: "Sheet", paper: "A3", landscape: true, frames: [] }],
+    }
+}
+
+priv fn jobs_take(mut jobs: Jobs) -> Vec<Job> { std.mem.replace(mut jobs.queue, []) }
+
+priv fn jobs_send(mut jobs: Jobs, inbox: std.sync.Channel<Job>) {
+    for job in move jobs_take(mut jobs) {
+        let _ = inbox.send(move job)
+    }
+}
+
+priv fn jobs_stale(mut waiting: Vec<Job>, inbox: std.sync.Channel<Job>, key: str) -> bool {
+    loop {
+        let .Ok(job) = inbox.try_recv() else { break }
+        waiting.retain { j => j.key != job.key }
+        waiting.push(move job)
+    }
+    for j in waiting { if j.key == key { return true } }
+    false
+}
+
+priv fn jobs_worker(inbox: std.sync.Channel<Job>, outbox: std.sync.Channel<JobResult>) {
+    let waiting: Vec<Job> = []
+    loop {
+        if waiting.is_empty() {
+            let received = try inbox.recv()
+            match move received {
+                .Ok(job) => waiting.push(move job),
+                .Err(_) => return,
+            }
+        }
+        jobs_stale(mut waiting, inbox, "")
+        let Job { key, revision, ticket, work } = waiting.remove(0) ?? { return }
+        match move work {
+            .Views { model, blocks, solids, views } => {
+                for wanted in views {
+                    if jobs_stale(mut waiting, inbox, key) { break }
+                    let drawing = jobs_draw(model, blocks.view_of(), solids.view_of(), wanted.spec)
+                    let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .View { key: wanted.key.clone(), drawing: move drawing } })
+                }
+            },
+            .Sheets { model, blocks, solids, cut } => {
+                let sheets = jobs_sheets(model, blocks.view_of(), solids.view_of(), cut)
+                let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Sheets { sheets: move sheets } })
+            },
+        }
+        let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Finished })
+    }
+}

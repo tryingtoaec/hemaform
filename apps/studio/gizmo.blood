@@ -1,0 +1,1014 @@
+namespace studio
+
+priv const GIZMO_POINTS: f32 = 72.0
+priv const GRIP_APART: f32 = 19.0
+priv const GRIP_DRAG: f32 = 4.0
+priv const GRIP_SNAP_MOST: f64 = 300.0
+priv const GRIP_PICK: u64 = 1000000
+
+@derive(Copy)
+pub enum Lens {
+    Sheet { fit: SheetFit, across: u64, up: u64, sign: f64 },
+    Model { rig: SculptRig },
+}
+
+priv struct Placed2 { grip: Grip, x: f32, y: f32, dx: f32, dy: f32, faded: bool = false }
+
+priv struct Shown { lens: Lens, grips: Vec<Placed2> }
+
+priv fn pane_lens(s: Studio, side: bool, w: f32, h: f32) -> Option<Lens> {
+    let cam = pane_camera(s, side)
+    match cam.mode {
+        .Layout => .None,
+        .Plan => {
+            let .Some(fit) = sheet_fit(s.building, s.blocks.view_of(), s.solids.view_of(), cam, w, h) else { return .None }
+            .Some(.Sheet { fit, across: 0, up: 1, sign: 1.0 })
+        },
+        .Section | .Elevation => {
+            let .Some(fit) = upright_fit(s.building, s.blocks.view_of(), s.solids.view_of(), cam, w, h) else { return .None }
+            let side = upright_side(cam)
+            .Some(.Sheet { fit, across: upright_axis(side), up: 2, sign: upright_sign(side).to_f64() })
+        },
+        .Orbit => {
+            if s.image.is_none() { return .None }
+            let .Some(scene) = s.lens_scene else { return .None }
+            let .Some(rig) = sculpt_rig(scene, w, h) else { return .None }
+            .Some(.Model { rig })
+        },
+    }
+}
+
+priv fn lens_screen(lens: Lens, p: SculptPoint) -> Option<ui.canvas.Pt> {
+    match lens {
+        .Sheet { fit, across, up, sign } => .Some(ui.canvas.Pt.new(
+            fit.x + ((sign * p.component(across)).to_f32() - fit.mid_u) * fit.scale,
+            fit.y - (p.component(up).to_f32() - fit.mid_v) * fit.scale)),
+        .Model { rig } => sculpt_screen(rig, p),
+    }
+}
+
+priv fn lens_rate(lens: Lens, at: SculptPoint, u: SculptPoint) -> (f64, f64) {
+    let .Some(a) = lens_screen(lens, at) else { return (0.0, 0.0) }
+    let .Some(b) = lens_screen(lens, spot_add(at, spot_scale(u, 100.0))) else { return (0.0, 0.0) }
+    ((b.x - a.x).to_f64() / 100.0, (b.y - a.y).to_f64() / 100.0)
+}
+
+priv fn lens_floor(lens: Lens, x: f32, y: f32, z: f64) -> Option<SculptPoint> {
+    match lens {
+        .Sheet { fit, up, .. } => {
+            if up != 1 { return .None }
+            .Some(spot((fit.mid_u + (x - fit.x) / fit.scale).to_f64(), (fit.mid_v - (y - fit.y) / fit.scale).to_f64(), z))
+        },
+        .Model { rig } => {
+            let (o, d) = sculpt_ray(rig, x, y)
+            if d.z.abs() < 0.00001 { return .None }
+            let t = (z - o.z) / d.z
+            if t <= 0.0 { return .None }
+            .Some(spot_add(o, spot_scale(d, t)))
+        },
+    }
+}
+
+priv fn ray_along(rig: SculptRig, at: SculptPoint, u: SculptPoint, x: f32, y: f32) -> Option<f64> {
+    let (o, d) = sculpt_ray(rig, x, y)
+    let w0 = spot_sub(at, o)
+    let b = spot_dot(u, d)
+    let c = spot_dot(d, d)
+    let denom = c - b * b
+    if denom.abs() < c * 0.002 { return .None }
+    .Some((b * spot_dot(d, w0) - c * spot_dot(u, w0)) / denom)
+}
+
+priv fn planar(g: Grip) -> bool { spot_dot(g.v, g.v) > 0.5 && g.role != .Turn }
+
+priv fn lens_solve(lens: Lens, g: Grip, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<(f64, f64)> {
+    if g.role is .Turn {
+        let a = lens_floor(lens, x0, y0, g.v.z)?
+        let b = lens_floor(lens, x1, y1, g.v.z)?
+        let turned = (b.y - g.v.y).atan2(b.x - g.v.x) - (a.y - g.v.y).atan2(a.x - g.v.x)
+        let degrees = turned * 180.0 / GRIP_PI
+        if degrees > 180.0 { degrees -= 360.0 }
+        if degrees < -180.0 { degrees += 360.0 }
+        return .Some((degrees, 0.0))
+    }
+    let two = planar(g)
+    if lens is .Model { rig } {
+        if two {
+            let n = spot(g.u.y * g.v.z - g.u.z * g.v.y, g.u.z * g.v.x - g.u.x * g.v.z, g.u.x * g.v.y - g.u.y * g.v.x)
+            let (o0, d0) = sculpt_ray(rig, x0, y0)
+            let (o1, d1) = sculpt_ray(rig, x1, y1)
+            let f0 = spot_dot(d0, n)
+            let f1 = spot_dot(d1, n)
+            if f0.abs() < 0.00001 || f1.abs() < 0.00001 { return .None }
+            let p0 = spot_add(o0, spot_scale(d0, spot_dot(spot_sub(g.at, o0), n) / f0))
+            let p1 = spot_add(o1, spot_scale(d1, spot_dot(spot_sub(g.at, o1), n) / f1))
+            let travel = spot_sub(p1, p0)
+            return .Some((spot_dot(travel, g.u), spot_dot(travel, g.v)))
+        }
+        let a = ray_along(rig, g.at, g.u, x0, y0)?
+        let b = ray_along(rig, g.at, g.u, x1, y1)?
+        return .Some((b - a, 0.0))
+    }
+    let (ax, ay) = lens_rate(lens, g.at, g.u)
+    let mx = (x1 - x0).to_f64()
+    let my = (y1 - y0).to_f64()
+    if two {
+        let (bx, by) = lens_rate(lens, g.at, g.v)
+        let det = ax * by - bx * ay
+        if det.abs() > 0.000001 { return .Some(((mx * by - bx * my) / det, (ax * my - mx * ay) / det)) }
+    }
+    let length = ax * ax + ay * ay
+    if length < 0.0000001 { return .None }
+    .Some(((mx * ax + my * ay) / length, 0.0))
+}
+
+priv fn grip_hidden_behind(s: Studio, rig: SculptRig, p: SculptPoint, at: ui.canvas.Pt) -> bool {
+    let (o, d) = sculpt_ray(rig, at.x, at.y)
+    let length = spot_dot(d, d)
+    if length < 0.000001 { return false }
+    let t = spot_dot(spot_sub(p, o), d) / length
+    let .Some(hit) = sculpt_cast(s, o, d, f64.MAX) else { return false }
+    hit.t < t - 60.0 / length.sqrt()
+}
+
+priv fn grip_visible(s: Studio, cam: Camera, g: Grip) -> bool {
+    let level = s.building.level_of(g.id) ?? 0
+    if !cam.roofs && level != 0 && s.building.element(g.id) is .Some(element) {
+        if element is .Pitched(_) { return false }
+        if element is .Plate(p) && p.roof { return false }
+        if element is .Outline(p) && p.roof { return false }
+    }
+    if cam.mode == .Plan {
+        if level != 0 && level != cam.level { return false }
+        if level == 0 && g.role != .Body && g.role != .Turn && g.role != .Copy && g.role != .Array { return false }
+    }
+    true
+}
+
+priv fn glyph_direction(lens: Lens, g: Grip, at: ui.canvas.Pt) -> (f32, f32) {
+    if g.glyph == .Axis && g.span is .Some((from, _)) && lens_screen(lens, from) is .Some(c) {
+        let dx = at.x - c.x
+        let dy = at.y - c.y
+        let length = (dx * dx + dy * dy).sqrt()
+        if length > 1.0 { return (dx / length, dy / length) }
+    }
+    let (ax, ay) = lens_rate(lens, g.at, g.u)
+    let length = (ax * ax + ay * ay).sqrt()
+    if length < 0.000001 { return (0.0, -1.0) }
+    ((ax / length).to_f32(), (ay / length).to_f32())
+}
+
+priv fn number_width(g: Grip) -> f32 { "${g.value}".len().to_f32() * 7.0 + 14.0 }
+
+priv fn gizmo_axes(s: Studio, ids: [u64]) -> (SculptPoint, SculptPoint) {
+    if !s.grips.world && ids.len() == 1 && s.building.element(ids[0]) is .Some(element) {
+        if element is .Item(item) {
+            let turn = item.angle.to_f64() * GRIP_PI / 18000.0
+            return (spot(turn.cos(), turn.sin(), 0.0), spot(-turn.sin(), turn.cos(), 0.0))
+        }
+        if element is .Angled(w) {
+            let along = unit3((w.x2 - w.x).to_f64(), (w.y2 - w.y).to_f64(), 0.0)
+            return (along, spot(-along.y, along.x, 0.0))
+        }
+    }
+    (spot(1.0, 0.0, 0.0), spot(0.0, 1.0, 0.0))
+}
+
+priv fn liftable(b: hemaform.Building, ids: [u64]) -> bool {
+    for id in ids {
+        let .Some(element) = b.element(id) else { return false }
+        if !(element is .Item(_) || element is .Member(_) || element is .Opening(_)) { return false }
+    }
+    true
+}
+
+priv fn gizmo_grips(s: Studio, rig: SculptRig, centre: SculptPoint, mut out: Vec<Grip>) {
+    let ids = selection(s)
+    let (ex, ey) = gizmo_axes(s, ids.view_of())
+    let reach = sculpt_reach(rig, centre, GIZMO_POINTS)
+    let id = ids[0]
+    let up = spot(0.0, 0.0, 1.0)
+    for (u, name, rank) in [(ex, "Move X", 0u64), (ey, "Move Y", 0)] {
+        let g = grip(id, .Body, .Axis, name, spot_add(centre, spot_scale(u, reach)), u)
+        g.span = .Some((centre, g.at))
+        g.rank = rank
+        out.push(move g)
+    }
+    if liftable(s.building, ids.view_of()) {
+        let g = grip(id, .Lift, .Axis, "Move Z", spot_add(centre, spot_scale(up, reach)), up)
+        g.span = .Some((centre, g.at))
+        g.rank = 0
+        out.push(move g)
+    }
+    let plane = grip(id, .Body, .Plane, "Move on floor", spot_add(centre, spot_scale(spot_add(ex, ey), reach * 0.42)), ex)
+    plane.v = ey
+    plane.rank = 0
+    out.push(move plane)
+    let spin = grip(id, .Turn, .Ring, "Rotate", spot_sub(centre, spot_scale(ey, reach * 0.85)), ex)
+    spin.v = centre
+    spin.unit = "°"
+    spin.low = -360
+    spin.high = 360
+    spin.valued = true
+    spin.rank = 0
+    spin.span = .Some((centre, spin.at))
+    if ids.len() == 1 && s.building.element(id) is .Some(.Item(item)) { spin.value = item.angle / 100 }
+    out.push(move spin)
+    let space = grip(id, .Space, .Space, if s.grips.world { "World axes, click for element axes" } else { "Element axes, click for world axes" }, centre, ex)
+    space.rank = 1
+    out.push(move space)
+}
+
+priv fn pane_grips(s: Studio, side: bool, w: f32, h: f32) -> Option<Shown> {
+    if s.tool != .Navigate || s.cam.selected == 0 { return .None }
+    let lens = pane_lens(s, side, w, h)?
+    let cam = pane_camera(s, side)
+    let all = selection_grips(s)
+    if all.is_empty() { return .None }
+    if lens is .Model { rig } {
+        let centre: Option<SculptPoint> = .None
+        for g in all { if g.role is .Body && g.glyph == .Cross { centre = .Some(g.at) } }
+        if centre is .Some(c) {
+            let kept: Vec<Grip> = []
+            gizmo_grips(s, rig, c, mut kept)
+            for g in all {
+                if g.role is .Body && g.glyph == .Cross { continue }
+                if g.role is .Turn { continue }
+                kept.push(g.clone())
+            }
+            all = move kept
+        }
+    }
+    let order: Vec<u64> = [i for i in 0..all.len()]
+    order.sort_by { i, j => all[i].rank.cmp(all[j].rank) }
+    let placed: Vec<Placed2> = []
+    let sheet = lens is .Sheet { .. }
+    for i in order {
+        let g = all[i].clone()
+        if !grip_visible(s, cam, g) { continue }
+        if sheet && g.glyph != .Number && g.glyph != .Ring && g.glyph != .Flip && g.glyph != .Plus && g.glyph != .Copies && g.glyph != .Array {
+            let (ax, ay) = lens_rate(lens, g.at, g.u)
+            let (bx, by) = lens_rate(lens, g.at, g.v)
+            let scale = if lens is .Sheet { fit, .. } { fit.scale.to_f64() } else { 1.0 }
+            if ax * ax + ay * ay < scale * scale * 0.09 { continue }
+            if planar(g) && (ax * by - bx * ay).abs() < scale * scale * 0.09 { g.v = spot(0.0, 0.0, 0.0) }
+        }
+        if sheet && g.glyph == .Number && g.span is .Some((from, to)) {
+            let (ax, ay) = lens_rate(lens, from, unit3(to.x - from.x, to.y - from.y, to.z - from.z))
+            if ax * ax + ay * ay < 0.0000001 { continue }
+        }
+        let .Some(at) = lens_screen(lens, g.at) else { continue }
+        let (dx, dy) = glyph_direction(lens, g, at)
+        let x = at.x
+        let y = at.y
+        if g.glyph == .Arrow || g.glyph == .Cone {
+            x += dx * 9.0
+            y += dy * 9.0
+        } else if g.glyph == .Number {
+            let flip: f32 = if dx > 0.0 || (dx == 0.0 && dy < 0.0) { 1.0 } else { -1.0 }
+            x += dy * flip * 17.0
+            y -= dx * flip * 17.0
+        }
+        if x < 6.0 || y < 6.0 || x > w - 6.0 || y > h - 6.0 { continue }
+        let crowded = false
+        for other in placed {
+            let gx = (other.x - x).abs()
+            let gy = (other.y - y).abs()
+            if g.glyph == .Number || other.grip.glyph == .Number {
+                let wide = (if g.glyph == .Number { number_width(g) } else { 18.0 }) + (if other.grip.glyph == .Number { number_width(other.grip) } else { 18.0 })
+                if gx < wide * 0.5 && gy < 19.0 { crowded = true }
+            } else if gx * gx + gy * gy < GRIP_APART * GRIP_APART { crowded = true }
+        }
+        if crowded { continue }
+        let faded = lens is .Model { rig } && s.grab is .None && g.glyph != .Number && g.glyph != .Axis && g.glyph != .Space && grip_hidden_behind(s, rig, g.at, at)
+        placed.push(Placed2 { grip: move g, x, y, dx, dy, faded })
+    }
+    .Some(Shown { lens, grips: move placed })
+}
+
+priv fn pick_grip(grips: [Placed2], x: f32, y: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let reach = GRIP_REACH * GRIP_REACH
+    for i in 0..grips.len() {
+        let dx = (grips[i].x - x).abs()
+        let dy = (grips[i].y - y).abs()
+        if grips[i].grip.glyph == .Number {
+            if dx <= number_width(grips[i].grip) * 0.5 && dy <= GRIP_REACH { return .Some(i) }
+            continue
+        }
+        if dx * dx + dy * dy <= reach {
+            reach = dx * dx + dy * dy
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+priv fn grip_under(s: Studio, side: bool, w: f32, h: f32, x: f32, y: f32) -> bool {
+    let .Some(shown) = pane_grips(s, side, w, h) else { return false }
+    !(pick_grip(shown.grips.view_of(), x, y) is .None)
+}
+
+priv fn grip_hover(mut s: Studio, side: bool, w: f32, h: f32, x: f32, y: f32) {
+    s.grips.side = side
+    s.grips.x = x
+    s.grips.y = y
+    if !(s.grab is .None) { return }
+    let cam = pane_camera(s, side)
+    if cam.mode == .Orbit { sculpt_index(mut s) }
+    let hot: Option<u64> = .None
+    if pane_grips(s, side, w, h) is .Some(shown) { hot = pick_grip(shown.grips.view_of(), x, y) }
+    s.hot = hot
+    if cam.mode == .Plan || cam.mode == .Orbit { s.under = if hot is .None { browser_pick(s, cam, w, h, x, y) } else { 0 } }
+}
+
+priv fn grip_leave(mut s: Studio) {
+    s.hot = .None
+    s.under = 0
+}
+
+priv fn moving_with(b: hemaform.Building, ids: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = [id for id in ids]
+    let cursor: u64 = 0
+    for id in ids {
+        let .Some(element) = b.element(id) else { continue }
+        if !(element is .Wall(_) || element is .Angled(_)) { continue }
+        let mine = b.ring_of(element, mut cursor)
+        let e = [f64.MAX, f64.MAX, f64.MIN, f64.MIN]
+        for p in mine {
+            e[0] = e[0].min(p.x)
+            e[1] = e[1].min(p.y)
+            e[2] = e[2].max(p.x)
+            e[3] = e[3].max(p.y)
+        }
+        for other in b.placed() {
+            if !(other.element is .Wall(_) || other.element is .Angled(_)) { continue }
+            let touches = false
+            for p in b.ring_of(other.element, mut cursor) {
+                if p.x >= e[0] - 150.0 && p.x <= e[2] + 150.0 && p.y >= e[1] - 150.0 && p.y <= e[3] + 150.0 { touches = true }
+            }
+            if touches { out.push(other.element.id()) }
+        }
+    }
+    for a in b.openings { if out.contains(a.host) { out.push(a.id) } }
+    out
+}
+
+priv fn grip_open(mut s: Studio, side: bool, lens: Lens, move g: Grip, x: f32, y: f32) -> Grab {
+    let ids = selection(s)
+    let anchors: [Vec<f64>; 2] = [[g.at.x], [g.at.y]]
+    if g.role is .Body && selection_box(s.building, ids.view_of()) is .Some((box, _)) {
+        anchors = [[box.x, box.x + box.wide * 0.5, box.x + box.wide], [box.y, box.y + box.deep * 0.5, box.y + box.deep]]
+    }
+    let level = s.building.level_of(g.id) ?? s.cam.level
+    let moving = moving_with(s.building, ids.view_of())
+    let snaps = snap_marks(s.building, level, moving.view_of())
+    let cam = pane_camera(s, side)
+    if cam.mode == .Plan && lens is .Sheet { fit, .. } {
+        let e = fit.extent
+        let held = pane_camera(s, side)
+        held.frame = .Some(cam.frame ?? [e.left, e.low, e.right, e.high])
+        steer(mut s, side, held)
+    }
+    Grab { grip: move g, side, lens, x, y, ids: move ids, anchors: move anchors, snaps: move snaps, shift: s.grips.shift, alt: s.grips.alt }
+}
+
+priv fn grip_body_hit(mut s: Studio, side: bool, lens: Lens, w: f32, h: f32, x: f32, y: f32) -> Option<Grip> {
+    if s.tool != .Navigate { return .None }
+    let cam = pane_camera(s, side)
+    if cam.mode != .Plan && cam.mode != .Orbit { return .None }
+    let ids = selection(s)
+    if ids.is_empty() { return .None }
+    let hit = browser_pick(s, cam, w, h, x, y)
+    if hit == 0 || !ids.contains(hit) { return .None }
+    for g in selection_grips(s) {
+        if g.role is .Body || g.role is .Slide && g.glyph != .Number {
+            let out = g.clone()
+            out.name = "Drag"
+            return .Some(move out)
+        }
+    }
+    .None
+}
+
+priv fn grip_restore(mut b: hemaform.Building, elements: [hemaform.Placed]) {
+    for p in elements { sculpt_put(mut b, p.element) }
+}
+
+priv fn grip_apply(mut s: Studio, mut drag: Grab, du: f64, dv: f64) {
+    if drag.grip.role is .Copy || drag.grip.role is .Array {
+        drag.du = du
+        drag.dv = dv
+        preview_move(mut s, handle_mm(du), handle_mm(dv))
+        return
+    }
+    grip_restore(mut s.building, drag.base.view_of())
+    let before: Vec<hemaform.Placed> = []
+    let after: Vec<hemaform.Placed> = []
+    let done = try {
+        if du != 0.0 || dv != 0.0 {
+            grip_change(s.building, drag.grip, drag.ids.view_of(), du, dv, drag.alt, mut before, mut after)?
+            grip_restore(mut s.building, after.view_of())
+        }
+        refresh(mut s)?
+    }
+    if done is .Err(e) {
+        drag.bad = if e == .Conflict { "This end is joined to a wall" } else { building_notice(e) }
+        s.notice = drag.bad.clone()
+        grip_restore(mut s.building, before.view_of())
+        grip_restore(mut s.building, drag.shown.view_of())
+        let again = try { refresh(mut s)? }
+        if again is .Err(f) { s.notice = building_notice(f) }
+        return
+    }
+    drag.du = du
+    drag.dv = dv
+    drag.bad = ""
+    drag.base = move before
+    drag.shown = move after
+    s.epoch += 1
+}
+
+priv fn grip_revert(mut s: Studio, mut drag: Grab) {
+    s.ghost.clear()
+    if drag.base.is_empty() { return }
+    grip_restore(mut s.building, drag.base.view_of())
+    let done = try { refresh(mut s)? }
+    if done is .Err(e) { s.notice = building_notice(e) }
+    drag.base.clear()
+    drag.shown.clear()
+    s.epoch += 1
+}
+
+priv fn grip_readout(g: Grip, du: f64) -> str {
+    let value = g.value + handle_mm(du * g.gain)
+    if g.role is .Body || g.role is .Copy || g.role is .Array || !g.valued { return "${g.name} ${handle_mm(du.abs())} mm" }
+    "${g.name} $value${g.unit}"
+}
+
+priv fn grip_finish(mut s: Studio, mut drag: Grab) {
+    if drag.grip.role is .Copy || drag.grip.role is .Array {
+        s.ghost.clear()
+        let dx = handle_mm(drag.du)
+        let dy = handle_mm(drag.dv)
+        if dx == 0 && dy == 0 { return }
+        let done = try {
+            if drag.grip.role is .Copy { duplicate_selection(mut s, dx, dy)? } else { array_selection(mut s, dx, dy)? }
+        }
+        if done is .Err(e) { s.notice = building_notice(e) }
+        return
+    }
+    if drag.bad != "" {
+        let why = drag.bad.clone()
+        grip_revert(mut s, mut drag)
+        s.notice = move why
+        return
+    }
+    if drag.base.is_empty() { return }
+    let before = std.mem.replace(mut drag.base, [])
+    let after = std.mem.replace(mut drag.shown, [])
+    record(mut s, .Swap { before: move before, after: move after, coats: [], was: drag.ids.clone(), now: drag.ids.clone(), notes: [] })
+    s.notice = grip_readout(drag.grip, drag.du)
+}
+
+priv fn grip_motion(mut s: Studio, mut drag: Grab, x: f32, y: f32) {
+    if drag.typed != "" { return }
+    let .Some((du, dv)) = lens_solve(drag.lens, drag.grip, drag.x, drag.y, x, y) else { return }
+    if drag.lock == 1 || drag.lock == 2 {
+        let shift = spot_add(spot_scale(drag.grip.u, du), spot_scale(drag.grip.v, dv))
+        let kept = if drag.lock == 1 { spot(shift.x, 0.0, 0.0) } else { spot(0.0, shift.y, 0.0) }
+        du = spot_dot(kept, drag.grip.u)
+        dv = spot_dot(kept, drag.grip.v)
+    }
+    drag.reason = ""
+    drag.guide = .None
+    let step = s.prefs.snap
+    let g = drag.grip.clone()
+    if g.role is .Turn {
+        let grain: f64 = if drag.shift { 45.0 } else { 15.0 }
+        du = ((g.value.to_f64() + du) / grain).round() * grain - g.value.to_f64()
+    } else if g.role is .Body || g.role is .Copy || g.role is .Array || g.role is .Void || g.role is .Corner || (planar(g) && (g.role is .Start || g.role is .End)) {
+        let shift = spot_add(spot_scale(g.u, du), spot_scale(g.v, dv))
+        let out = spot(0.0, 0.0, 0.0)
+        for axis in 0..2u64 {
+            let moved = shift.component(axis)
+            let unit = if axis == 0 { spot(1.0, 0.0, 0.0) } else { spot(0.0, 1.0, 0.0) }
+            if spot_dot(g.u, unit).abs() < 0.001 && spot_dot(g.v, unit).abs() < 0.001 { continue }
+            let (ax, ay) = lens_rate(drag.lens, g.at, unit)
+            let tolerance = (GRIP_SNAP_PX / (ax * ax + ay * ay).sqrt().max(0.001)).min(GRIP_SNAP_MOST)
+            let anchors = drag.anchors[axis].view_of()
+            if moved != 0.0 && snap_axis(drag, axis, anchors, moved, tolerance) is .Some((snapped, target, mark)) {
+                moved = snapped
+                drag.reason = SNAP_REASONS[mark.reason].clone()
+                let landed = spot_add(g.at, shift)
+                drag.guide = .Some(if axis == 0 { (spot(target, mark.at.y, g.at.z), spot(target, landed.y, g.at.z)) } else { (spot(mark.at.x, target, g.at.z), spot(landed.x, target, g.at.z)) })
+            } else if anchors.len() > 0 {
+                let from = handle_mm(anchors[0])
+                moved = (handle_snapped(from, handle_mm(moved), step) - from).to_f64()
+            }
+            if axis == 0 { out.x = moved } else { out.y = moved }
+        }
+        du = spot_dot(out, g.u)
+        dv = spot_dot(out, g.v)
+    } else {
+        let axis: u64 = if g.u.x.abs() > 0.999 { 0 } else if g.u.y.abs() > 0.999 { 1 } else if g.u.z.abs() > 0.999 { 2 } else { 3 }
+        let found = false
+        if axis < 3 {
+            let sign = g.u.component(axis)
+            let (ax, ay) = lens_rate(drag.lens, g.at, g.u)
+            let tolerance = (GRIP_SNAP_PX / (ax * ax + ay * ay).sqrt().max(0.001)).min(GRIP_SNAP_MOST)
+            let moved = du * sign
+            let at_axis: Vec<f64> = [g.at.component(axis)]
+            if equal_gap(selection_grips(s).view_of(), g, axis) is .Some(equal) && drag.base.is_empty() && (moved - equal).abs() < tolerance {
+                moved = equal
+                drag.reason = "Equal gaps"
+                found = true
+            } else if snap_axis(drag, axis, at_axis.view_of(), moved, tolerance) is .Some((snapped, target, mark)) {
+                moved = snapped
+                drag.reason = SNAP_REASONS[mark.reason].clone()
+                let landed = spot_add(g.at, spot_scale(g.u, moved * sign))
+                drag.guide = .Some(if axis == 0 { (spot(target, mark.at.y, g.at.z), landed) } else if axis == 1 { (spot(mark.at.x, target, g.at.z), landed) } else { (spot(g.at.x - 1500.0, g.at.y, target), spot(g.at.x + 1500.0, g.at.y, target)) })
+                found = true
+            }
+            du = moved * sign
+        }
+        if !found { du = grip_amount(g, step, du) }
+        else if g.valued && g.gain != 0.0 { du = (std.num.clamp(g.value + handle_mm(du * g.gain), g.low, g.high) - g.value).to_f64() / g.gain }
+        dv = if g.role is .Slide && planar(g) { handle_snapped(0, handle_mm(dv), step).to_f64() } else { 0.0 }
+    }
+    if du == drag.du && dv == drag.dv { return }
+    grip_apply(mut s, mut drag, du, dv)
+}
+
+priv fn grip_tap(mut s: Studio, side: bool, g: Grip) -> () fails { hemaform.BuildingError } {
+    match g.role {
+        .FlipHinge => context_element(mut s, .FlipHinge)?,
+        .FlipSwing => context_element(mut s, .FlipSwing)?,
+        .StairTurn => context_element(mut s, .StairTurn)?,
+        .StairMirror => context_element(mut s, .StairMirror)?,
+        .Split => split_at(mut s, MeasurePoint { u: handle_mm(g.at.x), v: handle_mm(g.at.y) })?,
+        .Insert { ring, at } => insert_corner(mut s, g.id, ring, at)?,
+        .Space => s.grips.world = !s.grips.world,
+        _ => {},
+    }
+}
+
+priv fn insert_corner(mut s: Studio, id: u64, ring: u64, at: u64) -> () fails { hemaform.BuildingError } {
+    let .Some(element) = s.building.element(id) else { return }
+    let index = index_of(s.building, id)
+    let plate = match element {
+        .Outline(p) => p.clone(),
+        .Plate(p) => hemaform.OutlinePlate {
+            id, level: p.level, roof: p.roof, thickness: p.thickness,
+            points: [hemaform.OutlinePoint { x: p.x, y: p.y }, hemaform.OutlinePoint { x: p.x + p.width, y: p.y },
+                hemaform.OutlinePoint { x: p.x + p.width, y: p.y + p.depth }, hemaform.OutlinePoint { x: p.x, y: p.y + p.depth }],
+        },
+        _ => return,
+    }
+    let points = outline_ring_points(plate, ring)
+    let a = points[at]
+    let b = points[(at + 1) % points.len()]
+    try { points.insert(at + 1, hemaform.OutlinePoint { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 })? } catch { std.NotFound {} => { assert false } }
+    outline_with(mut plate, ring, move points)
+    let next = if element is .Outline(_) { index } else if s.building.outlines is .Some(plates) { plates.len() } else { 0 }
+    commit(mut s, [hemaform.Placed { element: move element, index }], [hemaform.Placed { element: .Outline(move plate), index: next }], [], [id], "Corner added, drag it")?
+}
+
+priv fn grip_delete(mut s: Studio) -> bool fails { hemaform.BuildingError } {
+    let .Some(hot) = s.hot else { return false }
+    let found: Option<(u64, u64, u64)> = .None
+    let all = selection_grips(s)
+    if s.grips.corner is .Some((ring, at)) { if !all.is_empty() { found = .Some((all[0].id, ring, at)) } }
+    let .Some((id, ring, at)) = found else { return false }
+    let .Some(element) = s.building.element(id) else { return false }
+    let .Some(old) = s.building.element(id) else { return false }
+    let .Outline(p) = element else { return false }
+    let plate = p.clone()
+    let points = outline_ring_points(plate, ring)
+    if points.len() <= 3 || at >= points.len() || hot >= GRIP_PICK { return false }
+    try { points.remove(at)? } catch { std.NotFound {} => { assert false } }
+    outline_with(mut plate, ring, move points)
+    let index = index_of(s.building, id)
+    commit(mut s, [hemaform.Placed { element: move old, index }], [hemaform.Placed { element: .Outline(move plate), index }], [], [id], "Corner removed")?
+    s.hot = .None
+    s.grips.corner = .None
+    true
+}
+
+priv fn grip_type_at(mut s: Studio, side: bool, lens: Lens, move g: Grip) {
+    let drag = grip_open(mut s, side, lens, move g, 0.0, 0.0)
+    drag.typing = true
+    s.grab = .Some(move drag)
+    s.notice = "Type a value, Enter to apply, Tab for the next one"
+}
+
+priv fn grip_drag(mut s: Studio, side: bool, event: ui.DragEvent) -> bool {
+    let x = event.x - event.rect.x
+    let y = event.y - event.rect.y
+    let w = event.rect.w
+    let h = event.rect.h
+    if event.kind is .Start {
+        if s.grab.take() is .Some(open) {
+            let held = move open
+            grip_finish(mut s, mut held)
+        }
+        s.hot = .None
+        s.grips.corner = .None
+        let sx = event.start_x - event.rect.x
+        let sy = event.start_y - event.rect.y
+        let .Some(shown) = pane_grips(s, side, w, h) else { return false }
+        let grab: Option<Grip> = .None
+        if pick_grip(shown.grips.view_of(), sx, sy) is .Some(i) {
+            grab = .Some(shown.grips[i].grip.clone())
+            s.hot = .Some(i)
+            if shown.grips[i].grip.role is .Corner { ring, at } { s.grips.corner = .Some((ring, at)) }
+        } else {
+            grab = grip_body_hit(mut s, side, shown.lens, w, h, sx, sy)
+        }
+        let .Some(g) = move grab else { return false }
+        clear_input(mut s)
+        if s.grips.shift && g.role is .Body { g.role = .Copy }
+        s.grab = .Some(grip_open(mut s, side, shown.lens, move g, sx, sy))
+        return true
+    }
+    let slot = s.grab.take()
+    let .Some(drag) = move slot else { return false }
+    if drag.typing {
+        s.grab = .Some(move drag)
+        return true
+    }
+    if drag.done {
+        if !(event.kind is .End) && !(event.kind is .Cancel) { s.grab = .Some(move drag) }
+        return true
+    }
+    match event.kind {
+        .End => {
+            if drag.moved {
+                grip_finish(mut s, mut drag)
+                return true
+            }
+            if drag.grip.name == "Drag" { return false }
+            if drag.grip.valued && drag.grip.role != .Turn { grip_type_at(mut s, side, drag.lens, drag.grip.clone()) }
+            else {
+                let done = try { grip_tap(mut s, side, drag.grip)? }
+                if done is .Err(e) { s.notice = building_notice(e) }
+            }
+        },
+        .Cancel => grip_revert(mut s, mut drag),
+        _ => {
+            let dx = x - drag.x
+            let dy = y - drag.y
+            if drag.moved || dx * dx + dy * dy >= GRIP_DRAG * GRIP_DRAG {
+                drag.moved = true
+                grip_motion(mut s, mut drag, x, y)
+            }
+            s.grab = .Some(move drag)
+        },
+    }
+    true
+}
+
+priv fn grip_typed(mut s: Studio, mut drag: Grab) {
+    s.notice = "${drag.grip.name} ${drag.typed}"
+    let value = std.num.parse_i64(drag.typed) catch { _ => {
+        grip_apply(mut s, mut drag, 0.0, 0.0)
+        return
+    } }
+    let g = drag.grip
+    let du: f64 = 0.0
+    if g.role is .Turn { du = (value - g.value).to_f64() }
+    else if g.valued && g.gain != 0.0 {
+        if value < g.low || value > g.high {
+            drag.bad = "${g.name} must be ${g.low} to ${g.high}"
+            s.notice = drag.bad.clone()
+            return
+        }
+        du = (value - g.value).to_f64() / g.gain
+    } else {
+        du = if drag.du < 0.0 { -value.to_f64() } else { value.to_f64() }
+    }
+    grip_apply(mut s, mut drag, du, 0.0)
+}
+
+priv fn grip_next(mut s: Studio, move source: Grab) {
+    let drag = move source
+    let side = drag.side
+    let lens = drag.lens
+    let role = drag.grip.role
+    let name = drag.grip.name.clone()
+    let typing = drag.typing
+    grip_finish(mut s, mut drag)
+    if !typing {
+        drag.done = true
+        s.grab = .Some(move drag)
+        return
+    }
+    let valued: Vec<Grip> = []
+    for g in selection_grips(s) { if g.valued && g.role != .Turn { valued.push(g.clone()) } }
+    if valued.is_empty() { return }
+    let next = 0u64
+    for i in 0..valued.len() { if valued[i].role == role && valued[i].name == name { next = (i + 1) % valued.len() } }
+    grip_type_at(mut s, side, lens, valued[next].clone())
+}
+
+priv fn grip_event(mut s: Studio, move event: GripEvent) -> () fails { hemaform.BuildingError } {
+    match move event {
+        .Hover { side, x, y, w, h, shift, alt } => {
+            s.grips.shift = shift
+            s.grips.alt = alt
+            grip_hover(mut s, side, w, h, x, y)
+        },
+        .Leave => grip_leave(mut s),
+        .Nudge { dx, dy } => move_selection(mut s, dx, dy)?,
+        other => {
+            let slot = s.grab.take()
+            let .Some(drag) = move slot else { return }
+            match move other {
+                .Type { ch } => {
+                    let typed = drag.typed.clone()
+                    typed.push(std.text.from_scalar(ch))
+                    drag.typed = move typed
+                    grip_typed(mut s, mut drag)
+                },
+                .Back => {
+                    if drag.typed != "" { drag.typed = drag.typed[0..drag.typed.len() - 1].clone() }
+                    grip_typed(mut s, mut drag)
+                },
+                .Commit => {
+                    grip_finish(mut s, mut drag)
+                    if drag.typing { return }
+                    drag.done = true
+                },
+                .Cancel => {
+                    grip_revert(mut s, mut drag)
+                    s.notice = "Cancelled"
+                    if drag.typing { return }
+                    drag.done = true
+                },
+                .Next => {
+                    grip_next(mut s, move drag)
+                    return
+                },
+                .Lock { axis } => {
+                    drag.lock = if drag.lock == axis { 0 } else { axis }
+                    drag.du = f64.MAX
+                    s.notice = if drag.lock == 0 { "Axis free" } else if axis == 1 { "Locked to X" } else { "Locked to Y" }
+                    drag.du = 0.0
+                },
+                _ => {},
+            }
+            s.grab = .Some(move drag)
+        },
+    }
+}
+
+priv fn grip_keys(s: Studio, mut v: ui.View<Msg>) {
+    if s.grab is .Some(drag) {
+        if drag.done { return }
+        let typed = "0123456789-"
+        for i in 0..typed.len() {
+            let ch = typed.byte(i).to_u32()
+            v.key(.Char(ch), ui.Mods {}, .Grip { event: .Type { ch } })
+        }
+        v.key(.Backspace, ui.Mods {}, .Grip { event: .Back })
+        v.key(.Enter, ui.Mods {}, .Grip { event: .Commit })
+        v.key(.Escape, ui.Mods {}, .Grip { event: .Cancel })
+        v.key(.Tab, ui.Mods {}, .Grip { event: .Next })
+        for (ch, axis) in [(120u32, 1u64), (121, 2)] { v.key(.Char(ch), ui.Mods {}, .Grip { event: .Lock { axis } }) }
+        return
+    }
+    if s.tool != .Navigate || s.editing != "" || selection(s).is_empty() { return }
+    let step = std.num.max(s.prefs.snap, 1)
+    for shift in [false, true] {
+        let d = if shift { step * 10 } else { step }
+        v.key(.Left, ui.Mods { shift }, .Grip { event: .Nudge { dx: -d, dy: 0 } })
+        v.key(.Right, ui.Mods { shift }, .Grip { event: .Nudge { dx: d, dy: 0 } })
+        v.key(.Up, ui.Mods { shift }, .Grip { event: .Nudge { dx: 0, dy: d } })
+        v.key(.Down, ui.Mods { shift }, .Grip { event: .Nudge { dx: 0, dy: -d } })
+    }
+}
+
+priv fn grip_ink(alpha: f32) -> ui.Color { ui.Color.from_rgb(0xff4354, alpha) }
+
+priv fn at2(c: ui.canvas.Pt, dx: f32, dy: f32, along: f32, across: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(c.x + dx * along - dy * across, c.y + dy * along + dx * across)
+}
+
+priv fn glyph_head(mut mesh: Vec<ui.engine.TriInst>, c: ui.canvas.Pt, dx: f32, dy: f32, from: f32, size: f32, ink: ui.Color) {
+    orbit_tri(mut mesh, at2(c, dx, dy, from + size * 1.2, 0.0), at2(c, dx, dy, from, size), at2(c, dx, dy, from, -size), ink, ink, ink)
+}
+
+priv fn glyph_loop(mut mesh: Vec<ui.engine.TriInst>, c: ui.canvas.Pt, radius: f32, sweep: u64, half: f32, ink: ui.Color) {
+    let last = ui.canvas.Pt.new(c.x + radius, c.y)
+    for i in 1..sweep + 1 {
+        let a = i.to_f32() * 0.3927
+        let next = ui.canvas.Pt.new(c.x + a.cos() * radius, c.y + a.sin() * radius)
+        orbit_stroke(mut mesh, last, next, half, ink)
+        last = next
+    }
+}
+
+priv fn glyph_disc(mut mesh: Vec<ui.engine.TriInst>, c: ui.canvas.Pt, radius: f32, ink: ui.Color) {
+    let last = ui.canvas.Pt.new(c.x + radius, c.y)
+    for i in 1..13u64 {
+        let a = i.to_f32() * 0.5236
+        let next = ui.canvas.Pt.new(c.x + a.cos() * radius, c.y + a.sin() * radius)
+        orbit_tri(mut mesh, c, last, next, ink, ink, ink)
+        last = next
+    }
+}
+
+priv fn glyph_shape(mut mesh: Vec<ui.engine.TriInst>, glyph: Glyph, c: ui.canvas.Pt, dx: f32, dy: f32, k: f32, grow: f32, ink: ui.Color) {
+    let line = 1.3 * k + grow
+    match glyph {
+        .Arrow => {
+            orbit_stroke(mut mesh, at2(c, dx, dy, -6.0 * k - grow, 0.0), at2(c, dx, dy, 1.0, 0.0), line, ink)
+            glyph_head(mut mesh, c, dx, dy, 0.0 - grow, 4.6 * k + grow * 1.6, ink)
+        },
+        .Double => {
+            orbit_stroke(mut mesh, at2(c, dx, dy, -4.0 * k, 0.0), at2(c, dx, dy, 4.0 * k, 0.0), line, ink)
+            glyph_head(mut mesh, c, dx, dy, 3.0 * k - grow, 4.2 * k + grow * 1.4, ink)
+            glyph_head(mut mesh, c, -dx, -dy, 3.0 * k - grow, 4.2 * k + grow * 1.4, ink)
+        },
+        .Dot => glyph_disc(mut mesh, c, 4.2 * k + grow, ink),
+        .Cross => {
+            for (ux, uy) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                orbit_stroke(mut mesh, c, at2(c, ux, uy, 6.0 * k, 0.0), 1.0 * k + grow, ink)
+                glyph_head(mut mesh, c, ux, uy, 5.0 * k - grow, 3.0 * k + grow * 1.4, ink)
+            }
+        },
+        .Plus => {
+            orbit_stroke(mut mesh, at2(c, 1.0, 0.0, -4.5 * k - grow, 0.0), at2(c, 1.0, 0.0, 4.5 * k + grow, 0.0), line, ink)
+            orbit_stroke(mut mesh, at2(c, 0.0, 1.0, -4.5 * k - grow, 0.0), at2(c, 0.0, 1.0, 4.5 * k + grow, 0.0), line, ink)
+        },
+        .Cone => {
+            glyph_head(mut mesh, c, dx, dy, -2.0 * k - grow, 6.0 * k + grow * 1.4, ink)
+            orbit_stroke(mut mesh, at2(c, dx, dy, -4.5 * k, -5.0 * k), at2(c, dx, dy, -4.5 * k, 5.0 * k), line, ink)
+        },
+        .Ring => {
+            glyph_loop(mut mesh, c, 6.5 * k, 12, line, ink)
+            glyph_head(mut mesh, ui.canvas.Pt.new(c.x, c.y - 6.5 * k), 1.0, 0.0, -2.0 - grow, 3.6 * k + grow, ink)
+        },
+        .Flip => {
+            for (ux, lift) in [(1.0f32, -3.5f32), (-1.0, 3.5)] {
+                let o = ui.canvas.Pt.new(c.x, c.y + lift * k)
+                orbit_stroke(mut mesh, ui.canvas.Pt.new(o.x - 6.0 * k, o.y), ui.canvas.Pt.new(o.x + 6.0 * k, o.y), 0.9 * k + grow, ink)
+                glyph_head(mut mesh, o, ux, 0.0, 4.0 * k - grow, 3.2 * k + grow, ink)
+            }
+        },
+        .Copies | .Array => {
+            let boxes: Vec<(f32, f32)> = if glyph == .Copies { [(-2.5f32, -2.5f32), (2.5, 2.5)] } else { [(-6.0f32, 0.0f32), (0.0, 0.0), (6.0, 0.0)] }
+            let half: f32 = if glyph == .Copies { 4.0 } else { 2.4 }
+            for (bx, by) in boxes {
+                let h = half * k + grow
+                let o = ui.canvas.Pt.new(c.x + bx * k, c.y + by * k)
+                orbit_quad(mut mesh, ui.canvas.Pt.new(o.x - h, o.y - h), ui.canvas.Pt.new(o.x + h, o.y - h), ui.canvas.Pt.new(o.x + h, o.y + h), ui.canvas.Pt.new(o.x - h, o.y + h), ink, ink, ink, ink)
+            }
+        },
+        .Axis => glyph_head(mut mesh, c, dx, dy, -5.0 - grow, 5.5 * k + grow, ink),
+        .Plane => {
+            let h = 5.0 * k + grow
+            orbit_quad(mut mesh, ui.canvas.Pt.new(c.x - h, c.y), ui.canvas.Pt.new(c.x, c.y - h), ui.canvas.Pt.new(c.x + h, c.y), ui.canvas.Pt.new(c.x, c.y + h), ink, ink, ink, ink)
+        },
+        .Space => glyph_disc(mut mesh, c, 3.0 * k + grow, ink),
+        .Number => {},
+    }
+}
+
+priv fn glyph_draw(mut mesh: Vec<ui.engine.TriInst>, p: Placed2, hot: bool) {
+    let c = ui.canvas.Pt.new(p.x, p.y)
+    let alpha: f32 = if p.faded { 0.4 } else { 1.0 }
+    let k: f32 = if hot { 1.35 } else { 1.0 }
+    let fill = if hot { grip_ink(alpha) } else { ui.Color.from_rgb(0xffffff, alpha) }
+    let edge = if hot { ui.Color.from_rgb(0xffffff, alpha) } else { ui.Color.from_rgb(0x7c0c19, alpha) }
+    if p.grip.glyph == .Axis {
+        let axis = if p.grip.role is .Lift { 0x4c8dffu32 } else if p.grip.name == "Move X" { 0xff4354 } else { 0x3ecf6a }
+        fill = ui.Color.from_rgb(if hot { 0xffd23f } else { axis }, alpha)
+        edge = ui.Color.from_rgb(0x09090b, 0.8)
+    }
+    glyph_shape(mut mesh, p.grip.glyph, c, p.dx, p.dy, k, 1.4, edge)
+    glyph_shape(mut mesh, p.grip.glyph, c, p.dx, p.dy, k, 0.0, fill)
+}
+
+priv fn mesh_segment(mut mesh: Vec<ui.engine.TriInst>, lens: Lens, a: SculptPoint, b: SculptPoint, half: f32, ink: ui.Color) {
+    if lens is .Model { rig } {
+        sculpt_line(mut mesh, rig, a, b, half, ink)
+        return
+    }
+    let .Some(p) = lens_screen(lens, a) else { return }
+    let .Some(q) = lens_screen(lens, b) else { return }
+    orbit_stroke(mut mesh, p, q, half, ink)
+}
+
+priv fn mesh_lit(mut mesh: Vec<ui.engine.TriInst>, lens: Lens, lit: [SculptPoint], bad: bool) {
+    if lit.len() < 2 { return }
+    let ink = ui.Color.from_rgb(if bad { 0xff1f1f } else { 0xff4354 }, 1.0)
+    if lit.len() == 4 && lens_screen(lens, lit[0]) is .Some(a) && lens_screen(lens, lit[1]) is .Some(b) && lens_screen(lens, lit[2]) is .Some(c) && lens_screen(lens, lit[3]) is .Some(d) {
+        let fill = ui.Color.from_rgb(0xff4354, if bad { 0.3 } else { 0.12 })
+        orbit_quad(mut mesh, a, b, c, d, fill, fill, fill, fill)
+    }
+    for i in 0..lit.len() {
+        if lit.len() == 2 && i == 1 { break }
+        mesh_segment(mut mesh, lens, lit[i], lit[(i + 1) % lit.len()], 1.2, ink)
+    }
+}
+
+priv struct Chip { x: f32, y: f32, wide: f32, text: str, tone: u32 }
+
+priv fn chip_add(mut v: ui.View<Msg>, mut mesh: Vec<ui.engine.TriInst>, mut chips: Vec<Chip>, x: f32, y: f32, w: f32, h: f32, move text: str, tone: u32) {
+    let font = ui.Font { size_pt: 11.5, face: ui.FACE_SEMIBOLD }
+    let wide = v.measure_text(text, font) + 12.0
+    let left = std.num.clamp(x, 3.0, std.num.max(w - wide - 3.0, 3.0))
+    let top = std.num.clamp(y, 3.0, std.num.max(h - 23.0, 3.0))
+    let ink = ui.Color.from_rgb(tone, 0.95)
+    orbit_quad(mut mesh, ui.canvas.Pt.new(left, top), ui.canvas.Pt.new(left + wide, top), ui.canvas.Pt.new(left + wide, top + 19.0), ui.canvas.Pt.new(left, top + 19.0), ink, ink, ink, ink)
+    chips.push(Chip { x: left + 6.0, y: top + 2.0, wide, text: move text, tone })
+}
+
+priv fn grip_overlay(s: Studio, mut v: ui.View<Msg>, side: bool, size: ui.Size) {
+    let .Some(shown) = pane_grips(s, side, size.w, size.h) else { return }
+    let lens = shown.lens
+    let mesh: Vec<ui.engine.TriInst> = []
+    let chips: Vec<Chip> = []
+    let active: Option<Grab> = .None
+    let dragging = false
+    let role: Option<Role> = .None
+    let name = ""
+    if s.grab is .Some(drag) && drag.side == side && !drag.done {
+        dragging = drag.moved || drag.typing
+        role = .Some(drag.grip.role)
+        name = drag.grip.name.clone()
+    }
+    let hot: Option<u64> = if side == s.grips.side && s.grab is .None { s.hot } else { .None }
+    for i in 0..shown.grips.len() {
+        let g = shown.grips[i].grip
+        let mine = (hot == .Some(i)) || (role is .Some(r) && r == g.role && name == g.name)
+        if mine && s.grab is .Some(drag) { mesh_lit(mut mesh, lens, g.lit.view_of(), drag.bad != "") }
+        else if mine { mesh_lit(mut mesh, lens, g.lit.view_of(), false) }
+    }
+    if s.grab is .Some(drag) && drag.guide is .Some((a, b)) { mesh_segment(mut mesh, lens, a, b, 0.6, ui.Color.from_rgb(0x35d0d8, 0.9)) }
+    for i in 0..shown.grips.len() {
+        let p = shown.grips[i]
+        let g = p.grip
+        let mine = (hot == .Some(i)) || (role is .Some(r) && r == g.role && name == g.name)
+        if dragging && !mine && g.glyph != .Number { continue }
+        if g.glyph == .Number || (mine && g.span is .Some(_) && g.glyph != .Axis && g.glyph != .Ring) {
+            if g.span is .Some((a, b)) {
+                let line = ui.Color.from_rgb(0x35d0d8, 0.85)
+                mesh_segment(mut mesh, lens, a, b, 0.7, line)
+                for end in [a, b] {
+                    if lens_screen(lens, end) is .Some(q) { glyph_disc(mut mesh, q, 2.2, line) }
+                }
+            }
+        }
+        if g.glyph == .Axis && g.span is .Some((from, _)) && lens_screen(lens, from) is .Some(c) {
+            let axis = if g.role is .Lift { 0x4c8dffu32 } else if g.name == "Move X" { 0xff4354 } else { 0x3ecf6a }
+            orbit_stroke(mut mesh, c, ui.canvas.Pt.new(p.x, p.y), 1.4, ui.Color.from_rgb(axis, 0.95))
+        }
+        if g.glyph == .Ring && g.span is .Some((centre, at)) && lens is .Model { rig } {
+            let radius = ((at.x - centre.x) * (at.x - centre.x) + (at.y - centre.y) * (at.y - centre.y)).sqrt()
+            let last = spot(centre.x + radius, centre.y, centre.z)
+            for k in 1..33u64 {
+                let a = k.to_f64() * GRIP_PI / 16.0
+                let next = spot(centre.x + a.cos() * radius, centre.y + a.sin() * radius, centre.z)
+                sculpt_line(mut mesh, rig, last, next, 0.8, ui.Color.from_rgb(0x4c8dff, if mine { 1.0 } else { 0.6 }))
+                last = next
+            }
+        }
+        if g.glyph == .Number {
+            if mine && s.grab is .Some(_) { continue }
+            let text = "${g.value}"
+            chip_add(mut v, mut mesh, mut chips, p.x - number_width(g) * 0.5, p.y - 10.0, size.w, size.h, move text, if mine { 0x9f1020 } else { 0x1b1b1f })
+        } else {
+            glyph_draw(mut mesh, p, mine)
+        }
+    }
+    if s.grab is .Some(drag) && drag.side == side && !drag.done && (drag.moved || drag.typing) {
+        let travel = spot_add(spot_scale(drag.grip.u, if drag.grip.role is .Turn { 0.0 } else { drag.du }), spot_scale(drag.grip.v, if drag.grip.role is .Turn { 0.0 } else { drag.dv }))
+        if lens_screen(lens, spot_add(drag.grip.at, travel)) is .Some(at) {
+            let text = if drag.typed != "" || drag.typing {
+                "${drag.grip.name}  ${if drag.typed == "" { "${drag.grip.value}" } else { drag.typed.clone() }}|  Enter · Tab"
+            } else { grip_readout(drag.grip, drag.du) }
+            chip_add(mut v, mut mesh, mut chips, at.x + 14.0, at.y + 14.0, size.w, size.h, move text, 0x9f1020)
+            if drag.bad != "" { chip_add(mut v, mut mesh, mut chips, at.x + 14.0, at.y + 36.0, size.w, size.h, drag.bad.clone(), 0xb00020) }
+            else if drag.reason != "" { chip_add(mut v, mut mesh, mut chips, at.x + 14.0, at.y + 36.0, size.w, size.h, drag.reason.clone(), 0x0e5f66) }
+        }
+    } else if hot is .Some(i) && i < shown.grips.len() && shown.grips[i].grip.glyph != .Number {
+        let p = shown.grips[i]
+        let g = p.grip
+        let text = if g.valued { "${g.name} ${g.value}${g.unit}" }
+            else if g.role is .Corner { "${g.name} · Del removes" }
+            else { g.name.clone() }
+        chip_add(mut v, mut mesh, mut chips, p.x + 14.0, p.y + 12.0, size.w, size.h, move text, 0x1b1b1f)
+    }
+    if mesh.is_empty() { return }
+    let ink = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xf4f4f6, 1.0)), font: ui.Font { size_pt: 11.5, face: ui.FACE_SEMIBOLD } })
+    v.stack("handles", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        v.tris(mesh.view_of())
+        for i in 0..chips.len() {
+            v.col_at("grip-chip", i, ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), pad: ui.Insets { left: chips[i].x, top: chips[i].y } }) { mut v =>
+                v.label_styled(chips[i].text, ink)
+            }
+        }
+    }
+}
