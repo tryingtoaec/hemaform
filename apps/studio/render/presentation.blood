@@ -16,12 +16,18 @@ pub struct Presented {
     down: u64 = 0,
     image: ui.ImageId = ui.ImageId.none(),
     error: str = "",
+    draft: bool = false,
 }
 
 priv fn presented_key(sheet: hemaform.Sheet) -> str { std.json.encode(layout_copy(sheet)) }
 
 priv fn presented_find(views: Views, key: str, revision: u64) -> Option<u64> {
     for i in 0..views.presented.len() { if views.presented[i].key == key && views.presented[i].revision == revision { return .Some(i) } }
+    .None
+}
+
+priv fn presented_final(views: Views, key: str, revision: u64) -> Option<u64> {
+    if presented_find(views, key, revision) is .Some(at) && !views.presented[at].draft { return .Some(at) }
     .None
 }
 
@@ -37,8 +43,19 @@ priv fn presentation_request(mut s: Studio, sheet: hemaform.Sheet) {
     if presented_find(s.views, key, s.doc.epoch) is .Some(_) { return }
     let job = "present $key"
     if jobs_pending(s.jobs, job, s.doc.epoch) { return }
+    for held in [k.clone() for k in s.jobs.asked.keys_view() if k.starts_with("present ") && k != job] { jobs_cancel(mut s.jobs, held) }
+    presentation_submit(mut s, job, sheet, true)
+}
+
+priv fn presentation_print(mut s: Studio, sheet: hemaform.Sheet) {
+    let job = "print-sheet ${presented_key(sheet)}"
+    if jobs_pending(s.jobs, job, s.doc.epoch) { return }
+    presentation_submit(mut s, job, sheet, false)
+}
+
+priv fn presentation_submit(mut s: Studio, job: str, sheet: hemaform.Sheet, draft: bool) {
     let path = if s.doc.path != "" { s.doc.path.clone() } else { files_name(s) }
-    jobs_submit(mut s.jobs, job, s.doc.epoch, .Present { model: s.doc.building.clone(), path: move path, sheet: layout_copy(sheet) })
+    jobs_submit(mut s.jobs, job, s.doc.epoch, .Present { model: s.doc.building.clone(), path: move path, sheet: layout_copy(sheet), draft })
 }
 
 priv fn presented_face(name: str) -> Option<hemaform.PlateFace> needs { std.sys.Fs } {
@@ -64,10 +81,10 @@ priv fn presented_scene(b: hemaform.Building, path: str) -> hemaform.RenderScene
     hemaform.presentation_scene(b)
 }
 
-priv fn presentation_work(model: hemaform.Building, path: str, sheet: hemaform.Sheet, revision: u64) -> Presented needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn presentation_work(model: hemaform.Building, path: str, sheet: hemaform.Sheet, revision: u64, draft: bool) -> Presented needs { std.sys.Fs, std.tasks.Tasks } {
     let key = presented_key(sheet)
     let scene = presented_scene(model, path)
-    let drawn = try { Option.Some(hemaform.presentation_render(model, scene, sheet, hemaform.presentation_title(path))?) } catch { _ => .None }
+    let drawn = try { Option.Some(hemaform.presentation_render(model, scene, sheet, hemaform.presentation_title(path), draft)?) } catch { _ => .None }
     let empty = hemaform.Folio { wide: 1.0, tall: 1.0, paper: 0xffffff }
     if drawn is .Some(folio) {
         if presented_faces() is .Some(faces) {
@@ -75,18 +92,19 @@ priv fn presentation_work(model: hemaform.Building, path: str, sheet: hemaform.S
             let (across, down, rgb) = hemaform.plate_pixels(folio, faces, wide)
             let rgba: Vec<u8> = Vec.filled(across * down * 4, 255u8)
             for i in 0..across * down { for k in 0..3u64 { rgba[i * 4 + k] = rgb[i * 3 + k] } }
-            Presented { key: move key, revision, folio: move folio, rgba: move rgba, across, down }
+            Presented { key: move key, revision, folio: move folio, rgba: move rgba, across, down, draft }
         } else {
-            Presented { key: move key, revision, folio: move folio, error: "Install the Liberation Sans fonts to draw presentation sheets" }
+            Presented { key: move key, revision, folio: move folio, error: "Install the Liberation Sans fonts to draw presentation sheets", draft }
         }
     } else {
-        Presented { key: move key, revision, folio: move empty, error: "Nothing to draw on this sheet" }
+        Presented { key: move key, revision, folio: move empty, error: "Nothing to draw on this sheet", draft }
     }
 }
 
 priv fn presented_arrived(mut s: Studio, move fresh: Presented) {
     for i in 0..s.views.presented.len() {
         if s.views.presented[i].key != fresh.key { continue }
+        if fresh.draft && !s.views.presented[i].draft && s.views.presented[i].revision == fresh.revision { return }
         fresh.image = s.views.presented[i].image
         s.views.presented[i] = move fresh
         return
@@ -176,11 +194,26 @@ priv fn presentation_look(mut s: Studio, field: u64) {
 }
 
 priv fn presentation_export_sheet(mut s: Studio, sheet: hemaform.Sheet, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let .Some(at) = presented_find(s.views, presented_key(sheet), s.doc.epoch) else {
-        presentation_request(mut s, layout_copy(sheet))
-        s.notices.text = "Still drawing this sheet; export again when it shows"
+    let key = presented_key(sheet)
+    let .Some(at) = presented_final(s.views, key, s.doc.epoch) else {
+        presentation_print(mut s, sheet)
+        s.views.awaited = .Some((move key, target.clone()))
+        s.notices.text = "Rendering this sheet at print quality; it saves when ready"
         return
     }
+    presentation_write(mut s, at, target)?
+}
+
+priv fn presentation_deliver(mut s: Studio, key: str, revision: u64) needs { std.sys.Fs } {
+    let .Some((wanted, target)) = s.views.awaited.clone() else { return }
+    if wanted != key { return }
+    s.views.awaited = .None
+    let found = if revision == s.doc.epoch { presented_final(s.views, key, revision) } else { Option<u64>.None }
+    let .Some(at) = found else { s.notices.text = "The model changed while rendering; export the sheet again"; return }
+    try { presentation_write(mut s, at, target)? } catch { std.sys.IoError { .. } => s.notices.text = "Cannot write $target" }
+}
+
+priv fn presentation_write(mut s: Studio, at: u64, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if s.views.presented[at].error != "" { s.notices.text = s.views.presented[at].error.clone(); return }
     std.sys.Fs.write_durable(target, hemaform.plate_pdf(s.views.presented[at].folio), .Stable)?
     if presented_faces() is .Some(faces) {

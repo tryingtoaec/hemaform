@@ -11,7 +11,7 @@ pub enum ViewSpec {
 }
 
 pub enum Work {
-    Present { model: hemaform.Building, path: str, sheet: hemaform.Sheet },
+    Present { model: hemaform.Building, path: str, sheet: hemaform.Sheet, draft: bool },
     Raster { pane: u64, shot: PictureShot, size: ui.Size, scale: f32, content: u64, marks: Vec<SheetMark>, words: Vec<SheetWord> },
     Views { model: hemaform.Building, blocks: Vec<hemaform.Block>, solids: Vec<hemaform.Solid>, views: Vec<WantedView> },
     Sheets { model: hemaform.Building, blocks: Vec<hemaform.Block>, solids: Vec<hemaform.Solid>, cut: i64 },
@@ -20,7 +20,7 @@ pub enum Work {
     Light { model: hemaform.LightModel, scene: hemaform.RenderScene, width: u64, height: u64, chosen: u64, style: hemaform.LightStyle, smooth: bool, sketch: bool, dark: bool, cut: Option<hemaform.Clip>, floors: Vec<u64> },
     Autosave { pending: str, revision: u64, snapshot: FileSnapshot, model: hemaform.Building },
     Layout { dir: str, path: str, entry: Option<SavedProject>, named: Vec<SavedLayout> },
-    Drawings { model: hemaform.Building, blocks: Vec<hemaform.Block>, cut: i64, project: str, north: i64 },
+    Drawings { print: Print },
     Print { print: Print },
     Stage { model: hemaform.Building, blocks: Vec<hemaform.Block>, solids: Vec<hemaform.Solid>, scene: hemaform.RenderScene, roofs: bool, width: u64, height: u64 },
     Morph { model: hemaform.LightModel, scene: hemaform.RenderScene, shot: MorphShot },
@@ -30,7 +30,7 @@ pub struct Print {
     model: hemaform.Building,
     blocks: Vec<hemaform.Block>,
     solids: Vec<hemaform.Solid>,
-    sheets: Vec<(u64, hemaform.Sheet)>,
+    cut: i64,
     name: str,
     date: str,
     north: i64,
@@ -149,13 +149,27 @@ priv fn jobs_draw(mut views: Vec<HeldView>, key: str, model: hemaform.Building, 
     }
 }
 
-priv fn print_page(print: Print, sheet: hemaform.Sheet, number: u64) -> (hemaform.Drawing, i64, i64) fails { hemaform.BuildingError } {
-    let views: Vec<hemaform.Drawing> = []
-    for f in sheet.frames {
-        views.push(hemaform.frame_view(print.model, print.blocks.view_of(), print.solids.view_of(), f, hemaform.DraftSpec { north: print.north })?)
+priv fn print_sheets(print: Print, progress: std.sync.Channel<JobResult>, key: str, revision: u64, ticket: u64) -> (Drawn, u64) {
+    let count: u64 = 0
+    let drawn = match move try {
+        let set = hemaform.issued_sheets(print.model, print.blocks.view_of(), print.solids.view_of(), print.cut)?
+        let model = print.model.clone()
+        model.sheets = .Some(set.clone())
+        let printed: Vec<hemaform.Sheet> = [sheet.clone() for sheet in set if sheet.presentation is .None]
+        count = printed.len()
+        let pages: Vec<(hemaform.Drawing, i64, i64)> = []
+        for i in 0..printed.len() {
+            let _ = progress.send(JobResult { key: key.clone(), revision, ticket, done: .Printing { sheet: i + 1, count } })
+            let views = hemaform.sheet_views(model, print.blocks.view_of(), print.solids.view_of(), printed[i], print.north)?
+            let (width, height) = hemaform.sheet_size(printed[i].paper, printed[i].landscape)?
+            pages.push((hemaform.page_drawing(model, printed[i], views.view_of(), print.name.clone(), print.date.clone(), i + 1, "Page ${i + 1} of $count")?, width, height))
+        }
+        hemaform.pages_pdf(pages.view_of(), print.across, print.down, print.rgb.view_of())
+    } {
+        .Ok(text) => Drawn { text },
+        .Err(error) => Drawn { text: "", error: .Some(error) },
     }
-    let (width, height) = hemaform.sheet_size(sheet.paper, sheet.landscape)?
-    (hemaform.page_drawing(print.model, sheet, views.view_of(), print.name.clone(), print.date.clone(), number)?, width, height)
+    (move drawn, count)
 }
 
 priv fn jobs_sheets(model: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], cut: i64) -> Vec<hemaform.Sheet> {
@@ -209,8 +223,8 @@ priv fn jobs_worker(inbox: std.sync.Channel<Job>, outbox: std.sync.Channel<JobRe
         jobs_stale(mut waiting, inbox, "")
         let Job { key, revision, ticket, work } = waiting.remove(0) ?? { return }
         match move work {
-            .Present { model, path, sheet } => {
-                let presented = presentation_work(model, path, sheet, revision)
+            .Present { model, path, sheet, draft } => {
+                let presented = presentation_work(model, path, sheet, revision, draft)
                 let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Presented { presented: move presented } })
             },
             .Raster { pane, shot, size, scale, content, marks, words } => {
@@ -237,27 +251,13 @@ priv fn jobs_worker(inbox: std.sync.Channel<Job>, outbox: std.sync.Channel<JobRe
                 let written = files_write_snapshot(pending, move snapshot, model)
                 let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Autosaved { pending: move pending, revision: saved, written } })
             },
-            .Drawings { model, blocks, cut, project, north } => {
-                let drawn = match move try { hemaform.drawing_pdf(model, blocks.view_of(), cut, project, north)? } {
-                    .Ok(text) => Drawn { text },
-                    .Err(error) => Drawn { text: "", error: .Some(error) },
-                }
+            .Drawings { print } => {
+                let (drawn, _) = print_sheets(print, outbox, key, revision, ticket)
                 let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Drawn { drawn: move drawn } })
             },
             .Print { print } => {
-                let pages: Vec<(hemaform.Drawing, i64, i64)> = []
-                let count = print.sheets.len()
-                let failed: Option<hemaform.BuildingError> = .None
-                for i in 0..count {
-                    let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Printing { sheet: i + 1, count } })
-                    let (number, sheet) = (print.sheets[i].0, layout_copy(print.sheets[i].1))
-                    match move try { print_page(print, sheet, number)? } {
-                        .Ok(page) => pages.push(move page),
-                        .Err(error) => { failed = .Some(error); break },
-                    }
-                }
-                let text = if failed is .None { hemaform.pages_pdf(pages.view_of(), print.across, print.down, print.rgb.view_of()) } else { "" }
-                let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Printed { drawn: Drawn { text: move text, error: failed }, count, target: print.target.clone() } })
+                let (drawn, count) = print_sheets(print, outbox, key, revision, ticket)
+                let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Printed { drawn: move drawn, count, target: print.target.clone() } })
             },
             .Lines { model } => {
                 let painter = model
