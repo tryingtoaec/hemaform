@@ -56,16 +56,26 @@ priv fn pane_costly(s: Studio, pane: u64) -> bool {
     mode == .Section || mode == .Elevation || (mode == .Orbit && pane_image(s, pane).is_none())
 }
 
+priv fn pane_drawn(s: Studio, cam: Camera) -> u64 {
+    let found = match cam.mode {
+        .Plan => plan_cached(s, cam),
+        .Section | .Elevation => upright_found(s, cam),
+        _ => return s.views.drawn,
+    }
+    if found is .Some(at) { s.views.cache[at].serial } else { 0 }
+}
+
 priv fn pane_stamp(s: Studio, pane: u64, size: ui.Size, held: bool) -> u64 {
     let cam = pane_camera(s, pane)
     let h: u64 = 14695981039346656037
     for value in [size.w, size.h, cam.zoom, cam.pan_x, cam.pan_y, cam.yaw, cam.pitch] { h = stamp_mix(h, value.to_bits().to_u64()) }
     let flags: [bool; 8] = [cam.roofs, cam.cut_x, cam.flip, cam.sheet_paper, cam.auto_dimensions, cam.underlay, s.chrome.look.light, s.views.shadows]
     for flag in flags { h = stamp_mix(h, if flag { 1 } else { 0 }) }
-    let codes: [u64; 7] = [view_slot(cam.mode), compass_code(cam.side), cam.level, stamp_signed(cam.cut), cam.selected, s.doc.epoch, if held { 0 } else { s.doc.shape }]
+    let upright = cam.mode == .Section || cam.mode == .Elevation
+    let codes: [u64; 7] = [view_slot(cam.mode), compass_code(cam.side), cam.level, stamp_signed(cam.cut), cam.selected, if upright { 0 } else { s.doc.epoch }, if held || upright { 0 } else { s.doc.shape }]
     for code in codes { h = stamp_mix(h, code) }
     h = stamp_mix(h, match s.views.planting { .Behind => 0, .Front => 1, .Hidden => 2 })
-    h = stamp_mix(h, s.views.drawn)
+    h = stamp_mix(h, pane_drawn(s, cam))
     h = stamp_mix(h, pane_veil(s, pane))
     if cam.frame is .Some(frame) {
         for edge in frame { h = stamp_mix(h, stamp_signed(edge)) }
@@ -271,15 +281,11 @@ priv fn viewport(s: Studio, mut v: ui.View<Msg>, pane: u64, size: ui.Size) {
                     let intent = mouse_intent(mouse.style, pane_camera(s, pane).mode, .Wheel, e.mods)
                     if intent == .Zoom {
                         if dy == 0.0 { .Pass } else {
-                            .Send(.ZoomAt {
-                                pane,
-                                factor: wheel_factor(mouse, dy),
-                                dx: if mouse.zoom_to_cursor { e.x - e.rect.w * 0.5 } else { 0.0 },
-                                dy: if mouse.zoom_to_cursor { e.y - e.rect.h * 0.5 } else { 0.0 },
-                            })
+                            let factor = wheel_factor(mouse, dy)
+                            .Send(if mouse.zoom_to_cursor { .ZoomAt { pane, factor, x: e.x, y: e.y, w: e.rect.w, h: e.rect.h } } else { .Zoom { pane, factor } })
                         }
                     } else if dx == 0.0 && dy == 0.0 { .Pass } else {
-                        .Send(.Scroll { pane, intent, dx: -dx, dy: -dy, w: e.rect.w, h: e.rect.h })
+                        .Send(.Scroll { pane, intent, dx: -dx, dy: -dy, x: e.x, y: e.y, w: e.rect.w, h: e.rect.h })
                     }
                 },
                 .Mods => if s.gesture.grab is .Some(_) || s.gesture.hot is .Some(_) { .Send(.Grip { event: .Mods { shift: e.mods.shift, alt: e.mods.opt } }) } else { .Pass },
@@ -436,7 +442,10 @@ priv fn drag(mut s: Studio, pane: u64, event: ui.DragEvent) -> () fails { hemafo
     let r = event.rect
     let cam = pane_camera(s, pane)
     match event.kind {
-        .Start => s.panes.from = PanFrom { x: cam.pan_x, y: cam.pan_y, yaw: cam.yaw, pitch: cam.pitch },
+        .Start => {
+            s.panes.from = PanFrom { x: cam.pan_x, y: cam.pan_y, yaw: cam.yaw, pitch: cam.pitch }
+            s.gesture.hold = if s.tool == .Pan { .None } else { orbit_hold(mut s, cam, r.w, r.h, event.x - r.x, event.y - r.y) }
+        },
         .Move => {
             if event.dx * event.dx + event.dy * event.dy < 16.0 { return }
             if s.tool == .Pan {
@@ -446,6 +455,7 @@ priv fn drag(mut s: Studio, pane: u64, event: ui.DragEvent) -> () fails { hemafo
                 let rate = 0.008 * s.chrome.keys.mouse.sensitivity.to_f32() / 100.0
                 cam.yaw = s.panes.from.yaw + event.dx * rate
                 cam.pitch = std.num.clamp(s.panes.from.pitch + event.dy * rate, if s.chrome.keys.mouse.turntable { 0.03 } else { -1.55 }, 1.55)
+                if s.gesture.hold is .Some(hold) { hold_camera(s, mut cam, hold, r.w, r.h) }
             }
             steer(mut s, pane, cam)
         },
@@ -586,7 +596,7 @@ priv fn update(mut s: Studio, mut cmds: ui.Cmds<Msg>, mut job: ChatJob, move msg
         .MenuClose => { s.chrome.menu = ""; s.chrome.context = .None },
         .ContextOpen { pane, x, y, w, h, left, top } => { s.gesture.sweep = .None; context_open(mut s, pane, x, y, ui.Size { w, h }, left, top) },
         .Sweep { pane, phase, x, y, w, h, intent } => sweep(mut s, pane, phase, x, y, w, h, intent),
-        .Scroll { pane, intent, dx, dy, w, h } => navigate(mut s, pane, intent, dx, dy, w * 0.5, h * 0.5, w, h, .None),
+        .Scroll { pane, intent, dx, dy, x, y, w, h } => scroll(mut s, pane, intent, dx, dy, x, y, w, h),
         .Keys(event) => keys_update(mut s, move event, mut cmds),
         .LevelStep(up) => if palette_level(s, up) is .Some(id) { s.cam.level = id; clear_selection(mut s); activate(mut s, .Navigate) },
         .Picks(event) => picks_command(mut s, move event)?,
@@ -665,12 +675,12 @@ priv fn update(mut s: Studio, mut cmds: ui.Cmds<Msg>, mut job: ChatJob, move msg
             else { clear_selection(mut s) }
         },
         .Turn(delta) => if !s.photo.image.is_none() { photo_turn(mut s.photo.nav, delta) } else { s.cam.yaw += delta },
-        .Zoom { pane, factor } => zoom_pane(mut s, pane, factor, 0.0, 0.0),
-        .ZoomAt { pane, factor, dx, dy } => zoom_pane(mut s, pane, factor, dx, dy),
+        .Zoom { pane, factor } => zoom_pane(mut s, pane, factor),
+        .ZoomAt { pane, factor, x, y, w, h } => zoom_pane(mut s, pane, factor, .Some(ui.canvas.Pt.new(x, y)), w, h),
         .Drag { pane, event } => {
             if event.kind is .Start { focus(mut s, pane) }
             if s.programs.preview is .Some(_) {
-                if !s.photo.image.is_none() && pane_camera(s, pane).mode == .Orbit { photo_drag(mut s.photo.nav, event, s.tool == .Pan) } else { drag(mut s, pane, event)? }
+                if !s.photo.image.is_none() && pane_camera(s, pane).mode == .Orbit { photo_sweep(mut s, event) } else { drag(mut s, pane, event)? }
                 return
             }
             if grip_drag(mut s, pane, event) { return }
@@ -699,7 +709,7 @@ priv fn update(mut s: Studio, mut cmds: ui.Cmds<Msg>, mut job: ChatJob, move msg
                     s.photo.pick = .Some(ui.canvas.Pt.new((event.x - r.x) / r.w, (event.y - r.y) / r.h))
                 }
                 let rate = if s.tool == .Pan { 1.0 } else { s.chrome.keys.mouse.sensitivity.to_f32() / 100.0 }
-                photo_drag(mut s.photo.nav, ui.DragEvent { dx: event.dx * rate, dy: event.dy * rate, ..event }, s.tool == .Pan)
+                photo_sweep(mut s, ui.DragEvent { dx: event.dx * rate, dy: event.dy * rate, ..event })
             } else { drag(mut s, pane, event)? }
         },
         .Ground(act) => ground_update(mut s, act)?,
@@ -761,20 +771,6 @@ priv fn update(mut s: Studio, mut cmds: ui.Cmds<Msg>, mut job: ChatJob, move msg
     }
 }
 
-priv fn zoom_pane(mut s: Studio, pane: u64, factor: f32, dx: f32, dy: f32) {
-    if !pane_image(s, pane).is_none() && pane_camera(s, pane).mode == .Orbit {
-        let home = s.panes.focus
-        panes_seat(mut s, pane)
-        photo_zoom(mut s.photo.nav, factor)
-        panes_seat(mut s, home)
-        s.panes.moved = pane
-        return
-    }
-    let cam = pane_camera(s, pane)
-    zoom_at(mut cam, factor, dx, dy)
-    steer(mut s, pane, cam)
-}
-
 priv fn replace_document(mut s: Studio, move text: str) -> () fails { std.json.Bad, hemaform.BuildingError } {
     let fresh = load_model(s.doc.path, move text)?
     let level = fresh.cam.level
@@ -811,6 +807,7 @@ priv fn handle(mut s: Studio, mut cmds: ui.Cmds<Msg>, mut job: ChatJob, move sen
     let travelled = msg is .Undo || msg is .Redo || msg is .Rewind { .. }
     let hovered = msg is .IconTip(tip) && tip is .Over { tip: over } && (over.label == "Undo" || over.label == "Redo")
     history_seed(mut s)
+    photo_note(mut s)
     if s.programs.preview is .Some(_) && !programs_keeps_preview(msg) { programs_discard(mut s) }
     let refused: Option<hemaform.BuildingError> = .None
     let done = try {

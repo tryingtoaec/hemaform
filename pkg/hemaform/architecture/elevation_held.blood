@@ -1,0 +1,178 @@
+namespace hemaform
+
+priv const PATCH_SHARE: f64 = 0.6
+
+priv struct FacadeSolved { scene: FacadeScene, ink: FacadeInk }
+
+pub struct UprightHeld { solved: Option<FacadeSolved> = .None }
+
+priv fn facade_same_face(a: FacadeScene, i: u64, b: FacadeScene, j: u64) -> bool {
+    let p = a.faces[i]
+    let q = b.faces[j]
+    if p.west != q.west || p.east != q.east || p.last - p.first != q.last - q.first { return false }
+    if p.plane.n0 != q.plane.n0 || p.plane.nu != q.plane.nu || p.plane.nz != q.plane.nz { return false }
+    let from = a.looks[p.look - 1]
+    let to = b.looks[q.look - 1]
+    if from.kind != to.kind || from.tag != to.tag || from.group != to.group { return false }
+    for e in 0..p.last - p.first {
+        let s = a.edges[p.first + e]
+        let t = b.edges[q.first + e]
+        if s.from != t.from || s.to != t.to || s.line.m != t.line.m || s.line.k != t.line.k { return false }
+    }
+    true
+}
+
+priv fn facade_changes(old: FacadeScene, fresh: FacadeScene, mut looks: Vec<u64>) -> Option<Vec<(f64, f64)>> {
+    let n = old.faces.len()
+    let m = fresh.faces.len()
+    let shared = std.num.min(n, m)
+    let head: u64 = 0
+    while head < shared && facade_same_face(old, head, fresh, head) { head += 1 }
+    let tail: u64 = 0
+    while tail < shared - head && facade_same_face(old, n - 1 - tail, fresh, m - 1 - tail) { tail += 1 }
+    let paired = n == m
+    let changed: Vec<(f64, f64)> = []
+    for i in 0..n {
+        let same = i < head || i >= n - tail || (paired && facade_same_face(old, i, fresh, i))
+        if !same { changed.push((old.faces[i].west, old.faces[i].east)); continue }
+        let twin = fresh.faces[if i >= n - tail { i + m - n } else { i }].look
+        let was = old.faces[i].look
+        if looks[was] != 0 && looks[was] != twin { return .None }
+        looks[was] = twin
+    }
+    for j in 0..m {
+        let same = j < head || j >= m - tail || (paired && facade_same_face(old, j, fresh, j))
+        if !same { changed.push((fresh.faces[j].west, fresh.faces[j].east)) }
+    }
+    changed.sort_by { a, b => level_order(a.0, b.0) }
+    let spans: Vec<(f64, f64)> = []
+    for (from, to) in changed {
+        let last = spans.len()
+        if last > 0 && from <= spans[last - 1].1 + 4.0 {
+            spans[last - 1].1 = spans[last - 1].1.max(to)
+        } else { spans.push((from, to)) }
+    }
+    .Some(move spans)
+}
+
+priv fn facade_window(mut fresh: FacadeScene, from: f64, to: f64) -> (FacadeInk, f64, f64) {
+    let low = from - 1.0
+    let high = to + 1.0
+    let part = upright_empty()
+    for face in fresh.faces {
+        if face.east <= low || face.west >= high { continue }
+        let first = part.edges.len()
+        for e in face.first..face.last {
+            let edge = fresh.edges[e]
+            let left = edge.from.max(low)
+            let right = edge.to.min(high)
+            if right <= left { continue }
+            part.edges.push(FacadeEdge { from: left, to: right, line: edge.line })
+            if edge.from > low { part.breaks.push(edge.from) }
+            if edge.to < high { part.breaks.push(edge.to) }
+        }
+        part.faces.push(FacadeFace { look: face.look, plane: face.plane, west: face.west, east: face.east, first, last: part.edges.len() })
+    }
+    let all = facade_breaks(mut part)
+    let before = low
+    let after = high
+    for u in all {
+        if u < from - 0.000001 { before = before.max(u) }
+        if u > to + 0.000001 { after = after.min(u) }
+    }
+    let start = (before + from) * 0.5
+    let end = (after + to) * 0.5
+    let breaks: Vec<f64> = [start]
+    for u in all { if u > start && u < end { breaks.push(u) } }
+    breaks.push(end)
+    std.mem.swap(mut part.looks, mut fresh.looks)
+    let ink = facade_sweep(part, breaks.view_of(), false)
+    std.mem.swap(mut part.looks, mut fresh.looks)
+    (move ink, start, end)
+}
+
+priv fn facade_outside(mut kept: FacadeInk, ink: FacadeInk, start: f64, end: f64) {
+    for run in ink.runs {
+        if run.to <= start || run.from >= end { kept.runs.push(run); continue }
+        if run.from < start { kept.runs.push(FacadeRun { to: start, ..run }) }
+        if run.to > end { kept.runs.push(FacadeRun { from: end, ..run }) }
+    }
+    for mark in ink.marks {
+        if mark.to.x <= start || mark.from.x >= end { kept.marks.push(mark); continue }
+        if mark.from.x < start { kept.marks.push(FacadeMark { to: P2 { x: start, y: mark.line.k + mark.line.m * start }, ..mark }) }
+        if mark.to.x > end { kept.marks.push(FacadeMark { from: P2 { x: end, y: mark.line.k + mark.line.m * end }, ..mark }) }
+    }
+}
+
+priv fn facade_join(mut ink: FacadeInk, u: f64) {
+    let ends: Vec<u64> = [i for i in 0..ink.runs.len() if ink.runs[i].to == u]
+    let joined: Vec<bool> = [false for _ in 0..ink.runs.len()]
+    for i in 0..ink.runs.len() {
+        let run = ink.runs[i]
+        if run.from != u { continue }
+        for j in ends {
+            let left = ink.runs[j]
+            if left.to != u || left.look != run.look || !facade_same_line(left.below, run.below, u) || !facade_same_line(left.above, run.above, u) { continue }
+            ink.runs[j].to = run.to
+            joined[i] = true
+            break
+        }
+    }
+    let kept: u64 = 0
+    for i in 0..joined.len() {
+        if joined[i] { continue }
+        ink.runs[kept] = ink.runs[i]
+        kept += 1
+    }
+    ink.runs.truncate(kept)
+    let stops: Vec<u64> = [i for i in 0..ink.marks.len() if ink.marks[i].to.x == u && ink.marks[i].from.x < u]
+    let merged: Vec<bool> = [false for _ in 0..ink.marks.len()]
+    for i in 0..ink.marks.len() {
+        let mark = ink.marks[i]
+        if mark.from.x != u || mark.to.x <= u { continue }
+        for j in stops {
+            let left = ink.marks[j]
+            if left.to.x != u || left.look != mark.look || !facade_same_line(left.line, mark.line, u) { continue }
+            ink.marks[j].to = P2 { x: mark.to.x, y: left.line.k + left.line.m * mark.to.x }
+            merged[i] = true
+            break
+        }
+    }
+    let live: u64 = 0
+    for i in 0..merged.len() {
+        if merged[i] { continue }
+        ink.marks[live] = ink.marks[i]
+        live += 1
+    }
+    ink.marks.truncate(live)
+}
+
+priv fn facade_patched(move old: FacadeSolved, mut fresh: FacadeScene) -> Option<FacadeInk> {
+    let looks: Vec<u64> = [0u64 for _ in 0..old.scene.looks.len() + 1]
+    let .Some(spans) = facade_changes(old.scene, fresh, mut looks) else { return .None }
+    let covered: f64 = 0.0
+    for (from, to) in spans { covered += to - from }
+    if covered > (fresh.east - fresh.west) * PATCH_SHARE { return .None }
+    let ink = std.mem.replace(mut old.ink, FacadeInk { marks: [], runs: [] })
+    for i in 0..ink.runs.len() { ink.runs[i].look = looks[ink.runs[i].look] }
+    for i in 0..ink.marks.len() { ink.marks[i].look = looks[ink.marks[i].look] }
+    for (from, to) in spans {
+        let (part, start, end) = facade_window(mut fresh, from, to)
+        let next = FacadeInk { marks: [], runs: [] }
+        facade_outside(mut next, ink, start, end)
+        for run in part.runs { next.runs.push(run) }
+        for mark in part.marks { next.marks.push(mark) }
+        facade_join(mut next, start)
+        facade_join(mut next, end)
+        ink = move next
+    }
+    for run in ink.runs { if run.look == 0 { return .None } }
+    .Some(move ink)
+}
+
+priv fn facade_resolved(mut held: UprightHeld, mut scene: FacadeScene) -> FacadeInk {
+    if move held.solved.take() is .Some(old) {
+        if move facade_patched(move old, mut scene) is .Some(ink) { return move ink }
+    }
+    facade_drawing(mut scene)
+}

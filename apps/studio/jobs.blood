@@ -107,7 +107,7 @@ priv fn jobs_busy(jobs: Jobs) -> bool { !jobs.asked.is_empty() }
 
 priv fn jobs_accept(mut jobs: Jobs, result: JobResult) -> bool {
     let .Some(newest) = jobs.live.lookup(result.key.clone()) else { return false }
-    if result.ticket != newest && !(result.done is .Picture { .. } && result.ticket > jobs.floor) { return false }
+    if result.ticket != newest && !((result.done is .Picture { .. } || result.done is .View { .. }) && result.ticket > jobs.floor) { return false }
     jobs.received += 1
     if result.done is .Finished {
         jobs.live.remove(result.key.clone())
@@ -117,10 +117,24 @@ priv fn jobs_accept(mut jobs: Jobs, result: JobResult) -> bool {
     true
 }
 
-priv fn jobs_draw(model: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], spec: ViewSpec) -> hemaform.Drawing {
+priv const HELD_VIEWS: u64 = 8
+
+priv struct HeldView { key: str, held: hemaform.UprightHeld }
+
+priv fn held_view(mut views: Vec<HeldView>, key: str) -> u64 {
+    for i in 0..views.len() { if views[i].key == key { return i } }
+    if views.len() >= HELD_VIEWS { let _ = try views.remove(0) }
+    views.push(HeldView { key: key.clone(), held: hemaform.UprightHeld {} })
+    views.len() - 1
+}
+
+priv fn jobs_draw(mut views: Vec<HeldView>, key: str, model: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], spec: ViewSpec) -> hemaform.Drawing {
     let drawn = match spec {
         .Frame(frame) => try { hemaform.frame_view(model, blocks, solids, frame)? },
-        .Upright { side, cut, shadows, planting } => try { hemaform.upright_view_planted(model, blocks, solids, side, cut, shadows, planting)? },
+        .Upright { side, cut, shadows, planting } => {
+            let at = held_view(mut views, key)
+            try { hemaform.upright_view_held(mut views[at].held, model, blocks, solids, side, cut, shadows, planting)? }
+        },
         .Plan { level, roofs } => try { sheet_plan_fallible(model, blocks, level, roofs)? },
     }
     match move drawn {
@@ -146,9 +160,14 @@ priv fn jobs_sheets(model: hemaform.Building, blocks: [hemaform.Block], solids: 
 
 priv fn jobs_take(mut jobs: Jobs) -> Vec<Job> { std.mem.replace(mut jobs.queue, []) }
 
-priv fn jobs_send(mut jobs: Jobs, inbox: std.sync.Channel<Job>, press: std.sync.Channel<Job>) {
+priv fn job_upright(job: Job) -> bool {
+    job.work is .Views { views, .. } && !views.is_empty() && views[0].spec is .Upright { .. }
+}
+
+priv fn jobs_send(mut jobs: Jobs, inbox: std.sync.Channel<Job>, press: std.sync.Channel<Job>, facade: std.sync.Channel<Job>) {
     for job in move jobs_take(mut jobs) {
         if job.work is .Present { .. } || job.work is .Drawings { .. } || job.work is .Print { .. } { let _ = press.send(move job) }
+        else if job_upright(job) { let _ = facade.send(move job) }
         else { let _ = inbox.send(move job) }
     }
 }
@@ -171,6 +190,7 @@ priv fn jobs_stale(mut waiting: Vec<Job>, inbox: std.sync.Channel<Job>, key: str
 
 priv fn jobs_worker(inbox: std.sync.Channel<Job>, outbox: std.sync.Channel<JobResult>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let waiting: Vec<Job> = []
+    let held: Vec<HeldView> = []
     loop {
         if waiting.is_empty() {
             let received = try inbox.recv()
@@ -194,7 +214,7 @@ priv fn jobs_worker(inbox: std.sync.Channel<Job>, outbox: std.sync.Channel<JobRe
             .Views { model, blocks, solids, views } => {
                 for wanted in views {
                     if jobs_stale(mut waiting, inbox, key) { break }
-                    let drawing = jobs_draw(model, blocks.view_of(), solids.view_of(), wanted.spec)
+                    let drawing = jobs_draw(mut held, key, model, blocks.view_of(), solids.view_of(), wanted.spec)
                     let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .View { key: wanted.key.clone(), drawing: move drawing } })
                 }
             },

@@ -5,6 +5,7 @@ priv const KEYS_SHORT_NS: i64 = 650_000_000
 priv const RECORD_NS: i64 = 900_000_000
 priv const ORBIT_RATE: f32 = 0.008
 priv const DRAG_ZOOM_RATE: f32 = 0.005
+priv const ZOOM_SLACK: f32 = 2.0
 priv const KEYS_FILE: str = "keys.json"
 
 @derive(Copy, Eq)
@@ -26,7 +27,7 @@ pub struct Mouse {
     style: MouseStyle = .Hemaform,
     zoom_to_cursor: bool = true,
     invert_zoom: bool = false,
-    pivot: Pivot = .Model,
+    pivot: Pivot = .Cursor,
     sensitivity: i64 = 100,
     turntable: bool = true,
 }
@@ -184,57 +185,205 @@ priv fn pivot_center(s: Studio, ids: [u64]) -> Option<SculptPoint> {
     .Some(spot_scale(spot_add(low, high), 0.5))
 }
 
-priv fn pivot_point(s: Studio, cam: Camera, w: f32, h: f32, x: f32, y: f32) -> Option<[f64; 3]> {
-    if cam.mode != .Orbit { return .None }
-    let found = match s.chrome.keys.mouse.pivot {
-        .Model => return .None,
-        .Selection => pivot_center(s, selection(s).view_of()),
-        .Cursor => {
-            let id = browser_pick(s, cam, w, h, x, y)
-            if id == 0 { return .None }
-            pivot_center(s, [id])
-        },
-    }
-    let .Some(p) = found else { return .None }
-    .Some([p.x, p.y, p.z])
+priv fn photo_on(s: Studio, cam: Camera) -> bool { cam.mode == .Orbit && !s.photo.image.is_none() }
+
+priv fn photo_note(mut s: Studio) {
+    let .Some(scene) = s.photo.scene else { s.photo.shown = .None; return }
+    if s.photo.shown is .Some(held) && held.eye == scene.eye && held.target == scene.target && held.lens == scene.lens { return }
+    s.photo.shown = .Some(PhotoShown { eye: scene.eye, target: scene.target, lens: scene.lens, nav: s.photo.nav })
 }
 
-priv fn pivot_screen(s: Studio, cam: Camera, nav: PhotoNav, p: [f64; 3], w: f32, h: f32) -> Option<ui.canvas.Pt> {
-    if s.photo.image.is_none() {
-        let view = orbit_view(s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, w, h)
-        return .Some(orbit_project(view, p[0].to_f32(), p[1].to_f32(), p[2].to_f32()))
+priv fn photo_base(mut s: Studio, w: f32, h: f32) -> Option<hemaform.RenderScene> {
+    let .Some(shown) = s.photo.shown else { return .None }
+    if photo_lens(s.photo.lens, shown.nav.zoom, w, h) != shown.lens {
+        let wide = std.num.max(1.0, w / std.num.max(1.0, h * 2.0))
+        s.photo.lens = std.num.clamp((shown.lens.to_f32() * wide / shown.nav.zoom).round(), 10.0, 200.0).to_u64()
     }
-    let scene = default_scene(s.doc.blocks.view_of(), s.doc.solids.view_of())
-    photo_pose(mut scene, nav)
-    let .Some(rig) = sculpt_rig(scene, w, h) else { return .None }
-    sculpt_screen(rig, spot(p[0], p[1], p[2]))
+    .Some(photo_rest(shown, s.photo.lens))
 }
 
-priv fn navigate(mut s: Studio, pane: u64, intent: Intent, dx: f32, dy: f32, x: f32, y: f32, w: f32, h: f32, pivot: Option<[f64; 3]>) {
+priv fn photo_rig(s: Studio, base: hemaform.RenderScene, w: f32, h: f32) -> Option<SculptRig> {
+    let scene = hemaform.RenderScene { eye: base.eye, target: base.target, sun: base.sun, lens: base.lens, finishes: [], site: [], rails: [] }
+    photo_pose(mut scene, s.photo.nav)
+    if base.eye.z >= photo_ground(s, base.eye) && !s.photo.nav.underground {
+        scene.eye.z = std.num.max(scene.eye.z, photo_ground(s, scene.eye) + PHOTO_EYE_CLEARANCE)
+    }
+    scene.lens = photo_lens(base.lens, s.photo.nav.zoom, w, h)
+    sculpt_rig(scene, w, h)
+}
+
+priv fn photo_solid(s: Studio, o: SculptPoint, d: SculptPoint) -> Option<f64> {
+    let from: f64 = 0.0
+    if s.stage.knife.blade is .Some(blade) && blade.pane == s.panes.focus {
+        let clip = blade_clip(blade)
+        let n = spot(clip.n.x.to_f64(), clip.n.y.to_f64(), clip.n.z.to_f64())
+        let beyond = spot_dot(n, o) - clip.d.to_f64()
+        let rate = spot_dot(n, d)
+        if beyond > 0.0 {
+            if rate >= 0.0 { return .None }
+            from = -beyond / rate
+        }
+    }
+    let start = spot_add(o, spot_scale(d, from))
+    let best = if s.browser.cut is .Some(c) {
+        let near: Option<SculptCast> = .None
+        for k in c.blocks { sculpt_offer(s, mut near, block_cast(k, start, d), start, d, f64.MAX, k.host, k.host) }
+        for solid in c.solids { sculpt_offer(s, mut near, prism_cast(solid.base.view_of(), solid.low, solid.high, start, d), start, d, f64.MAX, solid.host, solid.host) }
+        near
+    } else { sculpt_cast(s, start, d, f64.MAX) }
+    if best is .Some(hit) { .Some(from + hit.t) } else { .None }
+}
+
+priv fn photo_soil(s: Studio, o: SculptPoint, d: SculptPoint) -> Option<f64> {
+    if s.doc.building.terrain is .Some(t) && ground_hit(t, o, d) is .Some(p) {
+        return .Some(((p.x - o.x) * d.x + (p.y - o.y) * d.y) / std.num.max(d.x * d.x + d.y * d.y, 0.000001))
+    }
+    let t = -o.z / d.z
+    if t > 0.0 && t < 1.0e12 { .Some(t) } else { .None }
+}
+
+priv fn hold_at(rig: SculptRig, point: SculptPoint) -> Option<Hold> {
+    let .Some(at) = sculpt_screen(rig, point) else { return .None }
+    .Some(Hold { point, x: at.x, y: at.y, depth: sculpt_depth(rig, point) })
+}
+
+priv fn zoom_stamp(s: Studio) -> u64 { stamp_mix(stamp_mix(s.doc.epoch, pane_veil(s, s.panes.focus)), if s.cam.roofs { 1u64 } else { 0u64 }) }
+
+priv fn zoom_hold(mut s: Studio, w: f32, h: f32, x: f32, y: f32) -> Option<Hold> {
+    photo_note(mut s)
+    let .Some(base) = photo_base(mut s, w, h) else { return .None }
+    let .Some(rig) = photo_rig(s, base, w, h) else { return .None }
+    let stamp = zoom_stamp(s)
+    if s.photo.zoomed is .Some(last) && last.stamp == stamp && sculpt_screen(rig, last.point) is .Some(at) && (at.x - x).abs() < ZOOM_SLACK && (at.y - y).abs() < ZOOM_SLACK {
+        return .Some(Hold { x, y, depth: sculpt_depth(rig, last.point), ..last })
+    }
+    let (o, d) = sculpt_ray(rig, x, y)
+    let flat = rig.span / rig.scale
+    let soil = photo_soil(s, o, d) ?? f64.MAX
+    let t = photo_solid(s, o, d) ?? if soil < PHOTO_FAR * flat { soil } else { flat }
+    let .Some(hold) = hold_at(rig, spot_add(o, spot_scale(d, t))) else { return .None }
+    s.photo.zoomed = .Some(Hold { stamp, ..hold })
+    s.photo.zoomed
+}
+
+priv fn orbit_hold(mut s: Studio, cam: Camera, w: f32, h: f32, x: f32, y: f32) -> Option<Hold> {
+    let pivot = s.chrome.keys.mouse.pivot
+    s.photo.zoomed = .None
+    if cam.mode != .Orbit || pivot == .Model { return .None }
+    if photo_on(s, cam) {
+        photo_note(mut s)
+        let .Some(base) = photo_base(mut s, w, h) else { return .None }
+        let .Some(rig) = photo_rig(s, base, w, h) else { return .None }
+        if pivot == .Cursor {
+            let (o, d) = sculpt_ray(rig, x, y)
+            if photo_solid(s, o, d) is .Some(t) { return hold_at(rig, spot_add(o, spot_scale(d, t))) }
+        }
+        let .Some(point) = pivot_center(s, selection(s).view_of()) else { return .None }
+        return hold_at(rig, point)
+    }
+    if pivot == .Cursor {
+        let under = if s.browser.cut is .Some(c) { orbit_under(c.building, c.blocks.view_of(), c.solids.view_of(), cam, w, h, x, y) }
+            else { orbit_under(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, w, h, x, y) }
+        if under is .Some((_, point)) { return .Some(Hold { point, x, y }) }
+    }
+    let .Some(point) = pivot_center(s, selection(s).view_of()) else { return .None }
+    let at = orbit_spot(s, cam, w, h, point)
+    .Some(Hold { point, x: at.x, y: at.y })
+}
+
+priv fn orbit_spot(s: Studio, cam: Camera, w: f32, h: f32, p: SculptPoint) -> ui.canvas.Pt {
+    orbit_project(orbit_view(s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, w, h), p.x.to_f32(), p.y.to_f32(), p.z.to_f32())
+}
+
+priv fn hold_photo(mut s: Studio, hold: Hold, w: f32, h: f32) {
+    let .Some(base) = photo_base(mut s, w, h) else { return }
+    for _ in 0..PHOTO_PASSES {
+        let .Some(rig) = photo_rig(s, base, w, h) else { return }
+        let flat = rig.span / rig.scale
+        let depth = sculpt_depth(rig, hold.point)
+        if !rig.parallel && (depth - hold.depth).abs() > 2.0 {
+            s.photo.nav.push += ((depth - hold.depth) / flat).to_f32()
+            continue
+        }
+        let .Some(at) = sculpt_screen(rig, hold.point) else { return }
+        let dx = hold.x - at.x
+        let dy = hold.y - at.y
+        if std.num.max(dx.abs(), dy.abs()).to_f64() < std.num.max(0.1, 1.0 / sculpt_reach(rig, hold.point, 1.0)) { return }
+        let reach = (if rig.parallel { 1.0f64 } else { depth / flat }).to_f32() / (w * s.photo.nav.zoom)
+        s.photo.nav.pan_x -= dx * reach
+        s.photo.nav.pan_y += dy * reach
+    }
+}
+
+priv fn hold_camera(s: Studio, mut cam: Camera, hold: Hold, w: f32, h: f32) {
+    let at = orbit_spot(s, cam, w, h, hold.point)
+    cam.pan_x += hold.x - at.x
+    cam.pan_y += hold.y - at.y
+}
+
+priv fn photo_sweep(mut s: Studio, event: ui.DragEvent) {
+    let r = event.rect
+    let pan = s.tool == .Pan
+    if event.kind is .Start { s.gesture.hold = if pan { .None } else { orbit_hold(mut s, s.cam, r.w, r.h, event.x - r.x, event.y - r.y) } }
+    photo_drag(mut s.photo.nav, event, pan)
+    match event.kind {
+        .Move => if s.photo.nav.dragging && s.gesture.hold is .Some(hold) { hold_photo(mut s, hold, r.w, r.h) },
+        .End | .Cancel => s.gesture.hold = .None,
+        .Start => (),
+    }
+}
+
+priv fn zoom_photo(mut s: Studio, factor: f32, hold: Option<Hold>, w: f32, h: f32) {
+    photo_zoom(mut s.photo.nav, factor)
+    if hold is .Some(held) { hold_photo(mut s, held, w, h) }
+}
+
+priv fn zoom_pane(mut s: Studio, pane: u64, factor: f32, at: Option<ui.canvas.Pt> = .None, w: f32 = 0.0, h: f32 = 0.0) {
+    let cam = pane_camera(s, pane)
+    if cam.mode == .Orbit && !pane_image(s, pane).is_none() {
+        let home = s.panes.focus
+        panes_seat(mut s, pane)
+        let hold: Option<Hold> = if at is .Some(p) { zoom_hold(mut s, w, h, p.x, p.y) } else { .None }
+        zoom_photo(mut s, factor, hold, w, h)
+        panes_seat(mut s, home)
+        s.panes.moved = pane
+        return
+    }
+    if at is .Some(p) { zoom_camera(s, mut cam, factor, p.x, p.y, w, h) } else { zoom_at(mut cam, factor, 0.0, 0.0) }
+    steer(mut s, pane, cam)
+}
+
+priv fn zoom_camera(s: Studio, mut cam: Camera, factor: f32, x: f32, y: f32, w: f32, h: f32) {
+    let middle = h * 0.5
+    if cam.mode == .Orbit { middle = orbit_view(s.doc.blocks.view_of(), s.doc.solids.view_of(), Camera { pan_y: 0.0, ..cam }, w, h).half_h }
+    zoom_at(mut cam, factor, x - w * 0.5, y - middle)
+}
+
+priv fn scroll(mut s: Studio, pane: u64, intent: Intent, dx: f32, dy: f32, x: f32, y: f32, w: f32, h: f32) {
+    let home = s.panes.focus
+    panes_seat(mut s, pane)
+    s.gesture.hold = if intent == .Orbit { orbit_hold(mut s, s.cam, w, h, x, y) } else { .None }
+    navigate(mut s, intent, dx, dy, x, y, w, h)
+    s.gesture.hold = .None
+    panes_seat(mut s, home)
+    s.panes.moved = pane
+}
+
+priv fn navigate(mut s: Studio, intent: Intent, dx: f32, dy: f32, x: f32, y: f32, w: f32, h: f32) {
     let mouse = s.chrome.keys.mouse
     let rate = mouse.sensitivity.to_f32() / 100.0
-    let cam = pane_camera(s, pane)
-    let photo = cam.mode == .Orbit && !s.photo.image.is_none()
+    let cam = s.cam
+    let photo = photo_on(s, cam)
     match intent {
         .Orbit => {
-            let before = cam
-            let nav = s.photo.nav
             if photo {
                 s.photo.nav.turn += dx * PHOTO_TURN_RATE * rate
                 s.photo.nav.rise = std.num.clamp(s.photo.nav.rise + dy * PHOTO_RISE_RATE * rate, if mouse.turntable { -0.4 } else { -1.2 }, 1.2)
+                if s.gesture.hold is .Some(hold) { hold_photo(mut s, hold, w, h) }
             } else {
                 cam.yaw += dx * ORBIT_RATE * rate
                 cam.pitch = std.num.clamp(cam.pitch + dy * ORBIT_RATE * rate, if mouse.turntable { 0.03 } else { -1.55 }, 1.55)
-            }
-            if pivot is .Some(p) && pivot_screen(s, before, nav, p, w, h) is .Some(was) && pivot_screen(s, cam, s.photo.nav, p, w, h) is .Some(now) {
-                if photo {
-                    let span = std.num.max(1.0, w) * s.photo.nav.zoom
-                    s.photo.nav.pan_x += (now.x - was.x) / span
-                    s.photo.nav.pan_y += (was.y - now.y) / span
-                } else {
-                    cam.pan_x += was.x - now.x
-                    cam.pan_y += was.y - now.y
-                }
+                if s.gesture.hold is .Some(hold) { hold_camera(s, mut cam, hold, w, h) }
             }
         },
         .Pan => if photo {
@@ -248,32 +397,36 @@ priv fn navigate(mut s: Studio, pane: u64, intent: Intent, dx: f32, dy: f32, x: 
         .Zoom => {
             let drag = if mouse.invert_zoom { dy } else { -dy }
             let factor = std.num.clamp(1.0 + drag * DRAG_ZOOM_RATE * rate, 0.5, 1.5)
-            if photo { photo_zoom(mut s.photo.nav, factor) }
-            else if mouse.zoom_to_cursor { zoom_at(mut cam, factor, x - w * 0.5, y - h * 0.5) }
+            if photo { zoom_photo(mut s, factor, s.gesture.hold, w, h) }
+            else if mouse.zoom_to_cursor { zoom_camera(s, mut cam, factor, x, y, w, h) }
             else { zoom_at(mut cam, factor, 0.0, 0.0) }
         },
         .Select | .Context | .None => return,
     }
-    if !photo { steer(mut s, pane, cam) }
+    s.panes.moved = s.panes.focus
+    s.cam = cam
 }
 
 priv fn sweep(mut s: Studio, pane: u64, phase: u64, x: f32, y: f32, w: f32, h: f32, intent: Intent) {
     if phase == 0 {
         focus(mut s, pane)
-        let pivot: Option<[f64; 3]> = .None
-        if intent == .Orbit { pivot = pivot_point(s, pane_camera(s, pane), w, h, x, y) }
-        s.gesture.sweep = .Some(Sweep { pane, x, y, intent, start_x: x, start_y: y, pivot })
+        s.gesture.hold = match intent {
+            .Orbit => orbit_hold(mut s, s.cam, w, h, x, y),
+            .Zoom => if photo_on(s, s.cam) && s.chrome.keys.mouse.zoom_to_cursor { zoom_hold(mut s, w, h, x, y) } else { .None },
+            _ => .None,
+        }
+        s.gesture.sweep = .Some(Sweep { pane, x, y, intent, start_x: x, start_y: y })
         return
     }
     let .Some(last) = s.gesture.sweep else { return }
-    if phase == 2 { s.gesture.sweep = .None; s.photo.nav.dragging = false; return }
+    if phase == 2 { s.gesture.sweep = .None; s.gesture.hold = .None; s.photo.nav.dragging = false; return }
     let moved = last.moved || (x - last.start_x).abs() + (y - last.start_y).abs() > 3.0
     s.gesture.sweep = .Some(Sweep { x, y, moved, ..last })
     if !moved { return }
     let dx = x - if last.moved { last.x } else { last.start_x }
     let dy = y - if last.moved { last.y } else { last.start_y }
     let (ax, ay) = if last.intent == .Zoom { (last.start_x, last.start_y) } else { (x, y) }
-    navigate(mut s, last.pane, last.intent, dx, dy, ax, ay, w, h, last.pivot)
+    navigate(mut s, last.intent, dx, dy, ax, ay, w, h)
 }
 
 priv fn shortcut(s: Studio, id: str) -> str {

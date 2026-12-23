@@ -3,6 +3,8 @@ namespace studio
 const PHOTO_TURN_RATE: f32 = 0.008
 const PHOTO_RISE_RATE: f32 = 0.004
 const PHOTO_REACH: f32 = 4000000.0
+const PHOTO_FAR: f64 = 1.5
+const PHOTO_PASSES: u64 = 8
 
 pub struct Photo {
     on: bool = true,
@@ -16,6 +18,9 @@ pub struct Photo {
     lost: bool = false,
     strained: bool = false,
     scene: Option<hemaform.RenderScene> = .None,
+    shown: Option<PhotoShown> = .None,
+    lens: u64 = 35,
+    zoomed: Option<Hold> = .None,
     pick: Option<ui.canvas.Pt> = .None,
     nav: PhotoNav = PhotoNav {},
     image: ui.ImageId = ui.ImageId.none(),
@@ -33,15 +38,24 @@ pub struct PhotoNav {
     underground: bool = false,
     pan_x: f32 = 0.0,
     pan_y: f32 = 0.0,
+    push: f32 = 0.0,
+    start_push: f32 = 0.0,
     start_x: f32 = 0.0,
     start_y: f32 = 0.0,
 }
+
+@derive(Copy)
+pub struct PhotoShown { eye: hemaform.RenderPoint, target: hemaform.RenderPoint, lens: u64, nav: PhotoNav }
+
+@derive(Copy)
+pub struct Hold { point: SculptPoint, x: f32, y: f32, depth: f64 = 0.0, stamp: u64 = 0 }
 
 priv fn photo_drag(mut nav: PhotoNav, e: ui.DragEvent, pan: bool) {
     match e.kind {
         .Start => {
             nav.start_x = nav.pan_x
             nav.start_y = nav.pan_y
+            nav.start_push = nav.push
             nav.start_turn = nav.turn
             nav.start_rise = nav.rise
             nav.dragging = false
@@ -62,6 +76,7 @@ priv fn photo_drag(mut nav: PhotoNav, e: ui.DragEvent, pan: bool) {
         .Cancel => {
             nav.pan_x = nav.start_x
             nav.pan_y = nav.start_y
+            nav.push = nav.start_push
             nav.turn = nav.start_turn
             nav.rise = nav.start_rise
             nav.dragging = false
@@ -85,6 +100,17 @@ priv fn photo_mm(value: f32) -> i64 {
     std.num.clamp(value, -PHOTO_REACH, PHOTO_REACH).to_i64()
 }
 
+priv fn photo_slide(dx: f32, dy: f32, nav: PhotoNav, lens: u64) -> (f32, f32, f32) {
+    let flat = std.num.max(1.0, (dx * dx + dy * dy).sqrt())
+    let shift = 36.0 / lens.to_f32()
+    let slope = 0.62 + nav.rise
+    (
+        -dy * nav.pan_x * shift - dx * nav.push,
+        dx * nav.pan_x * shift - dy * nav.push,
+        flat * nav.pan_y * shift * if nav.parallel { (1.0 + slope * slope).sqrt() } else { 1.0 },
+    )
+}
+
 priv fn photo_pose(mut scene: hemaform.RenderScene, nav: PhotoNav) {
     let dx = (scene.eye.x - scene.target.x).to_f32()
     let dy = (scene.eye.y - scene.target.y).to_f32()
@@ -100,10 +126,7 @@ priv fn photo_pose(mut scene: hemaform.RenderScene, nav: PhotoNav) {
         y: photo_mm(scene.target.y.to_f32() + dx * s + dy * c),
         z: photo_mm(std.num.max(raised, std.num.min(height, 300.0))),
     }
-    let shift = 36.0 / scene.lens.to_f32()
-    let tx = -(dy * c + dx * s) * nav.pan_x * shift
-    let ty = (dx * c - dy * s) * nav.pan_x * shift
-    let tz = flat * nav.pan_y * shift * if nav.parallel { (1.0 + slope * slope).sqrt() } else { 1.0 }
+    let (tx, ty, tz) = photo_slide(dx * c - dy * s, dx * s + dy * c, nav, scene.lens)
     scene.eye.x = photo_mm(scene.eye.x.to_f32() + tx)
     scene.eye.y = photo_mm(scene.eye.y.to_f32() + ty)
     scene.eye.z = photo_mm(scene.eye.z.to_f32() + tz)
@@ -111,6 +134,33 @@ priv fn photo_pose(mut scene: hemaform.RenderScene, nav: PhotoNav) {
     scene.target.y = photo_mm(scene.target.y.to_f32() + ty)
     scene.target.z = photo_mm(scene.target.z.to_f32() + tz)
     scene.lens = std.num.clamp(scene.lens.to_f32() * nav.zoom + 0.5, 10.0, 200.0).to_u64()
+}
+
+priv fn photo_lens(lens: u64, zoom: f32, w: f32, h: f32) -> u64 {
+    let set: f32 = std.num.clamp(lens.to_f32() * zoom + 0.5, 10.0, 200.0)
+    if w > h * 2.0 { std.num.max(10.0f32, set.floor() * h * 2.0 / w).to_u64() } else { set.to_u64() }
+}
+
+priv fn photo_rest(shown: PhotoShown, lens: u64) -> hemaform.RenderScene {
+    let nav = shown.nav
+    let dx = (shown.eye.x - shown.target.x).to_f32()
+    let dy = (shown.eye.y - shown.target.y).to_f32()
+    let c = nav.turn.cos()
+    let s = nav.turn.sin()
+    let (tx, ty, tz) = photo_slide(dx, dy, nav, lens)
+    let x = shown.target.x.to_f32() - tx
+    let y = shown.target.y.to_f32() - ty
+    let raised = if nav.parallel { 0.0 } else { nav.rise * std.num.max(1.0, (dx * dx + dy * dy).sqrt()) }
+    hemaform.RenderScene {
+        eye: hemaform.RenderPoint {
+            x: photo_mm((x + dx * c + dy * s).round()),
+            y: photo_mm((y - dx * s + dy * c).round()),
+            z: photo_mm((shown.eye.z.to_f32() - tz - raised).round()),
+        },
+        target: hemaform.RenderPoint { x: photo_mm(x.round()), y: photo_mm(y.round()), z: photo_mm((shown.target.z.to_f32() - tz).round()) },
+        sun: hemaform.RenderPoint { x: 0, y: 0, z: 1 },
+        lens, finishes: [], site: [], rails: [],
+    }
 }
 
 priv fn default_scene(blocks: [hemaform.Block], solids: [hemaform.Solid]) -> hemaform.RenderScene {
