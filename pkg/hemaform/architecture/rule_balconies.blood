@@ -1,0 +1,157 @@
+namespace hemaform
+
+priv const BALCONY_GUARD: i64 = 1000
+priv const BALCONY_CELL: f64 = 25.0
+priv const BALCONY_LIMIT: u64 = 400000
+
+priv struct RuleBalconies { decks: Vec<Tread>, barriers: Vec<Standing> }
+
+priv fn rule_balconies(b: Building, openings: [RuleDoor], blocks: [Block], solids: [Solid]) -> Option<RuleBalconies> {
+    if !blocks.is_empty() { return .Some(rule_balcony_parts(b, openings, blocks, solids)) }
+    let built = try b.geometry()
+    if built is .Ok((own, shaped)) { return .Some(rule_balcony_parts(b, openings, own.view_of(), shaped.view_of())) }
+    .None
+}
+
+priv fn rule_balcony_parts(b: Building, openings: [RuleDoor], blocks: [Block], solids: [Solid]) -> RuleBalconies {
+    let wanted: Set<u64> = Set.new()
+    let elevations: Map<u64, i64> = Map.new()
+    for level in b.levels {
+        wanted.insert(level.id)
+        elevations.insert(level.id, level.elevation)
+    }
+    let floors: Set<u64> = Set.new()
+    for p in b.plates { floors.insert(p.id) }
+    if b.outlines is .Some(plates) { for p in plates { floors.insert(p.id) } }
+    if b.members is .Some(parts) { for m in parts { if m.kind == "deck" { floors.insert(m.id) } } }
+    let under = Underfoot { treads: [], span: 0.0, ground: 0.0 }
+    let barriers = access_bodies(b, blocks, solids, wanted, floors, ACCESS_LOW.to_f64(), mut under)
+    barriers.retain { s => s.obstacle.what != "the stair" }
+    if b.objects is .Some(items) {
+        for item in items {
+            if item.kind != "railing" && item.kind != "curtain" { continue }
+            let low = ((elevations.lookup(item.level) ?? 0) + item.z).to_f64()
+            barriers.push(Standing { low, high: low + item.height.to_f64(), obstacle: access_obstacle(item_footprint(item), "a guard", item.id) })
+        }
+    }
+    for door in openings {
+        let a = b.openings[door.index]
+        let centre = P2 { x: door.at.x, y: door.at.y }
+        let normal = P2 { x: door.at.nx, y: door.at.ny }
+        let along = P2 { x: -normal.y, y: normal.x }
+        let half = a.width.to_f64() * 0.5
+        let ring: Vec<P2> = [
+            access_point(centre, along, -half, normal, -door.at.half), access_point(centre, along, half, normal, -door.at.half),
+            access_point(centre, along, half, normal, door.at.half), access_point(centre, along, -half, normal, door.at.half),
+        ]
+        let high = door.elevation + std.num.max(a.sill + a.height, BALCONY_GUARD)
+        barriers.push(Standing { low: door.elevation.to_f64(), high: high.to_f64(), obstacle: access_obstacle(move ring, "a wall", a.id) })
+    }
+    let Underfoot { treads, .. } = move under
+    RuleBalconies { decks: move treads, barriers: move barriers }
+}
+
+priv fn rule_threshold(b: Building, host: u64, elevation: i64) -> i64 {
+    for w in b.walls { if w.id == host { return elevation + if w.rise is .Some(rise) { rise.base ?? 0 } else { 0 } } }
+    if b.angled is .Some(walls) { for w in walls { if w.id == host { return elevation + if w.rise is .Some(rise) { rise.base ?? 0 } else { 0 } } } }
+    elevation
+}
+
+priv fn rule_box_near(box: [f64; 4], p: P2, reach: f64) -> bool {
+    p.x >= box[0] - reach && p.x <= box[2] + reach && p.y >= box[1] - reach && p.y <= box[3] + reach
+}
+
+priv fn rule_blocked(balconies: RuleBalconies, near: [u64], p: P2) -> bool {
+    for i in near {
+        if !rule_box_near(balconies.barriers[i].obstacle.box, p, ACCESS_SLACK) { continue }
+        let ring = balconies.barriers[i].obstacle.ring.view_of()
+        if ring_contains(ring, p) { return true }
+        for k in 0..ring.len() { if rule_segment(p, ring[k], ring[(k + 1) % ring.len()]) <= ACCESS_SLACK { return true } }
+    }
+    false
+}
+
+priv fn rule_floored(balconies: RuleBalconies, near: [u64], p: P2) -> bool {
+    for i in near {
+        if rule_box_near(balconies.decks[i].box, p, 0.0) && ring_contains(balconies.decks[i].ring.view_of(), p) { return true }
+    }
+    false
+}
+
+priv fn rule_cell_key(i: i64, j: i64) -> u64 { (i + 1048576).to_u64() * 2097152 + (j + 1048576).to_u64() }
+
+priv fn rule_balcony(b: Building, balconies: RuleBalconies, door: RuleDoor) -> bool {
+    let a = b.openings[door.index]
+    let floor = rule_threshold(b, a.host, door.elevation)
+    let side: f64 = if door.one == RULE_OUTSIDE { 1.0 } else { -1.0 }
+    let out = P2 { x: door.at.nx * side, y: door.at.ny * side }
+    let along = P2 { x: -out.y, y: out.x }
+    let face = access_point(P2 { x: door.at.x, y: door.at.y }, along, 0.0, out, door.at.half)
+    let wide = ((a.width.to_f64() * 0.5 - ACCESS_SLACK) / BALCONY_CELL).floor().to_i64()
+    let first = (ACCESS_SLACK / BALCONY_CELL).floor().to_i64()
+    let deep = ((LANDING_DEPTH.to_f64() - ACCESS_SLACK) / BALCONY_CELL).floor().to_i64()
+    if wide <= 0 { return false }
+
+    let reach = a.width.to_f64() * 0.5
+    let landing: Vec<P2> = [
+        access_point(face, along, -reach, out, 0.0), access_point(face, along, reach, out, 0.0),
+        access_point(face, along, reach, out, LANDING_DEPTH.to_f64()), access_point(face, along, -reach, out, LANDING_DEPTH.to_f64()),
+    ]
+    let extent = access_box(landing.view_of())
+    let decks: Vec<u64> = []
+    let waiting: Vec<u64> = []
+    for i in 0..balconies.decks.len() {
+        if balconies.decks[i].low >= (floor - ACCESS_LOW).to_f64() && balconies.decks[i].high <= floor.to_f64() + ACCESS_TOUCH { waiting.push(i) }
+    }
+    loop {
+        let grown = false
+        let left: Vec<u64> = []
+        for i in waiting {
+            let box = balconies.decks[i].box
+            if box[0] > extent[2] + 1.0 || box[2] < extent[0] - 1.0 || box[1] > extent[3] + 1.0 || box[3] < extent[1] - 1.0 {
+                left.push(i)
+                continue
+            }
+            extent[0] = extent[0].min(box[0])
+            extent[1] = extent[1].min(box[1])
+            extent[2] = extent[2].max(box[2])
+            extent[3] = extent[3].max(box[3])
+            decks.push(i)
+            grown = true
+        }
+        waiting = move left
+        if !grown { break }
+    }
+    let barriers: Vec<u64> = []
+    for i in 0..balconies.barriers.len() {
+        let low = balconies.barriers[i].low
+        let high = balconies.barriers[i].high
+        let box = balconies.barriers[i].obstacle.box
+        if low > floor.to_f64() + ACCESS_TOUCH || high < (floor + BALCONY_GUARD).to_f64() { continue }
+        if box[0] > extent[2] + ACCESS_SLACK || box[2] < extent[0] - ACCESS_SLACK || box[1] > extent[3] + ACCESS_SLACK || box[3] < extent[1] - ACCESS_SLACK { continue }
+        barriers.push(i)
+    }
+
+    let seen: Set<u64> = Set.new()
+    let open: Vec<(i64, i64)> = []
+    for j in first..deep {
+        for i in -wide..wide {
+            let p = access_point(face, along, (i.to_f64() + 0.5) * BALCONY_CELL, out, (j.to_f64() + 0.5) * BALCONY_CELL)
+            if rule_blocked(balconies, barriers.view_of(), p) || !rule_floored(balconies, decks.view_of(), p) { return false }
+            seen.insert(rule_cell_key(i, j))
+            open.push((i, j))
+        }
+    }
+    while !open.is_empty() {
+        let (i, j) = open[open.len() - 1]
+        let _ = open.pop() ?? (i, j)
+        for (ni, nj) in [(i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)] {
+            if !seen.insert(rule_cell_key(ni, nj)) { continue }
+            let p = access_point(face, along, (ni.to_f64() + 0.5) * BALCONY_CELL, out, (nj.to_f64() + 0.5) * BALCONY_CELL)
+            if rule_blocked(balconies, barriers.view_of(), p) { continue }
+            if !rule_floored(balconies, decks.view_of(), p) || seen.len() > BALCONY_LIMIT { return false }
+            open.push((ni, nj))
+        }
+    }
+    true
+}
