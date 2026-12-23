@@ -68,6 +68,8 @@ The file contains storeys, typed walls, slabs, roofs, stairs and furniture, quan
 
 Rules are data. Hemaform measures the model and compares it with limits from packs; `rules/general.json` is Hemaform's own advice and applies, blocking nothing, until a project chooses packs in the Codes panel. Chosen packs are copied into the model, so a file is judged the same everywhere; untick and tick a pack to take a newer copy. A finding can be waived with a written reason that stays in the model. Hemaform is a design aid, not a legal review.
 
+A waiver covers one finding. Each stair landing is checked separately. For an unnamed room the waiver follows the room label position, so changing its outline can bring the finding back. Older waivers that did not identify the room or landing need review.
+
 To write a pack for another country, save a JSON file like this as `rules/NAME.json` next to the program, or as `NAME.rules.json` next to a model and press Load pack:
 
 ```json
@@ -93,6 +95,7 @@ Take every limit from the official text and name the article. Leave out what you
 - `check` is one of `RULE_CHECKS` in `pkg/hemaform/architecture/rules.blood`. `min` and `max` are in that check's unit: mm, m2, %, degrees or a count. A count with `max` 0 flags each offender.
 - `use` selects rooms, or openings with such a room on either side, by the ids in `room_use.blood`; join several with `|`.
 - `where` narrows further: `kind` (`entrance`, `exterior`, `interior`, `blind`, `upper_exterior`, `glazed`, `hinged`; `opening` makes `window_ratio` count every outside opening), `to` (the use on the other side of a door), `except` (uses to leave out), `level` (`ground`, `upper`), `scope` (`level` to count per storey), `having` (only storeys with that use), `per` (the second use of `room_per`, or the private uses of `room_through`), `min_width`, `min_height`, `min_area` (square centimetres), `max_sill`, `above` (height of the sill over the ground), `min_turn`, `max_through`. A count of openings of a minimum size is judged once an opening of that kind exists.
+- `where.guardable: true` accepts a guard or fixed lower panels up to the minimum sill height. `where.operable: true` excludes fully fixed openings. Opening sizes are overall dimensions, not measured clearances through an open sash.
 - `when` applies the rule only to some projects: `dwelling`, `public`, `accessible`, `storeys_min`, `storeys_max`, `units_min`, `units_max`, `occupants_min`, `occupants_max`.
 - `severity` is `required` or `advice`. Required findings from chosen packs stop agents and never people.
 
