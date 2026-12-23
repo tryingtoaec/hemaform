@@ -6,10 +6,10 @@ YES I KNOW THIS IS VERY BAD YET JUST LET THE CLANKER COOK
 
 written in blood btw
 
-![Umbral House from the pool deck](assets/umbral.jpg)
+![Umbral House at dusk, ray traced in Hemaform](assets/umbral.jpg)
 
-![Umbral House in Studio](assets/studio.png)
+![One frame as solids, normals, albedo, direct light, indirect light, two samples and the denoised result](assets/passes.jpg)
 
-![Inspecting a bedroom door from the upper gallery](assets/plan.png)
+![Pulling a wall in 3D while the plan, dimensions and room areas follow](assets/studio.png)
 
-![Ladera House with a wing at 30 degrees and tiled gable roofs](assets/ladera.png)
+![Axonometric, plans, elevations, section and schedules exported by Hemaform](assets/drawings.png)
