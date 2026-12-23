@@ -29,7 +29,7 @@ cp examples/courtyard.json house.json
 ./hemaform building house.json step 40 > part.step
 ```
 
-`pdf Y` draws one plan per populated level and a section at Y. Print on A3 landscape at actual size. Each sheet lists its own scale.
+`pdf Y` starts with an index (G-01), draws one plan per populated level and cuts a section at Y. Print on A3 landscape at actual size. Each sheet lists its scale, project and revision.
 
 DXF uses millimetres at 1:1. Elevations accept `north`, `south`, `east` or `west`. The room schedule counts all enclosed spaces, including shafts and courtyards. Doors and windows preserve the boundary; a wall gap opens it. Room numbers are local to each plan, not persistent IDs. The limit is 4,096 walls per level.
 
@@ -62,7 +62,7 @@ Sources and inferred dimensions are in [examples/burj.md](examples/burj.md). Oth
 
 Keep the project key stable across revisions and distinct across projects. The optional site transform is X and Y in millimetres followed by 0–3 counterclockwise quarter turns. The optional material applies to every wall and slab. Use plain ASCII without quotes, colons or backslashes.
 
-The file contains storeys, typed walls, slabs, roofs, stairs and furniture, quantities, hosted openings and named spaces. A property set carries the Hemaform model so the file can be opened again without loss.
+The file contains storeys, typed walls, slabs, roofs, stairs and furniture, quantities, hosted openings and named spaces. A property set carries the editable design. **Keep the native JSON to retain the construction records.** IFC export and web publication of native models omit those records, including costs and site logs. An existing IFC passed to the web publisher is copied as supplied.
 
 ## Building rules
 
@@ -115,7 +115,7 @@ The codes are from the Spaces/locations table of [Uniclass](https://uniclass.the
 ./hemaform building house.json layers > layers.csv
 ```
 
-Files exported by Hemaform come back unchanged. For other files, import keeps what fits the model exactly, approximates the rest with straight walls, plates and boxes, and lists every loss on stderr. Pipes, ducts and rebar are not imported. Add `--round` to move faces that fall between millimetres by up to 0.5 mm.
+Hemaform reads back the design embedded in its IFC files. For other files, import keeps what fits the model exactly, approximates the rest with straight walls, plates and boxes, and lists every loss on stderr. Pipes, ducts and rebar are not imported. Add `--round` to move faces that fall between millimetres by up to 0.5 mm.
 
 Studio opens IFC files over 50 MB, or any IFC as `./studio model.ifc reference`, in a read-only reference view with 3D, plan, section and picking. It draws pipes, ducts and BREP geometry, never writes the source file and caches the tessellated model under `$XDG_CACHE_HOME/hemaform/ifc`. `./hemaform reference model.ifc` prints load and frame times with everything it could not draw; `./hemaform reference bench` checks them against budgets on a generated 300 MB file.
 
@@ -130,6 +130,40 @@ Run `./hemaform reference FILE.ifc` to see which products appeared and which rep
 | [FZK House](https://github.com/opensourceBIM/TestFiles/blob/HEAD/TestData/data/AC11-FZK-Haus-IFC.ifc) | 111/113 | 56 | 10 | 12 | 13 |
 
 A full product count does not mean an exact reconstruction. For instance, Duplex reports all 215 products but lists 21 spaces and 50 openings separately under `gap`.
+
+## Coordinate services
+
+In **Library → Services**, place a run or fixture in plan or 3D. Press R to rotate. The run length is its local width, except for a riser, which uses height. Set the elevation above the level before checking clearances.
+
+```sh
+./hemaform run house.json -e 'item cold_pipe 2000,212 width=3000 z=500'
+./hemaform building house.json work clashes
+```
+
+Use `cold_pipe`, `hot_pipe`, `drain_pipe`, `duct`, `conduit`, `riser`, `socket`, `switch` and `distribution_board`. These are editable elements, not connected networks. Horizontal drains do not represent a designed fall. Check penetrations separately. Hemaform does not size circuits or calculate flow or pressure.
+
+## Manage construction
+
+In Studio, press Ctrl+K and search for **Construction**. The records belong to this project. Apply a change to include it in Undo, then save the project as usual.
+
+1. **Overview → Project settings.** Choose the currency, start and report dates. Enter percentages, not fractions. Set the currency before prices.
+2. **Measure model.** Check the quantities under Estimate. Repeat after adding new types: existing items follow geometry and keep their rates. Use `m`, `m2`, `m3` or `ea` with a model kind, or leave Kind blank for a manual quantity.
+3. **Price each item.** Enter a fixed unit rate or leave it blank and add Resources and Unit prices. A blank price is not zero. Freeze a priced estimate under Changes to compare it with later edits.
+4. **Schedule.** Enter calendar days and predecessor codes. Assign items to tasks. A Daily log records the cumulative percentage complete. Planned and earned amounts use direct costs, not sales prices.
+5. **Orders and Expenses.** Record purchased quantities and cumulative receipts. Receipts count as spent; do not enter them again as expenses. These records never send a purchase order.
+6. **Coordination.** Inspect a finding with Show, or create an Issue with an owner and due date. Closing it requires a resolution. These geometric checks do not certify the design.
+
+Under Export, select the construction PDF or CSV tables explicitly. **All** excludes both: they can contain prices, supplier names and personnel details.
+
+```sh
+cp examples/first-house.json site.json
+./hemaform run site.json -e 'work measure' --apply
+./hemaform building site.json work items > estimate.csv
+./hemaform building site.json work summary
+./hemaform building site.json work pdf > site.pdf
+```
+
+Other tables: `project`, `resources`, `inputs`, `orders`, `expenses`, `tasks`, `logs`, `issues`, `clashes`, `changes`. Ask the agent to read `help work` for field names and examples.
 
 ## Connect an agent
 

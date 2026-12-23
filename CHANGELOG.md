@@ -10,7 +10,18 @@ The first release, for Linux on x86-64.
 - Edit in plan, section, elevation or 3D: drag handles, push and pull faces, type exact lengths, or type commands in English or Spanish.
 - Views, sheets and quantities follow the same model as you edit it.
 - Inspect door landings, narrow ledges and unguarded drops on the plan.
+- Add pipe runs, ducts, conduit, risers, outlets, switches and distribution boards from Library → Services. Exchange them as typed IFC elements.
+- Furnish rooms within their actual boundaries and leave passage through doors. Items above the room no longer prevent placement.
+- Check balcony landings and edge protection before flagging upper doors. Interior glazing no longer counts as daylight by default.
 - Balanced 3D sharpens when the camera stops. You can keep navigating while the view changes.
+
+### Construction
+
+- Measure the model, price items from resources and waste, and compare against saved estimates.
+- Track orders, receipts, expenses, activity dependencies, progress and site issues. Inspect clearance and overlap findings in the model.
+- Export construction records separately as an A4 report or CSV tables. Native JSON keeps the records; IFC and web exports of native projects omit them.
+- Print a drawing index, project and revision with the standard PDF set. Long schedules continue on following pages.
+- Count wall quantities up to sloping roofs and deduct openings.
 
 ### Exchange
 
