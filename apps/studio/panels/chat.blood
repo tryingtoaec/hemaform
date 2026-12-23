@@ -56,6 +56,7 @@ pub struct Chat {
     scratch: str = "",
     step: str = "",
     shown: u64 = 0,
+    partial: Option<ChatDesign> = .None,
     kept: u64 = 0,
 }
 
@@ -221,7 +222,7 @@ priv fn chat_panel(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32) {
                 }
                 v.row("team", ui.Box { h: .Fixed(INSPECTOR_STEP), gap: 8.0, align: .Center }) { mut v =>
                     v.button_box("delegate", if s.chat.team { "Team on" } else { "Team off" }, .Fixed(88.0), .Fixed(INSPECTOR_STEP), if s.chat.team { st.apply } else { st.stepper }, .ChatEvent(.ToggleTeam))
-                    v.text_box("cost", "Two parallel agents may cost more. Auto applies complete edits; Undo reverts.", .Fill, .Hug, st.unit)
+                    v.text_box("cost", "Two parallel agents may cost more. Auto applies edits; Undo reverts.", .Fill, .Hug, st.unit)
                 }
                 let b = s.doc.building
                 let ideas: [str; 2] = if b.walls.is_empty() {
@@ -280,13 +281,7 @@ priv fn chat_update(mut s: Studio, move event: ChatEvent, mut cmds: ui.Cmds<Msg>
             chat_send(mut s, mut cmds, mut job)
         },
         .Send => chat_send(mut s, mut cmds, mut job),
-        .Cancel => {
-            chat_cancel(mut job)
-            chat_clean(mut s)
-            s.chat.busy = false
-            chat_retract(mut s)
-            chat_reply(mut s, "Cancelled.")
-        },
+        .Cancel => chat_stop(mut s, mut job),
         .Poll => chat_poll(mut s, mut cmds, mut job),
         .Preview => chat_preview(mut s),
         .Accept => chat_accept(mut s),
@@ -363,6 +358,7 @@ priv fn chat_send(mut s: Studio, mut cmds: ui.Cmds<Msg>, mut job: ChatJob) needs
     s.chat.sent = std.json.encode(s.doc.building)
     s.chat.busy = true
     s.chat.offer = .None
+    s.chat.partial = .None
     s.chat.step = ""
     s.chat.notice = ""
     s.chat.draft = ""
@@ -433,6 +429,20 @@ priv fn chat_launch(mut job: ChatJob, path: str, prompt: str, team: bool, effort
 
 priv fn chat_cancel(mut job: ChatJob) needs { std.sys.Process } {
     if move std.mem.replace(mut job.child, .None) is .Some(child) { child.abort() }
+}
+
+priv fn chat_stop(mut s: Studio, mut job: ChatJob) needs { std.sys.Fs, std.sys.Process } {
+    chat_cancel(mut job)
+    chat_clean(mut s)
+    s.chat.busy = false
+    chat_retract(mut s)
+    let .Some(design) = std.mem.replace(mut s.chat.partial, .None) else {
+        chat_reply(mut s, "Cancelled.")
+        return
+    }
+    s.chat.offer = .Some(ChatOffer { design: move design, diff: "" })
+    chat_reply(mut s, "Stopped. The finished steps are proposed; Accept keeps them.")
+    chat_preview(mut s)
 }
 
 priv fn chat_close(move job: ChatJob) needs { std.sys.Process } {
@@ -533,10 +543,12 @@ priv fn chat_progress(mut s: Studio, mut buffer: std.bytes.Bytes) needs { std.sy
     }
     if latest == "" { return }
     let design = std.json.decode<ChatDesign>(latest) catch { std.json.Bad { .. } => return }
-    if design.base != hemaform.review_key(s.chat.source) || !chat_fresh(mut s) { return }
-    if programs_propose(mut s, move design.model, "Assistant", false) {
+    if design.base != hemaform.review_key(s.chat.source) { return }
+    let .Some(model) = chat_rebased(mut s, design.model) else { return }
+    if programs_propose(mut s, move model, "Assistant", false) {
         s.chat.shown = s.doc.epoch
         chat_frame(mut s)
+        s.chat.partial = .Some(move design)
     }
 }
 
@@ -574,9 +586,8 @@ priv fn chat_finish(mut s: Studio, status: std.sys.Exit, stdout: str, stderr: st
         }
         let answer = chat_answer(mut s.chat, stderr)
         chat_reply(mut s, move answer)
-        let apply = s.chat.auto && design.complete
         s.chat.offer = .Some(ChatOffer { design: move design, diff: "" })
-        chat_preview(mut s, apply)
+        chat_preview(mut s, s.chat.auto)
     } else if status == .Code(1) {
         let answer = chat_answer(mut s.chat, stderr)
         chat_reply(mut s, if answer == "" { "No changes proposed." } else { move answer })
@@ -612,22 +623,38 @@ priv fn chat_fresh(mut s: Studio) -> bool needs { std.sys.Fs } {
         return false
     }
     chat_retract(mut s)
-    if std.json.encode(s.doc.building) != s.chat.sent {
-        s.chat.notice = "The project changed since you asked. Ask again."
-        return false
-    }
     true
 }
 
+priv fn chat_rebased(mut s: Studio, model: hemaform.Building) -> Option<hemaform.Building> needs { std.sys.Fs } {
+    if !chat_fresh(mut s) { return .None }
+    if std.json.encode(s.doc.building) == s.chat.sent { return .Some(model.clone()) }
+    let base = std.json.decode<hemaform.Building>(s.chat.sent) catch {
+        std.json.Bad { .. } => {
+            s.chat.notice = "The project changed since you asked. Ask again."
+            return .None
+        },
+    }
+    let merge = hemaform.merge_models(base, model, s.doc.building)
+    if !merge.conflicts.is_empty() {
+        s.chat.notice = "You and the assistant both changed ${std.text.join(merge.conflicts, ", ")}. Ask again."
+        return .None
+    }
+    let hemaform.Merge { model: merged, .. } = move merge
+    .Some(move merged)
+}
+
 priv fn chat_preview(mut s: Studio, apply: bool = false) needs { std.sys.Fs } {
-    if s.chat.offer is .None || !chat_fresh(mut s) { return }
     let .Some(offer) = std.mem.replace(mut s.chat.offer, .None) else { return }
-    if apply {
-        let ChatDesign { model, look, .. } = move offer.design
-        if chat_present(mut s, move model, false) { chat_commit(mut s, move look) }
+    let .Some(model) = chat_rebased(mut s, offer.design.model) else {
+        s.chat.offer = .Some(move offer)
         return
     }
-    if !chat_present(mut s, offer.design.model.clone(), true) { return }
+    if apply {
+        if chat_present(mut s, move model, false) { chat_commit(mut s, offer.design.look.clone()) }
+        return
+    }
+    if !chat_present(mut s, move model, true) { return }
     if s.programs.preview is .Some(p) { offer.diff = chat_diff(s.doc.building, p.building) }
     s.chat.offer = .Some(move offer)
 }
