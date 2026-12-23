@@ -22,6 +22,130 @@ priv fn export_studio(sample: str) -> Studio needs { std.sys.Env, std.sys.Fs } f
     s
 }
 
+priv fn export_book() -> hemaform.WorkBook {
+    hemaform.WorkBook {
+        start: "2026-06-01", as_of: "2026-06-10",
+        budget: hemaform.WorkBudget {
+            items: [hemaform.WorkItem { code: "walls", name: "Walls", unit: "m2", kind: "wall", task: "A" }],
+            resources: [hemaform.WorkResource { code: "brick", name: "Brick", unit: "ea", category: "material", rate: 120 }],
+            inputs: [hemaform.WorkInput { item: "walls", resource: "brick", per: 36000 }],
+            orders: [hemaform.WorkOrder { code: "PO1", resource: "brick", supplier: "Ladrillera Norte", date: "2026-06-02", amount: 500000, rate: 115 }],
+        },
+        tasks: [hemaform.WorkTask { code: "A", name: "Masonry", start: "", days: 5 }],
+    }
+}
+
+test "construction report and tables carry the project's records and clashes" {
+    provide { std.sys.Host } {
+        let sample = std.sys.Fs.read_text("examples/courtyard.json")?
+        provide { std.sys.MemFs, std.tasks.PoolTasks, trace.Gpu } {
+            let s = export_studio(sample)?
+            s.doc.building.works = .Some(export_book())
+            s.exports.base = "casa"
+            s.exports.picks = export_bit(.Report) | export_bit(.Tables)
+            export_send(mut s, .Start { aspect: 1.5 })
+            export_drain(mut s)
+            assert s.exports.notice == "Exported 12 files"
+            let b = s.doc.building
+            assert std.sys.Fs.read_text("out/casa-construction-report.pdf")? == hemaform.work_pdf(b, "casa")?
+            let book = export_book()
+            let lines = b.work_lines()?
+            let review = book.review_work(b, lines.view_of())?
+            for tab in ["project", "items", "resources", "inputs", "orders", "expenses", "tasks", "logs", "issues", "changes"] {
+                assert std.sys.Fs.read_text("out/casa-construction-$tab.csv")? == book.work_table(review, tab).csv()
+            }
+            assert std.sys.Fs.read_text("out/casa-construction-clashes.csv")? == b.work_clashes()?.csv()
+            assert std.sys.Fs.read_text("out/casa-construction-orders.csv")?.contains("Ladrillera Norte")
+            for result in s.exports.results {
+                if result.name == "casa-construction-expenses.csv" { assert result.empty }
+                if result.name == "casa-construction-orders.csv" { assert !result.empty }
+            }
+        }
+    }
+}
+
+test "construction exports are never ticked by All or reopening, nor replaced unasked" {
+    provide { std.sys.Host } {
+        let sample = std.sys.Fs.read_text("examples/courtyard.json")?
+        provide { std.sys.MemFs, std.tasks.PoolTasks, trace.Gpu } {
+            std.sys.Fs.make_dir_all("out")?
+            std.sys.write_text("out/house-construction-orders.csv", "old")?
+            let s = export_studio(sample)?
+            s.doc.building.works = .Some(export_book())
+            export_send(mut s, .PickAll { on: true })
+            for file in export_files(s.exports, s.doc.building) { assert !file.name.contains("-construction-") }
+            export_send(mut s, .Pick { kind: .Tables })
+            export_send(mut s, .PickAll { on: true })
+            assert export_picked(s.exports, .Tables) && !export_picked(s.exports, .Report)
+            export_send(mut s, .Close)
+            export_send(mut s, .Open)
+            assert !export_picked(s.exports, .Tables)
+            s.exports.folder = "out"
+            s.exports.picks = export_bit(.Tables)
+            export_send(mut s, .Start { aspect: 1.5 })
+            assert s.exports.run is .None
+            assert s.exports.replacing.len() == 1 && s.exports.replacing[0] == "house-construction-orders.csv"
+            assert !std.sys.Fs.exists("out/house-construction-items.csv")?
+            export_send(mut s, .Keep)
+            export_send(mut s, .Pick { kind: .Tables })
+            export_send(mut s, .Pick { kind: .Rooms })
+            export_send(mut s, .Start { aspect: 1.5 })
+            export_drain(mut s)
+            assert s.exports.notice == "Exported 1 file"
+            assert std.sys.Fs.read_text("out/house-construction-orders.csv")? == "old"
+            assert !std.sys.Fs.exists("out/house-construction-items.csv")?
+            assert !std.sys.Fs.exists("out/house-construction-report.pdf")?
+        }
+    }
+}
+
+test "missing or inconsistent construction records are reported instead of written empty" {
+    provide { std.sys.Host } {
+        let sample = std.sys.Fs.read_text("examples/courtyard.json")?
+        provide { std.sys.MemFs, std.tasks.PoolTasks, trace.Gpu } {
+            let s = export_studio(sample)?
+            s.exports.picks = export_bit(.Report) | export_bit(.Tables)
+            export_send(mut s, .Start { aspect: 1.5 })
+            assert s.exports.run is .None
+            assert s.exports.notice == "This project has no construction records yet. Untick the construction exports."
+            assert !std.sys.Fs.exists("out/house-construction-clashes.csv")?
+            s.doc.building.works = .Some(hemaform.WorkBook { tasks: [hemaform.WorkTask { code: "A", name: "Masonry", start: "", days: 5 }] })
+            export_send(mut s, .Start { aspect: 1.5 })
+            export_drain(mut s)
+            assert s.exports.results.len() == 3
+            for result in s.exports.results {
+                if result.name != "house-construction-clashes.csv" { assert result.error == "Set the project start and report date before scheduling work" }
+            }
+            assert std.sys.Fs.exists("out/house-construction-clashes.csv")?
+            assert !std.sys.Fs.exists("out/house-construction-items.csv")?
+            assert !std.sys.Fs.exists("out/house-construction-report.pdf")?
+            assert s.exports.notice == "Exported 1 file, 2 failed"
+        }
+    }
+}
+
+test "the export card offers the private construction exports and writes them" {
+    provide { std.sys.Host } {
+        let building = std.json.decode<hemaform.Building>(std.sys.Fs.read_text("examples/courtyard.json")?)?
+        building.works = .Some(export_book())
+        let model = std.json.encode(building)
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, ui.WindowHost, std.tasks.PoolTasks, trace.Gpu } {
+            std.sys.Fs.make_dir_all("/work")?
+            let script = "try click \"@Skip tour\"\nkey ctrl+e\nsee \"Private: prices, supplier and staff names. All leaves these unticked.\"\nclick @None\nclick \"@Construction report, PDF\"\nclick \"@Construction tables, CSV\"\nclick @Export#2\nwait idle 90\nstate notice contains \"Exported 12 files\"\noutput house-construction-report.pdf 1000\noutput house-construction-orders.csv 60\n"
+            let .Ok(lines) = drive.parse_script(script) else { assert false; return }
+            let p = play_open(play_studio(model, "", PlayConfig {})?, PlayConfig {})
+            defer play_close(move p)
+            let store: Vec<(str, str)> = []
+            for line in lines {
+                if play_step(mut p, line.step, "", false, mut store) is .Err(why) && !line.optional {
+                    std.sys.Stdio.eprintln(why)
+                    assert false
+                }
+            }
+        }
+    }
+}
+
 test "export files are named after the base name, level and elevation side" {
     provide { std.sys.Host } {
         let sample = std.sys.Fs.read_text("examples/courtyard.json")?

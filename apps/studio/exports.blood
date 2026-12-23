@@ -10,17 +10,20 @@ priv const EXPORT_RAYS: u64 = 8_388_608
 priv const EXPORT_STRIP: u64 = 16_384
 priv const EXPORT_RENDERED: f32 = 0.9
 priv const EXPORT_LINE: f32 = 32.0
+priv const EXPORT_MODEL_KINDS: u64 = 13
+priv const EXPORT_MODEL: u64 = 0x1FFF
 
 @derive(Copy, Eq)
-pub enum ExportKind { Pdf, Dxf, Plan, Section, Elevation, Ifc, Glb, Obj, Quantities, Rooms, Schedule, Render, Presentation }
+pub enum ExportKind { Pdf, Dxf, Plan, Section, Elevation, Ifc, Glb, Obj, Quantities, Rooms, Schedule, Render, Presentation, Report, Tables }
 
-priv const EXPORT_KINDS: [ExportKind; 13] = [
+priv const EXPORT_KINDS: [ExportKind; 15] = [
     .Pdf, .Dxf, .Plan, .Section, .Elevation, .Ifc, .Glb, .Obj, .Quantities, .Rooms, .Schedule, .Render, .Presentation,
+    .Report, .Tables,
 ]
 
 priv struct ExportFile { kind: ExportKind, level: u64 = 0, side: str = "", name: str }
 
-pub struct ExportResult { name: str, bytes: u64 = 0, error: str = "" }
+pub struct ExportResult { name: str, bytes: u64 = 0, empty: bool = false, error: str = "" }
 
 pub struct ExportRender {
     gpu: Option<trace.Tracer> = .None,
@@ -53,6 +56,7 @@ pub struct ExportRun {
     solids: Vec<hemaform.Solid>,
     cut: i64,
     key: str,
+    project: str,
     files: Vec<ExportFile>,
     next: u64 = 0,
     render: Option<ExportRender> = .None,
@@ -120,6 +124,8 @@ priv fn export_title(kind: ExportKind) -> str {
         .Schedule => "Door and window schedule",
         .Render => "PNG render of the 3D view",
         .Presentation => "Presentation set, PDF and PNG",
+        .Report => "Construction report, PDF",
+        .Tables => "Construction tables, CSV",
     }
 }
 
@@ -157,6 +163,10 @@ priv fn export_names(mut files: Vec<ExportFile>, b: hemaform.Building, kind: Exp
             let sheets = presentation_export_sheets(b)
             for i in 0..sheets.len() { files.push(ExportFile { kind, level: i + 1, name: "$base-presentation-${i + 1}.png" }) }
             files.push(ExportFile { kind, name: "$base-presentation.pdf" })
+        },
+        .Report => files.push(ExportFile { kind, name: "$base-construction-report.pdf" }),
+        .Tables => for tab in ["project", "items", "resources", "inputs", "orders", "expenses", "tasks", "logs", "issues", "changes", "clashes"] {
+            files.push(ExportFile { kind, side: tab.clone(), name: "$base-construction-$tab.csv" })
         },
     }
 }
@@ -209,6 +219,7 @@ priv fn export_folder(s: Studio) -> str {
 priv fn export_open(mut s: Studio) needs { std.sys.Env, std.sys.Fs } {
     s.exports.open = true
     if s.exports.run is .Some(_) { return }
+    s.exports.picks = s.exports.picks & EXPORT_MODEL
     s.exports.report = false
     s.exports.replacing.clear()
     s.exports.notice = ""
@@ -241,7 +252,7 @@ priv fn export_update(mut s: Studio, move event: ExportEvent, mut cmds: ui.Cmds<
         .Name { text } => { s.exports.base = move text; s.exports.replacing.clear() },
         .Pick { kind } => { s.exports.picks = s.exports.picks ^ export_bit(kind); s.exports.replacing.clear() },
         .PickAll { on } => {
-            s.exports.picks = if on { (1u64 << EXPORT_KINDS.len().to_u32()) - 1 } else { 0 }
+            s.exports.picks = if on { s.exports.picks | EXPORT_MODEL } else { 0 }
             s.exports.replacing.clear()
         },
         .Width { px } => s.exports.width = px,
@@ -310,6 +321,10 @@ priv fn export_start(mut s: Studio, mut cmds: ui.Cmds<Msg>, aspect: f32, replace
         s.exports.notice = "Pick at least one format."
         return
     }
+    if s.doc.building.works is .None && (export_picked(s.exports, .Report) || export_picked(s.exports, .Tables)) {
+        s.exports.notice = "This project has no construction records yet. Untick the construction exports."
+        return
+    }
     let existing: Vec<str> = []
     let staging = std.path.join(folder, ".hemaform-export-${std.sys.Process.pid()}")
     try {
@@ -337,7 +352,7 @@ priv fn export_start(mut s: Studio, mut cmds: ui.Cmds<Msg>, aspect: f32, replace
     s.exports.progress = 0.0
     let run = ExportRun {
         folder: move folder, staging: move staging, building: s.doc.building.clone(), blocks: s.doc.blocks.clone(),
-        solids: s.doc.solids.clone(), cut: s.cam.cut, key: export_key(s.doc.path), files: move files,
+        solids: s.doc.solids.clone(), cut: s.cam.cut, key: export_key(s.doc.path), project: base.clone(), files: move files,
     }
     for file in run.files {
         if file.kind == .Render {
@@ -570,7 +585,7 @@ priv fn export_encode(mut png: ExportPng, budget_ns: u64) -> bool needs { std.sy
     done
 }
 
-priv fn export_write(run: ExportRun, file: ExportFile, path: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hemaform.BuildingError, hemaform.MeshError, std.Overflow } {
+priv fn export_write(run: ExportRun, file: ExportFile, path: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hemaform.BuildingError, hemaform.MeshError, hemaform.WorkError, std.Overflow } {
     let b = run.building
     let blocks = run.blocks.view_of()
     if file.kind == .Glb {
@@ -590,10 +605,52 @@ priv fn export_write(run: ExportRun, file: ExportFile, path: str) -> u64 needs {
         .Quantities => if file.name.ends_with("-earthworks.csv") && b.terrain is .Some(t) { b.site_csv() } else { hemaform.building_csv(b, blocks)? },
         .Rooms => hemaform.rooms_csv(b)?,
         .Schedule => hemaform.schedule_csv(b),
-        .Glb | .Render | .Presentation => "",
+        .Report => hemaform.work_pdf(b, run.project)?,
+        .Glb | .Render | .Presentation | .Tables => "",
     }
     std.sys.Fs.write_atomic(path, text)?
     text.len()
+}
+
+priv fn export_review(b: hemaform.Building, book: hemaform.WorkBook) -> hemaform.WorkReview fails { hemaform.WorkError } {
+    let lines = b.work_lines()?
+    book.review_work(b, lines.view_of())?
+}
+
+priv fn export_table(path: str, table: hemaform.WorkTable, mut result: ExportResult) needs { std.sys.Fs } {
+    let text = table.csv()
+    try {
+        std.sys.Fs.write_atomic(path, text)?
+        result.bytes = text.len()
+        result.empty = table.rows.is_empty()
+    } catch { std.sys.IoError { .. } => result.error = "Cannot write the file" }
+}
+
+priv fn export_tables(mut s: Studio, run: ExportRun) needs { std.sys.Fs } {
+    let .Some(book) = run.building.works else { return }
+    let review = try { export_review(run.building, book)? }
+    let failed = false
+    for i in run.next..run.files.len() {
+        if run.files[i].kind != .Tables { break }
+        let result = ExportResult { name: run.files[i].name.clone() }
+        let path = std.path.join(run.staging, result.name)
+        if run.files[i].side == "clashes" {
+            try { export_table(path, run.building.work_clashes()?, mut result) } catch {
+                hemaform.WorkError.Invalid { message } => result.error = message.clone(),
+            }
+        } else {
+            match review {
+                .Ok(r) => export_table(path, book.work_table(r, run.files[i].side), mut result),
+                .Err(e) => {
+                    if failed { continue }
+                    failed = true
+                    result.name = "Construction tables"
+                    result.error = hemaform.work_problem(e)
+                },
+            }
+        }
+        s.exports.results.push(move result)
+    }
 }
 
 priv fn export_tick(mut s: Studio, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, trace.Gpu } {
@@ -638,11 +695,15 @@ priv fn export_tick(mut s: Studio, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, s
             export_wait(mut cmds)
             return
         }
+    } else if file.kind == .Tables {
+        export_tables(mut s, run)
+        while run.next + 1 < run.files.len() && run.files[run.next + 1].kind == .Tables { run.next += 1 }
     } else {
         let result = ExportResult { name: file.name.clone() }
         let done = try {
             try { result.bytes = export_write(run, file, std.path.join(run.staging, file.name))? } catch {
                 hemaform.MeshError.NonpositiveDimension | std.Overflow {} => result.error = "Geometry is out of range",
+                hemaform.WorkError.Invalid { message } => result.error = message.clone(),
                 std.sys.IoError { .. } => result.error = "Cannot write the file",
                 _ => ?,
             }
@@ -857,13 +918,22 @@ priv fn export_setup(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, input:
         v.button_box("none", "None", .Fixed { pt: 52.0 }, .Fixed { pt: 28.0 }, st.cancel, Msg.ExportEvent { event: .PickAll { on: false } })
     }
     v.row("columns", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
-        let half = EXPORT_KINDS.len() / 2
+        let half = (EXPORT_MODEL_KINDS + 1) / 2
         for column in 0u64..2 {
             v.col_ix(column, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                for i in column * half..(column + 1) * half { export_checkbox(s, mut v, st, box_on, box_off, i) }
+                for i in column * half..std.num.min((column + 1) * half, EXPORT_MODEL_KINDS) { export_checkbox(s, mut v, st, box_on, box_off, i) }
             }
         }
     }
+    inspector_rule(mut v, st, "construction-rule")
+    v.text("construction", "Construction", st.heading)
+    v.row("construction-columns", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        for i in EXPORT_MODEL_KINDS..EXPORT_KINDS.len() {
+            v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => export_checkbox(s, mut v, st, box_on, box_off, i) }
+        }
+    }
+    let records = if s.doc.building.works is .Some(_) { "Private: prices, supplier and staff names. All leaves these unticked." } else { "This project has no construction records yet." }
+    v.text("privacy", records, st.context)
     if export_picked(s.exports, .Render) {
         inspector_rule(mut v, st, "render-rule")
         export_segments(mut v, st, "width", "PNG width", [1920u64, 2560, 3840], s.exports.width) { px => .Width { px } }
@@ -896,7 +966,7 @@ priv fn export_report(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, list:
             v.row_at("result", i, ui.Box { h: .Fixed { pt: 20.0 }, gap: 8.0, align: .Center }) { mut v =>
                 v.text_box("name", result.name, .Fill, .Hug, st.name)
                 if result.error == "" {
-                    v.text("size", export_bytes_label(result.bytes), st.meta)
+                    v.text("size", if result.empty { "no rows" } else { export_bytes_label(result.bytes) }, st.meta)
                 } else {
                     v.text("error", result.error, st.picked_meta)
                 }
