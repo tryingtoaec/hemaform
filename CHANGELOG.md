@@ -60,6 +60,7 @@ The first release, for Linux on x86-64.
 - Accepting a proposal reuses its preview. Saving after Undo or Redo keeps the file revision moving forward.
 
 - Save, replace or remove your DeepSeek key in AI chat. Studio, `ask` and `design` share the key. Exporting settings leaves it out.
+- Opening AI chat puts the cursor in the message box, so typing never runs a tool shortcut. `rooms("Bedroom")` in a program also finds Bedroom 2 and Bedroom 3.
 - See changes on the canvas while the assistant works, and keep editing: your edits are merged with its proposal, and only a change to the same element asks you to try again. Stop keeps the finished steps as a proposal. If a request stalls after making changes, review the partial proposal.
 - Ask for edits at the bottom of the canvas. Expand the latest reply to see the project conversation, program, API response count and wait time.
 - Turn on Team in the expanded chat or use `--team` to let two agents work on separate elements in parallel. Review and undo their combined proposal as one edit.
