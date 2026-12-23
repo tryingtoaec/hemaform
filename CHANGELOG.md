@@ -31,6 +31,8 @@ The first release, for Linux on x86-64.
 - Orbit and pan without resetting the lighting at each mouse move. The middle-button pan with Shift follows the surface under the cursor.
 - Check balcony landings and edge protection before flagging upper doors. Interior glazing no longer counts as daylight by default.
 - Balanced 3D sharpens when the camera stops. You can keep navigating while the view changes.
+- Shaded, Hidden line, X-ray and Wireframe are working views: neutral light on the light or dark theme background, soft shadows and ambient occlusion, heavier silhouettes than joints, faint planting and faded hidden lines, at full resolution while orbiting.
+- Cut (Shift+K) in those views shows hatched poché by material, a strip of soil where the ground is cut, and no edges from the removed side.
 - Light the rendered view from a physically based sky with real sun, sky and lamp units. Exposure and white balance follow the hour, the weather and whether you stand indoors, never what is in the frame, so the picture holds while you orbit and each view keeps its own.
 - Leaves let the sky through and shadows keep their detail, so backlit trees and lawns stay readable without brightening the sunny side.
 
