@@ -523,25 +523,21 @@ priv fn chat_finish(mut s: Studio, status: std.sys.Exit, stdout: str, stderr: st
         s.chat.source = s.doc.saved.clone()
     }
     if status == .Code(0) {
-        let offer = try { chat_offer(s.chat.source, stdout)? } catch {
-            std.json.Bad { .. } | hemaform.BuildingError.Conflict | hemaform.BuildingError.Collision
-            | hemaform.BuildingError.Opening | hemaform.BuildingError.Stranded { .. } | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel
-            | hemaform.BuildingError.MissingWall | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate
-            | hemaform.BuildingError.UnknownField => {
-                chat_reply(mut s, "The proposal does not fit the saved file. Ask again.")
-                return
-            },
+        let parsed = try std.json.decode<ChatDesign>(stdout)
+        let .Ok(design) = move parsed else { chat_reply(mut s, "The proposal does not fit the saved file. Ask again."); return }
+        if design.base != hemaform.review_key(s.chat.source) {
+            chat_reply(mut s, "The proposal does not fit the saved file. Ask again.")
+            return
         }
         if !s.chat.log.is_empty() {
             let last = s.chat.log.len() - 1
-            s.chat.log[last].program = std.text.join([line.clone() for line in offer.design.code], "\n")
+            s.chat.log[last].program = std.text.join([line.clone() for line in design.code], "\n")
         }
         let answer = chat_answer(mut s.chat, stderr)
         chat_reply(mut s, move answer)
-        let apply = s.chat.auto && offer.design.complete
-        s.chat.offer = .Some(move offer)
-        chat_preview(mut s)
-        if apply && chat_shown(s) { chat_accept(mut s) }
+        let apply = s.chat.auto && design.complete
+        s.chat.offer = .Some(ChatOffer { design: move design, diff: "" })
+        chat_preview(mut s, apply)
     } else if status == .Code(1) {
         let answer = chat_answer(mut s.chat, stderr)
         chat_reply(mut s, if answer == "" { "No changes proposed." } else { move answer })
@@ -552,18 +548,12 @@ priv fn chat_finish(mut s: Studio, status: std.sys.Exit, stdout: str, stderr: st
     }
 }
 
-priv fn chat_offer(source: str, stdout: str) -> ChatOffer fails { std.json.Bad, hemaform.BuildingError } {
-    let design = std.json.decode<ChatDesign>(stdout)?
-    if design.base != hemaform.review_key(source) { fail hemaform.BuildingError.Conflict }
-    let _checked = modeled(design.model)?
-    let base = std.json.decode<hemaform.Building>(source)?
-    let diff = design.model.changes_since(base)
-    if design.model.levels.len() > base.levels.len() {
-        let count = if design.model.stairs is .Some(flights) { flights.len() } else { 0u64 }
-        let stairs = if count == 1 { "1 staircase" } else { "$count staircases" }
-        diff = "${design.model.levels.len()} levels · $stairs\n$diff"
-    }
-    ChatOffer { design: move design, diff: move diff }
+priv fn chat_diff(model: hemaform.Building, base: hemaform.Building) -> str {
+    let diff = model.changes_since(base)
+    if model.levels.len() <= base.levels.len() { return diff }
+    let count = if model.stairs is .Some(flights) { flights.len() } else { 0u64 }
+    let stairs = if count == 1 { "1 staircase" } else { "$count staircases" }
+    "${model.levels.len()} levels · $stairs\n$diff"
 }
 
 priv fn chat_swap(mut s: Studio, text: str) -> () fails { hemaform.BuildingError } {
@@ -590,13 +580,23 @@ priv fn chat_fresh(mut s: Studio) -> bool needs { std.sys.Fs } {
     true
 }
 
-priv fn chat_preview(mut s: Studio) needs { std.sys.Fs } {
+priv fn chat_preview(mut s: Studio, apply: bool = false) needs { std.sys.Fs } {
     if s.chat.offer is .None || !chat_fresh(mut s) { return }
-    let .Some(offer) = s.chat.offer else { return }
-    let model = offer.design.model.clone()
-    if !programs_propose(mut s, move model, "Assistant", false) {
-        s.chat.notice = "The proposal does not fit this model."
+    let .Some(offer) = std.mem.replace(mut s.chat.offer, .None) else { return }
+    if apply {
+        let ChatDesign { model, look, .. } = move offer.design
+        if chat_present(mut s, move model, false) { chat_commit(mut s, move look) }
         return
+    }
+    if !chat_present(mut s, offer.design.model.clone(), true) { return }
+    if s.programs.preview is .Some(p) { offer.diff = chat_diff(s.doc.building, p.building) }
+    s.chat.offer = .Some(move offer)
+}
+
+priv fn chat_present(mut s: Studio, move model: hemaform.Building, marks: bool) -> bool {
+    if !programs_propose(mut s, move model, "Assistant", false, 0, marks) {
+        chat_reply(mut s, "The proposal does not fit this model. Ask again.")
+        return false
     }
     clear_input(mut s)
     s.draw.anchor = .None
@@ -606,6 +606,7 @@ priv fn chat_preview(mut s: Studio) needs { std.sys.Fs } {
     chat_frame(mut s)
     s.notices.text = "Assistant proposal"
     s.chat.notice = ""
+    true
 }
 
 priv fn chat_air(mut s: Studio, air: hemaform.RenderAtmosphere) {
@@ -636,8 +637,11 @@ priv fn chat_keep(mut s: Studio) needs { std.sys.Fs } {
 priv fn chat_accept(mut s: Studio) {
     if s.chat.busy || !chat_shown(s) { return }
     let look: Option<hemaform.RenderAtmosphere> = if s.chat.offer is .Some(offer) { offer.design.look.clone() } else { .None }
-    let done = try programs_accept(mut s)
-    if done.is_err() { s.chat.notice = "The proposal does not fit this model."; return }
+    chat_commit(mut s, move look)
+}
+
+priv fn chat_commit(mut s: Studio, move look: Option<hemaform.RenderAtmosphere>) {
+    programs_accept(mut s)
     chat_frame(mut s)
     if look is .Some(air) { chat_air(mut s, air) }
     if !s.chat.log.is_empty() {
@@ -645,6 +649,8 @@ priv fn chat_accept(mut s: Studio) {
         s.chat.log[last].accepted = true
     }
     s.chat.offer = .None
+    s.chat.sent = ""
+    s.chat.source = ""
     s.chat.notice = ""
     s.chat.expanded = false
 }
