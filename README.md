@@ -1,6 +1,6 @@
 <img src="assets/hemaform.png" alt="Hemaform" width="378">
 
-A programmable modeling engine for physical design.
+An open source BIM program for modelling buildings, drawing plans and rendering.
 
 YES I KNOW THIS IS VERY BAD YET JUST LET THE CLANKER COOK
 
