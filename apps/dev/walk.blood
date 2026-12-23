@@ -1,0 +1,205 @@
+namespace dev
+
+priv const WALK_WORKERS: u64 = 6
+priv const WALK_ROUND_S: u64 = 60
+priv const WALK_GATE_S: u64 = 5
+priv const WALK_CONFIGS: [str; 12] = [
+    "new 1280x800 dark 1000",
+    "examples/umbral.json 1920x1080 light 1000",
+    "examples/barcelona.json 2560x1440 dark 1000",
+    "- 1280x800 light 1000",
+    "examples/umbral.json 1280x800 dark 1250",
+    "new 2560x1440 light 1500",
+    "examples/barcelona.json 1920x1080 light 750",
+    "- 1920x1080 dark 1500",
+    "examples/umbral.json 2560x1440 light 1000",
+    "new 1920x1080 dark 750",
+    "examples/barcelona.json 1280x800 dark 1600",
+    "examples/umbral.json 1280x800 light 1000",
+]
+
+priv struct Found { kind: str, what: str, script: str, steps: u64, action: str = "" }
+
+priv struct Explored { states: u64 = 0, tried: u64 = 0, ms: u64 = 0, found: Vec<Found> = [], crashes: u64 = 0, alive: Set<str> = Set.new() }
+
+priv fn studio_lane(p: Paths) -> Lane needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    prepare(p, p.tree, "walk")?
+}
+
+priv fn scripts_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    if !there(dir) { return out }
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.ends_with(".drive") { out.push("$dir/${entry.name}") }
+    }
+    out.sort()
+    move out
+}
+
+priv fn play_scripts(tree: str, binary: str, scripts: [str], update: bool) -> bool needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = command([binary.clone(), "--walk", "play"], tree)
+    if update { std.sys.arg(mut cmd, "--update") }
+    for s in scripts { std.sys.arg(mut cmd, s) }
+    let out = std.sys.Process.run_status(cmd)?
+    say(out.stderr.trim())
+    succeeded(out)
+}
+
+priv fn config_args(config: str) -> Vec<str> {
+    let w = words_of(config)
+    let out: Vec<str> = ["--size", w[1].clone(), "--scale", w[3].clone()]
+    if w[0] != "-" { out.push("--model"); out.push(w[0].clone()) }
+    if w[2] == "light" { out.push("--light") }
+    move out
+}
+
+priv fn config_script(config: str, steps: str) -> str {
+    let w = words_of(config)
+    let size = w[1].split("x")
+    let head = "# ${w[1]} ${w[2]} scale ${w[3]}\n"
+    head.push("open ${if w[0] == "-" { "home" } else { w[0].clone() }}\n")
+    head.push("resize ${size[0]} ${size[1]}\n")
+    for step in steps.split(";") { if step != "" { head.push("$step\n") } }
+    move head
+}
+
+priv fn keep_found(mut all: Explored, move found: Found) {
+    for i in 0..all.found.len() {
+        if all.found[i].kind == found.kind && all.found[i].what == found.what {
+            if found.steps < all.found[i].steps { all.found[i] = move found }
+            return
+        }
+    }
+    all.found.push(move found)
+}
+
+priv fn last_line(text: str, mark: str) -> str {
+    let out = ""
+    for line in text.split("\n") { if line.starts_with(mark) { out = line[mark.len()..line.len()].clone() } }
+    move out
+}
+
+priv fn explore_round(tree: str, binary: str, round: u64, seconds_each: u64, skip: str, mut all: Explored) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let commands: Vec<std.sys.Command> = []
+    let configs: Vec<str> = []
+    for worker in 0..WALK_WORKERS {
+        let config = WALK_CONFIGS[(round * WALK_WORKERS + worker) % WALK_CONFIGS.len()].clone()
+        let cmd = command([binary.clone(), "--walk", "explore", "--seconds", "$seconds_each", "--seed", "${round * WALK_WORKERS + worker + 1}", "--skip", skip.clone()], tree)
+        for a in config_args(config) { std.sys.arg(mut cmd, a) }
+        std.sys.timeout(mut cmd, (seconds_each + 60) * 1000000000)
+        configs.push(move config)
+        commands.push(move cmd)
+    }
+    let outputs = std.sys.run_batch(commands, WALK_WORKERS)?
+    for i in 0..outputs.len() {
+        for line in outputs[i].stdout.split("\n") {
+            let parts = line.split("\t")
+            if parts.len() == 2 && parts[0] == "A" { all.alive.insert(parts[1].clone()) }
+            if parts.len() == 4 && parts[0] == "F" {
+                let count = parts[3].split(";").len()
+                let steps = parts[3].split(";")
+                keep_found(mut all, Found { kind: parts[1].clone(), what: parts[2].clone(), script: config_script(configs[i], parts[3]), steps: count, action: steps[steps.len() - 1].clone() })
+            }
+            if parts.len() == 5 && parts[0] == "S" {
+                all.states += parse_number(parts[1], 0)
+                all.tried += parse_number(parts[2], 0)
+            }
+        }
+        if !succeeded(outputs[i]) {
+            let err = outputs[i].stderr.clone()
+            let crashed = last_line(err, "T\t")
+            let why = last_line(err, "blood trap: ")
+            all.crashes += 1
+            if crashed != "" {
+                let before = read_string(skip)
+                before.push("$crashed\n")
+                write_string(skip, before)?
+            }
+            keep_found(mut all, Found { kind: "crash", what: if why == "" { "worker stopped: ${tail(err, 3)}" } else { why.clone() }, script: config_script(configs[i], crashed), steps: crashed.split(";").len() })
+        }
+    }
+}
+
+priv fn explore_for(p: Paths, binary: str, seconds_total: u64) -> Explored needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let all = Explored {}
+    let skip = "${p.cache}/explore.skip"
+    write_string(skip, "")?
+    let started = now_ms()
+    let round = 0u64
+    while true {
+        let spent = (now_ms() - started) / 1000
+        if spent >= seconds_total && round > 0 { break }
+        let each = std.num.max(1u64, std.num.min(WALK_ROUND_S, seconds_total - std.num.min(spent, seconds_total)))
+        explore_round(p.tree, binary, round, each, skip, mut all)?
+        round += 1
+    }
+    all.ms = now_ms() - started
+    move all
+}
+
+priv fn explore_report(p: Paths, move all: Explored) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let report = ""
+    let kinds: Vec<str> = []
+    all.found.retain { f => f.kind != "dead" || !all.alive.contains(f.action) }
+    for f in all.found { if !kinds.contains(f.kind) { kinds.push(f.kind.clone()) } }
+    let summary = "${all.states} states, ${all.tried} actions in ${seconds(all.ms)}, ${all.states * 60000 / std.num.max(all.ms, 1)} states a minute, ${all.found.len()} findings, ${all.crashes} crashes"
+    for kind in kinds {
+        let n = 0u64
+        for f in all.found { if f.kind == kind { n += 1; report.push("## ${f.kind}: ${f.what}\n${f.script}\n") } }
+        say("  $kind $n")
+    }
+    let path = "${p.state}/explore.txt"
+    write_string(path, "$summary\n\n$report")?
+    say(summary)
+    say("Findings with scripts: $path")
+}
+
+priv fn dev_explore(p: Paths, minutes: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let lane = studio_lane(p)?
+    defer lane_close(move lane)
+    let binary = compile(lane, "studio.main", "studio")?
+    let span = if minutes == "" { 60u64 } else { parse_number(minutes, 1) * 60 }
+    let all = explore_for(p, binary, span)?
+    let crashes = all.crashes
+    explore_report(p, move all)?
+    if crashes > 0 { 1u8 } else { 0u8 }
+}
+
+priv fn walk_check(p: Paths, lane: Lane, changed: [Source], mut verdict: Verdict) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let touched = false
+    for c in changed { if c.path.starts_with("apps/studio/") || c.path.starts_with("pkg/") || c.path.starts_with("apps/dev/scripts/") { touched = true } }
+    if !touched || !verdict.ok { return }
+    let binary = compile(lane, "studio.main", "studio")?
+    let cwd = lane.dir.clone()
+    let scripts = scripts_in("${lane.dir}/apps/dev/scripts")?
+    let cmd = command([binary.clone(), "--walk", "play"], cwd)
+    for s in scripts { std.sys.arg(mut cmd, s) }
+    let out = std.sys.Process.run_status(cmd)?
+    say("  drives ${tail(out.stderr, 1).trim()}")
+    if !succeeded(out) {
+        verdict.ok = false
+        verdict.detail.push("DRIVE FAILED:\n${tail(out.stderr, 20)}")
+    }
+    let all = Explored {}
+    let skip = "${p.cache}/gate.skip"
+    write_string(skip, "")?
+    explore_round(cwd, binary, 0, WALK_GATE_S, skip, mut all)?
+    say("  explored ${all.states} states, ${all.crashes} crashes")
+    for f in all.found {
+        if f.kind == "crash" {
+            verdict.ok = false
+            verdict.detail.push("CRASH: ${f.what}\n${f.script}")
+        }
+    }
+}
+
+priv fn drive_fast(p: Paths, move given: Vec<str>, binary: str, update: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let scripts: Vec<str> = []
+    for name in given { scripts.push(if there(name) { name.clone() } else { "${p.tree}/apps/dev/scripts/$name.drive" }) }
+    if scripts.is_empty() { scripts = scripts_in("${p.tree}/apps/dev/scripts")? }
+    if binary != "" { return if play_scripts(p.tree, binary, scripts.view_of(), update)? { 0u8 } else { 1u8 } }
+    let lane = studio_lane(p)?
+    defer lane_close(move lane)
+    let built = compile(lane, "studio.main", "studio")?
+    if play_scripts(p.tree, built, scripts.view_of(), update)? { 0u8 } else { 1u8 }
+}

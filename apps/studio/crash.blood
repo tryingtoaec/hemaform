@@ -1,0 +1,213 @@
+namespace studio
+
+priv const CRASH_ENV: str = "HEMAFORM_SUPERVISED"
+priv const CRASH_ACTIONS: u64 = 50
+priv const CRASH_TRACE: u64 = 40
+priv const CRASH_TICK_NS: u64 = 1_000_000_000
+priv const CRASH_STALL_NS: u64 = 30_000_000_000
+priv const CRASH_URL_BYTES: u64 = 6000
+priv const CRASH_ISSUES: str = "https://github.com/tryingtoaec/hemaform/issues/new"
+
+priv struct Journal { dir: str = "", actions: Vec<str> = [], repeats: u64 = 1, beat: u64 = 0, beat_at: u64 = 0 }
+
+@derive(std.Json)
+priv struct Report {
+    kind: str,
+    version: str,
+    ended: str,
+    when: str,
+    system: str,
+    hardware: str,
+    actions: Vec<str>,
+    trace: Vec<str>,
+}
+
+priv fn journal_open() -> Journal needs { std.sys.Env } {
+    Journal { dir: std.sys.Env.var(CRASH_ENV) ?? "" }
+}
+
+priv fn journal_note(mut j: Journal, name: str) needs { std.sys.Fs } {
+    if j.dir == "" || name == "Hover" || name == "Refine" || name == "Watch" || name == "IconTip" || name.ends_with("Hover") { return }
+    let count = j.actions.len()
+    if count > 0 && (j.actions[count - 1] == name || j.actions[count - 1] == "$name x${j.repeats}") {
+        j.repeats += 1
+        j.actions[count - 1] = "$name x${j.repeats}"
+        return
+    }
+    j.repeats = 1
+    j.actions.push(name.clone())
+    if j.actions.len() > CRASH_ACTIONS { try { let _ = j.actions.remove(0)? } catch { std.NotFound {} => () } }
+    let text = std.text.join(j.actions.clone(), "\n")
+    try { std.sys.write_text("${j.dir}/actions", text)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn journal_beat(mut j: Journal, now: u64) needs { std.sys.Fs } {
+    if j.dir == "" || now - j.beat_at < CRASH_TICK_NS { return }
+    j.beat_at = now
+    j.beat += 1
+    try { std.sys.write_text("${j.dir}/beat", "${j.beat}")? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn file_text(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed {} => "" }
+}
+
+priv fn line_value(text: str, key: str) -> str {
+    for line in text.lines() {
+        if !line.starts_with(key) { continue }
+        let at = std.text.find(line, ":") catch { std.NotFound {} => std.text.find(line, "=") catch { std.NotFound {} => continue } }
+        return line[at + 1..].trim().replace("\"", "")
+    }
+    ""
+}
+
+priv fn crash_system() -> str needs { std.sys.Fs, std.sys.Env } {
+    let distro = line_value(file_text("/etc/os-release"), "PRETTY_NAME")
+    let kernel = file_text("/proc/sys/kernel/osrelease").trim()
+    let desktop = std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "unknown desktop"
+    let session = std.sys.Env.var("XDG_SESSION_TYPE") ?? "unknown session"
+    "$distro, Linux $kernel, $desktop, $session"
+}
+
+priv fn crash_gpus() -> str needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    try {
+        for card in std.sys.Fs.list("/sys/class/drm")? {
+            if !card.name.starts_with("card") || card.name.contains("-") { continue }
+            let driver = line_value(file_text("/sys/class/drm/${card.name}/device/uevent"), "DRIVER")
+            let id = line_value(file_text("/sys/class/drm/${card.name}/device/uevent"), "PCI_ID")
+            found.push("$driver $id")
+        }
+    } catch { std.sys.IoError { .. } => () }
+    if found.is_empty() { "none listed" } else { std.text.join(found, ", ") }
+}
+
+priv fn crash_hardware() -> str needs { std.sys.Fs } {
+    let processor = line_value(file_text("/proc/cpuinfo"), "model name")
+    let memory = line_value(file_text("/proc/meminfo"), "MemTotal")
+    "CPU $processor; memory $memory; GPU ${crash_gpus()}"
+}
+
+priv fn crash_redact(line: str, home: str) -> str {
+    if home.len() > 1 { line.replace(home, "~") } else { line.clone() }
+}
+
+priv fn crash_tail(text: str, home: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    for line in text.lines() {
+        if line.trim() != "" { lines.push(crash_redact(line, home)) }
+    }
+    while lines.len() > CRASH_TRACE { try { let _ = lines.remove(0)? } catch { std.NotFound {} => break } }
+    move lines
+}
+
+priv fn crash_report_text(r: Report) -> str {
+    let out = "Hemaform ${r.version}\n${r.kind}: ${r.ended}\nWhen: ${r.when}\nSystem: ${r.system}\nHardware: ${r.hardware}\n\nLast actions, oldest first:\n"
+    for action in r.actions { out.push("  "); out.push(action); out.push("\n") }
+    out.push("\nTrace:\n")
+    for line in r.trace { out.push("  "); out.push(line); out.push("\n") }
+    out
+}
+
+priv fn url_encoded(text: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 48u8 && c <= 57u8 || c >= 65u8 && c <= 90u8 || c >= 97u8 && c <= 122u8 || c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8 {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(digits.byte((c >> 4u8).to_u64()))
+            out.push_byte(digits.byte((c & 15u8).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn crash_issue_url(r: Report) -> str {
+    let title = "${r.kind} in ${r.version}: ${if r.actions.is_empty() { "at start" } else { r.actions[r.actions.len() - 1] }}"
+    let body = "What were you doing?\n\n\n```\n${crash_report_text(r)}```\n"
+    let encoded = url_encoded(body)
+    let kept = if encoded.len() <= CRASH_URL_BYTES { move encoded } else {
+        let cut = CRASH_URL_BYTES
+        while cut > 0 && (encoded.byte(cut - 1) == 37u8 || cut > 1 && encoded.byte(cut - 2) == 37u8) { cut -= 1 }
+        encoded[..cut].clone()
+    }
+    "$CRASH_ISSUES?title=${url_encoded(title)}&body=$kept"
+}
+
+priv fn crash_pending(state: str) -> Option<Report> needs { std.sys.Fs } {
+    try { .Some(std.json.decode<Report>(std.sys.Fs.read_text("$state/crash/report.json")?)?) } catch {
+        std.sys.IoError { .. } | std.Malformed {} | std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn crash_seen(state: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.rename("$state/crash/report.json", "$state/crash/previous.json")? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn crash_record(state: str, session: str, kind: str, ended: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let home = files_user()
+    let actions: Vec<str> = []
+    for line in file_text("$session/actions").lines() { actions.push(line.clone()) }
+    let report = Report {
+        kind: kind.clone(),
+        version: hemaform.version_line("studio"),
+        ended: ended.clone(),
+        when: std.time.format_rfc3339(std.sys.Clock.wall()),
+        system: crash_system(),
+        hardware: crash_hardware(),
+        actions: move actions,
+        trace: crash_tail(file_text("$session/stderr"), home),
+    }
+    try {
+        std.sys.Fs.make_dir_all("$state/crash")?
+        std.sys.Fs.write_durable("$state/crash/report.json", std.json.encode_pretty(report), .Stable)?
+    } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn crash_ending(exit: std.sys.Exit) -> Option<str> {
+    match exit {
+        .Code { code } => if code <= 2u8 { .None } else if code == 101u8 { .Some("stopped on a trap") } else { .Some("exit code $code") },
+        .Signal { number } => if number == 1u8 || number == 2u8 || number == 15u8 { .None } else { .Some("killed by signal $number") },
+        .Unknown => .Some("ended for an unknown reason"),
+    }
+}
+
+priv fn supervise(argv: [str], session: str, state: str, stall: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(session)?
+    let command = std.sys.command("env")
+    std.sys.arg(mut command, "$CRASH_ENV=$session")
+    for a in argv { std.sys.arg(mut command, a) }
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .File { path: "$session/stderr" }, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options)?
+    let beat = ""
+    let changed = std.sys.Clock.now()
+    let frozen = false
+    loop {
+        if try { child.wait_within(CRASH_TICK_NS)?.is_some() } catch { std.sys.IoError { .. } => true } { break }
+        let seen = file_text("$session/beat")
+        let now = std.sys.Clock.now()
+        if seen != beat {
+            beat = move seen
+            changed = now
+            if frozen {
+                frozen = false
+                try { std.sys.Fs.remove("$state/crash/report.json")? } catch { std.sys.IoError { .. } => () }
+            }
+        } else if !frozen && beat != "" && now - changed >= stall {
+            frozen = true
+            crash_record(state, session, "Freeze", "no response for ${(now - changed) / 1_000_000_000} seconds")
+        }
+    }
+    let exit = child.wait()?
+    let said = file_text("$session/stderr")
+    if said != "" { std.sys.Stdio.eprintln(said.trim()) }
+    if crash_ending(exit) is .Some(ended) { crash_record(state, session, "Crash", ended) }
+    drop_tree(session)
+    match exit {
+        .Code { code } => code,
+        _ => 101u8,
+    }
+}

@@ -1,0 +1,142 @@
+namespace studio
+
+priv const LAUNCH_HELP: str = "Usage: studio [FILE [3d|plan|section|split|materials|compare] [REVIEW]]
+  --version                  show the version
+  --install                  install this package under ~/.local
+  --uninstall [--purge]      remove it; --purge also removes settings and recovery files
+  --check-update             ask GitHub for a newer release
+  --apply-update             download, verify and install it
+  --rollback                 return to the version kept by the last update
+  --export-settings FILE     save preferences, shortcuts and layouts to one file
+  --import-settings FILE     load them
+  --reset-settings           restore the defaults, keeping a backup
+  --portable                 keep settings and recovery files next to the program"
+
+priv fn say_line(text: str) needs { std.sys.Stdio } {
+    let out = std.bytes.of_str("$text\n")
+    try { std.sys.Stdio.write_out(out.view_of())? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for a in args { if a == flag { return true } }
+    false
+}
+
+priv fn operand(args: [str], flag: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() { return args[i + 1].clone() }
+    }
+    ""
+}
+
+priv fn update_source() -> (str, bool) needs { std.sys.Env } {
+    let given = std.sys.Env.var("HEMAFORM_UPDATE_URL") ?? ""
+    if given == "" { (UPDATE_LATEST.clone(), false) } else { (move given, true) }
+}
+
+priv fn refused(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+priv fn command_install(p: Places) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let from = try { files_parent(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => return refused("Cannot find the program folder") }
+    match install_package(p, from, hemaform.VERSION) {
+        .Err(why) => return refused(why),
+        .Ok(notes) => for note in notes { say_line(note) },
+    }
+    say_line("Installed Hemaform ${hemaform.VERSION}. Start it from the application menu or run ${p.bin}/hemaform-studio")
+    if !(std.sys.Env.var("PATH") ?? "").split(":").contains("${p.bin}") { say_line("${p.bin} is not in PATH") }
+    if run_detached(["${p.lib}/current/studio", "--warm"]) {
+        say_line("Preparing graphics shaders in the background; it takes a few seconds and happens once")
+    }
+    0
+}
+
+priv fn command_update(p: Places, check: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let (source, local) = update_source()
+    if check {
+        let release = update_check(p, source, local, std.time.wall_ns())
+        if release.outcome == "available" { say_line("Hemaform ${release.version} is available; you have ${hemaform.VERSION}\n\n${release.notes}") }
+        else if release.outcome == "current" { say_line("Hemaform ${hemaform.VERSION} is up to date") }
+        else { return refused(release.outcome) }
+        return 0
+    }
+    let release = update_read(p.state)
+    let folder = try { files_parent(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => "" }
+    let result: Result<str, str> = if !installed_at(p, folder) {
+        .Err("This copy was not installed by Hemaform. Get the new version from ${release.page}")
+    } else {
+        release.outcome = "Downloading"
+        update_store(p.state, release)
+        update_apply(p, release, local)
+    }
+    release.outcome = match result { .Ok(_) => "installed", .Err(why) => why.clone() }
+    update_store(p.state, release)
+    match result {
+        .Ok(version) => { say_line("Installed $version. Restart Hemaform to use it"); 0 },
+        .Err(why) => refused(why),
+    }
+}
+
+priv fn command_settings(p: Places, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if has_flag(args, "--reset-settings") {
+        return match settings_reset(p) {
+            .Ok(backup) => { say_line("Settings reset. The earlier ones are in $backup"); 0 },
+            .Err(why) => refused(why),
+        }
+    }
+    let export = has_flag(args, "--export-settings")
+    let file = operand(args, if export { "--export-settings" } else { "--import-settings" })
+    if file == "" { return refused(LAUNCH_HELP) }
+    match if export { settings_export(p, file) } else { settings_import(p, file) } {
+        .Ok(count) => { say_line("${if export { "Exported" } else { "Imported" }} $count settings files"); 0 },
+        .Err(why) => refused(why),
+    }
+}
+
+priv fn launch_supervised(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let binary = std.sys.Process.self_path()?
+    let argv: Vec<str> = []
+    let state = files_state_dir()
+    if has_flag(args, "--portable") {
+        let data = "${files_parent(binary)}/hemaform-data"
+        for (name, folder) in [("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "share"), ("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache")] {
+            argv.push("$name=$data/$folder")
+        }
+        state = "$data/state/hemaform"
+    }
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let session = "${if runtime.starts_with("/") { "$runtime/hemaform" } else { state.clone() }}/session-${std.sys.Process.pid()}"
+    argv.push(binary)
+    for a in args { if a != "--portable" { argv.push(a.clone()) } }
+    supervise(argv.view_of(), session, state, CRASH_STALL_NS)?
+}
+
+priv fn launch_command(args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if has_flag(args, "--version") { say_line(hemaform.version_line("studio")); return .Some(0) }
+    if has_flag(args, "--help") { say_line(LAUNCH_HELP); return .Some(0) }
+    for verb in ["--install", "--uninstall", "--check-update", "--apply-update", "--rollback", "--export-settings", "--import-settings", "--reset-settings"] {
+        if !has_flag(args, verb) { continue }
+        let .Some(p) = places_here() else { return .Some(refused("Set HOME to use this command")) }
+        if verb == "--install" { return .Some(command_install(p)) }
+        if verb == "--uninstall" {
+            install_remove(p, has_flag(args, "--purge"))
+            say_line(if has_flag(args, "--purge") { "Removed Hemaform and its settings. Your projects are untouched" }
+                else { "Removed Hemaform. Settings and your projects are untouched" })
+            return .Some(0)
+        }
+        if verb == "--check-update" || verb == "--apply-update" { return .Some(command_update(p, verb == "--check-update")) }
+        if verb == "--rollback" {
+            return .Some(match install_rollback(p) {
+                .Ok(version) => { say_line("Returned to $version. Restart Hemaform to use it"); 0 },
+                .Err(why) => refused(why),
+            })
+        }
+        return .Some(command_settings(p, args))
+    }
+    let supervised = (std.sys.Env.var(CRASH_ENV) ?? "") != ""
+    let driven = has_flag(args, "--headless") || has_flag(args, "--control")
+    if supervised || has_flag(args, "--warm") || driven && !has_flag(args, "--portable") { return .None }
+    try { .Some(launch_supervised(args)?) } catch { std.sys.IoError { .. } => .None }
+}

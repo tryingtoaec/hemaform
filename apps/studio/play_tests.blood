@@ -1,0 +1,97 @@
+namespace studio
+
+priv fn play_text(source: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Clock, ui.WindowHost, std.tasks.Tasks, trace.Gpu } fails { std.sys.IoError, std.Malformed, std.json.Bad, hemaform.BuildingError } {
+    let lines = match move drive.parse_script(source) { .Ok(l) => move l, .Err(_) => return false }
+    let studio = play_studio(PLAY_BLANK, "", PlayConfig {})?
+    let p = play_open(move studio, PlayConfig {})
+    defer play_close(move p)
+    let store: Vec<(str, str)> = []
+    for l in lines {
+        if play_step(mut p, l.step, "", false, mut store) is .Err(_) && !l.optional { return false }
+    }
+    play_valid(p.s)
+}
+
+test "a room drawn, furnished and undone through the real interface" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, ui.WindowHost, std.tasks.PoolTasks, trace.Gpu } {
+        std.sys.Fs.make_dir_all("/work")?
+        assert play_text("try click \"@Skip tour\"\nkey 2\nkey w\nclick ~0,0\ntext 8000<0\nkey Enter\ntext 6000<90\nkey Enter\nkey Escape\nkey Escape\nexpect walls.len == 2\nkey d\nclick ~4000,0\nkey Escape\nexpect openings.len == 1\nkey ctrl+z\nexpect openings.len == 0\n")?
+    }
+}
+
+test "a focused field keeps the keys and Escape hands them back" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, ui.WindowHost, std.tasks.PoolTasks, trace.Gpu } {
+        std.sys.Fs.make_dir_all("/work")?
+        assert play_text("try click \"@Skip tour\"\nkey 2\nclick \"@AI chat\"\nclick @Message\ntext w2\nstate tool != Wall\nkey Escape\nkey w\nstate tool == Wall\n")?
+    }
+}
+
+test "a snapshot diff reports what appeared, vanished and moved, and ignores small moves" {
+    let before = "7|Wall|\t10 10 40 40\n7|Door|\t10 60 40 40\n7|Slab|\t10 110 40 40\n"
+    let after = "7|Wall|\t14 12 40 40\n7|Door|\t200 60 40 40\n7|Roof|\t10 110 40 40\n"
+    let diff = snapshot_diff(before, after)
+    assert diff.contains("moved 7|Door|") && diff.contains("gone  7|Slab|") && diff.contains("new   7|Roof|") && !diff.contains("7|Wall|")
+    assert snapshot_diff(before, before) == ""
+}
+
+priv fn mouse_gesture(mut p: Player, line: str) -> Camera needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, std.tasks.Tasks, trace.Gpu } {
+    let _ = play_command(mut p, line)
+    pane_camera(p.s, p.s.panes.focus)
+}
+
+priv fn mouse_check(model: str, style: MouseStyle, mode: Mode, mut wrong: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Clock, ui.WindowHost, std.tasks.Tasks, trace.Gpu } fails { std.sys.IoError, std.Malformed, std.json.Bad, hemaform.BuildingError } {
+    let studio = play_studio(model, "", PlayConfig {})?
+    let p = play_open(move studio, PlayConfig {})
+    defer play_close(move p)
+    let _ = play_command(mut p, "click \"@Skip tour\"")
+    p.s.chrome.keys.mouse = Mouse { style, ..p.s.chrome.keys.mouse }
+    show_mode(mut p.s, mode)
+    p.scene.invalidate()
+    play_settle(mut p)
+    let gestures: [(str, MouseButton, ui.Mods); 8] = [
+        ("middle", .Middle, ui.Mods {}), ("middle shift", .Middle, ui.Mods { shift: true }), ("middle ctrl", .Middle, ui.Mods { cmd: true }),
+        ("right", .Right, ui.Mods {}), ("right shift", .Right, ui.Mods { shift: true }), ("right ctrl", .Right, ui.Mods { cmd: true }),
+        ("alt", .Left, ui.Mods { opt: true }), ("", .Wheel, ui.Mods {}),
+    ]
+    for (words, button, mods) in gestures {
+        let intent = mouse_intent(style, mode, button, mods)
+        if intent == .Select || intent == .None { continue }
+        if button == .Left && style != .FreecadTouchpad && style != .Trackpad { continue }
+        let before = pane_camera(p.s, p.s.panes.focus)
+        let line = if button == .Wheel { "scroll #view:0.35,0.6 40" }
+            else if intent == .Context { "click #view:0.35,0.6 $words" }
+            else { "drag #view:0.35,0.6 #view:0.45,0.72 $words" }
+        let after = mouse_gesture(mut p, line)
+        let panned = after.pan_x != before.pan_x || after.pan_y != before.pan_y
+        let turned = after.yaw != before.yaw || after.pitch != before.pitch
+        let zoomed = after.zoom != before.zoom
+        let done = match intent {
+            .Pan => panned && !turned,
+            .Orbit => turned,
+            .Zoom => zoomed && !turned,
+            .Context => p.s.chrome.context is .Some(_),
+            .Select | .None => true,
+        }
+        if !done {
+            let wanted = match intent { .Pan => "pan", .Orbit => "orbit", .Zoom => "zoom", .Context => "open the menu", .Select | .None => "" }
+            wrong.push("${mouse_style_name(style)} in ${remote_mode(mode)}: ${if button == .Wheel { "wheel" } else { words.clone() }} did not $wanted")
+        }
+        let _ = play_command(mut p, "key Escape")
+    }
+}
+
+test "every mouse preset pans, orbits, zooms and opens the menu in every view" {
+    provide { std.sys.Host } {
+        let model = std.sys.Fs.read_text("examples/courtyard.json")?
+        let wrong: Vec<str> = []
+        let modes: [Mode; 4] = [.Orbit, .Plan, .Section, .Elevation]
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, ui.WindowHost, std.tasks.PoolTasks, trace.Gpu } {
+            std.sys.Fs.make_dir_all("/work")?
+            for style in MOUSE_STYLES {
+                for mode in modes { mouse_check(model, style, mode, mut wrong)? }
+            }
+        }
+        for line in wrong { std.sys.Stdio.eprintln(line) }
+        assert wrong.is_empty()
+    }
+}

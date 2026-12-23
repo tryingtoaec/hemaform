@@ -1,0 +1,153 @@
+namespace hemaform
+
+struct IndexedFinish { index: u64, finish: ElementFinish }
+
+struct IndexedName { index: u64, name: ElementName }
+
+pub struct ProgramState {
+    procedures: Vec<Procedure> = [],
+    elements: Vec<Placed> = [],
+    finishes: Vec<IndexedFinish> = [],
+    names: Vec<IndexedName> = [],
+    retired: Option<u64> = .None,
+}
+
+pub struct ModelDifference { added: Vec<u64> = [], changed: Vec<u64> = [], removed: Vec<u64> = [] }
+
+fn Building.program_ids(b: Building) -> Set<u64> {
+    let ids: Set<u64> = Set.new()
+    for p in b.procedures { for m in p.made { ids.insert(m.id) } }
+    for o in b.openings { if ids.contains(o.host) { ids.insert(o.id) } }
+    ids
+}
+
+pub fn Building.program_state(b: Building) -> ProgramState {
+    let ids = b.program_ids()
+    let state = ProgramState { procedures: [procedure_copy(p) for p in b.procedures], retired: b.retired }
+    for p in move b.placed() {
+        if ids.contains(Element.id(p.element)) { state.elements.push(move p) }
+    }
+    if b.finishes is .Some(list) {
+        for i in 0..list.len() { if ids.contains(list[i].host) { state.finishes.push(IndexedFinish { index: i, finish: ElementFinish { host: list[i].host, finish: list[i].finish.clone() } }) } }
+    }
+    if b.names is .Some(list) {
+        for i in 0..list.len() { if ids.contains(list[i].host) { state.names.push(IndexedName { index: i, name: ElementName { host: list[i].host, name: list[i].name.clone() } }) } }
+    }
+    state
+}
+
+pub fn ProgramState.fingerprint(s: ProgramState) -> str {
+    let out = std.json.encode(s.procedures)
+    for p in s.elements { out.push(element_encoded(p.element)) }
+    for f in s.finishes { out.push("|${f.finish.host} ${f.finish.finish}") }
+    for n in s.names { out.push("|${n.name.host} ${n.name.name}") }
+    out
+}
+
+pub fn Building.restore_programs(mut b: Building, from: ProgramState, to: ProgramState) {
+    let ids: Set<u64> = Set.new()
+    let order: Vec<u64> = []
+    for state in [from.elements.view_of(), to.elements.view_of()] {
+        for p in state { if ids.insert(Element.id(p.element)) { order.push(Element.id(p.element)) } }
+    }
+    for at in 0..order.len() {
+        let id = order[order.len() - 1 - at]
+        while b.take(id) is .Some(_) {}
+    }
+    for p in to.elements { b.put(p.element.clone(), p.index, []) }
+    let finishes: Vec<ElementFinish> = b.finishes.take().unwrap_or([])
+    finishes.retain { f => !ids.contains(f.host) }
+    for f in to.finishes { finishes.insert(std.num.min(f.index, finishes.len()), ElementFinish { host: f.finish.host, finish: f.finish.finish.clone() }) catch { std.NotFound {} => { assert false } } }
+    if !finishes.is_empty() { b.finishes = .Some(move finishes) }
+    let names: Vec<ElementName> = b.names.take().unwrap_or([])
+    names.retain { n => !ids.contains(n.host) }
+    for n in to.names { names.insert(std.num.min(n.index, names.len()), ElementName { host: n.name.host, name: n.name.name.clone() }) catch { std.NotFound {} => { assert false } } }
+    if !names.is_empty() { b.names = .Some(move names) }
+    b.procedures = [procedure_copy(p) for p in to.procedures]
+    b.retired = to.retired
+}
+
+pub fn Building.follow_procedures(mut b: Building) -> (bool, str) {
+    if b.procedures.is_empty() { return (false, "") }
+    let trial = b.clone()
+    let done = try trial.settle_procedures()
+    let report = match move done {
+        .Ok(found) => move found,
+        .Err(e) => return (false, e.text()),
+    }
+    if report.is_empty() { return (false, "") }
+    let built = try trial.geometry()
+    if built.is_err() { return (false, "procedures would make an invalid model; their elements were left as they are") }
+    let note = ""
+    for line in report { if !line.starts_with("reran ") { note = line.clone(); break } }
+    b = move trial
+    (true, move note)
+}
+
+pub fn Building.keep_procedure(b: Building, name: str, source: str, values: [Setting]) -> ScriptRun fails { ProgramError } {
+    let model = b.clone()
+    let run = model.define_procedure(name, source, values)?
+    let _ = model.settle_procedures()?
+    let at = model.procedure_index(name) ?? 0
+    let touched: Vec<(u64, u64)> = [(m.id, 0u64) for m in model.procedures[at].made]
+    model.script_check(touched.view_of())?
+    let ScriptRun { model: _, printed, warnings, steps, touched: lines } = move run
+    ScriptRun { model: move model, printed: move printed, warnings: move warnings, steps, touched: move lines }
+}
+
+pub fn Building.difference(b: Building, before: Building) -> ModelDifference {
+    let old: Map<u64, str> = Map.new()
+    let old_paint = report_facts(before)
+    let paint = report_facts(b)
+    for p in before.placed() { old.insert(Element.id(p.element), element_encoded(p.element)) }
+    let out = ModelDifference {}
+    let seen: Set<u64> = Set.new()
+    for p in b.placed() {
+        let id = Element.id(p.element)
+        seen.insert(id)
+        let .Some(was) = old.lookup(id) else { out.added.push(id); continue }
+        if was != element_encoded(p.element) || (old_paint.lookup(id) ?? "") != (paint.lookup(id) ?? "") { out.changed.push(id) }
+    }
+    for p in before.placed() { if !seen.contains(Element.id(p.element)) { out.removed.push(Element.id(p.element)) } }
+    out
+}
+
+pub fn Building.made_by(b: Building, id: u64) -> Option<u64> {
+    for i in 0..b.procedures.len() {
+        for m in b.procedures[i].made { if m.id == id { return .Some(i) } }
+    }
+    .None
+}
+
+pub fn Building.exceptions_of(b: Building, id: u64) -> Vec<str> {
+    let .Some(at) = b.made_by(id) else { return [] }
+    let p = procedure_copy(b.procedures[at])
+    for k in 0..p.made.len() {
+        if p.made[k].id != id { continue }
+        procedure_override(b, mut p.made[k])
+        return ["${o.name}=${o.text}" for o in p.made[k].own]
+    }
+    []
+}
+
+pub fn Building.release_exception(mut b: Building, id: u64) -> ScriptRun fails { ProgramError } {
+    let .Some(at) = b.made_by(id) else { fail program_error(0, "#$id was not made by a procedure") }
+    for k in 0..b.procedures[at].made.len() {
+        if b.procedures[at].made[k].id != id { continue }
+        let .Some(element) = b.element(id) else { continue }
+        let finish = b.finish_of(id)
+        b.procedures[at].made[k].own.clear()
+        b.procedures[at].made[k].was = [v for (_, v) in element_numbers(element)]
+        b.procedures[at].made[k].finish = move finish
+    }
+    b.run_procedure(at)?
+}
+
+pub fn Building.procedure_lines(b: Building, at: u64) -> Vec<(u64, u64)> {
+    if at >= b.procedures.len() { return [] }
+    let trial = b.clone()
+    let done = try trial.run_procedure(at)
+    let .Ok(run) = move done else { return [] }
+    let ScriptRun { touched, .. } = move run
+    move touched
+}

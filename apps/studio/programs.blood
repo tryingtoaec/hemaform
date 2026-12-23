@@ -1,0 +1,619 @@
+namespace studio
+
+priv const PREVIEW_MARKS: u64 = 600
+priv const SLOW_DRAG_NS: u64 = 16000000
+
+pub enum ProgramsEvent {
+    Show { name: str },
+    NewProgram,
+    Examples,
+    Example { index: u64 },
+    OpenCode,
+    Back,
+    Code { change: ui.FieldChange },
+    Row { line: u64, col: u64 },
+    Up,
+    Down,
+    Enter,
+    Tab,
+    Complete { word: str },
+    RunOnce,
+    Keep,
+    Accept,
+    Discard,
+    Slide { input: str, low: f64, high: f64, kind: str, event: ui.DragEvent },
+    Set { input: str, text: str },
+    Edit { input: str, text: str },
+    Type { change: ui.FieldChange },
+    Apply,
+    Remove { keep: bool },
+    ResetAll,
+    Reset { id: u64 },
+    Source { id: u64 },
+    Allow { yes: bool },
+    Auto,
+    Disconnect,
+    Live { line: str },
+}
+
+pub struct PreviewMark { lx: i64, ly: i64, lz: i64, hx: i64, hy: i64, hz: i64, tone: u8 }
+
+pub struct Preview {
+    label: str,
+    building: hemaform.Building,
+    blocks: Vec<hemaform.Block>,
+    solids: Vec<hemaform.Solid>,
+    marks: Vec<PreviewMark> = [],
+    added: u64 = 0,
+    changed: u64 = 0,
+    removed: u64 = 0,
+    agent: bool = false,
+}
+
+pub struct Agent {
+    name: str = "",
+    reply: str = "",
+    asked: bool = false,
+    allowed: bool = false,
+    auto: bool = false,
+    drop: bool = false,
+    outcome: str = "",
+}
+
+pub struct Programs {
+    shown: str = "",
+    editing: bool = false,
+    examples: bool = false,
+    lines: Vec<str> = [""],
+    line: u64 = 0,
+    field: ui.TextField = ui.TextField {},
+    error: str = "",
+    error_line: u64 = 0,
+    problem: str = "",
+    preview: Option<Preview> = .None,
+    agent: Agent = Agent {},
+    held: Option<hemaform.Building> = .None,
+    input: str = "",
+    typed: ui.TextField = ui.TextField {},
+    made: Vec<(u64, u64)> = [],
+    made_at: u64 = u64.MAX,
+}
+
+priv fn programs_source(p: Programs) -> str { std.text.join([l.clone() for l in p.lines], "\n") }
+
+priv fn programs_load(mut s: Studio, source: str) {
+    let lines: Vec<str> = []
+    for line in source.split("\n") { lines.push(line.clone()) }
+    while lines.len() > 1 && lines[lines.len() - 1] == "" { lines.truncate(lines.len() - 1) }
+    s.programs.lines = move lines
+    programs_caret(mut s, 0, 0)
+    s.programs.error = ""
+    s.programs.error_line = 0
+}
+
+priv fn programs_caret(mut s: Studio, line: u64, col: u64) {
+    s.programs.line = std.num.min(line, s.programs.lines.len() - 1)
+    let text = s.programs.lines[s.programs.line].clone()
+    s.programs.field.set(text)
+    let at = std.num.min(col, s.programs.field.value.len())
+    s.programs.field.select(at, at)
+}
+
+priv fn programs_sink() -> ui.Id { ui.key("studio").child("panel").child("area").child("dock").child("side").child("body").child("programs").child("sink") }
+
+priv fn programs_current(s: Studio) -> Option<u64> {
+    if s.programs.shown == "" { return .None }
+    s.doc.building.procedure_index(s.programs.shown)
+}
+
+priv fn programs_is_procedure(source: str) -> bool {
+    for line in source.split("\n") { if line.starts_with("input ") { return true } }
+    false
+}
+
+priv fn programs_fail(mut s: Studio, line: u64, message: str) {
+    s.programs.error = message.clone()
+    s.programs.error_line = line
+}
+
+priv fn programs_run(mut s: Studio, keep: bool) {
+    let source = programs_source(s.programs)
+    programs_discard(mut s)
+    s.programs.error = ""
+    s.programs.error_line = 0
+    if source.trim() == "" { return }
+    let held = keep || programs_current(s) is .Some(_)
+    let name = if programs_current(s) is .Some(at) { s.doc.building.procedures[at].name.clone() } else if s.programs.shown != "" { s.programs.shown.clone() } else { "program ${s.doc.building.procedures.len() + 1}" }
+    let done = if held { try s.doc.building.keep_procedure(name, source, []) } else { try s.doc.building.run_script(source, []) }
+    match move done {
+        .Ok(run) => {
+            let hemaform.ScriptRun { model, printed, warnings, .. } = move run
+            if held { s.programs.shown = name.clone() }
+            let said = std.text.join([line.clone() for line in printed], " · ")
+            let warned = std.text.join([line.clone() for line in warnings], " · ")
+            s.programs.problem = if said == "" { move warned } else { move said }
+            let _ = programs_propose(mut s, move model, if held { name } else { "Program" }, false)
+        },
+        .Err(e) => programs_fail(mut s, e.line, e.message),
+    }
+}
+
+priv fn programs_line(mut s: Studio, line: str) -> () fails { hemaform.BuildingError } {
+    programs_discard(mut s)
+    let done = try s.doc.building.run_script(line, [])
+    match move done {
+        .Ok(run) => {
+            let hemaform.ScriptRun { model, printed, warnings, .. } = move run
+            let said = std.text.join([part.clone() for part in printed], " · ")
+            let difference = model.difference(s.doc.building)
+            if difference.added.len() + difference.changed.len() + difference.removed.len() > 0 || std.json.encode(model) != std.json.encode(s.doc.building) {
+                if !programs_propose(mut s, move model, line, false) { s.notices.text = "The result cannot be drawn"; return }
+                programs_accept(mut s)?
+            } else if said == "" { s.notices.text = "Nothing changed" }
+            if said != "" { s.notices.text = move said }
+            else if !warnings.is_empty() { s.notices.text = warnings[0].clone() }
+        },
+        .Err(e) => s.notices.text = e.text(),
+    }
+}
+
+priv fn programs_mark(mut marks: Vec<PreviewMark>, ids: Set<u64>, blocks: [hemaform.Block], solids: [hemaform.Solid], tone: u8) {
+    let boxes: Map<u64, PreviewMark> = Map.new()
+    let order: Vec<u64> = []
+    for b in blocks {
+        if !ids.contains(b.host) { continue }
+        let next = PreviewMark { lx: b.x, ly: b.y, lz: b.z, hx: b.x + b.dx, hy: b.y + b.dy, hz: b.z + b.dz, tone }
+        programs_grow(mut boxes, mut order, b.host, move next)
+    }
+    for solid in solids {
+        if !ids.contains(solid.host) { continue }
+        let r = solid.bounds()
+        let next = PreviewMark { lx: r.lx.round().to_i64(), ly: r.ly.round().to_i64(), lz: r.lz.round().to_i64(), hx: r.hx.round().to_i64(), hy: r.hy.round().to_i64(), hz: r.hz.round().to_i64(), tone }
+        programs_grow(mut boxes, mut order, solid.host, move next)
+    }
+    for id in order {
+        if marks.len() >= PREVIEW_MARKS { return }
+        if boxes.lookup(id) is .Some(m) { marks.push(m) }
+    }
+}
+
+priv fn programs_grow(mut boxes: Map<u64, PreviewMark>, mut order: Vec<u64>, id: u64, move next: PreviewMark) {
+    if boxes.lookup(id) is .Some(m) {
+        boxes.insert(id, PreviewMark {
+            lx: std.num.min(m.lx, next.lx), ly: std.num.min(m.ly, next.ly), lz: std.num.min(m.lz, next.lz),
+            hx: std.num.max(m.hx, next.hx), hy: std.num.max(m.hy, next.hy), hz: std.num.max(m.hz, next.hz), tone: next.tone,
+        })
+    } else {
+        order.push(id)
+        boxes.insert(id, move next)
+    }
+}
+
+priv fn programs_propose(mut s: Studio, move model: hemaform.Building, label: str, agent: bool) -> bool {
+    programs_discard(mut s)
+    let made = try { modeled(model)? }
+    let .Ok(found) = move made else { programs_fail(mut s, 0, "the result cannot be drawn"); return false }
+    let (blocks, solids) = move found
+    let difference = model.difference(s.doc.building)
+    let touched: Set<u64> = Set.new()
+    for id in difference.added { touched.insert(id) }
+    let marks: Vec<PreviewMark> = []
+    programs_mark(mut marks, touched, blocks.view_of(), solids.view_of(), 0)
+    let changed: Set<u64> = Set.new()
+    for id in difference.changed { changed.insert(id) }
+    programs_mark(mut marks, changed, blocks.view_of(), solids.view_of(), 1)
+    let removed: Set<u64> = Set.new()
+    for id in difference.removed { removed.insert(id) }
+    programs_mark(mut marks, removed, s.doc.blocks.view_of(), s.doc.solids.view_of(), 2)
+    model.revision = s.doc.building.revision
+    let before = std.mem.replace(mut s.doc.building, move model)
+    let old_blocks = std.mem.replace(mut s.doc.blocks, move blocks)
+    let old_solids = std.mem.replace(mut s.doc.solids, move solids)
+    s.programs.preview = .Some(Preview {
+        label: label.clone(), building: move before, blocks: move old_blocks, solids: move old_solids, marks: move marks,
+        added: difference.added.len(), changed: difference.changed.len(), removed: difference.removed.len(), agent,
+    })
+    s.doc.shape += 1
+    touch(mut s)
+    true
+}
+
+priv fn programs_discard(mut s: Studio) {
+    let .Some(preview) = std.mem.replace(mut s.programs.preview, .None) else { return }
+    let Preview { building, blocks, solids, agent, .. } = move preview
+    s.doc.building = move building
+    s.doc.blocks = move blocks
+    s.doc.solids = move solids
+    s.doc.shape += 1
+    touch(mut s)
+    if agent { s.programs.agent.outcome = "the user discarded the last proposal" }
+}
+
+priv fn programs_accept(mut s: Studio) -> () fails { hemaform.BuildingError } {
+    let .Some(preview) = std.mem.replace(mut s.programs.preview, .None) else { return }
+    let Preview { label, building, blocks, solids, added, changed, removed, agent, .. } = move preview
+    let after = std.json.encode(s.doc.building)
+    let before = std.json.encode(building)
+    s.doc.building = move building
+    s.doc.blocks = move blocks
+    s.doc.solids = move solids
+    chat_swap(mut s, after)?
+    let after = std.json.encode(s.doc.building)
+    s.doc.shape += 1
+    let summary = "$label: +$added ~$changed −$removed"
+    s.notices.text = summary.clone()
+    commit(mut s, .Model { before: move before, after: move after })
+    s.notices.text = move summary
+    selection_prune(mut s)
+    if agent { s.programs.agent.outcome = "the user accepted the last proposal" }
+    s.programs.problem = ""
+}
+
+priv fn programs_keeps_preview(msg: Msg) -> bool {
+    match msg {
+        .Programs { .. } | .ChatEvent { .. } | .Keys { .. } | .IconTip { .. } | .Watch | .Refine | .Sharpen | .Hover { .. }
+        | .ModeChange { .. } | .PaneMode { .. } | .Focus { .. } | .Panes { .. } | .Split | .Style { .. } | .Projection { .. }
+        | .Turn { .. } | .Zoom { .. } | .ZoomAt { .. } | .Home | .Sweep { .. } | .Scroll { .. } | .Drag { .. } | .DockChange { .. }
+        | .Fit | .PaneFit { .. } | .MenuOpen { .. } | .MenuClose | .Panel | .Coach { .. } | .TypeValue { .. } | .UnderClear => true,
+        .Grip { event } => event is .Hover { .. } || event is .Leave,
+        .Stage { event } => event is .Tick || (event is .Ask { event } && !(event is .Run { .. } || event is .Enter)) || (event is .Floor { event } && (event is .Hover { .. } || event is .Leave || event is .Unfold)),
+        .FileEvent { event } => event is .Picture,
+        .Ghost { event } => event is .Hover { .. } || event is .Leave,
+        .Sculpting { event } => event is .Hover { .. } || event is .Leave,
+        .LibraryEvent { event } => event is .Hover { .. } || event is .Leave,
+        _ => false,
+    }
+}
+
+priv fn programs_follow(mut s: Studio) {
+    let (changed, problem) = s.doc.building.follow_procedures()
+    s.programs.problem = move problem
+    if changed { s.doc.programs_live = true }
+}
+
+priv fn programs_drag_budget(mut s: Studio, spent: u64) {
+    if s.doc.programs_live && spent > SLOW_DRAG_NS && (pane_dragging(s) || s.programs.held is .Some(_)) { s.doc.programs_slow = true }
+}
+
+priv fn programs_commit(mut s: Studio, notice: str) -> () fails { hemaform.BuildingError } {
+    s.doc.programs_live = true
+    s.doc.programs_slow = false
+    refresh(mut s)?
+    s.notices.text = notice.clone()
+    commit(mut s, .Group { edits: [] })
+}
+
+priv fn programs_inputs(mut s: Studio, name: str, input: str, text: str) -> bool {
+    let done = try s.doc.building.set_procedure_inputs(name, [hemaform.Setting { name: input.clone(), text: text.clone() }])
+    match move done {
+        .Ok(run) => {
+            let hemaform.ScriptRun { model, .. } = move run
+            let built = try model.geometry()
+            if built.is_err() { programs_fail(mut s, 0, "$input = $text does not fit the model"); return false }
+            s.doc.building = move model
+            s.programs.error = ""
+            true
+        },
+        .Err(e) => { programs_fail(mut s, e.line, e.message); false },
+    }
+}
+
+priv fn programs_step(kind: str, low: f64, high: f64, at: f32, width: f32) -> str {
+    let share = std.num.clamp(at.to_f64() / std.num.max(width.to_f64(), 1.0), 0.0, 1.0)
+    let raw = low + share * (high - low)
+    let step: f64 = match kind { "length" => if high - low > 2000.0 { 50.0 } else { 10.0 }, "angle" => 5.0, "count" => 1.0, _ => 0.05 }
+    let value = std.num.clamp((raw / step).round() * step, low, high)
+    if kind == "number" { return "${(value * 100.0).round() / 100.0}" }
+    "${value.round().to_i64()}${if kind == "angle" { "deg" } else { "" }}"
+}
+
+priv fn programs_slide(mut s: Studio, input: str, low: f64, high: f64, kind: str, event: ui.DragEvent) -> () fails { hemaform.BuildingError } {
+    let .Some(at) = programs_current(s) else { return }
+    let name = s.doc.building.procedures[at].name.clone()
+    if event.kind is .Start {
+        programs_discard(mut s)
+        s.programs.held = .Some(s.doc.building.clone())
+        s.doc.programs_slow = false
+    }
+    if event.kind is .Cancel {
+        if s.programs.held.take() is .Some(held) {
+            s.doc.building = move held
+            s.doc.programs_live = false
+            refresh(mut s)?
+        }
+        return
+    }
+    let text = programs_step(kind, low, high, event.x - event.rect.x, event.rect.w)
+    s.programs.input = "$input=$text"
+    let released = event.kind is .End
+    if released || !s.doc.programs_slow {
+        if programs_inputs(mut s, name, input, text) {
+            s.doc.programs_live = true
+            refresh(mut s)?
+            touch(mut s)
+        }
+    }
+    if released {
+        s.programs.held = .None
+        s.programs.input = ""
+        programs_commit(mut s, "$name: $input $text")?
+    }
+}
+
+priv fn programs_word(line: str, at: u64) -> (u64, str) {
+    let from = std.num.min(at, line.len())
+    while from > 0 && code_letter(line.byte(from - 1)) { from -= 1 }
+    (from, line[from..std.num.min(at, line.len())].clone())
+}
+
+priv fn programs_completions(s: Studio) -> Vec<str> {
+    let line = s.programs.lines[s.programs.line]
+    let (_, word) = programs_word(line, s.programs.field.selection.caret)
+    let out: Vec<str> = []
+    if word.len() == 0 { return move out }
+    for c in hemaform.PROGRAM_COMMANDS {
+        if c.name.starts_with(word) && c.name != word && out.len() < 4 { out.push(c.name.clone()) }
+    }
+    move out
+}
+
+priv fn programs_complete(mut s: Studio, word: str) {
+    let line = s.programs.lines[s.programs.line].clone()
+    let caret = std.num.min(s.programs.field.selection.caret, line.len())
+    let (from, _) = programs_word(line, caret)
+    let next = "${line[0..from]}$word ${line[caret..line.len()]}"
+    s.programs.lines[s.programs.line] = next
+    programs_caret(mut s, s.programs.line, from + word.len() + 1)
+    programs_run(mut s, false)
+}
+
+priv fn programs_typed(mut s: Studio, move change: ui.FieldChange) {
+    let at = s.programs.line
+    let line = s.programs.lines[at].clone()
+    let from = std.num.min(change.selection.start(), line.len())
+    let to = std.num.min(change.selection.end(), line.len())
+    if change.operation is .Paste && change.text.contains("\n") {
+        let parts: Vec<str> = []
+        for part in change.text.split("\n") { parts.push(part.trim_end()) }
+        let count = parts.len()
+        parts[0] = "${line[0..from]}${parts[0]}"
+        let col = parts[count - 1].len()
+        parts[count - 1].push(line[to..line.len()])
+        let _ = s.programs.lines.remove(at) catch { std.NotFound {} => "" }
+        for i in 0..count { s.programs.lines.insert(at + i, parts[i].clone()) catch { std.NotFound {} => { assert false } } }
+        programs_caret(mut s, at + count - 1, col)
+    } else if change.operation is .Backspace && from == 0 && to == 0 && at > 0 {
+        let col = s.programs.lines[at - 1].len()
+        s.programs.lines[at - 1].push(line)
+        let _ = s.programs.lines.remove(at) catch { std.NotFound {} => "" }
+        programs_caret(mut s, at - 1, col)
+    } else if change.operation is .ForwardDelete && from == line.len() && to == line.len() && at + 1 < s.programs.lines.len() {
+        let below = s.programs.lines.remove(at + 1) catch { std.NotFound {} => "" }
+        s.programs.lines[at].push(below)
+        programs_caret(mut s, at, from)
+    } else {
+        let _ = s.programs.field.apply_change(change)
+        if s.programs.field.value == line { return }
+        s.programs.lines[at] = s.programs.field.value.clone()
+        let typed = s.programs.lines[at].clone()
+        if typed.trim() == "}" && typed.starts_with("    }") {
+            s.programs.lines[at] = typed[4..typed.len()].clone()
+            programs_caret(mut s, at, s.programs.lines[at].len())
+        }
+    }
+    programs_run(mut s, false)
+}
+
+priv fn programs_return(mut s: Studio) {
+    let at = s.programs.line
+    let line = s.programs.lines[at].clone()
+    let caret = std.num.min(s.programs.field.selection.caret, line.len())
+    s.programs.lines[at] = line[0..caret].clone()
+    let indent: u64 = 0
+    while indent < caret && line.byte(indent) == ' ' { indent += 1 }
+    let next = line[0..indent].clone()
+    if caret > 0 && line.byte(caret - 1) == '{' { next.push("    "); indent += 4 }
+    next.push(line[caret..line.len()].trim_start())
+    s.programs.lines.insert(at + 1, move next) catch { std.NotFound {} => { assert false } }
+    programs_caret(mut s, at + 1, indent)
+    programs_run(mut s, false)
+}
+
+priv fn programs_show(mut s: Studio, name: str) {
+    programs_discard(mut s)
+    s.programs.examples = false
+    s.programs.error = ""
+    s.programs.problem = ""
+    s.programs.made_at = u64.MAX
+    if s.programs.shown == name { s.programs.shown = ""; s.programs.editing = false; return }
+    s.programs.shown = name.clone()
+    s.programs.editing = false
+}
+
+priv fn programs_source_of(mut s: Studio, id: u64, mut cmds: ui.Cmds<Msg>) {
+    let .Some(at) = s.doc.building.made_by(id) else { return }
+    s.chrome.panel = true
+    s.chrome.hidden = false
+    s.chrome.dock = .Programs
+    s.programs.shown = s.doc.building.procedures[at].name.clone()
+    s.programs.editing = true
+    let source = s.doc.building.procedures[at].source.clone()
+    programs_load(mut s, source)
+    for (made, line) in s.doc.building.procedure_lines(at) {
+        if made == id && line > 0 { programs_caret(mut s, line - 1, 0) }
+    }
+    cmds.focus(programs_sink())
+}
+
+priv fn programs_pick_line(mut s: Studio, line: u64) {
+    let ids: Vec<u64> = []
+    for (id, at) in s.programs.made { if at == line + 1 && s.doc.building.element(id) is .Some(_) { ids.push(id) } }
+    if !ids.is_empty() { choose(mut s, move ids) }
+}
+
+priv fn programs_watch(mut s: Studio) {
+    if !s.programs.editing || s.programs.made_at == s.doc.epoch { return }
+    s.programs.made_at = s.doc.epoch
+    s.programs.made = if programs_current(s) is .Some(at) { s.doc.building.procedure_lines(at) } else { [] }
+}
+
+priv fn programs_update(mut s: Studio, move event: ProgramsEvent, mut cmds: ui.Cmds<Msg>) -> () fails { hemaform.BuildingError } {
+    match move event {
+        .Show { name } => programs_show(mut s, name),
+        .NewProgram => {
+            programs_discard(mut s)
+            s.programs.shown = ""
+            s.programs.examples = false
+            s.programs.editing = true
+            programs_load(mut s, "")
+            cmds.focus(programs_sink())
+        },
+        .Examples => s.programs.examples = !s.programs.examples,
+        .Example { index } => {
+            programs_discard(mut s)
+            let example = PROGRAM_EXAMPLES[index]
+            let name = example.name.clone()
+            let n: u64 = 2
+            while s.doc.building.procedure_index(name) is .Some(_) { name = "${example.name} $n"; n += 1 }
+            s.programs.shown = move name
+            s.programs.examples = false
+            s.programs.editing = true
+            programs_load(mut s, example.source)
+            programs_run(mut s, true)
+        },
+        .OpenCode => {
+            if programs_current(s) is .Some(at) {
+                let source = s.doc.building.procedures[at].source.clone()
+                programs_load(mut s, source)
+            }
+            s.programs.editing = true
+            s.programs.made_at = u64.MAX
+            cmds.focus(programs_sink())
+        },
+        .Back => { programs_discard(mut s); s.programs.editing = false; if programs_current(s) is .None { s.programs.shown = "" } },
+        .Code { change } => programs_typed(mut s, move change),
+        .Row { line, col } => {
+            programs_caret(mut s, line, col)
+            programs_pick_line(mut s, s.programs.line)
+            cmds.focus(programs_sink())
+        },
+        .Up => if s.programs.line > 0 { programs_caret(mut s, s.programs.line - 1, s.programs.field.selection.caret) },
+        .Down => if s.programs.line + 1 < s.programs.lines.len() { programs_caret(mut s, s.programs.line + 1, s.programs.field.selection.caret) },
+        .Enter => programs_return(mut s),
+        .Tab => {
+            let found = programs_completions(s)
+            if !found.is_empty() { programs_complete(mut s, found[0]) }
+        },
+        .Complete { word } => { programs_complete(mut s, word); cmds.focus(programs_sink()) },
+        .RunOnce => programs_run(mut s, false),
+        .Keep => programs_run(mut s, true),
+        .Accept => programs_accept(mut s)?,
+        .Discard => programs_discard(mut s),
+        .Slide { input, low, high, kind, event } => programs_slide(mut s, input, low, high, kind, event)?,
+        .Set { input, text } => if programs_current(s) is .Some(at) {
+            programs_discard(mut s)
+            let name = s.doc.building.procedures[at].name.clone()
+            if programs_inputs(mut s, name, input, text) {
+                s.programs.input = ""
+                programs_commit(mut s, "$name: $input $text")?
+            }
+        },
+        .Edit { input, text } => {
+            s.programs.input = input.clone()
+            s.programs.typed.set(text)
+            cmds.focus(programs_sink().child("value"))
+        },
+        .Type { change } => { let _ = s.programs.typed.apply_change(change) },
+        .Apply => {
+            let input = s.programs.input.clone()
+            let text = s.programs.typed.value.trim()
+            if input != "" && !input.contains("=") { programs_update(mut s, .Set { input: move input, text }, mut cmds)? }
+        },
+        .Remove { keep } => if programs_current(s) is .Some(at) {
+            programs_discard(mut s)
+            let name = s.doc.building.procedures[at].name.clone()
+            let before = std.json.encode(s.doc.building)
+            let _ = s.doc.building.drop_procedure(name, keep)
+            refresh(mut s)?
+            s.programs.shown = ""
+            s.programs.editing = false
+            s.notices.text = if keep { "$name detached; its elements stay" } else { "$name removed" }
+            commit(mut s, .Model { before: move before, after: std.json.encode(s.doc.building) })
+            selection_prune(mut s)
+        },
+        .ResetAll => if programs_current(s) is .Some(at) {
+            programs_discard(mut s)
+            let name = s.doc.building.procedures[at].name.clone()
+            let done = try s.doc.building.release_exceptions(name)
+            match move done {
+                .Ok(run) => { let hemaform.ScriptRun { model, .. } = move run; s.doc.building = move model; programs_commit(mut s, "$name: edits reset")? },
+                .Err(e) => programs_fail(mut s, e.line, e.message),
+            }
+        },
+        .Reset { id } => {
+            programs_discard(mut s)
+            let done = try s.doc.building.release_exception(id)
+            match move done {
+                .Ok(run) => { let hemaform.ScriptRun { model, .. } = move run; s.doc.building = move model; programs_commit(mut s, "#$id reset to its program")? },
+                .Err(e) => s.notices.text = e.text(),
+            }
+        },
+        .Source { id } => programs_source_of(mut s, id, mut cmds),
+        .Allow { yes } => {
+            if yes { s.programs.agent.allowed = true } else { s.programs.agent.drop = true }
+            s.programs.agent.asked = false
+        },
+        .Auto => s.programs.agent.auto = !s.programs.agent.auto,
+        .Disconnect => { programs_discard(mut s); s.programs.agent.drop = true },
+        .Live { line } => { let reply = live_answer(mut s, line); s.programs.agent.reply = move reply },
+    }
+}
+
+priv fn programs_overlay(s: Studio, mut v: ui.View<Msg>, pane: u64, size: ui.Size) {
+    let .Some(preview) = s.programs.preview else { return }
+    if preview.marks.is_empty() { return }
+    let cam = pane_camera(s, pane)
+    let tones: [u32; 3] = [STATE_GOOD, STATE_WARN, STATE_BAD]
+    let marks: Vec<SheetMark> = []
+    let mesh: Vec<ui.engine.TriInst> = []
+    let rig: Option<SculptRig> = if cam.mode == .Orbit && !s.photo.image.is_none() && s.photo.scene is .Some(scene) { sculpt_rig(scene, size.w, size.h) } else { .None }
+    for m in preview.marks {
+        let rgb = tones[m.tone.to_u64()]
+        let line = ui.canvas.StrokeStyle { width: 1.5, ink: paint(rgb) }
+        let corners: [hemaform.P2; 4] = [
+            hemaform.P2 { x: m.lx.to_f64(), y: m.ly.to_f64() }, hemaform.P2 { x: m.hx.to_f64(), y: m.ly.to_f64() },
+            hemaform.P2 { x: m.hx.to_f64(), y: m.hy.to_f64() }, hemaform.P2 { x: m.lx.to_f64(), y: m.hy.to_f64() },
+        ]
+        if cam.mode == .Orbit {
+            if rig is .Some(rig) {
+                sculpt_box_marks(mut mesh, rig, SculptBox { ring: corners, low: m.lz.to_f64(), high: m.hz.to_f64() }, sculpt_ink(rgb, 0.3), sculpt_ink(rgb, 1.0))
+            } else {
+                let view = orbit_view(s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, size.w, size.h)
+                let low: Vec<ui.canvas.Pt> = [orbit_project(view, p.x.to_f32(), p.y.to_f32(), m.lz.to_f32()) for p in corners]
+                let high: Vec<ui.canvas.Pt> = [orbit_project(view, p.x.to_f32(), p.y.to_f32(), m.hz.to_f32()) for p in corners]
+                sheet_ring(mut marks, low.view_of(), line)
+                sheet_ring(mut marks, high.view_of(), line)
+                for i in 0..4u64 { marks.push(.Line { from: low[i], to: high[i], st: line }) }
+            }
+        } else if cam.mode == .Plan {
+            let .Some(f) = sheet_fit(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, size.w, size.h) else { return }
+            sheet_ring(mut marks, sheet_poly(f, corners[0..4]).view_of(), line)
+        } else if cam.mode == .Section || cam.mode == .Elevation {
+            let .Some(f) = upright_fit(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, size.w, size.h) else { return }
+            let side = upright_side(cam)
+            let sign: i64 = if upright_sign(side) < 0.0 { -1 } else { 1 }
+            let (from, to) = if upright_axis(side) == 0 { (m.lx, m.hx) } else { (m.ly, m.hy) }
+            sheet_outline(mut marks, f.rect(std.num.min(from * sign, to * sign), m.lz, to - from, m.hz - m.lz), line)
+        }
+    }
+    let all = marks.view_of()
+    v.stack("proposed", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        if !mesh.is_empty() { v.tris(mesh.view_of()) }
+        let from: u64 = 0
+        while from < all.len() {
+            let to = std.num.min(from + ui.canvas.CTX_STROKES, all.len())
+            v.canvas_static("marks$from", size) { mut c => sheet_emit(mut c, all, from, to) }
+            from = to
+        }
+    }
+}

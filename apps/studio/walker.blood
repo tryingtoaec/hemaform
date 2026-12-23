@@ -1,0 +1,288 @@
+namespace studio
+
+priv const WALKER_USAGE: str = "walker play [--update] [--check] FILE.drive... | walker explore [--model FILE] [--size WxH] [--light] [--scale N] [--seed N] [--seconds N] [--prelude CMDS] [--skip FILE]"
+priv const WALKER_SLOW_VISIT_NS: u64 = 60000000
+priv const WALKER_SLOW_EVERY: u64 = 200
+
+priv struct Loaded { name: str, dir: str, lines: Vec<drive.Line>, model: str, scene: str, snapshots: str }
+
+priv fn walker_text(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed {} => "" } }
+
+priv fn walker_load(file: str) -> Result<Loaded, str> needs { std.sys.Fs } {
+    let text = walker_text(file)
+    if text == "" { return .Err("cannot read $file") }
+    let lines = match move drive.parse_script(text) { .Ok(l) => move l, .Err(e) => return .Err("$file: $e") }
+    let dir = std.path.parent(file) catch { std.NotFound {} => "." }
+    if dir == "" { dir = "." }
+    let at = std.text.rfind(file, "/") ?? file.len()
+    let base = file.clone()
+    if at < file.len() { base = file[at + 1..file.len()].clone() }
+    let name = (std.text.strip_suffix(base, ".drive") ?? base).clone()
+    let wanted = "new"
+    for l in lines { if l.step is .Open { path } { wanted = path.clone() } }
+    let model = PLAY_BLANK.clone()
+    let scene = ""
+    if wanted == "home" { model = "" }
+    else if wanted != "new" {
+        let found = if walker_text("$dir/$wanted") != "" { "$dir/$wanted" } else { wanted.clone() }
+        model = walker_text(found)
+        if model == "" { return .Err("$file: no model $wanted") }
+        scene = walker_text("${std.text.strip_suffix(found, ".json") ?? found}.scene.json")
+    }
+    .Ok(Loaded { name, dir: dir.clone(), lines: move lines, model: move model, scene: move scene, snapshots: "$dir/snapshots/$name.txt" })
+}
+
+priv fn walker_store(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let name = ""
+    let body = ""
+    for line in text.split("\n") {
+        if line.starts_with("== ") {
+            if name != "" { out.push((name.clone(), body.clone())) }
+            name = line[3..line.len()].clone()
+            body = ""
+        } else if line != "" { body.push("$line\n") }
+    }
+    if name != "" { out.push((name.clone(), body.clone())) }
+    move out
+}
+
+priv struct Played { failure: str = "", steps: u64 = 0, checks: u64 = 0, slowest_ns: u64 = 0, event_ns: u64 = 0, frames: u64 = 0, flaws: Vec<(str, str, u64)> = [] }
+
+priv fn walker_play(script: Loaded, cfg: PlayConfig, update: bool, check: bool, mut store: Vec<(str, str)>, mut result: Played) needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, trace.Gpu } fails { std.sys.IoError, std.Malformed, std.json.Bad, hemaform.BuildingError } {
+    std.sys.Fs.make_dir_all("/work")?
+    if script.scene != "" { std.sys.Fs.write("/work/house.scene.json", std.bytes.of_str(script.scene))? }
+    let studio = play_studio(script.model, "", cfg)?
+    let p = play_open(move studio, cfg)
+    defer play_close(move p)
+    for l in script.lines {
+        let began = std.perf.now_ns()
+        let failed = ""
+        let slowest = p.slowest_ns
+        let w0 = std.perf.now_ns()
+        if play_step(mut p, l.step, script.snapshots, update, mut store) is .Err(message) { failed = message.clone() }
+        let took = std.perf.now_ns() - began
+        result.steps += 1
+        if l.step is .Send { line } { result.event_ns += took }
+        else { result.checks += 1 }
+        if !play_valid(p.s) { failed = "the model no longer validates" }
+        if check {
+            if p.slowest_ns > slowest && p.slowest_ns > EXPLORE_SLOW_NS { result.flaws.push(("slow", "an event took ${p.slowest_ns / 1000000} ms of the interface thread", l.number)) }
+            let found: Vec<Flaw> = []
+            inspect_frame(p.s, p.scene, mut found)
+            for f in found {
+                let known = false
+                for seen in result.flaws { if seen.0 == f.kind && seen.1 == f.what { known = true } }
+                if !known { result.flaws.push((f.kind.clone(), f.what.clone(), l.number)) }
+            }
+        }
+        if failed != "" && !l.optional {
+            result.failure = "line ${l.number}: $failed; last press landed on ${p.pressed}, notice ${p.s.notices.text}"
+            break
+        }
+    }
+    result.slowest_ns = p.slowest_ns
+    result.frames = p.frames
+}
+
+priv fn walker_millis(ns: u64) -> str { "${ns / 1000000}.${ns / 100000 % 10}" }
+
+priv fn play_script(file: str, cfg: PlayConfig, update: bool, check: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, std.tasks.Tasks, trace.Gpu } {
+    let began = std.perf.now_ns()
+    let script = match move walker_load(file) {
+        .Ok(s) => move s,
+        .Err(e) => { std.sys.Stdio.eprintln("FAIL $e"); return false },
+    }
+    let store = walker_store(walker_text(script.snapshots))
+    let result = Played {}
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        try { walker_play(script, cfg, update, check, mut store, mut result)? } catch {
+            std.sys.IoError { .. } | std.Malformed {} | std.json.Bad { .. } => result.failure = "cannot set up ${script.name}",
+            hemaform.BuildingError.Conflict | hemaform.BuildingError.Collision | hemaform.BuildingError.Opening | hemaform.BuildingError.Stranded { .. }
+            | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel | hemaform.BuildingError.MissingWall
+            | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate | hemaform.BuildingError.UnknownField => result.failure = "invalid model for ${script.name}",
+        }
+    }
+    if update && !store.is_empty() {
+        let text = ""
+        for entry in store { text.push("== ${entry.0}\n${entry.1}") }
+        try {
+            std.sys.Fs.make_dir_all("${script.dir}/snapshots")?
+            std.sys.Fs.write(script.snapshots, std.bytes.of_str(text))?
+        } catch { std.sys.IoError { .. } => result.failure = "cannot write ${script.snapshots}" }
+    }
+    let state = if result.failure == "" { "PASS" } else { "FAIL" }
+    let took = std.perf.now_ns() - began
+    let events = std.num.max(result.frames, 1)
+    std.sys.Stdio.eprintln("$state ${script.name}: ${result.steps} steps, ${result.checks} checks, ${result.frames} frames, ${walker_millis(took)} ms, ${walker_millis(result.event_ns / events)} ms a frame, slowest event ${walker_millis(result.slowest_ns)} ms")
+    if result.failure != "" { std.sys.Stdio.eprintln("  ${result.failure}") }
+    for f in result.flaws { std.sys.Stdio.eprintln("  ${f.0} (line ${f.2}): ${f.1}") }
+    result.failure == ""
+}
+
+priv fn walker_explore(walk: Walk, seconds: u64) -> () needs { std.sys.Stdio, std.sys.Clock, ui.WindowHost, std.tasks.Tasks, trace.Gpu } {
+    let began = std.perf.now_ns()
+    let until = began + seconds * 1000000000
+    let queue: Vec<Vec<str>> = [[]]
+    let seen: Set<u64> = Set.new()
+    let reported: Set<str> = Set.new()
+    let head = 0u64
+    let tried = 0u64
+    let replays = 0u64
+    let pending: Vec<str> = []
+    let path: Vec<str> = []
+    let states = 0u64
+    let alive: Set<str> = Set.new()
+    let still: Vec<(str, str, str)> = []
+    let shuffle = walk.seed + 7
+    let slow: Vec<Vec<str>> = []
+    let turns = 0u64
+    let heavy: Set<str> = Set.new()
+    while std.perf.now_ns() < until {
+        let v = Visit {}
+        if pending.is_empty() {
+            turns += 1
+            if (head >= queue.len() || turns % WALKER_SLOW_EVERY == 0) && !slow.is_empty() {
+                let back = slow.len() - 1
+                queue.push([s.clone() for s in slow[back]])
+                slow.retain { p => std.text.join([s.clone() for s in p], ";") != std.text.join([s.clone() for s in queue[queue.len() - 1]], ";") }
+                if head < queue.len() - 1 {
+                    let held = [s.clone() for s in queue[head]]
+                    queue[head] = [s.clone() for s in queue[queue.len() - 1]]
+                    queue[queue.len() - 1] = move held
+                }
+            }
+            if head >= queue.len() { head = 0; if queue.len() <= 1 && states > 0 { break } }
+            shuffle = explore_random(mut shuffle)
+            let pick = if head < queue.len() { head + shuffle % std.num.min(queue.len() - head, 16u64) } else { head }
+            let held = [s.clone() for s in queue[pick]]
+            queue[pick] = [s.clone() for s in queue[head]]
+            path = move held
+            head += 1
+        }
+        let joined = std.text.join([s.clone() for s in path], ";")
+        std.sys.Stdio.eprintln("P\t$joined")
+        let failed = ""
+        let w0 = std.perf.now_ns()
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+            try {
+                std.sys.Fs.make_dir_all("/work")?
+                explore_visit(walk, path.view_of(), pending.view_of(), mut v)?
+            } catch {
+                std.sys.IoError { .. } | std.Malformed {} | std.json.Bad { .. } => failed = "cannot set up",
+                hemaform.BuildingError.Conflict | hemaform.BuildingError.Collision | hemaform.BuildingError.Opening | hemaform.BuildingError.Stranded { .. }
+                | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel | hemaform.BuildingError.MissingWall
+                | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate | hemaform.BuildingError.UnknownField => failed = "invalid model",
+            }
+        }
+        if failed != "" { std.sys.Stdio.eprintln("E $failed"); break }
+        replays += 1
+        if v.heavy != "" { heavy.insert(v.heavy.clone()) }
+        tried += v.tried
+        for a in v.live { alive.insert(a.clone()) }
+        for f in v.flaws {
+            if reported.insert("${f.0}|${f.1}") {
+                if f.0 == "dead" {
+                    still.push((f.1.clone(), std.text.join([s.clone() for s in f.2], ";"), if f.2.is_empty() { "" } else { f.2[f.2.len() - 1].clone() }))
+                    continue
+                }
+                let line = "F\t${f.0}\t${f.1}\t${std.text.join([s.clone() for s in f.2], ";")}\n"
+                std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) catch { std.sys.IoError { .. } => return }
+            }
+        }
+        if pending.is_empty() {
+            if seen.insert(v.hash) { states += 1 }
+            pending = walker_ration(v.actions.view_of(), heavy, mut shuffle)
+            continue
+        }
+        if !v.path.is_empty() && seen.insert(v.hash) {
+            states += 1
+            if v.path.len() < EXPLORE_DEPTH {
+                if std.perf.now_ns() - w0 > WALKER_SLOW_VISIT_NS { slow.push([s.clone() for s in v.path]) }
+                else { queue.push([s.clone() for s in v.path]) }
+            }
+        }
+        let rest: Vec<str> = []
+        for i in v.done..pending.len() { rest.push(pending[i].clone()) }
+        pending = move rest
+    }
+    for dead in still {
+        if !alive.contains(dead.2) {
+            let line = "F\tdead\t${dead.0}\t${dead.1}\n"
+            std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) catch { std.sys.IoError { .. } => return }
+        }
+    }
+    for a in alive.items_view() {
+        let line = "A\t$a\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) catch { std.sys.IoError { .. } => return }
+    }
+    let line = "S\t$states\t$tried\t$replays\t${(std.perf.now_ns() - began) / 1000000}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn walker_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, std.tasks.Tasks, trace.Gpu } {
+    if args.len() == 0 { std.sys.Stdio.eprintln(WALKER_USAGE); return 2u8 }
+    let verb = args[0].clone()
+    let cfg = PlayConfig {}
+    let update = false
+    let check = false
+    let files: Vec<str> = []
+    let model = ""
+    let seed = 1u64
+    let seconds = 10u64
+    let prelude: Vec<str> = []
+    let skip: Set<str> = Set.new()
+    let i = 1u64
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if word == "--update" { update = true }
+        else if word == "--check" { check = true }
+        else if word == "--light" { cfg.light = true }
+        else if !word.starts_with("--") { files.push(move word) }
+        else {
+            if i >= args.len() { std.sys.Stdio.eprintln(WALKER_USAGE); return 2u8 }
+            let value = args[i].clone()
+            i += 1
+            if word == "--model" { model = move value }
+            else if word == "--size" {
+                let parts = value.split("x")
+                if parts.len() == 2 { cfg.w = remote_number(parts[0].clone()) ?? cfg.w; cfg.h = remote_number(parts[1].clone()) ?? cfg.h }
+            }
+            else if word == "--scale" { cfg.scale = remote_count(value, 1000) }
+            else if word == "--seed" { seed = remote_count(value, 1) }
+            else if word == "--seconds" { seconds = remote_count(value, 10) }
+            else if word == "--prelude" { for part in value.split(";") { if part != "" { prelude.push(part.clone()) } } }
+            else if word == "--skip" { for line in walker_text(value).split("\n") { if line != "" { skip.insert(line.clone()) } } }
+            else { std.sys.Stdio.eprintln(WALKER_USAGE); return 2u8 }
+        }
+    }
+    if verb == "play" {
+        let failed = 0u64
+        let began = std.perf.now_ns()
+        for file in files { if !play_script(file, cfg, update, check) { failed += 1 } }
+        std.sys.Stdio.eprintln("${files.len()} scripts, $failed failed, ${walker_millis(std.perf.now_ns() - began)} ms")
+        return if failed > 0 { 1u8 } else { 0u8 }
+    }
+    if verb == "explore" {
+        let text = if model == "new" { PLAY_BLANK.clone() } else if model == "" { "" } else { walker_text(model) }
+        if model != "" && text == "" { std.sys.Stdio.eprintln("cannot read $model"); return 2u8 }
+        walker_explore(Walk { model: move text, cfg, seed, prelude: move prelude, skip: move skip }, seconds)
+        return 0u8
+    }
+    std.sys.Stdio.eprintln(WALKER_USAGE)
+    2u8
+}
+
+
+priv fn walker_ration(actions: [str], heavy: Set<str>, mut seed: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in actions {
+        if heavy.contains(a) {
+            seed = explore_random(mut seed)
+            if seed % WALKER_SLOW_EVERY != 0 { continue }
+        }
+        out.push(a.clone())
+    }
+    move out
+}

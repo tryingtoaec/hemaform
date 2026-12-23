@@ -82,7 +82,9 @@ Studio opens IFC files over 50 MB, or any IFC as `./studio model.ifc reference`,
 
 `./hemaform mcp house.json` serves the model over MCP on stdio with five tools: `read`, `run`, `render`, `check` and `export`. An agent changes the model by sending a program to `run`, which is atomic and answers with what changed; `preview` writes nothing. The language is also the resource `hemaform://language`. Pass `revision` to have a write refused if the file has changed.
 
-`bench agent OLD_BINARY NEW_BINARY` runs ten editing tasks against two `hemaform` builds and reports tokens, calls, time and whether each result is right.
+`./hemaform mcp --live` attaches to the Studio that is open instead of a file. The socket is `$XDG_RUNTIME_DIR/hemaform/live.sock` and only accepts the same user. Studio asks once per session and shows a bar while the agent is connected, with "Auto accept" and "Disconnect". `read` also reports the view and the selection, and `selected()` names the selected elements in a program. A change shows on the canvas until you accept or discard it, or applies at once with auto accept; either way it is one undo step with the agent's name. Further runs add to a waiting proposal. Your own edit discards it.
+
+`bench agent OLD_BINARY NEW_BINARY` runs editing tasks on a two-storey house, Umbral House and the Burj Khalifa against two `hemaform` builds and reports tokens, calls, time and whether each result is right.
 
 ## Program the model
 
@@ -154,11 +156,10 @@ Rows run south to north. Width includes two 250 mm outside walls. Depth is clear
 
 ## Review a change
 
-`ask` sends your prompt and a compact description of the building to DeepSeek Flash. It needs `/usr/bin/curl` and `DEEPSEEK_API_KEY` in the environment. Never put the key in a command argument or project file. Each invocation allows up to 24 model calls. The model can inspect elements and preview batches of up to 64 changes. It cannot save files.
+`ask` sends your prompt and an outline of the building to DeepSeek Flash. It needs `/usr/bin/curl` and `DEEPSEEK_API_KEY` in the environment. Never put the key in a command argument or project file. Each invocation allows up to 24 model calls. The model has the same `read` and `run` as an MCP client. It cannot save files: `ask` prints the proposed model and the programs that made it, which the Studio chat shows on the canvas. `HEMAFORM_ASSISTANT_URL` may point at a server on `http://127.0.0.1:` to replay recorded replies.
 
 ```sh
-./hemaform ask house.json "Make door 302 one metre wide" > review.json
-./studio house.json 3d review.json
+./hemaform ask house.json "Make door 302 one metre wide" > offer.json
 ```
 
 For a local preview without a key, use `./hemaform propose house.json '{"changes":[{"id":302,"field":"width","value":1000}]}' > review.json`. Use a separate output file: shell redirection truncates it before launch. Studio rejects reviews if the source file has changed. Choose Save to commit the preview or Discard to return to the original.
@@ -187,7 +188,8 @@ Settings has keyboard presets (Hemaform, Revit, Archicad, AutoCAD, SketchUp, Ble
 - Hold Shift+X over the 3D view to see through what is in front of the pointer. The wheel looks deeper and a click picks inside.
 - Drag the sun button, or press Shift+S and move: sideways changes the hour, up and down the date. Escape puts it back.
 - The floor stack at the bottom left previews a floor on hover, goes there on click, reorders heights by dragging, isolates on Shift+click and copies a floor upwards.
-- Space opens a command line at the pointer: commands, `window 120x150`, `muro 4 m`, `copy up 3`, `sol 18:00`, `select all windows level 2`. Anything else goes to the assistant.
+- Space opens a command line at the pointer: commands, `window 120x150`, `muro 4 m`, `copy up 3`, `sol 18:00`, `select all windows level 2`, and one line programs such as `set windows() width+=200`. Anything else goes to the assistant.
+- Code (the Programs panel) lists stored procedures with their inputs as fields and sliders, adds examples, and has an editor with completion (Tab) that previews as you type: added elements in blue, changed in amber, removed in orange. "Run once" or "Add as procedure", then Accept or Discard. Studio reruns procedures inside every edit, during drags too unless a rerun is slow. A generated element says which procedure made it, jumps to its source line, and keeps your hand edits until you reset it.
 - Walls follow their centreline and chain until Escape or a click on the first point. New walls are 250 mm until a level has a closed outline and 150 mm after that, unless you pick a thickness. Type a length such as `5000`, `3.5m`, `11'6"` or `4200<30` and press Enter. F8 frees walls from the axes.
 - "Wall, slab and roof types" (Build menu or Ctrl+K) edits layered types and materials, assigns them, and sets the selected wall's top (storey, level above, fixed or attached to a roof), base offset, location line, side and curve, or a slab's slope and edge beam.
 - A curtain wall drawn along a solid wall opens it and moves the opening with itself; Keep the wall in the notice closes it again.
@@ -205,7 +207,7 @@ On Linux, right-click and middle drag need [blood#299](https://github.com/anomal
 
 Studio traces the 3D view on the GPU through wgpu. A short measurement at first launch picks Full, Balanced or Light quality, and machines without a usable GPU get a shaded CPU view with sun shadows and edges. Settings overrides the choice. Set `HEMAFORM_WATCHDOG=report.txt` to record every action that takes longer than 50 ms. `HEMAFORM_WALK=1 blood test apps/studio/walk_tests.blood --release --timeout=600` fails if a palette command does. It reads camera, finishes and weather from `NAME.scene.json` beside the model. It reloads the model when another program changes it, unless you have unsaved edits.
 
-AI chat runs `hemaform ask` from the same directory as Studio. Set `DEEPSEEK_API_KEY` before launch. Each message starts a separate request against the saved model. Preview a proposal to inspect it, then Save or Discard.
+AI chat runs `hemaform ask` from the same directory as Studio. Set `DEEPSEEK_API_KEY` before launch. Each message starts a separate request against the saved model. The proposal shows on the canvas: accept it, discard it, or keep its program as a procedure.
 
 ## Studio code map
 
@@ -225,6 +227,7 @@ AI chat runs `hemaform ask` from the same directory as Studio. Set `DEEPSEEK_API
 | `editors` | Families, assemblies, parameters | `family_editor`, `assembly_editor`, `parameters_panel` |
 | `files`, `exports` | Open, save, recovery, export dialog | `files`, `files_view`, `files_shots`, `exports`, `presentation` |
 | `chat`, `library`, `browser`, `weather`, `jobs`, `prefs` | One panel or service each | files of the same name, `inspector`, `preferences` |
+| `programs` | Programs panel, canvas previews, live agents | `programs`, `programs_view`, `programs_examples`, `live` |
 
 ## Build Studio on Linux x86-64
 
@@ -246,7 +249,11 @@ done
     sed -i 's/, source: \.Blood//; s/, allow_callbacks: \[[^]]*\]//' apps/studio/package.blood
     sed -i 's/name: "verify"/name: "verify", source: .Blood/; s/"linux\/third_party", "mac"\]/"linux\/third_party", "mac", "include"]\n            lib_dirs: ["lib"]/' pkg/ui/package.blood
     sed -i -e "s/if (memchr(str, '.0', (size_t)size) != NULL) {/{/" -e 's/xkb_keymap_new_from_string(s->xkb_ctx, str, /xkb_keymap_new_from_buffer(s->xkb_ctx, str, strnlen(str, (size_t)size), /' pkg/ui/linux/wayland_linux.c
-    sed -i 's/\.kind = kind, \.a = clamp_fp16(x_pt)/.kind = kind, .mods = s->xkb_st ? xkb_mods(s->xkb_st) : 0u, .a = clamp_fp16(x_pt)/' pkg/ui/linux/shell_linux.c
+    curl -fsSL https://github.com/anomalyco/blood/compare/021e3302e3bb1f4f415061eff9b15635bac7048b...1a83d96128ae1e6af56cc71faaab805f63843c99.diff | grep -v '^index ' > blood-299.diff
+    echo '337f7f09c90f5db12a9b202cd2988955cee13b196611d755f21bcce6cf19dcaf  blood-299.diff' | sha256sum -c -
+    git apply --include='pkg/ui/linux/*.c' --include='pkg/ui/linux/*.h' --include=pkg/ui/ui_host_abi.h --include=pkg/ui/field/host.blood blood-299.diff
+    sed -i 's/\.kind = kind, \.mods = mods, \.a = clamp_fp16(x_pt)/.kind = kind, .mods = mods | (s->xkb_st ? xkb_mods(s->xkb_st) : 0u), .a = clamp_fp16(x_pt)/' pkg/ui/linux/shell_linux.c
+    sed -i 's/btn << UI_BUTTON_SHIFT,/btn << UI_BUTTON_SHIFT | (bp->state \& XCB_MOD_MASK_SHIFT ? MOD_SHIFT : 0u) | (bp->state \& XCB_MOD_MASK_CONTROL ? MOD_PRIMARY : 0u) | (bp->state \& XCB_MOD_MASK_1 ? MOD_ALT : 0u),/' pkg/ui/linux/x11_linux.c
     awk '/^"##$/ {on=0} on; /^priv const COMPOSE_HEADER/ {on=1}' apps/dev/compose.blood > pkg/ui/linux/compose_linux.h
     sed -i -e 's/#include <xkbcommon\/xkbcommon-keysyms.h>/&\n#include <xkbcommon\/xkbcommon-compose.h>/' \
         -e 's/struct xkb_state     \*xkb_st;/&\n    struct xkb_compose_table *compose_tbl;\n    struct xkb_compose_state *compose;/' pkg/ui/linux/shell_linux.h
@@ -271,15 +278,32 @@ cp "$dir/studio" ./studio
 ./studio house.json
 ```
 
+## Version, package and release
+
+The version lives in `pkg/hemaform/release.blood`. Builds made with `dev` stamp the commit and its date into `--version` and the About dialog. `FORMAT` in the same file is the model format number every file carries; raise it only when an older Hemaform can no longer read a new file.
+
+`./dev package` builds `studio` and `hemaform` for any x86-64 CPU (Blood targets Haswell and newer by default) and writes `dist/`: a tarball, `SHA256SUMS`, a `PKGBUILD` for the AUR and `notes.md` from the version's section of `CHANGELOG.md`. It prints the shared libraries and the oldest glibc the binaries accept, which is that of the build machine: publish the packages built by CI on Ubuntu 24.04, not local ones.
+
+Unpacked, the tarball installs itself with `./studio --install` and `hemaform-studio --uninstall` removes it. The files under `packaging/linux` are the desktop entry, the MIME types and the AppStream description.
+
+To release: update the version and `CHANGELOG.md`, push, wait for the build workflow, then push a `vX.Y.Z` tag. The workflow creates a draft release to review and publish. Updates read the latest published release; set `HEMAFORM_UPDATE_URL` to a local JSON file to rehearse one.
+
+An AppImage is not built. It needs `appimagetool` and its runtime, pinned by checksum like wgpu-native, wrapping the same files under `AppDir/usr`, and the updater would have to replace the single AppImage file instead of switching the installed folder.
+
 ## Development tools
 
 Build the tool once with `blood pkg fetch` and `blood build dev.main --release -o dev`, then:
 
 - `./dev build [studio|hemaform] [--wip|--from REV]` runs the whole Linux recipe and installs the binaries. It needs curl, unzip, tar and git.
+- `./dev package [--from REV|--wip]` writes the release files to `dist/`.
 - `./dev build web [MODEL]` writes `dist/web`, a read-only browser viewer of a Hemaform model or IFC file, ready for any static host. It needs git only for `--from` and HEAD builds.
 - `./dev test` runs the tests affected by your changes; `--all` runs every test in shards, then the engine tests under wasm when node is installed.
 - `./dev gate start DIR` copies the tree. Edit there, then `./dev gate submit PATHS... --message TEXT` checks the change and writes it back, or reports a conflict. See also `gate rebase`, `gate log` and `gate undo ID`.
-- `./dev drive [SCRIPT...]` runs Studio headless from `apps/dev/scripts`. `--update` records new golden images.
+- `./dev drive [SCRIPT...]` plays `apps/dev/scripts` in process: the real Studio state, event routing and layout with a memory file system and a virtual clock, without a window or GPU. `dev test` and `dev watch` run them too. `--update` rewrites the text snapshots.
+- `./dev drive --smoke [SCRIPT...]` runs `apps/dev/scripts/smoke` against the real binary over its control socket, for timings, memory and the few golden images.
+- `./dev explore [MINUTES]` walks the interface breadth first on six workers, over several models, window sizes, interface sizes and both themes. It reports crashes, controls that do nothing, traps Escape cannot leave, undo mismatches and layout faults, each with a script to paste. A gate runs five seconds of it and rejects crashes.
+
+In a script, a point on the drawing is `~x,y` in model millimetres (`~x,y,z` in 3D) and anything else is found by name: `click "@Save as"`, `click @Width#2`. `snapshot NAME` compares the accessibility tree (names, roles, rectangles) with `apps/dev/scripts/snapshots`, ignoring moves of a few points. `studio --walk play --check FILE` also reports text that does not fit, overlapping surfaces, covered or tiny controls and low contrast after every step.
 - `./dev watch` rebuilds on save and restarts a Studio started with `--control`.
-- `./dev perf [--base REV]` prints only the benchmarks that moved, then measures Studio's frame times with `apps/dev/scripts/frames.drive` and fails when they are over budget. `-k frames` runs only the frame times. A running Studio answers `measure pan|zoom|hover|select|drag|orbit|type|switch|split|undo` on its control socket, and `HEMAFORM_FRAMES=report.txt` writes a frame time histogram of a real session on exit.
+- `./dev perf [--base REV]` prints only the benchmarks that moved, then measures Studio's frame times with `apps/dev/scripts/smoke/frames.drive` and fails when they are over budget. `-k frames` runs only the frame times. A running Studio answers `measure pan|zoom|hover|select|drag|orbit|type|switch|split|undo` on its control socket, and `HEMAFORM_FRAMES=report.txt` writes a frame time histogram of a real session on exit.
 - `./dev status` shows tree health and recent results.

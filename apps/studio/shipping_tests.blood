@@ -1,0 +1,148 @@
+namespace studio
+
+priv fn shipping_scratch(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let root = "${std.sys.temp_dir()}/hemaform-test-${std.sys.Process.pid()}-$name"
+    drop_tree(root)
+    root
+}
+
+priv fn shipping_places(root: str) -> Places {
+    Places { lib: "$root/lib/hemaform", bin: "$root/bin", data: "$root/share", config: "$root/config", state: "$root/state", cache: "$root/cache" }
+}
+
+priv fn shipping_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(files_parent(path))?
+    std.sys.write_text(path, text)?
+}
+
+priv fn shipping_package(folder: str, mark: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    shipping_put("$folder/studio", "studio $mark")?
+    shipping_put("$folder/hemaform", "hemaform $mark")?
+    shipping_put("$folder/share/applications/dev.hemaform.Studio.desktop", "Exec=hemaform-studio %f\n")?
+    shipping_put("$folder/share/mime/packages/dev.hemaform.xml", "<mime-info/>")?
+    shipping_put("$folder/share/metainfo/dev.hemaform.Studio.metainfo.xml", "<component/>")?
+    shipping_put("$folder/share/icons/hicolor/32x32/apps/dev.hemaform.Studio.png", "png")?
+}
+
+test "a release is newer only when its numbers are higher" {
+    assert(update_newer("0.1.1", "0.1.0"))
+    assert(update_newer("0.10.0", "0.9.9"))
+    assert(update_newer("1.0.0", "0.99.0"))
+    assert(!update_newer("0.1.0", "0.1.0"))
+    assert(!update_newer("0.0.9", "0.1.0"))
+    assert(!update_newer("../../x", "0.1.0"))
+}
+
+test "a release answer names the package and its checksums" {
+    let answer = "{\"tag_name\":\"v0.2.0\",\"body\":\"Notes\",\"html_url\":\"https://example/r\",\"assets\":[{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"https://example/s\"},{\"name\":\"hemaform-0.2.0-linux-x86_64.tar.gz\",\"browser_download_url\":\"https://example/a\"}]}"
+    let found = update_parse(answer) ?? Release {}
+    assert(found.version == "0.2.0")
+    assert(found.notes == "Notes")
+    assert(found.archive == "https://example/a")
+    assert(found.sums == "https://example/s")
+    assert(update_parse("{\"message\":\"Not Found\"}").is_none())
+    assert(update_parse("{\"tag_name\":\"v1/../..\"}").is_none())
+}
+
+test "a checksum list is matched by the exact file name" {
+    let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF"
+    let list = "$digest  hemaform-0.2.0-linux-x86_64.tar.gz\n"
+    assert(update_sum(list, "hemaform-0.2.0-linux-x86_64.tar.gz") == .Some(std.text.ascii_lower_str(digest)))
+    assert(update_sum(list, "linux-x86_64.tar.gz").is_none())
+    assert(update_sum("", "hemaform-0.2.0-linux-x86_64.tar.gz").is_none())
+}
+
+test "daily checks run only after they were allowed and once a day" {
+    let day = UPDATE_EVERY_NS
+    assert(!update_due(.None, 0, day * 3))
+    assert(!update_due(.Some(false), 0, day * 3))
+    assert(update_due(.Some(true), 0, day * 3))
+    assert(!update_due(.Some(true), day * 3, day * 3 + day / 2))
+    assert(update_due(.Some(true), day * 3, day * 4))
+}
+
+test "installing, updating, rolling back and removing leaves no program files behind" {
+    provide { std.sys.Host } {
+        let root = shipping_scratch("install")
+        let p = shipping_places(root)
+        shipping_package("$root/one", "one")?
+        shipping_package("$root/two", "two")?
+        assert(install_package(p, "$root/one", "0.1.0") is .Ok(_))
+        assert(std.sys.Fs.read_text("$root/bin/hemaform-studio")? == "studio one")
+        assert(std.sys.Fs.read_text("$root/share/applications/dev.hemaform.Studio.desktop")?.contains("Exec=\"$root/bin/hemaform-studio\" %f"))
+        assert(install_package(p, "$root/two", "0.2.0") is .Ok(_))
+        assert(std.sys.Fs.read_text("$root/bin/hemaform-studio")? == "studio two")
+        assert(linked_version(p, "previous") == .Some("0.1.0"))
+        assert(install_rollback(p) is .Ok(_))
+        assert(std.sys.Fs.read_text("$root/bin/hemaform")? == "hemaform one")
+        assert(linked_version(p, "previous") == .Some("0.2.0"))
+        shipping_put("$root/config/studio.json", "{}")?
+        install_remove(p, false)
+        assert(!there(p.lib))
+        assert(!there("$root/bin/hemaform-studio"))
+        assert(!there("$root/share/applications/dev.hemaform.Studio.desktop"))
+        assert(!there("$root/share/icons/hicolor/32x32/apps/dev.hemaform.Studio.png"))
+        assert(there("$root/config/studio.json"))
+        drop_tree(root)
+    }
+}
+
+test "a command that is not ours is never replaced or removed" {
+    provide { std.sys.Host } {
+        let root = shipping_scratch("taken")
+        let p = shipping_places(root)
+        shipping_package("$root/one", "one")?
+        shipping_put("$root/bin/hemaform", "mine")?
+        assert(install_package(p, "$root/one", "0.1.0") is .Ok(notes) && notes.len() == 1)
+        install_remove(p, false)
+        assert(std.sys.Fs.read_text("$root/bin/hemaform")? == "mine")
+        drop_tree(root)
+    }
+}
+
+test "settings survive export, reset and import" {
+    provide { std.sys.Host } {
+        let root = shipping_scratch("settings")
+        let p = shipping_places(root)
+        shipping_put("$root/config/studio.json", "{\"snap\":50}")?
+        shipping_put("$root/share/hemaform/types.json", "{\"types\":[]}")?
+        assert(settings_export(p, "$root/out.json") == .Ok(2))
+        assert(settings_reset(p) is .Ok(_))
+        assert(!there("$root/config/studio.json"))
+        assert(there("$root/share/hemaform/types.json"))
+        assert(settings_import(p, "$root/out.json") == .Ok(2))
+        assert(std.sys.Fs.read_text("$root/config/studio.json")? == "{\"snap\":50}")
+        shipping_put("$root/bad.json", "{\"hemaform_settings\":1,\"version\":\"0.1.0\",\"files\":[{\"name\":\"../x\",\"text\":\"{}\"}]}")?
+        assert(settings_import(p, "$root/bad.json") is .Err(_))
+        shipping_put("$root/newer.json", "{\"hemaform_settings\":2,\"version\":\"9.0.0\",\"files\":[]}")?
+        assert(settings_import(p, "$root/newer.json") is .Err(_))
+        drop_tree(root)
+    }
+}
+
+test "a trapped child leaves a report with the last actions and no home folder in it" {
+    provide { std.sys.Host } {
+        let root = shipping_scratch("crash")
+        let user = std.sys.Env.var("HOME") ?? "/home/nobody"
+        let script = "printf 'Activate\\nDrag x3' > \"$$HEMAFORM_SUPERVISED/actions\"; echo \"blood trap: bounds_check at $user/model\" >&2; exit 101"
+        let code = supervise(["sh", "-c", script], "$root/session", "$root/state", CRASH_STALL_NS)?
+        assert(code == 101u8)
+        assert(crash_pending("$root/state") is .Some(report) && report.kind == "Crash" && report.actions.len() == 2
+            && report.trace[0] == "blood trap: bounds_check at ~/model" && crash_issue_url(report).starts_with("https://github.com/tryingtoaec/hemaform/issues/new?title=Crash"))
+        crash_seen("$root/state")
+        assert(crash_pending("$root/state").is_none())
+        drop_tree(root)
+    }
+}
+
+test "a clean exit leaves no report and a stalled child leaves a freeze report" {
+    provide { std.sys.Host } {
+        let root = shipping_scratch("freeze")
+        assert(supervise(["true"], "$root/clean", "$root/state", CRASH_STALL_NS)? == 0u8)
+        assert(crash_pending("$root/state").is_none())
+        let script = "echo 1 > \"$$HEMAFORM_SUPERVISED/beat\"; sleep 3"
+        let _ = supervise(["sh", "-c", script], "$root/stalled", "$root/state", 1_000_000_000)?
+        assert(crash_pending("$root/state") is .Some(report) && report.kind == "Freeze")
+        drop_tree(root)
+    }
+}

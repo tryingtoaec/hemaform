@@ -1,0 +1,174 @@
+namespace studio
+
+priv const EXPLORE_DEPTH: u64 = 9
+priv const EXPLORE_SLOW_NS: u64 = 100000000
+priv const EXPLORE_HEAVY_NS: u64 = 120000000
+priv const EXPLORE_HOME_PRESSES: u64 = 3
+priv const EXPLORE_SKIPPED: [str; 6] = ["Quit", "Quit Hemaform", "Print…", "Record", "Open in browser", "Reference view"]
+
+priv struct Walk { model: str, cfg: PlayConfig, seed: u64, prelude: Vec<str>, skip: Set<str> }
+
+priv struct Visit { live: Vec<str> = [], heavy: str = "", done: u64 = 0, hash: u64 = 0, path: Vec<str> = [], actions: Vec<str> = [], flaws: Vec<(str, str, Vec<str>)> = [], tried: u64 = 0 }
+
+priv fn explore_mix(h: u64, text: str) -> u64 {
+    let out = h
+    for i in 0..text.len() { out = (out ^ text.byte(i).to_u64()).wrapping_mul(1099511628211) }
+    out
+}
+
+priv fn explore_random(mut seed: u64) -> u64 {
+    seed = (seed % 2147483647 * 48271 + 1) % 2147483647
+    seed
+}
+
+priv fn explore_hash(p: Player) -> u64 {
+    let h = explore_mix(14695981039346656037, snapshot_text(p.scene))
+    let typing = if p.s.chrome.keys.typing is .Some(_) { 1u64 } else { 0u64 }
+    let drafted = if p.s.draw.anchor is .Some(_) { 1u64 } else { 0u64 }
+    explore_mix(h, "${tool_title(p.s)}|${remote_mode(p.s.cam.mode)}|${p.s.cam.selected}|${p.s.picks.ids.len()}|${p.s.doc.epoch}|${p.s.chrome.menu}|${p.s.chrome.editing}|$typing|$drafted|${p.s.draw.trail.len()}|${p.s.cam.zoom}|${p.s.cam.level}|${p.s.notices.text}|${p.scene.focused() == ui.Id.none()}|${p.s.chrome.look.light}")
+}
+
+priv fn explore_home(s: Studio) -> bool {
+    files_home(s) || s.tool == .Navigate && !dialog_open(s) && s.chrome.menu == "" && s.chrome.context is .None && s.chrome.keys.typing is .None && s.chrome.editing == "" && s.draw.anchor is .None
+}
+
+priv fn explore_chord(key: ui.KeyIn, mods: ui.Mods) -> str {
+    let name = match key {
+        .Tab => "Tab", .Enter => "Enter", .Escape => "Escape", .Backspace => "Backspace", .Space => "Space", .Delete => "Delete",
+        .Home => "Home", .End => "End", .PageUp => "PageUp", .PageDown => "PageDown",
+        .Left => "Left", .Right => "Right", .Up => "Up", .Down => "Down",
+        .F { n } => "F$n",
+        .Char { ch } => if ch > 32u32 && ch < 127u32 && ch != 34u32 {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(ch.to_u64().to_u8())
+            remote_text(b.view_of())
+        } else { "" },
+        .Hotkey { .. } => "",
+    }
+    if name == "" { return "" }
+    let out = ""
+    if mods.cmd || mods.ctrl { out.push("ctrl+") }
+    if mods.shift { out.push("shift+") }
+    if mods.opt { out.push("alt+") }
+    out.push(name)
+    move out
+}
+
+priv fn explore_actions(p: Player, start: u64) -> Vec<str> {
+    let seed = start
+    let out: Vec<str> = []
+    for c in controls_of(p.scene) {
+        if (c.flags & ui.DISABLED) != 0u8 || c.name == "" { continue }
+        let banned = false
+        for word in EXPLORE_SKIPPED { if c.label == word { banned = true } }
+        if banned || c.label.contains("\"") { continue }
+        out.push("click \"@${c.name}\"")
+    }
+    for bind in p.scene.slab.v.decl.keys {
+        let chord = explore_chord(bind.key, bind.mods)
+        if chord != "" && chord != "ctrl+q" && chord != "ctrl+Q" { out.push("key $chord") }
+    }
+    out.push("key Tab")
+    out.push("key Enter")
+    out.push("key Escape")
+    if !files_home(p.s) && p.s.cam.mode == .Plan && !dialog_open(p.s) {
+        out.push("click ~1000,1000")
+        out.push("click ~4000,2500")
+        out.push("click ~0,0")
+        out.push("dblclick ~2000,0")
+        out.push("drag ~1000,1000 ~5000,4000")
+        out.push("click ~2500,0 right")
+    }
+    if p.s.chrome.editing != "" || p.s.chrome.keys.typing is .Some(_) || p.s.draw.anchor is .Some(_) {
+        out.push("text 1200")
+        out.push("text sofa")
+    }
+    for i in 0..out.len() {
+        seed = explore_random(mut seed)
+        let j = i + seed % (out.len() - i)
+        let held = out[i].clone()
+        out[i] = out[j].clone()
+        out[j] = held
+    }
+    move out
+}
+
+priv fn explore_run(mut p: Player, line: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, trace.Gpu } {
+    let _ = play_command(mut p, line)
+}
+
+priv fn explore_flaw(mut v: Visit, kind: str, move what: str, path: [str], action: str) {
+    let script: Vec<str> = [s.clone() for s in path]
+    if action != "" { script.push(action.clone()) }
+    v.flaws.push((kind.clone(), move what, move script))
+}
+
+priv fn explore_visit(walk: Walk, path: [str], actions: [str], mut v: Visit) needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, trace.Gpu } fails { std.sys.IoError, std.Malformed, std.json.Bad, hemaform.BuildingError } {
+    let studio = play_studio(walk.model, "", walk.cfg)?
+    let p = play_open(move studio, walk.cfg)
+    defer play_close(move p)
+    for line in walk.prelude { explore_run(mut p, line) }
+    for line in path { explore_run(mut p, line) }
+    if actions.is_empty() {
+        v.hash = explore_hash(p)
+        v.actions = explore_actions(p, walk.seed + v.hash % 1000000)
+        let found: Vec<Flaw> = []
+        inspect_frame(p.s, p.scene, mut found)
+        for f in found { explore_flaw(mut v, f.kind, f.what.clone(), path, "") }
+        return
+    }
+    let before = explore_hash(p)
+    let model = std.json.encode(p.s.doc.building)
+    let opened = p.s.doc.path.clone()
+    for i in 0..actions.len() {
+        v.done = i + 1
+        let action = actions[i].clone()
+        let key = "${std.text.join([s.clone() for s in path], ";")};$action"
+        if walk.skip.contains(key) { continue }
+        std.sys.Stdio.eprintln("T\t$key")
+        let notice = p.s.notices.text.clone()
+        let epoch = p.s.doc.epoch
+        p.slowest_ns = 0
+        let spent = std.perf.now_ns()
+        explore_run(mut p, action)
+        if std.perf.now_ns() - spent > EXPLORE_HEAVY_NS { v.heavy = action.clone() }
+        v.tried += 1
+        if p.slowest_ns > EXPLORE_SLOW_NS { explore_flaw(mut v, "slow", "\"${action.replace("\"", "")}\" takes over 100 ms", path, action) }
+        let after = explore_hash(p)
+        if after == before {
+            if p.s.notices.text == notice && action.starts_with("click \"@") {
+                explore_flaw(mut v, "dead", "${action.replace("\"", "")} does nothing", path, action)
+            }
+            continue
+        }
+        if action.starts_with("click \"@") { v.live.push(action.clone()) }
+        v.hash = after
+        v.path = [s.clone() for s in path]
+        v.path.push(action.clone())
+        v.actions = explore_actions(p, walk.seed + after % 1000000)
+        let found: Vec<Flaw> = []
+        inspect_frame(p.s, p.scene, mut found)
+        for f in found { explore_flaw(mut v, f.kind, f.what.clone(), path, action) }
+        if p.s.doc.epoch != epoch && !play_valid(p.s) { explore_flaw(mut v, "model", "the model no longer validates", path, action) }
+        let changed = p.s.doc.epoch != epoch && p.s.doc.path == opened && !action.starts_with("dblclick") && std.json.encode(p.s.doc.building) != model
+        if changed && action != "key ctrl+z" && action != "key ctrl+y" && action != "key ctrl+shift+z" && !action.contains("Undo") && !action.contains("Redo") && !action.contains("Open") && !action.contains("Revert") {
+            let undone = p.s.doc.cursor
+            if undone > 0 {
+                let cmds = play_on(mut p.s, .Undo, ui.Cmds.new<Msg>())
+                if std.json.encode(p.s.doc.building) != model { explore_flaw(mut v, "undo", "one undo does not restore the model after ${action.replace("\"", "")}", path, action) }
+                let restored = play_on(mut p.s, .Redo, ui.Cmds.new<Msg>())
+            }
+        }
+        if !explore_home(p.s) {
+            for _ in 0..EXPLORE_HOME_PRESSES {
+                if explore_home(p.s) { break }
+                explore_run(mut p, "key Escape")
+            }
+            if !explore_home(p.s) {
+                let held = if p.s.tool != .Navigate { "tool" } else if dialog_open(p.s) { "dialog" } else if p.s.chrome.menu != "" || p.s.chrome.context is .Some(_) { "menu" } else { "text field" }
+                explore_flaw(mut v, "trap", "three Escapes do not leave the $held after ${action.replace("\"", "")}", path, action)
+            }
+        }
+        return
+    }
+}

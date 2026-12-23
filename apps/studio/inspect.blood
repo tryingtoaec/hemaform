@@ -1,0 +1,303 @@
+namespace studio
+
+priv const ROLE_BUTTON: u8 = 7u8
+priv const ROLE_FIELD: u8 = 8u8
+priv const ROLE_SWITCH: u8 = 9u8
+priv const INSPECT_MIN_HIT: f32 = 20.0
+priv const INSPECT_SLACK: f32 = 1.5
+priv const INSPECT_CONTRAST: f32 = 3.0
+priv const SNAPSHOT_MOVE: f32 = 12.0
+
+priv struct Flaw { kind: str, what: str }
+
+@derive(Copy)
+priv struct Patch { x: f32, y: f32, w: f32, h: f32 }
+
+priv struct Control { role: u8, flags: u8, name: str, label: str, rect: Patch }
+
+priv fn patch_of(r: ui.Rect) -> Patch { Patch { x: r.x, y: r.y, w: r.w, h: r.h } }
+
+priv fn patch_and(a: Patch, b: Patch) -> Patch {
+    let x = std.num.max(a.x, b.x)
+    let y = std.num.max(a.y, b.y)
+    Patch { x, y, w: std.num.max(0.0f32, std.num.min(a.x + a.w, b.x + b.w) - x), h: std.num.max(0.0f32, std.num.min(a.y + a.h, b.y + b.h) - y) }
+}
+
+priv fn patch_near(a: Patch, b: Patch, slack: f32) -> bool {
+    std.num.max(a.x - b.x, b.x - a.x) <= slack && std.num.max(a.y - b.y, b.y - a.y) <= slack
+        && std.num.max(a.w - b.w, b.w - a.w) <= slack && std.num.max(a.h - b.h, b.h - a.h) <= slack
+}
+
+priv fn controls_of(scene: ui.Scene<Msg>) -> Vec<Control> {
+    let nodes = remote_nodes(scene)
+    let seen: Map<str, u64> = Map.new()
+    let out: Vec<Control> = []
+    for n in nodes {
+        if n.w <= 0.0 || n.h <= 0.0 { continue }
+        let ordinal = (seen.lookup(n.label.clone()) ?? 0) + 1
+        seen.insert(n.label.clone(), ordinal)
+        if n.role != ROLE_BUTTON && n.role != ROLE_FIELD && n.role != ROLE_SWITCH { continue }
+        let name = if n.label == "" { "" } else if ordinal == 1 { n.label.clone() } else { "${n.label}#$ordinal" }
+        out.push(Control { role: n.role, flags: n.flags, name, label: n.label.clone(), rect: Patch { x: n.x, y: n.y, w: n.w, h: n.h } })
+    }
+    let decl = scene.slab.v.decl
+    for h in scene.slab.out.hits {
+        let at = h.node.to_u64()
+        if at >= decl.len() || decl.msg[at] is .None || h.at.w >= scene.vp().w * 0.5 { continue }
+        let held = false
+        for c in out { if patch_near(c.rect, patch_of(h.at), 1.5) { held = true } }
+        let text = node_text(decl, at)
+        if held || text == "" || text.contains("\n") { continue }
+        out.push(Control { role: ROLE_BUTTON, flags: 0u8, name: text.clone(), label: text.clone(), rect: patch_of(h.at) })
+    }
+    move out
+}
+
+priv fn node_text(decl: ui.engine.Decl, i: u64) -> str {
+    let end = std.num.min(decl.end[i].to_u64(), decl.len())
+    for j in i..end {
+        if decl.text_len[j] == 0u32 { continue }
+        let from = decl.text_at[j].to_u64()
+        let to = from + decl.text_len[j].to_u64()
+        if to <= decl.bytes.len() { return remote_text(decl.bytes.view_of()[from..to]) }
+    }
+    ""
+}
+
+priv fn scrolled(decl: ui.engine.Decl, i: u64) -> bool {
+    let at = i
+    for _ in 0..64 {
+        let up = decl.parent[at].to_u64()
+        if up >= decl.len() || up == at { return false }
+        if decl.kind[up] is .Scroll || decl.kind[up] is .List { return true }
+        at = up
+    }
+    false
+}
+
+priv fn ancestry(decl: ui.engine.Decl, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = [i]
+    let at = i
+    for _ in 0..64 {
+        let up = decl.parent[at].to_u64()
+        if up >= decl.len() || up == at { break }
+        out.push(up)
+        at = up
+    }
+    move out
+}
+
+
+
+priv fn luminance(r: f32, g: f32, b: f32) -> f32 { 0.2126 * r + 0.7152 * g + 0.0722 * b }
+
+priv fn contrast_of(decl: ui.engine.Decl, shown: ui.engine.Shown, i: u64) -> Option<f32> {
+    let path = ancestry(decl, i)
+    let ink: Option<ui.Color> = .None
+    for at in path {
+        if shown.style[at].color is .Some(c) && c.a > 0.0 { ink = .Some(c); break }
+    }
+    let .Some(fg) = ink else { return .None }
+    let known = false
+    let br: f32 = 0.0
+    let bg: f32 = 0.0
+    let bb: f32 = 0.0
+    for k in 0..path.len() {
+        let at = path[path.len() - 1 - k]
+        let .Some(c) = shown.style[at].bg else { continue }
+        if c.a >= 0.9 { br = c.r; bg = c.g; bb = c.b; known = true }
+        else if known { br += (c.r - br) * c.a; bg += (c.g - bg) * c.a; bb += (c.b - bb) * c.a }
+    }
+    if !known { return .None }
+    let r = br + (fg.r - br) * fg.a
+    let g = bg + (fg.g - bg) * fg.a
+    let b = bb + (fg.b - bb) * fg.a
+    let one = luminance(r, g, b)
+    let two = luminance(br, bg, bb)
+    .Some((std.num.max(one, two) + 0.05) / (std.num.min(one, two) + 0.05))
+}
+
+priv fn flaw(mut out: Vec<Flaw>, kind: str, move what: str) {
+    for f in out { if f.kind == kind && f.what == what { return } }
+    out.push(Flaw { kind: kind.clone(), what: move what })
+}
+
+priv fn inspect_text(scene: ui.Scene<Msg>, mut out: Vec<Flaw>) {
+    let decl = scene.slab.v.decl
+    let shown = scene.slab.shown
+    let count = std.num.min(decl.len(), shown.presented.len())
+    for i in 0..count {
+        if decl.text_len[i] == 0u32 || shown.alpha[i] < 0.6 || shown.id[i] != decl.id[i] { continue }
+        if shown.style[i].color is .Some(own) && own.a == 0.0 { continue }
+        let r = patch_of(shown.presented[i])
+        if r.w <= 0.0 || r.h <= 0.0 { continue }
+        let font = decl.font[i]
+        let need = ui.engine.TextSystem.line(PlayText {}, font, decl.bytes, decl.text_at[i], decl.text_len[i]).w
+        let text = node_text(decl, i)
+        if text == "" { continue }
+        let in_scroll = scrolled(decl, i)
+        if r.h < play_size(font) * PLAY_LINE * 1.6 && need > r.w + INSPECT_SLACK { flaw(mut out, "text-cut", "\"$text\" does not fit its box") }
+        let seen = patch_and(r, patch_of(shown.clip[i]))
+        if !in_scroll && seen.w > 0.0 && (seen.w < std.num.min(r.w, need) - INSPECT_SLACK || seen.h < r.h * 0.75) { flaw(mut out, "text-clipped", "\"$text\" is clipped") }
+        if contrast_of(decl, shown, i) is .Some(ratio) && ratio < INSPECT_CONTRAST {
+            flaw(mut out, "contrast", "\"$text\" has contrast under ${INSPECT_CONTRAST.to_i64()}:1")
+        }
+    }
+}
+
+priv fn inspect_controls(s: Studio, scene: ui.Scene<Msg>, mut out: Vec<Flaw>) {
+    let decl = scene.slab.v.decl
+    let hits = scene.slab.out.hits
+    let view = scene.vp()
+    let window = Patch { x: 0.0, y: 0.0, w: view.w, h: view.h }
+    for c in controls_of(scene) {
+        let name = if c.name == "" { "unnamed ${if c.role == ROLE_FIELD { "field" } else { "button" }}" } else { c.name.clone() }
+        let shield = c.rect.w >= view.w && c.rect.h >= view.h
+        if c.name == "" && !shield && c.rect.w > 8.0 { flaw(mut out, "unnamed", "a ${c.rect.w.round().to_i64()}x${c.rect.h.round().to_i64()} control has no accessible name") }
+        if shield { continue }
+        let own: Option<u64> = .None
+        for k in 0..hits.len() { if patch_near(patch_of(hits[k].at), c.rect, 0.75) { own = .Some(k) } }
+        if (c.flags & ui.DISABLED) != 0u8 { continue }
+        let .Some(k) = own else { continue }
+        let node = hits[k].node.to_u64()
+        let in_scroll = node < decl.len() && scrolled(decl, node)
+        let seen = patch_and(patch_and(c.rect, hit_area(hits[k])), window)
+        if !in_scroll && !patch_near(patch_and(c.rect, window), c.rect, 1.0) { flaw(mut out, "offscreen", "$name leaves the window") }
+        if seen.w <= 0.0 || seen.h <= 0.0 { continue }
+        if !in_scroll && c.role == ROLE_BUTTON && (c.rect.w < INSPECT_MIN_HIT || c.rect.h < INSPECT_MIN_HIT) { flaw(mut out, "tiny", "$name is smaller than 20 points") }
+        let cx = seen.x + seen.w * 0.5
+        let cy = seen.y + seen.h * 0.5
+        let top = hit_top(hits, cx, cy) ?? k
+        if top != k && hits[top].overlay == hits[k].overlay {
+            let other = hits[top].node.to_u64()
+            if other < decl.len() && node < decl.len() && !(other >= node && other < decl.end[node].to_u64()) && !(node >= other && node < decl.end[other].to_u64()) {
+                let above = node_text(decl, other)
+                flaw(mut out, "covered", "$name is under ${if above == "" { "another surface" } else { above.clone() }}")
+            }
+        }
+    }
+}
+
+priv fn inspect_surfaces(scene: ui.Scene<Msg>, mut out: Vec<Flaw>) {
+    let decl = scene.slab.v.decl
+    let shown = scene.slab.shown
+    let hits = scene.slab.out.hits
+    let found: Vec<u64> = []
+    let count = std.num.min(decl.len(), shown.presented.len())
+    let i = 0u64
+    while i < count {
+        let st = shown.style[i]
+        let r = shown.presented[i]
+        let solid = if st.bg is .Some(c) { c.a >= 0.85 } else { false }
+        if solid && st.radius > 0.0 && r.w >= 80.0 && r.h >= 28.0 && shown.alpha[i] > 0.5 && shown.id[i] == decl.id[i] {
+            let over = false
+            for h in hits { if h.overlay && h.node.to_u64() >= i && h.node.to_u64() < decl.end[i].to_u64() { over = true } }
+            if !over { found.push(i) }
+            i = std.num.max(decl.end[i].to_u64(), i + 1)
+            continue
+        }
+        i += 1
+    }
+    for a in 0..found.len() {
+        for b in a + 1..found.len() {
+            let both = patch_and(patch_of(shown.presented[found[a]]), patch_of(shown.presented[found[b]]))
+            if both.w > 2.0 && both.h > 2.0 {
+                flaw(mut out, "overlap", "surface \"${node_text(decl, found[a])}\" overlaps \"${node_text(decl, found[b])}\"")
+            }
+        }
+    }
+}
+
+priv fn inspect_focus(scene: ui.Scene<Msg>, mut out: Vec<Flaw>) {
+    let id = scene.focused()
+    if id.is_none() { return }
+    let .Some(r) = scene.rect_of(id) else { flaw(mut out, "focus", "focus stays on a control that is gone"); return }
+    let view = scene.vp()
+    if r.x + r.w <= 0.0 || r.y + r.h <= 0.0 || r.x >= view.w || r.y >= view.h { flaw(mut out, "focus", "focus is outside the window") }
+}
+
+priv fn inspect_disabled(scene: ui.Scene<Msg>, mut out: Vec<Flaw>) {
+    for n in remote_nodes(scene) {
+        if (n.flags & ui.DISABLED) == 0u8 || n.role != ROLE_BUTTON || n.label == "" { continue }
+        if n.value == "" { flaw(mut out, "disabled", "${n.label} is disabled without saying why") }
+    }
+}
+
+priv fn inspect_frame(s: Studio, scene: ui.Scene<Msg>, mut out: Vec<Flaw>) {
+    inspect_text(scene, mut out)
+    inspect_controls(s, scene, mut out)
+    inspect_surfaces(scene, mut out)
+    inspect_focus(scene, mut out)
+    inspect_disabled(scene, mut out)
+}
+
+priv fn snapshot_text(scene: ui.Scene<Msg>) -> str {
+    let out = ""
+    for n in remote_nodes(scene) {
+        if (n.label == "" && n.value == "") || n.w <= 0.0 || n.h <= 0.0 { continue }
+        out.push("${n.role}|${n.label}|${n.value}\t${n.x.round().to_i64()} ${n.y.round().to_i64()} ${n.w.round().to_i64()} ${n.h.round().to_i64()}\n")
+    }
+    move out
+}
+
+priv fn snapshot_rows(text: str) -> Vec<(str, Patch)> {
+    let out: Vec<(str, Patch)> = []
+    for line in text.split("\n") {
+        let parts = line.split("\t")
+        if parts.len() != 2 { continue }
+        let n: Vec<f32> = [remote_number(w.clone()) ?? 0.0 for w in parts[1].split(" ")]
+        if n.len() == 4 { out.push((parts[0].clone(), Patch { x: n[0], y: n[1], w: n[2], h: n[3] })) }
+    }
+    move out
+}
+
+priv fn snapshot_diff(expected: str, got: str) -> str {
+    let want = snapshot_rows(expected)
+    let have = snapshot_rows(got)
+    let used: Vec<bool> = Vec.filled(have.len(), false)
+    let out = ""
+    let lines = 0u64
+    for i in 0..want.len() {
+        let best: Option<u64> = .None
+        for j in 0..have.len() {
+            if used[j] || have[j].0 != want[i].0 { continue }
+            if best.is_none() { best = .Some(j) }
+            if patch_near(have[j].1, want[i].1, SNAPSHOT_MOVE) { best = .Some(j); break }
+        }
+        if best is .Some(j) {
+            used[j] = true
+            if !patch_near(have[j].1, want[i].1, SNAPSHOT_MOVE) && lines < 20 {
+                let a = want[i].1
+                let b = have[j].1
+                out.push("    moved ${want[i].0}: ${a.x} ${a.y} ${a.w}x${a.h} -> ${b.x} ${b.y} ${b.w}x${b.h}\n")
+                lines += 1
+            }
+        } else if lines < 20 {
+            out.push("    gone  ${want[i].0}\n")
+            lines += 1
+        }
+    }
+    for j in 0..have.len() {
+        if !used[j] && lines < 20 {
+            out.push("    new   ${have[j].0}\n")
+            lines += 1
+        }
+    }
+    move out
+}
+
+priv fn hit_area(h: ui.engine.Hit) -> Patch {
+    if h.clip.w <= 0.0 || h.clip.h <= 0.0 { patch_of(h.at) } else { patch_and(patch_of(h.at), patch_of(h.clip)) }
+}
+
+priv fn patch_holds(p: Patch, x: f32, y: f32) -> bool { x >= p.x && y >= p.y && x < p.x + p.w && y < p.y + p.h }
+
+priv fn hit_top(hits: Vec<ui.engine.Hit>, x: f32, y: f32) -> Option<u64> {
+    let under: Option<u64> = .None
+    let above: Option<u64> = .None
+    for k in 0..hits.len() {
+        if !patch_holds(hit_area(hits[k]), x, y) { continue }
+        if hits[k].overlay { above = .Some(k) } else { under = .Some(k) }
+    }
+    if above is .Some(k) { .Some(k) } else { under }
+}

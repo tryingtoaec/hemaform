@@ -1,0 +1,297 @@
+namespace studio
+
+priv const SHIP_WIDTH: f32 = 520.0
+
+@derive(Copy, Eq)
+priv enum ShipCard { None, About, Update, Crash, Settings }
+
+pub struct Shipping {
+    card: ShipCard = .None,
+    consent: Option<bool> = .None,
+    release: Release = Release {},
+    report: Option<Report> = .None,
+    reading: bool = false,
+    message: str = "",
+    previous: str = "",
+    installed: bool = false,
+    waiting: bool = false,
+    path: str = "",
+    confirming: bool = false,
+    fresh_shaders: bool = false,
+    warming: bool = false,
+}
+
+@derive(Copy)
+pub enum ShipEvent { About, Settings, Close, Allow { on: bool }, Check, Install, Skip, Rollback, Page, Read, Send, Forget, Recover { slot: u64 }, Export, Import, Reset }
+
+priv fn ship_busy(outcome: str) -> bool { outcome == "Checking" || outcome == "Downloading" }
+
+priv fn ship_look(mut s: Studio, p: Places) needs { std.sys.Fs, std.sys.Process } {
+    s.ship.previous = linked_version(p, "previous") ?? ""
+    let folder = try { files_parent(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => "" }
+    s.ship.installed = installed_at(p, folder)
+}
+
+priv fn ship_run(mut s: Studio, verb: str) needs { std.sys.Fs, std.sys.Process } {
+    let binary = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return }
+    s.ship.release.outcome = if verb == "--check-update" { "Checking" } else { "Downloading" }
+    s.ship.waiting = run_detached([move binary, verb.clone()])
+    if !s.ship.waiting { s.ship.message = "Could not start the update" }
+}
+
+priv fn ship_offers(s: Studio) -> bool {
+    s.ship.release.outcome == "available" && s.ship.release.version != s.ship.release.skipped
+        && update_newer(s.ship.release.version, hemaform.VERSION)
+}
+
+priv fn ship_start(mut s: Studio, interactive: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !interactive { return }
+    let .Some(p) = places_here() else { return }
+    s.ship.consent = update_consent(p.config)
+    s.ship.release = update_read(p.state)
+    s.ship.report = crash_pending(p.state)
+    s.ship.fresh_shaders = !there("${p.state}/shaders-${hemaform.VERSION}")
+    s.ship.path = "${files_documents(files_user())}/hemaform-settings.json"
+    ship_look(mut s, p)
+    if ship_busy(s.ship.release.outcome) { s.ship.release.outcome = "" }
+    if update_due(s.ship.consent, s.ship.release.checked_at, std.time.wall_ns()) { ship_run(mut s, "--check-update") }
+    s.ship.card = if !s.ship.report.is_none() { .Crash }
+        else if ship_offers(s) { .Update }
+        else { .None }
+}
+
+priv fn ship_poll(mut s: Studio) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !s.ship.waiting { return false }
+    let .Some(p) = places_here() else { return false }
+    let release = update_read(p.state)
+    if ship_busy(release.outcome) || release.outcome == s.ship.release.outcome { return false }
+    let checked = s.ship.release.outcome == "Checking"
+    s.ship.release = move release
+    s.ship.waiting = false
+    ship_look(mut s, p)
+    if checked && ship_offers(s) && s.ship.card == .None { s.ship.card = .Update }
+    true
+}
+
+priv fn ship_shaders(mut s: Studio, building: bool) needs { std.sys.Fs, std.sys.Env } {
+    if !s.ship.fresh_shaders { return }
+    if building { s.ship.warming = true; return }
+    if !s.ship.warming { return }
+    s.ship.warming = false
+    s.ship.fresh_shaders = false
+    let state = files_state_dir()
+    try {
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.write_text("$state/shaders-${hemaform.VERSION}", "ready\n")?
+    } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn ship_reload(mut s: Studio) needs { std.sys.Fs, std.sys.Env } {
+    preferences_apply(mut s, Preferences {})
+    s.chrome.keys = Keys {}
+    s.chrome.look = look_clean(Look { toured: true })
+    load_preferences(mut s)
+    look_load(mut s)
+    s.notices.coach.first_run = false
+}
+
+priv fn ship_update(mut s: Studio, event: ShipEvent, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(p) = places_here() else { s.notices.text = "Set HOME to use this"; return }
+    if !(event is .Reset) { s.ship.confirming = false }
+    match event {
+        .About => {
+            s.ship.consent = update_consent(p.config)
+            s.ship.release = update_read(p.state)
+            s.ship.message = ""
+            ship_look(mut s, p)
+            s.ship.card = .About
+        },
+        .Settings => {
+            if s.ship.path == "" { s.ship.path = "${files_documents(files_user())}/hemaform-settings.json" }
+            s.ship.message = ""
+            s.ship.card = .Settings
+        },
+        .Close => { s.ship.card = .None; s.ship.reading = false },
+        .Allow { on } => {
+            s.ship.consent = .Some(on)
+            if !update_allow(p.config, on) { s.ship.message = "The choice could not be saved" }
+        },
+        .Check => { s.ship.message = ""; ship_run(mut s, "--check-update"); s.ship.card = .Update },
+        .Install => ship_run(mut s, "--apply-update"),
+        .Skip => {
+            s.ship.release.skipped = s.ship.release.version.clone()
+            update_store(p.state, s.ship.release)
+            s.ship.card = .None
+        },
+        .Rollback => {
+            match install_rollback(p) {
+                .Ok(version) => s.ship.message = "Returned to $version. Restart Hemaform to use it",
+                .Err(why) => s.ship.message = why.clone(),
+            }
+            ship_look(mut s, p)
+        },
+        .Page => { let _ = run_detached(["xdg-open", s.ship.release.page.clone()]) },
+        .Read => s.ship.reading = true,
+        .Send => if s.ship.report is .Some(report) {
+            if !run_detached(["xdg-open", crash_issue_url(report)]) { s.ship.message = "Could not open the browser" }
+        },
+        .Forget => { crash_seen(p.state); s.ship.report = .None; s.ship.card = .None; s.ship.reading = false },
+        .Recover { slot } => {
+            crash_seen(p.state)
+            s.ship.card = .None
+            cmds.send(.FileEvent { event: .Recover { slot } })
+        },
+        .Export => s.ship.message = match settings_export(p, s.ship.path) {
+            .Ok(count) => "Saved $count settings files to ${s.ship.path}",
+            .Err(why) => why.clone(),
+        },
+        .Import => match settings_import(p, s.ship.path) {
+            .Ok(count) => { ship_reload(mut s); s.ship.message = "Loaded $count settings files" },
+            .Err(why) => s.ship.message = why.clone(),
+        },
+        .Reset => {
+            if !s.ship.confirming {
+                s.ship.confirming = true
+                s.ship.message = "Press Reset again to restore every default"
+                return
+            }
+            s.ship.confirming = false
+            match settings_reset(p) {
+                .Ok(backup) => { ship_reload(mut s); s.ship.message = "Defaults restored. The earlier settings are in $backup" },
+                .Err(why) => s.ship.message = why.clone(),
+            }
+        },
+    }
+}
+
+priv fn ship_action(mut v: ui.View<Msg>, look: FilesStyles, key: str, title: str, width: f32, primary: bool, event: ShipEvent) {
+    v.button_box(key, title, .Fixed { pt: width }, .Fixed { pt: 28.0 }, if primary { look.primary } else { look.plain }, Msg.Ship { event })
+}
+
+priv fn ship_text(mut v: ui.View<Msg>, look: FilesStyles, key: str, text: str) {
+    v.row(key, ui.Box {}) { mut v => v.text_box("text", text, .Fill, .Hug, look.st.context) }
+}
+
+priv fn ship_lines(mut v: ui.View<Msg>, look: FilesStyles, text: str, height: f32) {
+    v.scroll("lines", ui.Box { h: .Fixed { pt: height }, gap: 4.0 }) { mut v =>
+        let at: u64 = 0
+        for line in text.lines() {
+            v.row_at("line", at, ui.Box {}) { mut v => v.text_box("text", line, .Fill, .Hug, look.st.label) }
+            at += 1
+        }
+    }
+}
+
+priv fn ship_update_card(s: Studio, mut v: ui.View<Msg>, look: FilesStyles, tall: f32) {
+    let release = s.ship.release
+    if release.outcome == "Checking" {
+        v.text("title", "Checking for updates…", look.st.title)
+    } else if release.outcome == "Downloading" {
+        v.text("title", "Downloading and checking ${release.version}…", look.st.title)
+        ship_text(mut v, look, "body", "You can keep working. The running version is not touched.")
+    } else if release.outcome == "installed" {
+        v.text("title", "Installed ${release.version}", look.st.title)
+        ship_text(mut v, look, "body", "Restart Hemaform to use it. ${hemaform.VERSION} is kept in case you want it back.")
+    } else if release.outcome == "current" {
+        v.text("title", "Hemaform ${hemaform.VERSION} is up to date", look.st.title)
+    } else if ship_offers(s) || update_newer(release.version, hemaform.VERSION) {
+        v.text("title", "Hemaform ${release.version} is available", look.st.title)
+        ship_lines(mut v, look, release.notes, tall)
+        if release.outcome != "available" && release.outcome != "" { v.text("failed", release.outcome, look.warn) }
+    } else {
+        v.text("title", "Updates", look.st.title)
+        ship_text(mut v, look, "body", if release.outcome == "" { "Not checked yet." } else { release.outcome })
+    }
+    v.row("actions", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0 }) { mut v =>
+        let offering = update_newer(release.version, hemaform.VERSION) && !ship_busy(release.outcome) && release.outcome != "installed"
+        if offering { ship_action(mut v, look, "skip", "Skip this version", 128.0, false, .Skip) }
+        v.rect("spring", ui.Box { w: .Fill })
+        ship_action(mut v, look, "close", if offering { "Later" } else { "Close" }, 80.0, false, .Close)
+        if offering && s.ship.installed { ship_action(mut v, look, "install", "Install", 80.0, true, .Install) }
+        if offering && !s.ship.installed { ship_action(mut v, look, "page", "Open release page", 144.0, true, .Page) }
+    }
+}
+
+priv fn ship_view(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32) {
+    if s.ship.card == .None && !s.ship.warming { return }
+    let look = files_styles(mut v)
+    if s.ship.card == .None {
+        v.stack("warming", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 }, pad: ui.Insets { left: std.num.max(8.0, (w - 460.0) * 0.5), top: h - 72.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.col("chip", ui.Box { w: .Fixed { pt: 460.0 }, style: look.card }.with_pad_all(10.0)) { mut v =>
+                ship_text(mut v, look, "text", "Preparing graphics shaders for this computer, once. The 3D view is a plain preview until then.")
+            }
+        }
+        return
+    }
+    v.stack("shipping", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 0.0 } }) { mut v =>
+        ship_dialog(s, mut v, look, w, h)
+    }
+}
+
+priv fn ship_dialog(s: Studio, mut v: ui.View<Msg>, look: FilesStyles, w: f32, h: f32) {
+    let width = std.num.min(SHIP_WIDTH, w - 32.0)
+    let tall = std.num.clamp(h - 360.0, 80.0, 260.0)
+    v.stack("scrim", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: look.scrim }) { mut v =>
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.rect("top", ui.Box { h: .Fixed { pt: std.num.clamp(h * 0.08, 8.0, 80.0) } })
+            v.row("middle", ui.Box { w: .Hug }) { mut v =>
+                v.col("card", ui.Box { w: .Fixed { pt: width }, gap: 8.0, style: look.card }.with_pad_all(16.0)) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, .Ship { event: .Close })
+                    match s.ship.card {
+                        .About => {
+                            v.text("title", "Hemaform ${hemaform.VERSION}", look.st.title)
+                            ship_text(mut v, look, "build", "Commit ${hemaform.BUILD_COMMIT}, ${hemaform.BUILD_DATE}. File format ${hemaform.FORMAT}.")
+                            ship_text(mut v, look, "license", "Parametric CAD and BIM. Free software under GPL-3.0. github.com/tryingtoaec/hemaform")
+                            ship_text(mut v, look, "privacy", "No telemetry. With daily checks on, Hemaform asks GitHub for the latest release and sends nothing else.")
+                            v.text("message", s.ship.message, look.warn)
+                            v.row("checks", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0 }) { mut v =>
+                                let on = s.ship.consent == .Some(true)
+                                ship_action(mut v, look, "daily", if on { "Daily checks: on" } else { "Daily checks: off" }, 144.0, false, .Allow { on: !on })
+                                ship_action(mut v, look, "check", "Check now", 96.0, false, .Check)
+                                if s.ship.previous != "" { ship_action(mut v, look, "rollback", "Roll back to ${s.ship.previous}", 160.0, false, .Rollback) }
+                            }
+                            v.row("actions", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0 }) { mut v =>
+                                ship_action(mut v, look, "settings", "Export or reset settings…", 200.0, false, .Settings)
+                                v.rect("spring", ui.Box { w: .Fill })
+                                ship_action(mut v, look, "close", "Close", 80.0, true, .Close)
+                            }
+                        },
+                        .Update => ship_update_card(s, mut v, look, tall),
+                        .Crash => if s.ship.report is .Some(report) {
+                            v.text("title", if report.kind == "Freeze" { "Hemaform stopped responding last time" } else { "Hemaform closed unexpectedly last time" }, look.st.title)
+                            ship_text(mut v, look, "body", "The report holds the version, the hardware, the names of the last actions and the error. It holds nothing from your model and is sent only if you submit it on GitHub.")
+                            if s.ship.reading { ship_lines(mut v, look, crash_report_text(report), tall) }
+                            v.text("message", s.ship.message, look.warn)
+                            v.row("report", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0 }) { mut v =>
+                                if !s.ship.reading { ship_action(mut v, look, "read", "Read the report", 128.0, false, .Read) }
+                                ship_action(mut v, look, "send", "Report on GitHub…", 144.0, false, .Send)
+                            }
+                            v.row("actions", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0 }) { mut v =>
+                                v.rect("spring", ui.Box { w: .Fill })
+                                ship_action(mut v, look, "close", "Dismiss", 80.0, false, .Forget)
+                                if !s.files.recovered.is_empty() {
+                                    ship_action(mut v, look, "recover", "Recover unsaved work", 160.0, true, .Recover { slot: s.files.recovered[0].slot })
+                                }
+                            }
+                        },
+                        .Settings => {
+                            v.text("title", "Settings", look.st.title)
+                            ship_text(mut v, look, "body", "Preferences, shortcuts, appearance, layouts and your component library, in one file.")
+                            files_field(mut v, look, "path", "Settings file", s.ship.path) { move text => Msg.ShipPath { text } }
+                            v.text("message", s.ship.message, look.warn)
+                            v.row("actions", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0 }) { mut v =>
+                                ship_action(mut v, look, "reset", "Reset", 80.0, false, .Reset)
+                                v.rect("spring", ui.Box { w: .Fill })
+                                ship_action(mut v, look, "close", "Close", 80.0, false, .Close)
+                                ship_action(mut v, look, "import", "Import", 80.0, false, .Import)
+                                ship_action(mut v, look, "export", "Export", 80.0, true, .Export)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,266 @@
+namespace studio
+
+priv const PLAY_EVENT_NS: u64 = 8000000
+priv const PLAY_COMMAND_NS: u64 = 1000000000
+priv const PLAY_BURST_NS: u64 = 40000000
+priv const PLAY_SETTLE_NS: u64 = 700000000
+priv const PLAY_HOME: str = "/work/home"
+priv const PLAY_MODEL: str = "/work/house.json"
+priv const PLAY_BLANK: str = "{\"version\":2,\"revision\":0,\"levels\":[{\"id\":1,\"elevation\":0,\"height\":3000}],\"walls\":[],\"openings\":[],\"plates\":[]}\n"
+
+@derive(Copy)
+priv struct PlayConfig { w: f32 = 1280.0, h: f32 = 820.0, light: bool = false, scale: u64 = 1000 }
+
+priv struct Player {
+    s: Studio,
+    scene: ui.Scene<Msg>,
+    shell: ui.Window,
+    remote: Remote,
+    cache: PhotoCache,
+    cfg: PlayConfig,
+    now: u64 = 1000000000,
+    burst: bool = false,
+    slowest_ns: u64 = 0,
+    frames: u64 = 0,
+    job_ns: u64 = 0,
+    pressed: str = "",
+}
+
+priv fn play_on(mut s: Studio, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, trace.Gpu } {
+    match move msg {
+        .ExportEvent(event) => {
+            export_update(mut s, move event, mut cmds)
+            if s.exports.run is .Some(_) { play_drop_renders(mut s) }
+        },
+        other => {
+            let job = ChatJob {}
+            defer chat_close(move job)
+            handle(mut s, mut cmds, mut job, move other)
+        },
+    }
+    cmds
+}
+
+priv fn play_drop_renders(mut s: Studio) {
+    let slot = s.exports.run.take()
+    let .Some(run) = move slot else { return }
+    run.files.retain { f => f.kind != .Render && f.kind != .Presentation }
+    s.exports.run = .Some(move run)
+}
+
+priv fn play_studio(model: str, mode: str, cfg: PlayConfig) -> Studio needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, hemaform.BuildingError } {
+    std.sys.Fs.make_dir_all(PLAY_HOME)?
+    std.sys.Env.Test.set("HOME", PLAY_HOME)
+    std.sys.Env.Test.set("PWD", "/work")
+    let s = if model == "" { files_blank() } else {
+        std.sys.Fs.write(PLAY_MODEL, std.bytes.of_str(model))?
+        load_model(PLAY_MODEL, model.clone())?
+    }
+    studio_settings(mut s)
+    files_launch(mut s)
+    studio_framed(mut s)
+    if mode != "" { show_mode(mut s, if mode == "3d" { .Orbit } else { .Plan }) }
+    s.chrome.look.light = cfg.light
+    s.chrome.look.scale = cfg.scale
+    s.stage.motion = false
+    s
+}
+
+priv fn play_open(move s: Studio, cfg: PlayConfig) -> Player needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, trace.Gpu } {
+    let k = cfg.scale.to_f32() / 1000.0
+    let scene = ui.Scene.open<Msg>(8192u64, cfg.w / k, cfg.h / k)
+    scene.prefer(.Instant)
+    let p = Player { s: move s, scene: move scene, shell: ui.Window.headless(.Dark), remote: Remote {}, cache: PhotoCache {}, cfg }
+    play_settle(mut p)
+    p
+}
+
+priv fn play_frame(mut p: Player) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, trace.Gpu } {
+    let size = p.scene.vp()
+    p.s.panes.board = ui.Size { w: drawing_width(p.s, size.w), h: drawing_height(p.s, size.h) }
+    stage_refresh(mut p.s, mut p.shell, mut p.cache)
+    p.s.files.width = size.w
+    p.s.files.height = size.h
+    views_requests(mut p.s, shows(p.s, .Layout))
+    let jobbed = std.perf.now_ns()
+    play_jobs(mut p.s)
+    p.job_ns += std.perf.now_ns() - jobbed
+    views_upload(mut p.s, mut p.shell)
+    let shell = ui.FakeShell {}
+    let _ = p.scene.step_with(p.s, mut shell, PlayText {}, draw)
+    frame_fits(mut p.s, p.scene.slab.v)
+    p.frames += 1
+}
+
+priv fn play_jobs(mut s: Studio) needs { std.sys.Fs, std.tasks.Tasks } {
+    for _ in 0..8 {
+        if s.jobs.queue.is_empty() { return }
+        let inbox: std.sync.Channel<Job> = std.sync.Channel.new(0)
+        let outbox: std.sync.Channel<JobResult> = std.sync.Channel.new(0)
+        jobs_send(mut s.jobs, inbox, inbox)
+        inbox.close()
+        jobs_worker(inbox, outbox)
+        jobs_collect(mut s, outbox)
+        inbox.release()
+        outbox.release()
+    }
+}
+
+priv fn play_input(mut p: Player, move input: ui.Input) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, trace.Gpu } {
+    p.scene.input_with(mut p.s, input, draw, play_on)
+}
+
+priv fn play_timers(mut p: Player, until: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, trace.Gpu } {
+    for _ in 0..64 {
+        let fired = false
+        if p.s.views.stale {
+            let cmds = play_on(mut p.s, .Sharpen, ui.Cmds.new<Msg>())
+            p.scene.invalidate()
+            fired = true
+        }
+        if p.s.exports.run is .Some(_) {
+            let cmds = ui.Cmds.new<Msg>()
+            export_tick(mut p.s, mut cmds)
+            play_drop_renders(mut p.s)
+            p.scene.invalidate()
+            fired = true
+        }
+        if p.scene.next_deadline_ns() is .Some(due) && due <= until {
+            p.now = std.num.max(p.now, due)
+            play_input(mut p, .Tick { now_ns: p.now })
+            fired = true
+        }
+        if !fired { return }
+        play_frame(mut p)
+    }
+}
+
+priv fn play_settle(mut p: Player) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, trace.Gpu } {
+    play_frame(mut p)
+    play_timers(mut p, p.now + PLAY_SETTLE_NS)
+}
+
+priv fn play_event(mut p: Player, event: RemoteEvent) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, trace.Gpu } {
+    let jobs = p.job_ns
+    let began = std.perf.now_ns()
+    p.now += PLAY_EVENT_NS
+    play_input(mut p, .Tick { now_ns: p.now })
+    let a = event.a
+    let b = event.b
+    if event.kind == ui.engine.EV_RESIZE {
+        let k = p.cfg.scale.to_f32() / 1000.0
+        a = (event.a.to_f32() / k).round().to_i64().to_i32()
+        b = (event.b.to_f32() / k).round().to_i64().to_i32()
+    }
+    let host = ui.engine.HostEvent { kind: event.kind, mods: event.mods, a, b, t_ns: p.now }
+    if event.kind == ui.engine.EV_DOWN { p.pressed = play_under(p, event.a.to_f32() / 16.0, event.b.to_f32() / 16.0) }
+    let _ = p.shell.route_event_with(host, mut p.scene, mut p.s, draw, play_on)
+    if !p.burst { play_frame(mut p) }
+    let took = std.perf.now_ns() - began
+    if took > p.slowest_ns { p.slowest_ns = took }
+}
+
+priv fn play_command(mut p: Player, line: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, trace.Gpu } {
+    p.remote.queue.clear()
+    p.remote.waiting = .None
+    let words = remote_words(line)
+    if words.len() == 2 && words[0] == "burst" { p.burst = words[1] == "on"; if !p.burst { play_settle(mut p) }; return .Ok("") }
+    p.now += if p.burst { PLAY_BURST_NS } else { PLAY_COMMAND_NS }
+    if words.len() > 0 && words[0] == "measure" { return .Err("measure needs the smoke run") }
+    if words.len() > 0 && words[0] != "rect" && play_hidden(p, words.view_of()) is .Some(why) { return .Err(why) }
+    let meter = Meter { on: false, path: "" }
+    let answer = remote_command(mut p.remote, line, p.s, p.scene, 0, 0, mut meter)
+    let payload = ""
+    match answer {
+        .Ok(found) => { if found is .Some(text) { payload = text.clone() } },
+        .Err(message) => return .Err(message),
+    }
+    let events = std.mem.replace(mut p.remote.queue, [])
+    for event in events { play_event(mut p, event) }
+    if p.burst {
+        if events.len() > 0 { play_frame(mut p) }
+    } else if events.len() > 0 || p.remote.waiting.is_some() {
+        play_timers(mut p, p.now + PLAY_SETTLE_NS)
+    }
+    if p.remote.waiting.take() is .Some(waiting) {
+        if waiting is .Node { label } && remote_rect(p.s, p.scene, label).is_none() { return .Err("timeout waiting for $label") }
+    }
+    .Ok(move payload)
+}
+
+priv fn play_seen(mut p: Player, name: str) -> bool { remote_rect(p.s, p.scene, name).is_some() }
+
+priv fn play_step(mut p: Player, step: drive.Step, snapshots: str, update: bool, mut store: Vec<(str, str)>) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, trace.Gpu } {
+    match step {
+        .Open { .. } | .Shot { .. } => .Ok(""),
+        .Golden { .. } => .Err("golden images need the smoke run: dev drive --smoke"),
+        .Send { line } => play_command(mut p, line),
+        .Snapshot { name } => {
+            let got = snapshot_text(p.scene)
+            for i in 0..store.len() {
+                if store[i].0 != name { continue }
+                if update { store[i] = (name.clone(), got.clone()); return .Ok("") }
+                let diff = snapshot_diff(store[i].1, got)
+                if diff != "" { return .Err("snapshot $name changed:\n$diff") }
+                return .Ok("")
+            }
+            if !update { return .Err("no snapshot $name yet: run with --update") }
+            store.push((name.clone(), move got))
+            .Ok("")
+        },
+        .Expect { source, path, op, value } => {
+            let text = match move play_command(mut p, source) { .Ok(t) => move t, .Err(e) => return .Err(move e) }
+            let parsed = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .Err("invalid JSON") }
+            let actual = drive.lookup(parsed, path)
+            if !drive.holds(actual, op, value) { return .Err("expected $source $path $op $value, got $actual") }
+            .Ok("")
+        },
+        .Node { name, present } => {
+            if play_seen(mut p, name) != present { return .Err(if present { "$name is missing" } else { "$name is still there" }) }
+            .Ok("")
+        },
+        .Output { path, bytes } => {
+            let size = try { std.sys.Fs.read("/work/$path")?.len() } catch { std.sys.IoError { .. } => 0u64 }
+            if size < bytes { return .Err("$path has $size bytes, expected at least $bytes") }
+            .Ok("")
+        },
+    }
+}
+
+priv fn play_valid(s: Studio) -> bool { try { let _ = modeled(s.doc.building)?; true } catch { _ => false } }
+
+priv fn play_close(move p: Player) needs { std.sys.Fs, ui.WindowHost, trace.Gpu } {
+    let Player { s, scene, shell, remote, cache, .. } = move p
+    let studio = move s
+    export_close(mut studio)
+    let pictures = move cache
+    photo_close(mut pictures)
+    scene.close()
+    shell.close()
+    remote_close(move remote)
+}
+
+priv fn play_hidden(p: Player, words: [str]) -> Option<str> {
+    for i in 0..words.len() {
+        if !words[i].starts_with("~") && !words[i].starts_with("@") { continue }
+        let at = i
+        let .Some((x, y)) = remote_point(p.s, p.scene, words, mut at) else { continue }
+        let view = p.scene.vp()
+        if x < 0.0 || y < 0.0 || x >= view.w || y >= view.h { return .Some("${words[i]} is out of view") }
+        if words[i].starts_with("@") { continue }
+        let .Some(board) = p.scene.rect_of(viewport_id(p.s, p.s.panes.focus)) else { continue }
+        let .Some(k) = hit_top(p.scene.slab.out.hits, x, y) else { return .Some("${words[i]} is outside the window") }
+        let h = p.scene.slab.out.hits[k]
+        if patch_near(patch_of(h.at), patch_of(board), 1.0) { continue }
+        let name = node_text(p.scene.slab.v.decl, h.node.to_u64())
+        return .Some("${words[i]} is hidden under ${if name == "" { "a floating panel" } else { name.clone() }}")
+    }
+    .None
+}
+
+priv fn play_under(p: Player, x: f32, y: f32) -> str {
+    let .Some(k) = hit_top(p.scene.slab.out.hits, x, y) else { return "nothing" }
+    let h = p.scene.slab.out.hits[k]
+    let name = node_text(p.scene.slab.v.decl, h.node.to_u64())
+    if name != "" { name.clone() } else { "${h.at.w.round().to_i64()}x${h.at.h.round().to_i64()} at ${h.at.x.round().to_i64()},${h.at.y.round().to_i64()}" }
+}

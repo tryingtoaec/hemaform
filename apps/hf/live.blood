@@ -1,0 +1,193 @@
+namespace hf
+
+priv const LIVE_WAIT_NS: i64 = 500000000
+priv const LIVE_TRIES: u64 = 120
+
+@derive(std.Json)
+priv struct LiveRequest { op: str, name: str = "", epoch: u64 = 0, model: str = "" }
+
+@derive(std.Json)
+priv struct LiveReply { status: str, model: str = "", epoch: u64 = 0, selection: Vec<u64> = [], view: str = "", outcome: str = "", auto: bool = false }
+
+priv struct LiveLink {
+    fd: Option<std.os.Fd> = .None,
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    name: str = "An agent",
+    refused: bool = false,
+}
+
+priv fn live_drop(mut link: LiveLink) needs { std.sys.Fs } {
+    if link.fd.take() is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    link.pending.clear()
+}
+
+priv fn live_end(move link: LiveLink) needs { std.sys.Fs } {
+    let LiveLink { fd, .. } = move link
+    if move fd is .Some(open) { std.sys.Fs.close_quiet(move open) }
+}
+
+priv fn live_ask(mut link: LiveLink, request: LiveRequest) -> LiveReply needs { std.sys.Fs, std.sys.Net } fails { Refusal } {
+    let out = std.json.encode(request)
+    out.push("\n")
+    let lost = "Error: Studio closed the connection. Call again to reconnect."
+    let answer: Option<LiveReply> = try {
+        live_exchange(mut link, out)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed {} | std.json.Bad { .. } => .None,
+    }
+    if answer.take() is .Some(found) { return move found }
+    live_drop(mut link)
+    fail refuse(lost)
+}
+
+priv fn live_exchange(mut link: LiveLink, out: str) -> Option<LiveReply> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let .Some(fd) = link.fd else { return .None }
+    std.sys.Net.send(fd, std.bytes.of_str(out).view_of())?
+    let at: u64 = 0
+    loop {
+        let bytes = link.pending.view_of()
+        for i in at..bytes.len() {
+            if bytes[i] != '\n' { continue }
+            let line = std.text.from_utf8_slice(bytes[0..i])?.clone()
+            link.pending.clear()
+            return .Some(std.json.decode<LiveReply>(line)?)
+        }
+        at = bytes.len()
+        if std.sys.Net.recv_upto(fd, mut link.pending, 1048576)? == 0 { return .None }
+    }
+}
+
+priv fn live_path() -> str needs { std.sys.Env } {
+    "${std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""}/hemaform/live.sock"
+}
+
+priv fn live_state(mut link: LiveLink) -> LiveReply needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } fails { Refusal } {
+    if link.refused { fail refuse("Error: the user refused this session.") }
+    if link.fd is .None {
+        let opened = try { Option<std.os.Fd>.Some(std.sys.Unix.connect(live_path())?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(fd) = move opened else { fail refuse("Error: no Studio is open for this user. Start studio and try again.") }
+        let old = std.mem.replace(mut link.fd, .Some(move fd))
+        if move old is .Some(stale) { std.sys.Fs.close_quiet(move stale) }
+        let _ = live_ask(mut link, LiveRequest { op: "hello", name: link.name.clone() })?
+    }
+    for _ in 0..LIVE_TRIES {
+        let reply = live_ask(mut link, LiveRequest { op: "state" })?
+        if reply.status == "ok" { return move reply }
+        if reply.status != "asking" {
+            link.refused = true
+            live_drop(mut link)
+            fail refuse("Error: the user refused this session.")
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: LIVE_WAIT_NS })
+    }
+    fail refuse("Studio is still asking the user to allow this session. Try again after they answer.")
+}
+
+priv fn live_note(state: LiveReply) -> str {
+    let picked = if state.selection.is_empty() { "nothing selected" } else { "selected #${hemaform.id_ranges(state.selection.view_of())}" }
+    let outcome = if state.outcome.is_empty() { "" } else { "; ${state.outcome}" }
+    "studio: ${state.view}, $picked, ${if state.auto { "auto accept" } else { "changes wait for the user" }}$outcome"
+}
+
+priv fn live_picture(source: str, request: RenderArguments) -> Vec<u8> needs { std.tasks.Tasks } fails { std.Malformed, std.json.Bad, hemaform.BuildingError } {
+    let b = std.json.decode<hemaform.Building>(source)?
+    let scene = design_scene(b)?
+    design_render(b, mut scene, request)?
+}
+
+priv fn live_tool(mut link: LiveLink, line: str, mut history: Vec<Snapshot>, again: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks } {
+    let found = try live_state(mut link)
+    let state = match move found {
+        .Ok(reply) => move reply,
+        .Err(refusal) => return mcp_text(live_request_id(line), refusal.message, true),
+    }
+    mcp_remember(mut history, state.model)
+    let outcome = mcp_handle(.Some(state.model.clone()), line, history.view_of(), state.selection.view_of())
+    let McpOutcome { response, text, write, view, id: answered, .. } = move outcome
+    if view is .Some(request) {
+        let drawn = try { live_picture(state.model, request)? } catch {
+            std.Malformed {} | std.json.Bad { .. } | hemaform.BuildingError.Version
+            | hemaform.BuildingError.Duplicate | hemaform.BuildingError.MissingLevel | hemaform.BuildingError.MissingWall
+            | hemaform.BuildingError.Dimensions | hemaform.BuildingError.Opening | hemaform.BuildingError.Stranded { .. } | hemaform.BuildingError.Collision
+            | hemaform.BuildingError.UnknownField | hemaform.BuildingError.Conflict => return mcp_text(answered, "Error: could not render this model.", true),
+        }
+        return mcp_image(answered, drawn.view_of())
+    }
+    if write is .Some(document) {
+        let proposed = try live_ask(mut link, LiveRequest { op: "propose", epoch: state.epoch, model: document.clone() })
+        let status = match move proposed {
+            .Ok(reply) => reply.status.clone(),
+            .Err(refusal) => return mcp_text(answered, refusal.message, true),
+        }
+        if status == "stale" && !again { return live_tool(mut link, line, mut history, true) }
+        let said = match status {
+            "applied" => "applied in Studio as one undo step",
+            "waiting" => "shown in Studio, waiting for the user to accept; read reports what they decide",
+            _ => "not shown: $status",
+        }
+        return mcp_text(answered, "$said\n$text", status != "applied" && status != "waiting")
+    }
+    if text.is_empty() { return response }
+    mcp_text(answered, "$text\n${live_note(state)}", false)
+}
+
+priv fn live_request_id(line: str) -> str {
+    let parsed = try std.json.decode<std.json.Value>(line)
+    let .Ok(request) = move parsed else { return "null" }
+    if request.get_view("id") is .Some(given) { return std.json.encode(given.clone()) }
+    "null"
+}
+
+priv fn live_method(line: str) -> (str, str) {
+    let parsed = try std.json.decode<std.json.Value>(line)
+    let .Ok(request) = move parsed else { return ("", "") }
+    let method = mcp_string(request, "method") ?? ""
+    let name = ""
+    if request.get_view("params") is .Some(params) && params.get_view("clientInfo") is .Some(client) {
+        name = mcp_string(client, "name") ?? ""
+    }
+    (move method, move name)
+}
+
+priv fn live_serve(mut link: LiveLink, line: [u8], mut history: Vec<Snapshot>) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let response = try {
+        let text = std.text.from_utf8_slice(line)?
+        let request = text.trim()
+        if request.is_empty() { return }
+        let (method, name) = live_method(request)
+        if method == "initialize" && !name.is_empty() { link.name = move name }
+        if method == "tools/call" { live_tool(mut link, request, mut history, false) } else { mcp_handle(.None, request, [], []).response.clone() }
+    } catch {
+        std.Malformed {} => mcp_error("null", -32700, "Parse error"),
+    }
+    if response.is_empty() { return }
+    response.push("\n")
+    std.sys.Stdio.write_out(response)?
+}
+
+priv fn run_live() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    let history: Vec<Snapshot> = []
+    let link = LiveLink {}
+    defer live_end(move link)
+    loop {
+        let scanned = input.len()
+        let open = std.sys.Stdio.read_in(mut input)? > 0
+        let start: u64 = 0
+        for i in scanned..input.len() {
+            if input.view_of()[i] != '\n' { continue }
+            live_serve(mut link, input.view_of()[start..i], mut history)?
+            start = i + 1
+        }
+        if !open {
+            live_serve(mut link, input.view_of()[start..input.len()], mut history)?
+            break
+        }
+        if start > 0 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(input.view_of()[start..input.len()])
+            input = move rest
+        }
+    }
+    0
+}

@@ -1,0 +1,212 @@
+namespace studio
+
+priv const APP_ID: str = "dev.hemaform.Studio"
+priv const BIN_LINKS: [(str, str); 2] = [("hemaform-studio", "studio"), ("hemaform", "hemaform")]
+
+priv struct Places { lib: str, bin: str, data: str, config: str, state: str, cache: str }
+
+priv fn places_here() -> Option<Places> needs { std.sys.Env } {
+    let home = files_user()
+    let .Some(config) = preferences_dir() else { return .None }
+    if !home.starts_with("/") { return .None }
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    .Some(Places {
+        lib: "$home/.local/lib/hemaform",
+        bin: "$home/.local/bin",
+        data: if data.starts_with("/") { move data } else { "$home/.local/share" },
+        config,
+        state: files_state_dir(),
+        cache: if cache.starts_with("/") { "$cache/hemaform" } else { "$home/.cache/hemaform" },
+    })
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn run_quietly(argv: [str]) -> bool needs { std.sys.Process } {
+    let command = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut command, argv[i]) }
+    try {
+        let output = std.sys.Process.run_status(command)?
+        match output.status {
+            .Code { code } => code == 0u8,
+            _ => false,
+        }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn run_detached(argv: [str]) -> bool needs { std.sys.Process } {
+    let command = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut command, argv[i]) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    try {
+        let child = std.sys.spawn_io(command, options)?
+        match child.detach() {
+            .Ok(_) => true,
+            .Err(failed) => {
+                let std.sys.IoDetachError { child: left, error: _ } = move failed
+                left.abort()
+                false
+            },
+        }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn point_link(target: str, link: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let staged = "$link.new"
+    let _ = run_quietly(["rm", "-f", staged.clone()])
+    run_quietly(["ln", "-s", target.clone(), staged.clone()]) && run_quietly(["mv", "-T", staged, link.clone()])
+}
+
+priv fn linked_version(p: Places, name: str) -> Option<str> needs { std.sys.Fs } {
+    let target = try { std.sys.Fs.read_link("${p.lib}/$name")? } catch { std.sys.IoError { .. } => return .None }
+    let version = std.text.strip_prefix(target, "versions/") ?? return .None
+    .Some(version.clone())
+}
+
+priv fn installed_at(p: Places, folder: str) -> bool {
+    files_parent(folder) == "${p.lib}/versions"
+}
+
+priv fn copy_into(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for entry in std.sys.Fs.list(from)? {
+        let source = "$from/${entry.name}"
+        let target = "$to/${entry.name}"
+        if entry.kind == .Dir {
+            copy_into(source, target)?
+        } else if entry.kind == .File {
+            let staged = "$target.new"
+            let _ = std.sys.Fs.copy_file(source, staged)?
+            std.sys.Fs.rename(staged, target)?
+        }
+    }
+}
+
+priv fn drop_file(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn drop_tree(path: str) needs { std.sys.Fs } {
+    try { if there(path) { std.sys.Fs.remove_tree(path)? } } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn icon_files(share: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    try {
+        for size in std.sys.Fs.list("$share/icons/hicolor")? {
+            if size.kind != .Dir { continue }
+            let file = "icons/hicolor/${size.name}/apps/$APP_ID.png"
+            if there("$share/$file") { found.push(move file) }
+        }
+    } catch { std.sys.IoError { .. } => () }
+    move found
+}
+
+priv fn refresh_desktop(p: Places) needs { std.sys.Process } {
+    let _ = run_quietly(["update-mime-database", "${p.data}/mime"])
+    let _ = run_quietly(["update-desktop-database", "${p.data}/applications"])
+    let _ = run_quietly(["gtk-update-icon-cache", "-q", "-t", "-f", "${p.data}/icons/hicolor"])
+}
+
+priv fn integrate(p: Places, version: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let share = "${p.lib}/versions/$version/share"
+    let desktop = std.sys.Fs.read_text("$share/applications/$APP_ID.desktop")?
+    let launcher = "Exec=\"${p.bin}/hemaform-studio\""
+    std.sys.Fs.make_dir_all("${p.data}/applications")?
+    let entry = std.bytes.of_str(desktop.replace("Exec=hemaform-studio", launcher))
+    std.sys.Fs.write_atomic("${p.data}/applications/$APP_ID.desktop", entry)?
+    let plain: [str; 2] = ["mime/packages/dev.hemaform.xml", "metainfo/$APP_ID.metainfo.xml"]
+    let files = icon_files(share)
+    for file in plain { files.push(file.clone()) }
+    for file in files {
+        std.sys.Fs.make_dir_all(files_parent("${p.data}/$file"))?
+        let _ = std.sys.Fs.copy_file("$share/$file", "${p.data}/$file")?
+    }
+    refresh_desktop(p)
+}
+
+priv fn link_commands(p: Places, mut said: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(p.bin)?
+    for (command, binary) in BIN_LINKS {
+        let link = "${p.bin}/$command"
+        let target = "../lib/hemaform/current/$binary"
+        let taken = try { !std.sys.Fs.read_link(link)?.starts_with("../lib/hemaform/") } catch { std.sys.IoError { .. } => there(link) }
+        if taken {
+            said.push("$link already exists and is not from Hemaform. It was left alone")
+        } else if !point_link(target, link) {
+            said.push("Could not create $link")
+        }
+    }
+}
+
+priv fn prune_versions(p: Places) needs { std.sys.Fs } {
+    let current = linked_version(p, "current")
+    let previous = linked_version(p, "previous")
+    try {
+        for entry in std.sys.Fs.list("${p.lib}/versions")? {
+            if current == .Some(entry.name.clone()) || previous == .Some(entry.name.clone()) { continue }
+            drop_tree("${p.lib}/versions/${entry.name}")
+        }
+    } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn install_package(p: Places, from: str, version: str) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Process } {
+    for needed in ["studio", "hemaform", "share/applications/$APP_ID.desktop"] {
+        if !there("$from/$needed") { return .Err("Run --install from an unpacked Hemaform package; $from/$needed is missing") }
+    }
+    let said: Vec<str> = []
+    let target = "${p.lib}/versions/$version"
+    let done: Option<()> = try {
+        if from != target { copy_into(from, target)? }
+        let replaced = linked_version(p, "current")
+        if replaced is .Some(old) && old != version {
+            if !point_link("versions/$old", "${p.lib}/previous") { said.push("Could not keep the earlier version") }
+        }
+        if !point_link("versions/$version", "${p.lib}/current") { return .Err("Could not switch to $version") }
+        link_commands(p, mut said)?
+        integrate(p, version)?
+        prune_versions(p)
+    }
+    match done {
+        .Some(_) => .Ok(move said),
+        .None => .Err("Could not write the installation under ${p.lib} and ${p.data}"),
+    }
+}
+
+priv fn install_rollback(p: Places) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(kept) = linked_version(p, "previous") else { return .Err("No earlier version is kept") }
+    let .Some(running) = linked_version(p, "current") else { return .Err("Hemaform is not installed here") }
+    if !there("${p.lib}/versions/$kept/studio") { return .Err("The earlier version $kept is missing") }
+    if !point_link("versions/$kept", "${p.lib}/current") { return .Err("Could not switch to $kept") }
+    if !point_link("versions/$running", "${p.lib}/previous") { return .Err("Switched to $kept but could not keep $running") }
+    let done: Option<()> = try { integrate(p, kept)? }
+    if done is .None { return .Err("Switched to $kept but the menu entry could not be updated") }
+    .Ok(kept.clone())
+}
+
+priv fn install_remove(p: Places, purge: bool) needs { std.sys.Fs, std.sys.Process } {
+    for (command, _) in BIN_LINKS {
+        let link = "${p.bin}/$command"
+        let ours = try { std.sys.Fs.read_link(link)?.starts_with("../lib/hemaform/") } catch { std.sys.IoError { .. } => false }
+        if ours { drop_file(link) }
+    }
+    let shares: Vec<str> = []
+    for name in ["current", "previous"] {
+        for file in icon_files("${p.lib}/$name/share") { shares.push(file.clone()) }
+    }
+    for file in shares { drop_file("${p.data}/$file") }
+    drop_file("${p.data}/applications/$APP_ID.desktop")
+    drop_file("${p.data}/mime/packages/dev.hemaform.xml")
+    drop_file("${p.data}/metainfo/$APP_ID.metainfo.xml")
+    drop_tree(p.lib)
+    drop_tree(p.cache)
+    refresh_desktop(p)
+    if purge {
+        drop_tree(p.config)
+        drop_tree(p.state)
+        drop_tree("${p.data}/hemaform")
+    }
+}

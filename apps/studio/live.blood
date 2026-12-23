@@ -1,0 +1,142 @@
+namespace studio
+
+priv const LIVE_LINE_MAX: u64 = 67108864
+priv const LIVE_WAIT_MS: u64 = 30
+
+@derive(std.Json)
+priv struct LiveRequest { op: str, name: str = "", epoch: u64 = 0, model: str = "" }
+
+@derive(std.Json)
+priv struct LiveReply { status: str, model: str = "", epoch: u64 = 0, selection: Vec<u64> = [], view: str = "", outcome: str = "", auto: bool = false }
+
+priv struct Live {
+    listener: Option<std.os.Fd> = .None,
+    client: Option<std.os.Fd> = .None,
+    path: str = "",
+    input: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn live_path() -> str needs { std.sys.Env } {
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if dir == "" { return "" }
+    "$dir/hemaform/live.sock"
+}
+
+priv fn live_open() -> Live needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    let path = live_path()
+    if path == "" { return Live {} }
+    let other = try { Option<std.os.Fd>.Some(std.sys.Unix.connect(path)?) } catch { std.sys.IoError { .. } => .None }
+    if move other is .Some(fd) { std.sys.Fs.close_quiet(move fd); return Live {} }
+    try { std.sys.Fs.make_dir_all(std.path.parent(path) catch { std.NotFound {} => "" })? } catch { std.sys.IoError { .. } => return Live {} }
+    let listener = remote_listen(path)
+    Live { listener: move listener, path: move path }
+}
+
+priv fn live_close(move live: Live) needs { std.sys.Fs } {
+    let Live { listener, client, path, .. } = move live
+    if move client is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    if move listener is .Some(fd) {
+        std.sys.Fs.close_quiet(move fd)
+        try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+priv fn live_reply(status: str) -> str { std.json.encode(LiveReply { status: status.clone() }) }
+
+priv fn live_name(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        let code: u32 = c
+        if code >= 32 && code != 127 && out.len() < 32 { out.push_char(c) }
+    }
+    if out.trim() == "" { "An agent" } else { out }
+}
+
+priv fn live_answer(mut s: Studio, line: str) -> str {
+    let decoded = try std.json.decode<LiveRequest>(line)
+    let .Ok(request) = move decoded else { return live_reply("bad request") }
+    if request.op == "hello" {
+        if !s.programs.agent.allowed {
+            s.programs.agent.name = live_name(request.name)
+            s.programs.agent.asked = true
+            return live_reply("asking")
+        }
+        return live_reply("ok")
+    }
+    if s.programs.agent.drop { return live_reply("refused") }
+    if !s.programs.agent.allowed { return live_reply(if s.programs.agent.asked { "asking" } else { "refused" }) }
+    if request.op == "state" {
+        let preview = s.programs.preview is .Some(_)
+        let building = if s.programs.preview is .Some(shown) && !shown.agent { std.json.encode(shown.building) } else { std.json.encode(s.doc.building) }
+        let view = "${remote_mode(s.cam.mode)} view, level ${s.doc.building.level_title(s.cam.level)}"
+        let outcome = if preview { "a proposal is waiting for the user" } else { s.programs.agent.outcome.clone() }
+        return std.json.encode(LiveReply { status: "ok", model: building, epoch: s.doc.epoch, selection: selection(s), view, outcome, auto: s.programs.agent.auto })
+    }
+    if request.op == "propose" {
+        if request.epoch != s.doc.epoch { return live_reply("stale") }
+        programs_discard(mut s)
+        let decoded = try std.json.decode<hemaform.Building>(request.model)
+        let .Ok(model) = move decoded else { return live_reply("bad request") }
+        if !programs_propose(mut s, move model, s.programs.agent.name, true) { return live_reply("the model cannot be drawn") }
+        if !s.programs.agent.auto {
+            s.programs.agent.outcome = ""
+            return live_reply("waiting")
+        }
+        let accepted = try programs_accept(mut s)
+        return live_reply(if accepted.is_ok() { "applied" } else { "the model cannot be drawn" })
+    }
+    live_reply("bad request")
+}
+
+priv fn live_gone(mut live: Live, mut s: Studio) needs { std.sys.Fs } {
+    if live.client.take() is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    live.input.clear()
+    if s.programs.preview is .Some(shown) && shown.agent { programs_discard(mut s) }
+    s.programs.agent = Agent {}
+}
+
+priv fn live_accept(mut live: Live) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    let .Some(listener) = live.listener else { return }
+    try {
+        let fd = std.sys.Unix.accept(listener)?
+        let theirs = try { Option<u32>.Some(std.sys.Unix.peer(fd)?.uid()) } catch { std.sys.IoError { .. } => .None }
+        if live.client.is_none() && theirs.is_some() && theirs == remote_uid() {
+            try { std.sys.Net.set_nonblocking(fd, true)? } catch { std.sys.IoError { .. } => () }
+            live.input.clear()
+            let old = std.mem.replace(mut live.client, .Some(move fd))
+            if move old is .Some(stale) { std.sys.Fs.close_quiet(move stale) }
+        } else { std.sys.Fs.close_quiet(move fd) }
+    } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn live_read(mut live: Live) -> (Option<str>, bool) needs { std.sys.Net } {
+    let gone = false
+    if live.client is .Some(fd) {
+        try {
+            if std.sys.Net.recv_upto(fd, mut live.input, 1048576)? == 0 { gone = true }
+        } catch { std.sys.IoError { kind: .WouldBlock, .. } => (), std.sys.IoError { .. } => gone = true }
+    }
+    if live.input.len() > LIVE_LINE_MAX { gone = true }
+    let bytes = live.input.view_of()
+    for i in 0..bytes.len() {
+        if bytes[i] != 10u8 { continue }
+        let line = remote_text(bytes[..i])
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(bytes[i + 1..bytes.len()])
+        live.input = move rest
+        return (.Some(move line), false)
+    }
+    (.None, gone)
+}
+
+priv fn live_send(live: Live, text: str) needs { std.sys.Net } {
+    let .Some(fd) = live.client else { return }
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out.push_str("\n")
+    try {
+        std.sys.Net.set_nonblocking(fd, false)?
+        std.sys.Net.send(fd, out.view_of())?
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch { std.sys.IoError { .. } => () }
+}

@@ -1,0 +1,174 @@
+namespace studio
+
+priv const UPDATE_LATEST: str = "https://api.github.com/repos/tryingtoaec/hemaform/releases/latest"
+priv const UPDATE_EVERY_NS: i64 = 86_400_000_000_000
+priv const UPDATE_NOTES_BYTES: u64 = 4000
+
+@derive(std.Json)
+priv struct Consent { check: bool }
+
+@derive(std.Json)
+priv struct Release {
+    checked_at: i64 = 0,
+    version: str = "",
+    notes: str = "",
+    page: str = "",
+    archive: str = "",
+    sums: str = "",
+    skipped: str = "",
+    outcome: str = "",
+}
+
+priv fn update_consent(config: str) -> Option<bool> needs { std.sys.Fs } {
+    try { .Some(std.json.decode<Consent>(std.sys.Fs.read_text("$config/update.json")?)?.check) } catch {
+        std.sys.IoError { .. } | std.Malformed {} | std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn update_allow(config: str, check: bool) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(config)?
+        std.sys.Fs.write_durable("$config/update.json", std.json.encode(Consent { check }), .Stable)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn update_read(state: str) -> Release needs { std.sys.Fs } {
+    try { std.json.decode<Release>(std.sys.Fs.read_text("$state/release.json")?)? } catch {
+        std.sys.IoError { .. } | std.Malformed {} | std.json.Bad { .. } => Release {},
+    }
+}
+
+priv fn update_store(state: str, release: Release) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.write_durable("$state/release.json", std.json.encode(release), .Stable)?
+    } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn update_due(consent: Option<bool>, checked_at: i64, now: i64) -> bool {
+    consent == .Some(true) && (checked_at > now || now - checked_at >= UPDATE_EVERY_NS)
+}
+
+priv fn update_numbers(version: str) -> Option<[u64; 3]> {
+    let parts = version.split(".")
+    if parts.len() != 3 { return .None }
+    let out: [u64; 3] = [0, 0, 0]
+    for i in 0..3u64 { out[i] = std.num.parse_u64(parts[i]) ?? return .None }
+    .Some(out)
+}
+
+priv fn update_newer(candidate: str, running: str) -> bool {
+    let .Some(a) = update_numbers(candidate) else { return false }
+    let .Some(b) = update_numbers(running) else { return false }
+    for i in 0..3u64 {
+        if a[i] != b[i] { return a[i] > b[i] }
+    }
+    false
+}
+
+priv fn update_archive(version: str) -> str { "hemaform-$version-linux-x86_64.tar.gz" }
+
+priv fn update_field(value: std.json.Value, key: str) -> str {
+    let .Some(found) = value.get_view(key) else { return "" }
+    found.as_str() ?? ""
+}
+
+priv fn update_parse(text: str) -> Option<Release> {
+    let document = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    let tag = update_field(document, "tag_name")
+    let version = (std.text.strip_prefix(tag, "v") ?? tag.clone()).clone()
+    if update_numbers(version).is_none() { return .None }
+    let body = update_field(document, "body")
+    let notes = if body.len() > UPDATE_NOTES_BYTES { "${body[..body.floor_char_boundary(UPDATE_NOTES_BYTES)]}…" } else { move body }
+    let found = Release { version: version.clone(), notes: move notes, page: update_field(document, "html_url") }
+    if document.get_view("assets") is .Some(assets) {
+        let at: u64 = 0
+        while assets.at_view(at) is .Some(asset) {
+            let name = update_field(asset, "name")
+            if name == update_archive(version) { found.archive = update_field(asset, "browser_download_url") }
+            if name == "SHA256SUMS" { found.sums = update_field(asset, "browser_download_url") }
+            at += 1
+        }
+    }
+    .Some(found)
+}
+
+priv fn update_sum(sums: str, name: str) -> Option<str> {
+    for line in sums.lines() {
+        let entry = line.trim()
+        if entry.len() > 66 && entry.ends_with(name) && (entry[64..entry.len() - name.len()].trim() == "" || entry[64..entry.len() - name.len()].trim() == "*") {
+            let hex = entry[..64].clone()
+            return .Some(std.text.ascii_lower_str(hex))
+        }
+    }
+    .None
+}
+
+priv fn update_digest(path: str) -> str needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return "" }
+    let sha = std.crypto.Sha256.new()
+    sha.update(bytes.view_of())
+    let digest = sha.finish()
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for b in digest {
+        out.push_byte(digits.byte((b >> 4u8).to_u64()))
+        out.push_byte(digits.byte((b & 15u8).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn update_fetch(url: str, to: str, seconds: u64, local: bool) -> bool needs { std.sys.Process } {
+    let protocols = if local { "=https,http,file" } else { "=https" }
+    run_quietly(["curl", "-fsSL", "--proto", protocols.clone(), "--proto-redir", protocols, "--max-time", "$seconds", "-o", to.clone(), "--", url.clone()])
+}
+
+priv fn update_check(p: Places, source: str, local: bool, now: i64) -> Release needs { std.sys.Fs, std.sys.Process } {
+    let release = update_read(p.state)
+    release.checked_at = now
+    release.outcome = "Checking"
+    update_store(p.state, release)
+    let answer = "${p.cache}/update/latest.json"
+    try { std.sys.Fs.make_dir_all("${p.cache}/update")? } catch { std.sys.IoError { .. } => () }
+    let fetched = update_fetch(source, answer, 20, local)
+    let found: Option<Release> = if !fetched { .None } else {
+        try { update_parse(std.sys.Fs.read_text(answer)?) } catch { std.sys.IoError { .. } | std.Malformed {} => .None }
+    }
+    let next = match move found {
+        .Some(latest) => {
+            latest.checked_at = now
+            latest.skipped = release.skipped.clone()
+            latest.outcome = if update_newer(latest.version, hemaform.VERSION) { "available" } else { "current" }
+            move latest
+        },
+        .None => {
+            release.outcome = "Could not read the latest release"
+            move release
+        },
+    }
+    update_store(p.state, next)
+    move next
+}
+
+priv fn update_apply(p: Places, release: Release, local: bool) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let version = release.version.clone()
+    if !update_newer(version, hemaform.VERSION) { return .Err("There is nothing newer than ${hemaform.VERSION}") }
+    if release.archive == "" || release.sums == "" { return .Err("That release has no Linux package with checksums. Get it from ${release.page}") }
+    let folder = "${p.cache}/update/$version"
+    drop_tree(folder)
+    try { std.sys.Fs.make_dir_all(folder)? } catch { std.sys.IoError { .. } => return .Err("Cannot write to ${p.cache}") }
+    let name = update_archive(version)
+    let archive = "$folder/$name"
+    if !update_fetch(release.sums, "$folder/SHA256SUMS", 60, local) || !update_fetch(release.archive, archive, 900, local) {
+        return .Err("The download failed. Nothing was changed")
+    }
+    let sums = try { std.sys.Fs.read_text("$folder/SHA256SUMS")? } catch { std.sys.IoError { .. } | std.Malformed {} => return .Err("The checksum list cannot be read") }
+    let .Some(expected) = update_sum(sums, name) else { return .Err("The checksum list does not name $name") }
+    if update_digest(archive) != expected { return .Err("The download does not match its checksum. Nothing was changed") }
+    if !run_quietly(["tar", "--no-same-owner", "-xzf", archive.clone(), "-C", folder.clone()]) { return .Err("The package cannot be unpacked") }
+    let unpacked = "$folder/hemaform-$version-linux-x86_64"
+    if !run_quietly(["$unpacked/studio", "--install"]) { return .Err("The new version could not be installed. ${hemaform.VERSION} stays in place") }
+    drop_tree(folder)
+    .Ok(move version)
+}
