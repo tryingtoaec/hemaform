@@ -1,0 +1,600 @@
+namespace hemaform
+
+priv struct PlanDraft {
+    items: Vec<DrawItem> = [],
+    symbols: Vec<SymbolUse> = [],
+    pens: Pens,
+    labels: LabelField,
+}
+
+priv fn PlanDraft.symbol(mut d: PlanDraft, from: u64, move key: str, at: P2, turn: f64, mirror: bool) {
+    if d.items.len() > from { d.symbols.push(SymbolUse { from, to: d.items.len(), key: move key, at, turn, mirror }) }
+}
+
+priv fn plan_coat(b: Building, spec: DraftSpec, host: u64) -> str {
+    for coat in spec.coats { if coat.host == host { return coat.finish.clone() } }
+    if b.finishes is .Some(list) {
+        for coat in list { if coat.host == host { return coat.finish.clone() } }
+    }
+    ""
+}
+
+priv fn draft_cut_face(mut d: PlanDraft, ring: [P2], fill: Fill) {
+    let solid = d.pens.scale > 75.0 || fill == .Metal
+    d.items.push(.Face { ring: [p for p in ring], ink: if solid { Ink.Wall } else { Ink.Paper }, tone: if solid { TONE_CUT } else { TONE_PLAIN } })
+    if !solid { d.items.push(.Hatch { ring: [p for p in ring], fill, step: 1.2 * d.pens.scale, ink: .Soft }) }
+}
+
+priv fn draft_layer_fill(material: str, other: Fill) -> Fill {
+    match material { "insulation" => .Insulation, "brick" => .Masonry, "steel" => .Metal, _ => fill_of(material, other) }
+}
+
+priv fn plan_cut(mut d: PlanDraft, b: Building, spec: DraftSpec, host: u64, ring: [P2], other: Fill) {
+    let layers = if d.pens.scale > 75.0 { [] } else { b.cut_layers(host, ring) }
+    if layers.is_empty() {
+        draft_cut_face(mut d, ring, fill_of(plan_coat(b, spec, host), other))
+        return
+    }
+    for layer in layers {
+        if layer.material == "none" {
+            d.items.push(.Face { ring: layer.ring.clone(), ink: .Paper, tone: TONE_PLAIN })
+        } else {
+            draft_cut_face(mut d, layer.ring.view_of(), draft_layer_fill(layer.material, other))
+        }
+        for line in layer.lines { d.pens.line(mut d.items, line[0], line[1], LineClass { category: .Hatch }) }
+    }
+}
+
+priv fn plan_height(level: Level) -> i64 { level.elevation + std.num.max(std.num.min(PLAN_CUT, level.height - 1), 0) }
+
+priv fn plan_walls(mut d: PlanDraft, mut rings: Vec<Vec<P2>>, b: Building, blocks: [Block], level: Level, walls: Map<u64, Partition>, detail: PlanDetail, spec: DraftSpec) fails { BuildingError } {
+    let cut = plan_height(level)
+    for k in blocks {
+        if k.z <= cut && cut < k.z + k.dz && walls.contains(k.host) {
+            let ring = rect_ring(k.x, k.y, k.dx, k.dy)
+            plan_cut(mut d, b, spec, k.host, ring.view_of(), .Masonry)
+            rings.push(move ring)
+        }
+    }
+    if b.angled is .Some(angled) {
+        let here: Map<u64, bool> = Map.new()
+        for w in angled { if w.level == level.id { here.insert(w.id, true) } }
+        if here.len() > 0 {
+            let height = cut.to_f64()
+            for s in b.solids(blocks)? {
+                if !here.contains(s.host) || s.base.is_empty() || s.low.at(s.base[0]) > height || s.high.at(s.base[0]) <= height { continue }
+                plan_cut(mut d, b, spec, s.host, s.base.view_of(), .Masonry)
+                rings.push(s.base.clone())
+            }
+        }
+    }
+    let members: Vec<Vec<P2>> = [rect_ring(m.x, m.y, m.dx, m.dy) for m in detail.members]
+    for i in 0..members.len() {
+        draft_cut_face(mut d, members[i].view_of(), fill_of(plan_coat(b, spec, detail.members[i].id), .Concrete))
+        d.pens.ring(mut d.items, members[i].view_of(), LineClass { category: .Member, cut: true })
+        d.labels.add(plan_box(members[i].view_of()))
+    }
+}
+
+priv fn plan_outline_walls(mut d: PlanDraft, rings: [Vec<P2>]) {
+    for line in outline_union(rings) { d.pens.line(mut d.items, line[0], line[1], LineClass { category: .Wall, cut: true }) }
+    for ring in rings { if plan_aligned(ring.view_of()) { d.labels.add(plan_box(ring.view_of())) } }
+}
+
+priv fn plan_aligned(ring: [P2]) -> bool {
+    for i in 0..ring.len() {
+        let p = ring[i]
+        let q = ring[(i + 1) % ring.len()]
+        if (p.x - q.x).abs() > 1.0 && (p.y - q.y).abs() > 1.0 { return false }
+    }
+    true
+}
+
+priv fn plan_box(ring: [P2]) -> LabelBox {
+    let out = LabelBox { left: f64.MAX, low: f64.MAX, right: -f64.MAX, high: -f64.MAX }
+    for p in ring {
+        out.left = out.left.min(p.x)
+        out.low = out.low.min(p.y)
+        out.right = out.right.max(p.x)
+        out.high = out.high.max(p.y)
+    }
+    out
+}
+
+priv fn plan_opening(mut d: PlanDraft, axis: WallAxis, a: Aperture, side: f64, high: bool) {
+    if a.void is .Some(_) { return }
+    let from = a.offset.to_f64()
+    let to = (a.offset + a.width).to_f64()
+    let half = axis.half
+    let turn = axis.u.y.atan2(axis.u.x)
+    let start = d.items.len()
+    let frame = LineClass { category: .Opening }
+    if a.sill > 0 {
+        if high {
+            for across in [-half, half] { d.pens.pen_line(mut d.items, axis_point(axis, from, across), axis_point(axis, to, across), LineClass { category: .Overhead }, .Soft, true) }
+            return
+        }
+        for across in [-half, half] { d.pens.line(mut d.items, axis_point(axis, from, across), axis_point(axis, to, across), LineClass { category: .Opening }) }
+        d.pens.pen_loop(mut d.items, [axis_point(axis, from, -half * 0.3), axis_point(axis, to, -half * 0.3), axis_point(axis, to, half * 0.3), axis_point(axis, from, half * 0.3)], LineClass { category: .Glass }, .Glass, false)
+        d.symbol(start, "window", axis_point(axis, from, 0.0), turn, false)
+        return
+    }
+    if a.sliding() {
+        let middle = (to + from) * 0.5
+        for (x0, x1, across) in [(from, middle + 25.0, -half * 0.3), (middle - 25.0, to, half * 0.3)] {
+            d.pens.ring(mut d.items, [axis_point(axis, x0, across - 20.0), axis_point(axis, x1, across - 20.0), axis_point(axis, x1, across + 20.0), axis_point(axis, x0, across + 20.0)], frame)
+        }
+        d.symbol(start, "sliding-door", axis_point(axis, from, 0.0), turn, false)
+        return
+    }
+    for leaf in a.leaves() {
+        let begin = d.items.len()
+        let at = leaf.hinge.to_f64()
+        let reach = leaf.reach.to_f64()
+        let along = leaf.along.to_f64()
+        let hinge = axis_point(axis, at, side * half)
+        d.pens.line(mut d.items, hinge, axis_point(axis, at, side * (half + reach)), LineClass { category: .Opening })
+        let last = axis_point(axis, at + along * reach, side * half)
+        for i in 1..17u64 {
+            let angle = i.to_f64() * std.f64.PI / 32.0
+            let next = axis_point(axis, at + along * reach * angle.cos(), side * (half + reach * angle.sin()))
+            d.pens.pen_line(mut d.items, last, next, LineClass { category: .Swing }, .Soft, false)
+            last = next
+        }
+        d.symbol(begin, "door", hinge, turn, side < 0.0)
+    }
+}
+
+priv fn plan_wall_axis(w: Partition) -> WallAxis {
+    let half = w.thickness.to_f64() * 0.5
+    let from = if w.vertical { P2 { x: w.x.to_f64() + half, y: w.y.to_f64() } } else { P2 { x: w.x.to_f64(), y: w.y.to_f64() + half } }
+    WallAxis { from, u: if w.vertical { P2 { x: 0.0, y: 1.0 } } else { P2 { x: 1.0, y: 0.0 } }, length: w.span.to_f64(), half }
+}
+
+@derive(Copy)
+priv struct OpeningPlace { opening: u64, at: P2, out: P2, door: bool }
+
+priv fn plan_place(mut places: Vec<OpeningPlace>, a: Aperture, axis: WallAxis, side: f64, middle: P2) {
+    let way = if a.sill == 0 { -side } else { -level_swing(axis, middle) }
+    let at = axis_point(axis, (a.offset + a.width / 2).to_f64(), way * axis.half)
+    let tip = axis_point(axis, (a.offset + a.width / 2).to_f64(), way * (axis.half + 1.0))
+    places.push(OpeningPlace { opening: a.id, at, out: P2 { x: tip.x - at.x, y: tip.y - at.y }, door: a.sill == 0 })
+}
+
+priv fn plan_flat(flat: bool, along: f64, across: f64) -> P2 {
+    if flat { P2 { x: along, y: across } } else { P2 { x: across, y: along } }
+}
+
+priv fn plan_openings(mut d: PlanDraft, b: Building, level: Level, walls: Map<u64, Partition>, shapes: PlanShapes, built: LevelExtent, fine: bool) -> Vec<OpeningPlace> {
+    let places: Vec<OpeningPlace> = []
+    let high = plan_height(level) - level.elevation
+    let middle = level_center(built, shapes.ends)
+    for a in b.openings {
+        let .Some(wall) = walls.lookup(a.host) else { continue }
+        let axis = plan_wall_axis(wall)
+        let positive = a.swing ?? !wall.reverse_swing(built.right, built.north)
+        let side: f64 = if positive != wall.vertical { 1.0 } else { -1.0 }
+        if a.void is .None { plan_place(mut places, a, axis, side, middle) }
+        if b.typed(a) is .None { plan_opening(mut d, axis, a, side, a.sill > high) }
+    }
+    if b.angled is .Some(angled) {
+        for a in b.openings {
+            for w in angled {
+                if w.id != a.host || w.level != level.id { continue }
+                let axis = wall_axis(w)
+                let side = level_side(axis, a, middle)
+                if a.void is .None { plan_place(mut places, a, axis, side, middle) }
+                if b.typed(a) is .None { plan_opening(mut d, axis, a, side, a.sill > high) }
+            }
+        }
+    }
+    for symbol in b.joinery_plan(level.id, fine) {
+        let start = d.items.len()
+        for stroke in symbol.strokes {
+            let category: Category = match stroke.line { .Frame => .Opening, .Leaf => .Opening, .Glass => .Glass, .Swing => .Swing }
+            d.pens.pen_line(mut d.items, stroke.from, stroke.to, LineClass { category }, if stroke.line == .Glass { Ink.Glass } else if stroke.line == .Swing { Ink.Soft } else { Ink.Line }, false)
+        }
+        if !symbol.strokes.is_empty() {
+            let first = symbol.strokes[0]
+            d.symbol(start, if symbol.door { "door-type" } else { "window-type" }, first.from, (first.to.y - first.from.y).atan2(first.to.x - first.from.x), false)
+        }
+    }
+    places
+}
+
+priv fn plan_below(mut d: PlanDraft, b: Building, level: Level, shapes: PlanShapes) {
+    let slab = LineClass { category: .Slab, band: 1 }
+    for p in b.plates {
+        if p.level != level.id || p.roof { continue }
+        let ring = rect_ring(p.x, p.y, p.width, p.depth)
+        d.items.push(.Face { ring: ring.clone(), ink: .Slab, tone: TONE_BEYOND })
+        d.pens.pen_loop(mut d.items, ring.view_of(), slab, .Soft, false)
+    }
+    for ring in shapes.slabs {
+        d.items.push(.Face { ring: ring.clone(), ink: .Slab, tone: TONE_BEYOND })
+        d.pens.pen_loop(mut d.items, ring.view_of(), slab, .Soft, false)
+    }
+    for ring in shapes.wells {
+        d.items.push(.Face { ring: ring.clone(), ink: .Paper, tone: TONE_PLAIN })
+        d.pens.pen_loop(mut d.items, ring.view_of(), slab, .Soft, false)
+    }
+}
+
+priv fn plan_over(mut d: PlanDraft, b: Building, level: Level, detail: PlanDetail, shapes: PlanShapes, roofs: bool) {
+    let over = LineClass { category: .Overhead }
+    for m in detail.beams { d.pens.pen_loop(mut d.items, rect_ring(m.x, m.y, m.dx, m.dy).view_of(), over, .Soft, true) }
+    if b.notes is .Some(notes) {
+        for n in notes {
+            if n.level == level.id && n.kind == "separator" && n.valid() { d.pens.pen_line(mut d.items, note_point(b, n.points[0]), note_point(b, n.points[1]), over, .Soft, true) }
+        }
+    }
+    if !roofs { return }
+    for p in b.plates {
+        if p.level == level.id && p.roof { d.pens.pen_loop(mut d.items, rect_ring(p.x, p.y, p.width, p.depth).view_of(), over, .Soft, true) }
+    }
+    for ring in shapes.covers { d.pens.pen_loop(mut d.items, ring.view_of(), over, .Soft, true) }
+    for ring in shapes.eaves { d.pens.pen_loop(mut d.items, ring.view_of(), over, .Soft, true) }
+    for line in shapes.ridges { d.pens.pen_line(mut d.items, line.from, line.to, over, .Soft, true) }
+}
+
+priv fn plan_things(mut d: PlanDraft, b: Building, level: Level, detail: PlanDetail) {
+    for line in detail.stairs {
+        d.pens.line(mut d.items, P2 { x: line.x.to_f64(), y: line.y.to_f64() }, P2 { x: line.to_x.to_f64(), y: line.to_y.to_f64() }, LineClass { category: .Stair })
+    }
+    let .Some(objects) = b.objects else { return }
+    for item in objects {
+        if item.level != level.id { continue }
+        let start = d.items.len()
+        let category: Category = if plant_item(item.kind) { .Planting } else { .Object }
+        for line in b.item_lines(item) { d.pens.pen_line(mut d.items, line[0], line[1], LineClass { category }, if category == .Planting { Ink.Planting } else { Ink.Soft }, false) }
+        d.symbol(start, item.kind.clone(), P2 { x: item.x.to_f64(), y: item.y.to_f64() }, item.angle.to_f64() * std.f64.PI / 18000.0, false)
+    }
+}
+
+priv fn draft_refs(b: Building, view: str) -> str {
+    if b.sheets is .Some(sheets) {
+        for i in 0..sheets.len() {
+            for f in sheets[i].frames { if f.view == view { return "A-0${i + 1}" } }
+        }
+    }
+    let name = if view == "plan" { "A-01" } else { "A-02" }
+    name.clone()
+}
+
+priv fn plan_bubble(mut d: PlanDraft, at: P2, move label: str, move sheet: str) {
+    let s = d.pens.scale
+    let radius = if sheet.is_empty() { 3.0 * s } else { 4.2 * s }
+    let ring = circle_ring(at, radius)
+    d.items.push(.Face { ring: ring.clone(), ink: .Paper, tone: TONE_PLAIN })
+    d.pens.ring(mut d.items, ring.view_of(), LineClass { category: .Mark })
+    if sheet.is_empty() {
+        d.pens.text(mut d.items, P2 { x: at.x, y: at.y - 1.0 * s }, 2.8, move label, 1, .Line, true)
+    } else {
+        d.pens.line(mut d.items, P2 { x: at.x - radius, y: at.y }, P2 { x: at.x + radius, y: at.y }, LineClass { category: .Text })
+        d.pens.text(mut d.items, P2 { x: at.x, y: at.y + 0.9 * s }, 2.5, move label, 1, .Line, true)
+        d.pens.word(mut d.items, P2 { x: at.x, y: at.y - 2.6 * s }, 1.8, move sheet)
+    }
+    d.labels.add(LabelBox.around(at, radius * 2.0, radius * 2.0))
+}
+
+priv fn plan_has(ids: [u64], id: u64) -> bool {
+    for held in ids { if held == id { return true } }
+    false
+}
+
+priv fn plan_axes(b: Building, ids: [u64], vertical: bool, merge: i64) -> Vec<i64> {
+    let found: Vec<(i64, i64)> = []
+    if b.members is .Some(parts) {
+        for m in parts {
+            if plan_has(ids, m.level) && m.kind == "column" { found.push((if vertical { m.x + m.dx / 2 } else { m.y + m.dy / 2 }, 1)) }
+        }
+    }
+    if found.len() < 4 {
+        for w in b.walls {
+            if plan_has(ids, w.level) && w.vertical == vertical && w.span >= 2000 {
+                found.push(((if vertical { w.x } else { w.y }) + w.thickness / 2, w.span))
+            }
+        }
+        if b.angled is .Some(walls) {
+            for w in walls {
+                if !plan_has(ids, w.level) || (if vertical { w.x != w.x2 } else { w.y != w.y2 }) { continue }
+                found.push((if vertical { w.x } else { w.y }, w.length().round().to_i64()))
+            }
+        }
+    }
+    found.sort_by { a, c => c.1.cmp(a.1) }
+    let kept: Vec<i64> = []
+    for (at, _) in found {
+        let near = false
+        for held in kept { if (held - at).abs() < merge { near = true } }
+        if !near && kept.len() < 26 { kept.push(at) }
+    }
+    kept.sort()
+    kept
+}
+
+priv fn draft_text_width(text: str, size: f64) -> f64 { label_width(text, size) }
+
+priv fn plan_edge(b: Building, level: Level, detail: PlanDetail, shapes: PlanShapes, measured: LevelExtent) -> [f64; 4] {
+    let out = measured
+    for p in b.plates { if p.level == level.id { cover_extent(mut out, p.x, p.y, p.width, p.depth) } }
+    for line in detail.stairs {
+        cover_extent(mut out, line.x, line.y, 0, 0)
+        cover_extent(mut out, line.to_x, line.to_y, 0, 0)
+    }
+    for m in detail.members { cover_extent(mut out, m.x, m.y, m.dx, m.dy) }
+    for ring in shapes.slabs { cover_points(mut out, ring.view_of()) }
+    for ring in shapes.covers { cover_points(mut out, ring.view_of()) }
+    for ring in shapes.eaves { cover_points(mut out, ring.view_of()) }
+    [out.left.to_f64(), out.south.to_f64(), out.right.to_f64(), out.north.to_f64()]
+}
+
+priv fn plan_chain(mut d: PlanDraft, marks: [i64], flat: bool, face: f64, line: f64) {
+    if marks.len() < 2 { return }
+    let s = d.pens.scale
+    let outward: f64 = if line < face { -1.0 } else { 1.0 }
+    let pen = LineClass { category: .Dimension }
+    d.pens.line(mut d.items, plan_flat(flat, marks[0].to_f64(), line), plan_flat(flat, marks[marks.len() - 1].to_f64(), line), pen)
+    for mark in marks {
+        let u = mark.to_f64()
+        d.pens.pen_line(mut d.items, plan_flat(flat, u, line - outward * 3.0 * s), plan_flat(flat, u, line + 1.2 * s * outward), pen, .Faint, false)
+        d.pens.line(mut d.items, plan_flat(flat, u - 0.8 * s, line - 0.8 * s), plan_flat(flat, u + 0.8 * s, line + 0.8 * s), LineClass { category: .Dimension, cut: true })
+    }
+    let size = 2.0 * s
+    for i in 1..marks.len() {
+        let text = "${marks[i] - marks[i - 1]}"
+        let wide = draft_text_width(text, size) + 0.4 * s
+        let tall = size * 1.05
+        let middle = (marks[i] + marks[i - 1]).to_f64() * 0.5
+        let preferred = if flat { plan_flat(flat, middle, line + 0.5 * s + tall * 0.5) } else { plan_flat(flat, middle, line - 0.6 * s - wide * 0.5) }
+        let nudges: Vec<P2> = if flat {
+            [P2 { x: 0.0, y: -tall - 1.0 * s }, P2 { x: -wide * 0.7, y: 0.0 }, P2 { x: wide * 0.7, y: 0.0 }, P2 { x: -wide * 0.7, y: -tall - 1.0 * s }, P2 { x: wide * 0.7, y: -tall - 1.0 * s }]
+        } else {
+            [P2 { x: wide + 1.2 * s, y: 0.0 }, P2 { x: 0.0, y: -tall }, P2 { x: 0.0, y: tall }, P2 { x: wide + 1.2 * s, y: -tall }, P2 { x: wide + 1.2 * s, y: tall }]
+        }
+        let spot = d.labels.place(preferred, wide, tall, nudges.view_of())
+        plan_leader(mut d, plan_flat(flat, middle, line), spot, 4.0 * s + wide * 0.5)
+        d.pens.word(mut d.items, P2 { x: spot.x, y: spot.y - size * 0.36 }, 2.0, move text)
+    }
+}
+
+priv fn plan_leader(mut d: PlanDraft, from: P2, to: P2, reach: f64) {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    if dx * dx + dy * dy <= reach * reach { return }
+    d.pens.pen_line(mut d.items, from, P2 { x: from.x + dx * 0.75, y: from.y + dy * 0.75 }, LineClass { category: .Dimension }, .Faint, false)
+}
+
+priv fn plan_mark_text(at: P2, extent: [f64; 4]) -> bool {
+    at.x >= extent[0] && at.x <= extent[2] && at.y >= extent[1] && at.y <= extent[3]
+}
+
+priv fn plan_surround(mut d: PlanDraft, b: Building, level: Level, ids: [u64], measured: LevelExtent, edge: [f64; 4], spec: DraftSpec) {
+    let s = d.pens.scale
+    let merge = std.num.max((12.0 * s).round().to_i64(), 600)
+    let chains = exterior_chains(b, level.id)
+    let xs = plan_axes(b, ids, true, merge)
+    let ys = plan_axes(b, ids, false, merge)
+    let low = measured.left
+    let right = measured.right
+    let south = measured.south
+    let north = measured.north
+    let rows: [f64; 3] = [edge[1] - 8.0 * s, edge[1] - 15.0 * s, edge[1] - 22.0 * s]
+    let sides: [f64; 3] = [edge[0] - 9.0 * s, edge[0] - 18.0 * s, edge[0] - 27.0 * s]
+    let grid = LineClass { category: .Grid }
+    let top = edge[3] + 18.0 * s
+    let east = edge[2] + 18.0 * s
+    for i in 0..xs.len() {
+        let x = xs[i].to_f64()
+        d.pens.pen_line(mut d.items, P2 { x, y: edge[1] - 3.0 * s }, P2 { x, y: top - 3.0 * s }, grid, .Faint, true)
+        let label: str = ""
+        std.text.push_char(mut label, std.text.Char(65 + i.to_u32()))
+        plan_bubble(mut d, P2 { x, y: top }, move label, "")
+    }
+    for i in 0..ys.len() {
+        let y = ys[i].to_f64()
+        d.pens.pen_line(mut d.items, P2 { x: edge[0] - 3.0 * s, y }, P2 { x: east - 3.0 * s, y }, grid, .Faint, true)
+        plan_bubble(mut d, P2 { x: east, y }, "${i + 1}", "")
+    }
+    if b.objects is .Some(objects) {
+        for item in objects {
+            if !plan_has(ids, item.level) || plant_item(item.kind) { continue }
+            let box = plan_box(item_footprint(item).view_of())
+            if box.left < edge[0] || box.low < edge[1] || box.right > edge[2] || box.high > edge[3] { d.labels.add(box) }
+        }
+    }
+    let openings: [Vec<i64>; 4] = [[], [], [], []]
+    for chain in chains { if chain.tier == 0 && chain.marks.len() > 2 { openings[chain.side] = chain.marks.clone() } }
+    plan_chain(mut d, openings[0].view_of(), true, edge[1], rows[0])
+    plan_chain(mut d, openings[1].view_of(), false, edge[0], sides[0])
+    plan_chain(mut d, openings[2].view_of(), true, edge[3], edge[3] + 7.0 * s)
+    plan_chain(mut d, openings[3].view_of(), false, edge[2], edge[2] + 9.0 * s)
+    plan_chain(mut d, xs.view_of(), true, edge[1], rows[1])
+    plan_chain(mut d, ys.view_of(), false, edge[0], sides[1])
+    plan_chain(mut d, [low, right], true, edge[1], rows[2])
+    plan_chain(mut d, [south, north], false, edge[0], sides[2])
+
+    let mid_x = (edge[0] + edge[2]) * 0.5
+    let mid_y = (edge[1] + edge[3]) * 0.5
+    for (name, at, toward) in [
+        ("S", P2 { x: mid_x, y: edge[1] - 33.0 * s }, P2 { x: 0.0, y: 1.0 }),
+        ("N", P2 { x: mid_x, y: edge[3] + 32.0 * s }, P2 { x: 0.0, y: -1.0 }),
+        ("W", P2 { x: edge[0] - 38.0 * s, y: mid_y }, P2 { x: 1.0, y: 0.0 }),
+        ("E", P2 { x: edge[2] + 32.0 * s, y: mid_y }, P2 { x: -1.0, y: 0.0 }),
+    ] {
+        let view = if name == "S" { "south" } else if name == "N" { "north" } else if name == "W" { "west" } else { "east" }
+        let tip = P2 { x: at.x + toward.x * 7.0 * s, y: at.y + toward.y * 7.0 * s }
+        d.items.push(.Face { ring: [tip, P2 { x: at.x + toward.y * 4.2 * s, y: at.y - toward.x * 4.2 * s }, P2 { x: at.x - toward.y * 4.2 * s, y: at.y + toward.x * 4.2 * s }], ink: .Line, tone: TONE_PLAIN })
+        plan_bubble(mut d, at, name.clone(), draft_refs(b, view))
+    }
+
+    if spec.section is .Some((across_x, cut)) {
+        let at = cut.to_f64()
+        let inside = if across_x { at >= edge[0] && at <= edge[2] } else { at >= edge[1] && at <= edge[3] }
+        if inside {
+            let letter = if across_x { "B" } else { "A" }
+            for far in [false, true] {
+                let end = if across_x { if far { edge[3] + 4.0 * s } else { edge[1] - 4.0 * s } } else if far { edge[2] + 4.0 * s } else { edge[0] - 4.0 * s }
+                let way: f64 = if far { 1.0 } else { -1.0 }
+                d.pens.line(mut d.items, plan_flat(!across_x, end - way * 6.0 * s, at), plan_flat(!across_x, end, at), LineClass { category: .Mark, cut: true })
+                plan_bubble(mut d, plan_flat(!across_x, end + way * 4.4 * s, at), letter.clone(), draft_refs(b, "section"))
+            }
+            let from = if across_x { edge[1] } else { edge[0] }
+            let to = if across_x { edge[3] } else { edge[2] }
+            d.pens.pen_line(mut d.items, plan_flat(!across_x, from, at), plan_flat(!across_x, to, at), LineClass { category: .Mark }, .Faint, true)
+        }
+    }
+}
+
+priv fn draft_level_text(elevation: i64) -> str {
+    let size = elevation.abs()
+    let sign = if elevation > 0 { "+" } else if elevation < 0 { "-" } else { "±" }
+    let rest = size % 1000 / 10
+    "$sign${size / 1000}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+priv fn plan_rooms(mut d: PlanDraft, b: Building, level: Level, extent: [f64; 4]) {
+    let s = d.pens.scale
+    let obstacles = label_obstacles(b, level.id)
+    let tags = room_tags(b, level.id)
+    let largest: u64 = 0
+    for i in 1..tags.len() { if tags[i].area > tags[largest].area { largest = i } }
+    for i in 0..tags.len() {
+        let tag = tags[i]
+        let lines: Vec<str> = []
+        if !tag.name.is_empty() {
+            let (split, fitted) = label_fit(tag.name, 2.4 * s, tag.wide)
+            if fitted < 2.4 * s - 0.001 || split.len() > 1 { lines = split.clone() } else { lines = [tag.name.clone()] }
+        }
+        let area = if tag.area >= 0 { room_area_text(tag.area) } else { "" }
+        let level_mark = if i == largest { draft_level_text(level.elevation) } else { "" }
+        if lines.is_empty() && area.is_empty() { continue }
+        let wide: f64 = draft_text_width(area, 1.9 * s).max(if level_mark.is_empty() { 0.0 } else { draft_text_width(level_mark, 1.9 * s) + 3.0 * s })
+        for line in lines { wide = wide.max(draft_text_width(line, 2.4 * s)) }
+        let rows = lines.len().to_f64() * 3.0 * s + (if area.is_empty() { 0.0 } else { 2.6 * s }) + (if level_mark.is_empty() { 0.0 } else { 3.2 * s })
+        let preferred = label_spot(obstacles.view_of(), tag, wide, rows)
+        let spot = d.labels.place(preferred, wide, rows, [])
+        let y = spot.y + rows * 0.5
+        for line in lines {
+            y -= 3.0 * s
+            d.pens.text(mut d.items, P2 { x: spot.x, y: y + 0.6 * s }, 2.4, line.clone(), 1, .Line, true)
+        }
+        if !area.is_empty() {
+            y -= 2.6 * s
+            d.pens.text(mut d.items, P2 { x: spot.x, y: y + 0.6 * s }, 1.9, move area, 1, .Soft, false)
+        }
+        if !level_mark.is_empty() {
+            y -= 3.2 * s
+            let left = spot.x - (draft_text_width(level_mark, 1.9 * s) + 3.0 * s) * 0.5
+            let centre = P2 { x: left + 1.0 * s, y: y + 1.6 * s }
+            let ring = circle_ring(centre, 1.0 * s, 12)
+            d.pens.ring(mut d.items, ring.view_of(), LineClass { category: .Text })
+            d.pens.line(mut d.items, P2 { x: centre.x - 1.5 * s, y: centre.y }, P2 { x: centre.x + 1.5 * s, y: centre.y }, LineClass { category: .Text })
+            d.pens.line(mut d.items, P2 { x: centre.x, y: centre.y - 1.5 * s }, P2 { x: centre.x, y: centre.y + 1.5 * s }, LineClass { category: .Text })
+            d.pens.text(mut d.items, P2 { x: left + 3.0 * s, y: y + 0.9 * s }, 1.9, move level_mark, 0, .Line, false)
+        }
+    }
+    if tags.is_empty() {
+        let text = "Level ${draft_level_text(level.elevation)}"
+        let wide = draft_text_width(text, 1.9 * s)
+        let spot = d.labels.place(P2 { x: (extent[0] + extent[2]) * 0.5, y: (extent[1] + extent[3]) * 0.5 }, wide, 2.6 * s, [])
+        d.pens.word(mut d.items, P2 { x: spot.x, y: spot.y - 0.7 * s }, 1.9, move text)
+    }
+}
+
+priv fn plan_opening_marks(mut d: PlanDraft, b: Building, places: [OpeningPlace]) {
+    let s = d.pens.scale
+    let types = opening_types(b)
+    for place in places {
+        let mark: str = ""
+        for a in b.openings {
+            if a.id != place.opening { continue }
+            let kind: u64 = if a.sliding() { 1 } else if a.sill == 0 { 0 } else { 2 }
+            for t in types {
+                let same = t.width == a.width && t.height == a.height && t.sill == a.sill
+                    && (if b.typed(a) is .Some(at) { if b.types is .Some(all) { t.family == all[at].id } else { false } } else { t.family == 0 && t.kind == kind })
+                if same { mark = t.mark.clone() }
+            }
+        }
+        if mark.is_empty() { continue }
+        let radius = (draft_text_width(mark, 1.7 * s) * 0.5 + 0.6 * s).max(2.2 * s)
+        let reach = radius + 2.0 * s
+        let preferred = P2 { x: place.at.x + place.out.x * reach, y: place.at.y + place.out.y * reach }
+        let along = P2 { x: -place.out.y * radius * 2.2, y: place.out.x * radius * 2.2 }
+        let spot = d.labels.place(preferred, radius * 2.0, radius * 2.0, [along, P2 { x: -along.x, y: -along.y }, P2 { x: place.out.x * radius * 2.2, y: place.out.y * radius * 2.2 }])
+        plan_leader(mut d, place.at, spot, reach + radius * 2.0)
+        let ring = if place.door { circle_ring(spot, radius) } else { circle_ring(spot, radius * 1.1, 6) }
+        d.items.push(.Face { ring: ring.clone(), ink: .Paper, tone: TONE_PLAIN })
+        d.pens.ring(mut d.items, ring.view_of(), LineClass { category: .Text })
+        d.pens.word(mut d.items, P2 { x: spot.x, y: spot.y - 0.6 * s }, 1.7, move mark)
+    }
+}
+
+priv fn plan_user_notes(mut d: PlanDraft, b: Building, level: Level) {
+    let s = d.pens.scale
+    let notes = NoteSheet {}
+    note_marks(mut notes, b, level.id, 2.0 * s)
+    for line in notes.lines { d.pens.line(mut d.items, line.from, line.to, LineClass { category: .Dimension }) }
+    for word in notes.words {
+        let wide = draft_text_width(word.text, word.size)
+        let spot = d.labels.place(word.at, wide, word.size * 1.05, [])
+        d.pens.word(mut d.items, P2 { x: spot.x, y: spot.y - word.size * 0.36 }, word.size / s, word.text.clone())
+    }
+}
+
+priv fn plan_stair_words(mut d: PlanDraft, detail: PlanDetail) {
+    let s = d.pens.scale
+    for tag in detail.tags {
+        let text: str = tag.text.clone()
+        let spot = d.labels.place(tag.at, draft_text_width(text, 1.9 * s), 2.2 * s, [])
+        d.pens.word(mut d.items, P2 { x: spot.x, y: spot.y - 0.7 * s }, 1.9, move text)
+    }
+}
+
+pub fn plan_view(b: Building, blocks: [Block], level_id: u64, spec: DraftSpec = DraftSpec {}) -> Drawing fails { BuildingError } {
+    let d = PlanDraft { pens: pens_of(spec), labels: LabelField.new(10.0 * std.num.max(spec.scale, 1).to_f64()) }
+    let s = d.pens.scale
+    let primary = for level in b.levels {
+        if level.id == level_id { break level }
+    } else { return Drawing { items: [] } }
+    let ids: Vec<u64> = []
+    let details: Vec<PlanDetail> = []
+    let places: Vec<OpeningPlace> = []
+    let rings: Vec<Vec<P2>> = []
+    let measured = empty_extent()
+    let edge: [f64; 4] = [f64.MAX, f64.MAX, -f64.MAX, -f64.MAX]
+    for level in b.levels {
+        if level.elevation != primary.elevation { continue }
+        let walls: Map<u64, Partition> = Map.new()
+        let detail = b.plan_detail(level)
+        let shapes = level_shapes(b, blocks, level)?
+        let (built, outer, drawn) = level_bounds(b, level.id, detail, shapes, mut walls)
+        if drawn.left > drawn.right { continue }
+        let site = b.site_drawing(level.id, 6000.0)
+        for mark in site.marks { d.pens.pen_line(mut d.items, mark.from, mark.to, LineClass { category: .Site, cut: mark.major }, .Faint, false) }
+        for word in site.words { d.pens.text(mut d.items, word.at, 1.6, word.text.clone(), 1, .Faint, false) }
+        plan_below(mut d, b, level, shapes)
+        plan_walls(mut d, mut rings, b, blocks, level, walls, detail, spec)?
+        for place in plan_openings(mut d, b, level, walls, shapes, built, spec.scale <= 50) { places.push(place) }
+        plan_things(mut d, b, level, detail)
+        plan_over(mut d, b, level, detail, shapes, spec.roofs)
+        cover_extent(mut measured, outer.left, outer.south, outer.right - outer.left, outer.north - outer.south)
+        let own = plan_edge(b, level, detail, shapes, outer)
+        edge = [edge[0].min(own[0]), edge[1].min(own[1]), edge[2].max(own[2]), edge[3].max(own[3])]
+        ids.push(level.id)
+        details.push(move detail)
+    }
+    if !ids.is_empty() {
+        plan_outline_walls(mut d, rings.view_of())
+        if spec.annotate { plan_surround(mut d, b, primary, ids.view_of(), measured, edge, spec) }
+        for detail in details { plan_stair_words(mut d, detail) }
+        if spec.annotate { for level in b.levels { if ids.contains(level.id) { plan_rooms(mut d, b, level, edge) } } }
+        plan_opening_marks(mut d, b, places.view_of())
+        if spec.annotate { for level in b.levels { if ids.contains(level.id) { plan_user_notes(mut d, b, level) } } }
+    }
+    if spec.legend && drawing_bounds(d.items.view_of()) is .Some(e) {
+        legend_marks(mut d.items, d.pens, P2 { x: e[0] + 4.0 * s, y: e[1] - 10.0 * s }, spec.north)
+    }
+    let PlanDraft { items, symbols, .. } = move d
+    Drawing { items: move items, symbols: move symbols, scale: std.num.max(spec.scale, 1), north: spec.north }
+}

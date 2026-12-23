@@ -1,0 +1,344 @@
+namespace hemaform
+
+priv const LIT_SHADOW_SIDE: u64 = 1536
+priv const LIT_FAR: f32 = 10000000.0
+priv const LIT_GROUP: u64 = 64
+
+@derive(Copy, Eq)
+pub enum LightStyle { Shaded, Hidden, Wire, Xray }
+
+pub struct LightModel {
+    solid: RefModel = RefModel {},
+    glass: RefModel = RefModel {},
+    lines: Vec<[R3; 2]> = [],
+    map: Vec<RefPixel> = [],
+    sun: R3 = R3 { x: 0.0, y: 0.0, z: 0.0 },
+}
+
+priv struct LightGroup { points: Vec<R3> = [], indices: Vec<u32> = [] }
+
+priv fn lit_gamma(v: f32) -> u32 { (std.num.clamp(v * 1.35, 0.0f32, 1.0).sqrt() * 255.0 + 0.5).to_u64().to_u32() }
+
+priv fn lit_color(surface: Finish, center: R3) -> u32 {
+    if surface == .Water { return 0x6e8d9cu32 }
+    let base = albedo(surface, center, rgb3(0.0, 0.0, 1.0))
+    (lit_gamma(base.x) << 16u32) | (lit_gamma(base.y) << 8u32) | lit_gamma(base.z)
+}
+
+priv fn lit_face(mut group: LightGroup, mut lines: Vec<[R3; 2]>, corners: [R3], outline: bool) {
+    if corners.len() < 3 { return }
+    let first = group.points.len().to_u32()
+    for p in corners { group.points.push(p) }
+    for n in 1..corners.len() - 1 {
+        group.indices.push(first)
+        group.indices.push(first + n.to_u32())
+        group.indices.push(first + n.to_u32() + 1u32)
+    }
+    if outline {
+        for i in 0..corners.len() { lines.push([corners[i], corners[(i + 1) % corners.len()]]) }
+    }
+}
+
+priv fn lit_box(mut group: LightGroup, mut lines: Vec<[R3; 2]>, lo: R3, hi: R3) {
+    let c = [
+        rgb3(lo.x, lo.y, lo.z), rgb3(hi.x, lo.y, lo.z), rgb3(hi.x, hi.y, lo.z), rgb3(lo.x, hi.y, lo.z),
+        rgb3(lo.x, lo.y, hi.z), rgb3(hi.x, lo.y, hi.z), rgb3(hi.x, hi.y, hi.z), rgb3(lo.x, hi.y, hi.z),
+    ]
+    for face in [[0u64, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]] {
+        lit_face(mut group, mut lines, [c[face[0]], c[face[1]], c[face[2]], c[face[3]]], true)
+    }
+}
+
+priv fn lit_crown(mut group: LightGroup, mut lines: Vec<[R3; 2]>, lo: R3, hi: R3) {
+    let m = r_scale(r_add(lo, hi), 0.5)
+    let ring = [rgb3(lo.x, m.y, m.z), rgb3(m.x, lo.y, m.z), rgb3(hi.x, m.y, m.z), rgb3(m.x, hi.y, m.z)]
+    for i in 0..4u64 {
+        lit_face(mut group, mut lines, [ring[i], ring[(i + 1) % 4], rgb3(m.x, m.y, hi.z)], false)
+        lit_face(mut group, mut lines, [ring[(i + 1) % 4], ring[i], rgb3(m.x, m.y, lo.z)], false)
+    }
+}
+
+priv fn lit_prism(mut group: LightGroup, mut lines: Vec<[R3; 2]>, part: RBox, tilt: RTilt) {
+    let half = r_scale(r_add(part.hi, r_scale(part.lo, -1.0)), 0.5)
+    let reach = (half.x * half.x + half.y * half.y + half.z * half.z).sqrt() * 2.0
+    let poly: Vec<R3> = []
+    let cut: Vec<R3> = []
+    for i in 0..tilt.count.to_u64() {
+        let plane = tilt.planes[i]
+        let n = rgb3(plane[0], plane[1], plane[2])
+        let length = r_dot(n, n)
+        if length < 0.000001 { continue }
+        let center = r_add(half, r_scale(n, (plane[3] - r_dot(n, half)) / length))
+        let side = if n.z.abs() < 0.9 * length.sqrt() { rgb3(-n.y, n.x, 0.0) } else { rgb3(0.0, -n.z, n.y) }
+        let u = r_scale(side, reach / r_dot(side, side).sqrt())
+        let v = r_scale(rgb3(n.y * u.z - n.z * u.y, n.z * u.x - n.x * u.z, n.x * u.y - n.y * u.x), 1.0 / length.sqrt())
+        poly.clear()
+        for corner in [r_add(u, v), r_add(r_scale(u, -1.0), v), r_scale(r_add(u, v), -1.0), r_add(u, r_scale(v, -1.0))] { poly.push(r_add(center, corner)) }
+        for j in 0..tilt.count.to_u64() {
+            if j == i || poly.is_empty() { continue }
+            let other = tilt.planes[j]
+            let m = rgb3(other[0], other[1], other[2])
+            cut.clear()
+            for k in 0..poly.len() {
+                let a = poly[k]
+                let b = poly[(k + 1) % poly.len()]
+                let da = r_dot(m, a) - other[3]
+                let db = r_dot(m, b) - other[3]
+                if da <= 0.01 { cut.push(a) }
+                if (da <= 0.01) != (db <= 0.01) { cut.push(r_add(a, r_scale(r_add(b, r_scale(a, -1.0)), da / (da - db)))) }
+            }
+            std.mem.swap(mut poly, mut cut)
+        }
+        for k in 0..poly.len() { poly[k] = r_add(poly[k], part.lo) }
+        lit_face(mut group, mut lines, poly.view_of(), true)
+    }
+}
+
+priv fn lit_place(mut model: RefModel, mut group: LightGroup, color: u32, host: u64) {
+    if group.indices.is_empty() { group.points.clear(); return }
+    let lo = group.points[0]
+    let hi = group.points[0]
+    for p in group.points {
+        lo = rgb3(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z))
+        hi = rgb3(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z))
+    }
+    let from = model.points.len().to_u32()
+    let first = model.indices.len().to_u32()
+    for p in group.points { model.points.push(p) }
+    for i in group.indices { model.indices.push(from + i) }
+    let mesh = model.meshes.len().to_u32()
+    model.meshes.push(RefMesh { first, count: group.indices.len().to_u32(), from, to: model.points.len().to_u32(), lo, hi })
+    model.places.push(RefPlace { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], mesh, color, product: host.to_u32(), level: 0u32, lo, hi })
+    group.points.clear()
+    group.indices.clear()
+}
+
+pub fn LightModel.build(tree: RayIndex) -> LightModel {
+    let keys: Vec<(u64, u64)> = []
+    for i in 0..tree.boxes.len() {
+        let part = tree.boxes[i]
+        if !(part.lo.x < part.hi.x && part.lo.y < part.hi.y && part.lo.z < part.hi.z) { continue }
+        if part.lo.x.abs() > LIT_FAR || part.hi.x.abs() > LIT_FAR || part.lo.y.abs() > LIT_FAR { continue }
+        keys.push((part.host * 256 + lit_surface(part.surface), i))
+    }
+    keys.sort_by { a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal } }
+    let out = LightModel {}
+    let group = LightGroup {}
+    let held: u64 = 0
+    for k in 0..keys.len() {
+        let part = tree.boxes[keys[k].1]
+        if part.leaf != 0u32 { lit_crown(mut group, mut out.lines, part.lo, part.hi) }
+        else if part.tilt == 0u32 { lit_box(mut group, mut out.lines, part.lo, part.hi) }
+        else { lit_prism(mut group, mut out.lines, part, tree.tilts[(part.tilt - 1u32).to_u64()]) }
+        held += 1
+        if k + 1 == keys.len() || keys[k + 1].0 != keys[k].0 || held == LIT_GROUP {
+            let color = lit_color(part.surface, r_scale(r_add(part.lo, part.hi), 0.5))
+            if part.surface == .Glass { lit_place(mut out.glass, mut group, color, part.host) }
+            else { lit_place(mut out.solid, mut group, color, part.host) }
+            held = 0
+        }
+    }
+    move out
+}
+
+priv fn lit_surface(surface: Finish) -> u64 {
+    match surface {
+        .Plaster => 0, .Stone => 1, .Wood => 2, .Metal => 3, .Glass => 4, .Concrete => 5, .Grass => 6, .Water => 7, .Light => 8,
+        .Tile => 9, .Foliage => 10, .Fabric => 11, .Ceramic => 12, .Travertine => 13, .Marble => 14, .Onyx => 15, .Chrome => 16,
+        .Gravel => 17, .Soil => 18, .Paving => 19, .Opal => 20, .Carpet => 21, .Velvet => 22, .Bark => 23, .Birchbark => 24,
+    }
+}
+
+priv fn lit_camera(scene: RenderScene, width: u64) -> RefCamera fails { std.Malformed } {
+    let lens = camera_lens(scene, width)?
+    let f = lens.forward
+    if lens.parallel {
+        let d = r_unit(f)
+        let up = rgb3(lens.right.y * d.z - lens.right.z * d.y, lens.right.z * d.x - lens.right.x * d.z, lens.right.x * d.y - lens.right.y * d.x)
+        return RefCamera { eye: r_add(lens.eye, r_scale(d, -PARALLEL_BACK)), right: lens.right, up, forward: d, focal: 1.0 / lens.span, ortho: true, near: 0.0, sun: lens.sun }
+    }
+    let ahead = rgb3(f.x, f.y, 0.0)
+    RefCamera { eye: lens.eye, right: lens.right, up: rgb3(-f.z * f.x, -f.z * f.y, 1.0), forward: ahead, focal: 1.0 / lens.scale, sun: lens.sun }
+}
+
+priv fn lit_sun_camera(model: LightModel, sun: R3) -> RefCamera {
+    let (lo, hi) = model.solid.bounds()
+    let center = r_scale(r_add(lo, hi), 0.5)
+    let size = r_add(hi, r_scale(lo, -1.0))
+    let radius = std.num.max((size.x * size.x + size.y * size.y + size.z * size.z).sqrt() * 0.5, 1000.0)
+    let forward = r_scale(sun, -1.0)
+    let side = if sun.z < 0.999 { rgb3(forward.y, -forward.x, 0.0) } else { rgb3(1.0, 0.0, 0.0) }
+    let right = r_unit(side)
+    let up = rgb3(right.y * forward.z - right.z * forward.y, right.z * forward.x - right.x * forward.z, right.x * forward.y - right.y * forward.x)
+    RefCamera { eye: r_add(center, r_scale(sun, radius * 2.0)), right, up, forward, focal: LIT_SHADOW_SIDE.to_f32() / (radius * 2.0), ortho: true, near: 0.0 }
+}
+
+@derive(Copy)
+priv struct LitShot { camera: RefCamera, sunward: RefCamera, width: u64, height: u64, chosen: u32, style: LightStyle, zenith: u32, horizon: u32, ground: u32 }
+
+priv fn lit_shaded(shot: LitShot, map: [RefPixel], pixel: RefPixel, col: u64, row: u64) -> u32 {
+    let color = pixel.color & 0xffffffu32
+    let share = pixel.color >> 24u32
+    if share == 0u32 || map.is_empty() { return color }
+    let c = shot.camera
+    let sx = col.to_f32() + 0.5 - shot.width.to_f32() * 0.5
+    let sy = shot.height.to_f32() * 0.5 - row.to_f32() - 0.5
+    let along = if c.ortho { -pixel.depth } else { 1.0 / pixel.depth }
+    let spread = if c.ortho { 1.0 / c.focal } else { along / c.focal }
+    let x = sx * spread
+    let y = sy * spread
+    let p = if c.ortho {
+        rgb3(c.eye.x + c.right.x * x + c.up.x * y + c.forward.x * along, c.eye.y + c.right.y * x + c.up.y * y + c.forward.y * along, c.eye.z + c.right.z * x + c.up.z * y + c.forward.z * along)
+    } else {
+        rgb3(c.eye.x + c.right.x * x + c.forward.x * along, c.eye.y + c.right.y * x + c.forward.y * along, c.eye.z + c.forward.z * along + y - c.up.x * c.forward.x * along - c.up.y * c.forward.y * along)
+    }
+    let s = shot.sunward
+    let d = r_add(p, r_scale(s.eye, -1.0))
+    let half = LIT_SHADOW_SIDE.to_f32() * 0.5
+    let mx = half + r_dot(d, s.right) * s.focal
+    let my = half - r_dot(d, s.up) * s.focal
+    if !(mx >= 0.0 && my >= 0.0 && mx < LIT_SHADOW_SIDE.to_f32() && my < LIT_SHADOW_SIDE.to_f32()) { return color }
+    let bias = 2.5 / s.focal + 20.0
+    if map[my.to_u64() * LIT_SHADOW_SIDE + mx.to_u64()].depth <= -r_dot(d, s.forward) + bias { return color }
+    lit_dim(color, 255u32 - share * 7u32 / 8u32)
+}
+
+priv fn lit_dim(color: u32, k: u32) -> u32 {
+    let r = ((color >> 16u32) & 255u32) * k >> 8u32
+    let g = ((color >> 8u32) & 255u32) * k >> 8u32
+    let b = (color & 255u32) * k >> 8u32
+    (r << 16u32) | (g << 8u32) | b
+}
+
+priv fn lit_blend(a: u32, b: u32, k: u32) -> u32 {
+    let j = 256u32 - k
+    let r = (((a >> 16u32) & 255u32) * j + ((b >> 16u32) & 255u32) * k) >> 8u32
+    let g = (((a >> 8u32) & 255u32) * j + ((b >> 8u32) & 255u32) * k) >> 8u32
+    let bl = ((a & 255u32) * j + (b & 255u32) * k) >> 8u32
+    (r << 16u32) | (g << 8u32) | bl
+}
+
+priv fn lit_crease(a: RefPixel, b: RefPixel, host: u32, other: u32) -> bool {
+    if a.hit == 0u32 && b.hit == 0u32 { return false }
+    if host != other { return true }
+    if (a.depth - b.depth).abs() > std.f32.max(a.depth.abs(), b.depth.abs()) * 0.03 { return true }
+    let x = a.color
+    let y = b.color
+    let d = ((x >> 8u32) & 255u32).to_i32() - ((y >> 8u32) & 255u32).to_i32()
+    d > 9 || d < -9
+}
+
+priv fn lit_row(model: LightModel, shot: LitShot, solid: [RefPixel], glass: [RefPixel], row: u64, mut out: [u8]) {
+    let t = row.to_f32() / shot.height.to_f32()
+    let sky = if t < 0.55 { lit_blend(shot.zenith, shot.horizon, (t / 0.55 * 256.0).to_u64().to_u32()) } else { shot.ground }
+    let flat = shot.style == .Hidden || shot.style == .Wire
+    for col in 0..shot.width {
+        let at = row * shot.width + col
+        let pixel = solid[at]
+        let host = if pixel.hit == 0u32 { 0u32 } else { model.solid.places[(pixel.hit - 1u32).to_u64()].product }
+        let color = if flat { 0xf6f5f2u32 } else if pixel.hit == 0u32 { sky } else { lit_shaded(shot, model.map.view_of(), pixel, col, row) }
+        if shot.style == .Xray && pixel.hit != 0u32 { color = lit_blend(color, 0xf2f4f7u32, 190u32) }
+        let edge = false
+        if shot.style != .Wire {
+            for (there, ok) in [(at + 1, col + 1 < shot.width), (at + shot.width, row + 1 < shot.height)] {
+                if !ok { continue }
+                let next = solid[there]
+                let other = if next.hit == 0u32 { 0u32 } else { model.solid.places[(next.hit - 1u32).to_u64()].product }
+                if lit_crease(pixel, next, host, other) { edge = true }
+            }
+        }
+        if !glass.is_empty() && !flat {
+            let pane = glass[at]
+            if pane.hit != 0u32 && pane.depth > pixel.depth {
+                color = lit_blend(color, 0x9fb8c4u32, 80u32)
+                if col + 1 < shot.width && glass[at + 1].hit == 0u32 { edge = true }
+                if row + 1 < shot.height && glass[at + shot.width].hit == 0u32 { edge = true }
+                if shot.chosen != 0u32 && model.glass.places[(pane.hit - 1u32).to_u64()].product == shot.chosen { color = lit_blend(color, 0xc8142au32, 130u32) }
+            }
+        }
+        if shot.chosen != 0u32 && host == shot.chosen { color = lit_blend(color, 0xc8142au32, 130u32) }
+        if edge { color = lit_dim(color, if flat { 40u32 } else { 135u32 }) }
+        let k = col * 4
+        out[k] = ((color >> 16u32) & 255u32).to_u8()
+        out[k + 1] = ((color >> 8u32) & 255u32).to_u8()
+        out[k + 2] = (color & 255u32).to_u8()
+    }
+}
+
+priv fn lit_stroke(camera: RefCamera, width: u64, height: u64, a: R3, b: R3, mut pixels: Vec<u8>) {
+    let ends: [R3; 2] = [a, b]
+    let view: [R3; 2] = [rgb3(0.0, 0.0, 0.0), rgb3(0.0, 0.0, 0.0)]
+    for i in 0..2u64 {
+        let d = r_add(ends[i], r_scale(camera.eye, -1.0))
+        view[i] = rgb3(r_dot(d, camera.right), r_dot(d, camera.up), r_dot(d, camera.forward))
+    }
+    if !camera.ortho {
+        if view[0].z < camera.near && view[1].z < camera.near { return }
+        for i in 0..2u64 {
+            if view[i].z >= camera.near { continue }
+            let other = view[1 - i]
+            view[i] = r_mix(view[i], other, (camera.near - view[i].z) / (other.z - view[i].z))
+        }
+    }
+    let screen: [(f32, f32); 2] = [(0.0, 0.0), (0.0, 0.0)]
+    for i in 0..2u64 {
+        let w = if camera.ortho { camera.focal } else { camera.focal / view[i].z }
+        screen[i] = (width.to_f32() * 0.5 + view[i].x * w, height.to_f32() * 0.5 - view[i].y * w)
+    }
+    let (x0, y0) = screen[0]
+    let (x1, y1) = screen[1]
+    let steps = std.f32.max((x1 - x0).abs(), (y1 - y0).abs())
+    if !(steps < 8192.0) { return }
+    let n = steps.to_u64() + 1
+    for i in 0..=n {
+        let t = i.to_f32() / n.to_f32()
+        let x = x0 + (x1 - x0) * t
+        let y = y0 + (y1 - y0) * t
+        if !(x >= 0.0 && y >= 0.0 && x < width.to_f32() && y < height.to_f32()) { continue }
+        let k = (y.to_u64() * width + x.to_u64()) * 4
+        pixels[k] = 46u8
+        pixels[k + 1] = 52u8
+        pixels[k + 2] = 64u8
+    }
+}
+
+pub fn LightModel.draw(mut m: LightModel, scene: RenderScene, width: u64, height: u64, chosen: u64, style: LightStyle, smooth: bool) -> Vec<u8> needs { std.tasks.Tasks } fails { std.Malformed } {
+    check_frame(width, height)?
+    let grain: u64 = if smooth { 2 } else { 1 }
+    let w = width * grain
+    let h = height * grain
+    let camera = lit_camera(scene, w)?
+    let night = camera.sun.z < 0.05
+    let shot_sun = camera.sun
+    let sunward = lit_sun_camera(m, shot_sun)
+    if m.map.is_empty() || m.sun.x != shot_sun.x || m.sun.y != shot_sun.y || m.sun.z != shot_sun.z {
+        ref_draw(m.solid, sunward, LIT_SHADOW_SIDE, LIT_SHADOW_SIDE, mut m.map, 0.3, .None)
+        m.sun = shot_sun
+    }
+    let solid: Vec<RefPixel> = []
+    ref_draw(m.solid, camera, w, h, mut solid, 0.5, .None)
+    let glass: Vec<RefPixel> = []
+    if !m.glass.places.is_empty() { ref_draw(m.glass, camera, w, h, mut glass, 0.5, .None) }
+    let shot = LitShot {
+        camera, sunward, width: w, height: h, chosen: chosen.to_u32(), style,
+        zenith: if night { 0x1a2233u32 } else { 0x9db9d6u32 }, horizon: if night { 0x2c3648u32 } else { 0xdfe6ecu32 }, ground: if night { 0x16191fu32 } else { 0xb9bcb6u32 },
+    }
+    let pixels: Vec<u8> = Vec.filled(w * h * 4, 255u8)
+    let stride = w * 4
+    std.tasks.par_for_chunks_mut(mut pixels.items.slice_mut(0, stride * h), stride, |row, mut out| lit_row(m, shot, solid.view_of(), glass.view_of(), row, mut out))
+    if style == .Wire || style == .Xray {
+        for line in m.lines { lit_stroke(camera, w, h, line[0], line[1], mut pixels) }
+    }
+    if grain == 1 { return move pixels }
+    let out: Vec<u8> = Vec.filled(width * height * 4, 255u8)
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, width * height * 4), width * 4, |row, mut line| {
+        for col in 0..width {
+            let a = (row * 2 * w + col * 2) * 4
+            let b = a + w * 4
+            for c in 0..3u64 {
+                line[col * 4 + c] = ((pixels[a + c].to_u32() + pixels[a + 4 + c].to_u32() + pixels[b + c].to_u32() + pixels[b + 4 + c].to_u32() + 2u32) / 4u32).to_u8()
+            }
+        }
+    })
+    move out
+}

@@ -96,6 +96,24 @@ priv fn upright_drawn(b: hemaform.Building, blocks: [hemaform.Block], solids: [h
     hemaform.upright_view_planted(b, kept.view_of(), shaped.view_of(), upright_side(cam), upright_cut(cam), shadows, planting) catch { _ => hemaform.Drawing { items: [] } }
 }
 
+priv fn plan_key(cam: Camera) -> str { "plan ${cam.level} ${cam.roofs}" }
+
+priv fn plan_cached(s: Studio, cam: Camera) -> Option<u64> {
+    if cam.mode != .Plan { return .None }
+    let key = plan_key(cam)
+    if cache_find(s.views, s.epoch, key) is .Some(at) { return .Some(at) }
+    cache_stale(s.views, key, "")
+}
+
+priv fn plan_request(mut s: Studio, pane: u64) {
+    let cam = pane_camera(s, pane)
+    let key = plan_key(cam)
+    let job = "plan-$pane"
+    if cache_find(s.views, s.epoch, key) is .Some(_) || jobs_pending(s.jobs, job, s.epoch) { return }
+    let views: Vec<WantedView> = [WantedView { key, spec: .Plan { level: cam.level, roofs: cam.roofs } }]
+    jobs_submit(mut s.jobs, job, s.epoch, .Views { model: s.building.clone(), blocks: s.blocks.clone(), solids: [], views: move views })
+}
+
 priv fn upright_key(cam: Camera, shadows: bool, planting: hemaform.Planting) -> str {
     let cut = if upright_cut(cam) is .Some(at) { "$at" } else { "" }
     let plants = match planting { .Behind => "behind", .Front => "front", .Hidden => "hidden" }
@@ -150,6 +168,7 @@ priv fn facade_ink(ink: hemaform.Ink, tone: u8) -> ui.Color {
         .Door => if beyond { 0x201a1a } else if shade { 0x1f1614 } else { 0x40302b },
         .Furniture => if beyond { 0x191a20 } else if shade { 0x121317 } else { 0x23252c },
         .Glass => 0x79c3e0,
+        .Soft => 0x8a93a3,
         .Line => if beyond { 0x767d8b } else { 0xc4c8d0 },
         .Faint => 0x6b7280,
         .Planting => 0x55705c,
@@ -209,6 +228,7 @@ priv fn facade_triangles(mut out: Vec<SheetMark>, points: [ui.canvas.Pt], ink: u
 priv fn canvas_rank(item: hemaform.DrawItem) -> u64 {
     match item {
         .Face { tone, .. } => if tone == hemaform.TONE_CUT { 0 } else { 2 },
+        .Hatch { .. } => 4,
         .Stroke { width, ink, .. } => if width >= 0.4 { 0 } else if ink == .Planting || ink == .Faded { 3 } else { 1 },
         .Word { .. } | .Picture { .. } => 0,
     }
@@ -237,6 +257,18 @@ priv fn canvas_cost(item: hemaform.DrawItem, rank: u64, f: SheetFit, w: f32, h: 
             if rank > 0 && high.x - low.x + high.y - low.y < 1.5 { return .None }
             strokes = 1
         },
+        .Hatch { ring, step, .. } => {
+            let area: f64 = 0.0
+            for i in 0..ring.len() {
+                let p = ring[i]
+                let q = ring[(i + 1) % ring.len()]
+                low = ui.canvas.Pt.new(low.x.min(f.at(p).x), low.y.min(f.at(p).y))
+                high = ui.canvas.Pt.new(high.x.max(f.at(p).x), high.y.max(f.at(p).y))
+                area += p.x * q.y - q.x * p.y
+            }
+            if step.to_f32() * f.scale < 3.0 { return .None }
+            strokes = ((area.abs() * 0.5 / (step * step)).sqrt() * 2.0).ceil().to_u64() + 1
+        },
         .Word { .. } | .Picture { .. } => return .Some((0, 0)),
     }
     if high.x < -4.0 || low.x > w + 4.0 || high.y < -4.0 || low.y > h + 4.0 { return .None }
@@ -247,7 +279,7 @@ priv fn canvas_select(items: [hemaform.DrawItem], f: SheetFit, w: f32, h: f32, m
     let keep: Vec<bool> = [false for _ in 0..items.len()]
     let strokes: u64 = 0
     let tris: u64 = 0
-    for rank in 0..4u64 {
+    for rank in 0..5u64 {
         for i in 0..items.len() {
             if canvas_rank(items[i]) != rank { continue }
             let .Some((s, t)) = canvas_cost(items[i], rank, f, w, h) else { continue }
@@ -277,7 +309,12 @@ priv fn facade_marks(mut out: Vec<SheetMark>, mut words: Vec<SheetWord>, items: 
                 let points: Vec<ui.canvas.Pt> = [f.at(p) for p in ring]
                 facade_triangles(mut out, points.view_of(), if printed { page_ink(ink, tone) } else { facade_ink(ink, tone) })
             },
-            .Stroke { from, to, width, ink, dashed } => {
+            .Hatch { ring, fill, step, ink } => {
+                let color = if printed { page_ink(ink, hemaform.TONE_PLAIN) } else { facade_ink(ink, hemaform.TONE_BEYOND) }
+                let st = ui.canvas.StrokeStyle { width: 0.8, ink: color }
+                for line in hemaform.hatch_lines(ring.view_of(), fill, step) { out.push(.Line { from: f.at(line[0]), to: f.at(line[1]), st }) }
+            },
+            .Stroke { from, to, width, ink, dashed, .. } => {
                 let color = if printed { page_ink(ink, hemaform.TONE_PLAIN) } else { facade_ink(ink, if ink == .Faint { hemaform.TONE_BEYOND } else { hemaform.TONE_PLAIN }) }
                 let wide = if printed { std.num.max(width.to_f32() * f.scale, 0.8) } else { std.num.max(width.to_f32() * 5.0, 0.8) }
                 let st = if dashed {
@@ -539,5 +576,6 @@ priv fn views_refresh(mut s: Studio, layout: bool) needs { std.sys.Fs, std.sys.C
     for pane in panes_visible(s) {
         let cam = pane_camera(s, pane)
         if cam.mode == .Section || cam.mode == .Elevation { upright_request(mut s, pane) }
+        if cam.mode == .Plan { plan_request(mut s, pane) }
     }
 }

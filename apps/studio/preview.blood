@@ -2,8 +2,7 @@ namespace studio
 
 priv const PHOTO_EYE_CLEARANCE: i64 = 300
 priv const PHOTO_SETTLE_TICKS: u64 = 6
-priv const PHOTO_SLICE_NS: u64 = 20000000
-priv const PHOTO_SLICE_ROWS: u64 = 48
+priv const PHOTO_STILL_MS: f32 = 45.0
 priv const PHOTO_GPU_SAMPLES: u64 = 96
 priv const PHOTO_GPU_RAYS: u64 = 3000000
 priv const PHOTO_GPU_PIXELS: f32 = 2090000.0
@@ -28,11 +27,9 @@ priv struct PhotoCache {
     image: ui.ImageId = ui.ImageId.none(),
     scene: Option<hemaform.RenderScene> = .None,
     tree: Option<hemaform.RayIndex> = .None,
-    shading: Option<hemaform.Shading> = .None,
-    sketching: bool = false,
+    light: Option<hemaform.LightModel> = .None,
     still: bool = false,
-    shaded_look: u64 = 0,
-    metered: Option<i64> = .None,
+    frame_ms: f32 = 100.0,
     scale: f32 = 0.5,
     asked: bool = false,
     timed: u64 = 0,
@@ -59,8 +56,6 @@ priv struct PhotoSlot {
     pane: u64,
     key: PhotoKey = PhotoKey {},
     image: ui.ImageId = ui.ImageId.none(),
-    shading: Option<hemaform.Shading> = .None,
-    sketching: bool = false,
     still: bool = false,
     quiet: u64 = 0,
     traced: u64 = 0,
@@ -84,7 +79,7 @@ priv fn photo_park(mut cache: PhotoCache, pane: u64) {
     if pane == cache.seat { return }
     let held = PhotoSlot {
         pane: cache.seat, key: std.mem.replace(mut cache.key, PhotoKey {}), image: cache.image,
-        shading: std.mem.replace(mut cache.shading, .None), sketching: cache.sketching, still: cache.still, quiet: cache.quiet, traced: cache.traced,
+        still: cache.still, quiet: cache.quiet, traced: cache.traced,
         frame: std.mem.replace(mut cache.frame, []), frame_width: cache.frame_width, frame_height: cache.frame_height, pending: cache.pending,
     }
     if photo_slot(cache, cache.seat) is .Some(i) { cache.slots[i] = move held } else { cache.slots.push(move held) }
@@ -92,7 +87,6 @@ priv fn photo_park(mut cache: PhotoCache, pane: u64) {
     cache.image = ui.ImageId.none()
     cache.quiet = 0
     cache.traced = 0
-    cache.sketching = false
     cache.still = false
     cache.frame_width = 0
     cache.frame_height = 0
@@ -101,8 +95,6 @@ priv fn photo_park(mut cache: PhotoCache, pane: u64) {
         let next = cache.slots.remove(i) catch { _ => return }
         cache.key = next.key
         cache.image = next.image
-        cache.shading = std.mem.replace(mut next.shading, .None)
-        cache.sketching = next.sketching
         cache.still = next.still
         cache.quiet = next.quiet
         cache.traced = next.traced
@@ -232,6 +224,7 @@ priv fn photo_patch(s: Studio, mut cache: PhotoCache, scene: hemaform.RenderScen
         if sent { cache.gpu = .Some(move tracer) } else { tracer.close() }
     }
     cache.tree = .Some(move tree)
+    cache.light = .None
     true
 }
 
@@ -322,47 +315,33 @@ priv fn photo_select(mut s: Studio, tree: hemaform.RayIndex, scene: hemaform.Ren
     }
 }
 
-priv fn photo_look(s: Studio) -> u64 { s.weather.edit.wrapping_mul(1099511628211u64) ^ ((s.weather.metered ?? 0) + 1048576).to_u64() }
-
-priv fn photo_shade(mut cache: PhotoCache, tree: hemaform.RayIndex, scene: hemaform.RenderScene, width: u64, height: u64, look: u64) -> hemaform.Shading needs { std.tasks.Tasks } fails { std.Malformed } {
-    let slot = cache.shading.take()
-    if move slot is .Some(held) {
-        let (w, h) = held.size()
-        if w == width && h == height && cache.shaded_look == look {
-            return move held
-        }
+priv fn photo_light(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, scene: hemaform.RenderScene, width: u64, height: u64, smooth: bool) needs { ui.WindowHost, std.tasks.Tasks } fails { std.Malformed } {
+    if cache.light is .None {
+        if cache.tree is .Some(tree) { cache.light = .Some(hemaform.LightModel.build(tree)) }
     }
-    let metered = if cache.shaded_look == look { cache.metered } else { Option<i64>.None }
-    let shading = hemaform.Shading.new(tree, scene, width, height, metered)?
-    cache.shaded_look = look
-    cache.metered = shading.meter()
-    move shading
+    let slot = cache.light.take()
+    let .Some(model) = move slot else { return }
+    let rgba = model.draw(scene, width, height, s.cam.selected, .Shaded, smooth)?
+    cache.light = .Some(move model)
+    cache.traced = 0
+    cache.drew = cache.seat
+    photo_show(mut s, mut window, mut cache, move rgba, width, height)
 }
 
 priv fn photo_sketch(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, scene: hemaform.RenderScene, width: u64, height: u64) needs { ui.WindowHost, std.tasks.Tasks, std.sys.Clock } fails { std.Malformed } {
-    let held = cache.tree.take()
-    let .Some(tree) = move held else { return }
     let w = std.num.max(16u64, (width.to_f32() * cache.scale).to_u64())
     let h = std.num.max(16u64, (height.to_f32() * cache.scale).to_u64())
     let started = std.sys.Clock.now()
-    let shading = photo_shade(mut cache, tree, scene, w, h, photo_look(s))?
-    shading.restart()
-    let _ = shading.advance(tree, scene, s.cam.selected, h)?
-    let rgba = shading.paint(tree, scene, s.cam.selected, false)?
-    cache.shading = .Some(move shading)
-    cache.tree = .Some(move tree)
-    cache.traced = 0
-    cache.drew = cache.seat
+    photo_light(mut s, mut window, mut cache, scene, w, h, false)?
     let ms = std.num.max(1.0, (std.sys.Clock.now() - started).to_f32() * 0.000001)
     let next = cache.scale * std.num.clamp((TIER_LIGHT_FRAME_MS / ms).sqrt(), 0.75, 1.15)
-    if ms > TIER_LIGHT_FRAME_MS * 1.2 || ms < TIER_LIGHT_FRAME_MS * 0.7 { cache.scale = std.num.clamp(next, 0.25, 1.0) }
-    photo_show(mut s, mut window, mut cache, move rgba, w, h)
+    if ms > TIER_LIGHT_FRAME_MS * 1.2 || ms < TIER_LIGHT_FRAME_MS * 0.7 { cache.scale = std.num.clamp(next, 0.35, 1.0) }
+    cache.frame_ms = ms / std.num.max(cache.scale * cache.scale, 0.01)
 }
 
 priv fn photo_preview(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, scene: hemaform.RenderScene, width: u64, height: u64) needs { ui.WindowHost, std.tasks.Tasks, std.sys.Clock, trace.Gpu } fails { std.Malformed } {
     if quality_traces(quality(s)) && photo_trace(mut s, mut window, mut cache, scene, width, height, true) { return }
     cache.quiet = 0
-    cache.sketching = false
     cache.still = false
     s.refining = true
     photo_sketch(mut s, mut window, mut cache, scene, width, height)?
@@ -375,27 +354,12 @@ priv fn photo_refine(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache
     }
     if s.photo_nav.dragging { return }
     let moving = !(s.weather.flight is .None) || s.weather.playing
-    if cache.still && !moving && !weather_adapting(s.weather) { s.refining = false; return }
+    if cache.still && !moving { s.refining = false; return }
     cache.quiet += 1
     if cache.quiet < PHOTO_SETTLE_TICKS { return }
-    let held = cache.tree.take()
-    let .Some(tree) = move held else { s.refining = false; return }
-    let shading = photo_shade(mut cache, tree, scene, width, height, photo_look(s))?
-    if !cache.sketching { shading.restart(); cache.sketching = true }
-    let deadline = std.sys.Clock.now() + PHOTO_SLICE_NS
-    let complete = false
-    while !complete {
-        complete = shading.advance(tree, scene, s.cam.selected, PHOTO_SLICE_ROWS)?
-        if std.sys.Clock.now() >= deadline { break }
-    }
-    if complete {
-        let rgba = shading.paint(tree, scene, s.cam.selected, true)?
-        cache.sketching = false
-        cache.still = true
-        s.refining = moving || weather_adapting(s.weather)
-        photo_show(mut s, mut window, mut cache, move rgba, width, height)
-    } else { cache.shading = .Some(move shading) }
-    cache.tree = .Some(move tree)
+    photo_light(mut s, mut window, mut cache, scene, width, height, cache.frame_ms * 4.0 < PHOTO_STILL_MS)?
+    cache.still = true
+    s.refining = moving
 }
 
 priv fn photo_adopt(mut s: Studio, mut cache: PhotoCache) needs { trace.Gpu } {
@@ -408,7 +372,7 @@ priv fn photo_adopt(mut s: Studio, mut cache: PhotoCache) needs { trace.Gpu } {
     cache.built_epoch = revision
     cache.built_roofs = roofs
     cache.built_veil = cache.wanted_veil
-    cache.shading = .None
+    cache.light = .None
     cache.key = PhotoKey {}
     for i in 0..cache.slots.len() { cache.slots[i].key = PhotoKey {} }
     photo_load(mut cache)
@@ -488,7 +452,7 @@ priv fn photo_pane(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, 
     let .Some(scene) = move slot else { return }
     if reload {
         cache.tree = .None
-        cache.shading = .None
+        cache.light = .None
         cache.key = PhotoKey {}
     }
     if cache.tree is .None {

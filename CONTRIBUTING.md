@@ -69,6 +69,8 @@ The file contains storeys, typed walls, slabs, roofs, stairs and furniture, quan
 ./hemaform import model.ifc > house.json
 ./hemaform building house.json glb > model.glb
 ./hemaform building house.json schedule > openings.csv
+./hemaform building house.json spaces > spaces.csv
+./hemaform building house.json layers > layers.csv
 ```
 
 Files exported by Hemaform come back unchanged. For other files, import keeps what fits the model exactly, approximates the rest with straight walls, plates and boxes, and lists every loss on stderr. Pipes, ducts and rebar are not imported. Add `--round` to move faces that fall between millimetres by up to 0.5 mm.
@@ -122,6 +124,8 @@ Ctrl+K searches every command. `?` or F1 shows the shortcut sheet.
 Settings has keyboard presets (Hemaform, Revit, Archicad, AutoCAD, SketchUp, Blender) and mouse presets (those CAD styles, FreeCAD, Rhino and a laptop trackpad), chosen separately. All controls records new shortcuts, warns about conflicts, and imports or exports them as JSON. The choice is kept in `keys.json` beside `studio.json`. Letter shortcuts follow the key position, so they also work with a Russian, Ukrainian or Greek layout. The table above shows the Hemaform preset.
 
 - Walls follow their centreline and chain until Escape or a click on the first point. Type a length such as `5000`, `3.5m`, `11'6"` or `4200<30` and press Enter. F8 frees walls from the axes.
+- "Wall, slab and roof types" (Build menu or Ctrl+K) edits layered types and materials, assigns them, and sets the selected wall's top (storey, level above, fixed or attached to a roof), base offset, location line, side and curve, or a slab's slope and edge beam.
+- Drag a wall's height arrow to change that wall, not the storey. Right-click a wall in plan to curve it through the clicked point or draw a room separator. Curved walls have a bulge handle; arcs are drawn with chords within 2 mm.
 - Double-click inside closed walls with Slab or Roof to cover the whole outline.
 - R turns a stair, F mirrors it and Tab changes its shape. Tab also changes the door type.
 - With Push and pull, drag a wall face to move the wall. Joined walls, slabs and roofs follow. Hold Ctrl to change its thickness. Digits set the distance while dragging.
@@ -131,7 +135,7 @@ Settings has keyboard presets (Hemaform, Revit, Archicad, AutoCAD, SketchUp, Ble
 
 On Linux, right-click and middle drag need [blood#299](https://github.com/anomalyco/blood/pull/299). Until it is released, use the Edit menu and P to pan.
 
-Studio traces the 3D view on the GPU through wgpu and falls back to the CPU when no adapter is available. It reads camera, finishes and weather from `NAME.scene.json` beside the model. It reloads the model when another program changes it, unless you have unsaved edits.
+Studio traces the 3D view on the GPU through wgpu. A short measurement at first launch picks Full, Balanced or Light quality, and machines without a usable GPU get a shaded CPU view with sun shadows and edges. Settings overrides the choice. Set `HEMAFORM_WATCHDOG=report.txt` to record every action that takes longer than 50 ms. `HEMAFORM_WALK=1 blood test apps/studio/walk_tests.blood --release` fails if a palette command does. It reads camera, finishes and weather from `NAME.scene.json` beside the model. It reloads the model when another program changes it, unless you have unsaved edits.
 
 AI chat runs `hemaform ask` from the same directory as Studio. Set `DEEPSEEK_API_KEY` before launch. Each message starts a separate request against the saved model. Preview a proposal to inspect it, then Save or Discard.
 
