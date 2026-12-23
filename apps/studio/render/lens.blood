@@ -1,16 +1,18 @@
 namespace studio
 
-const PHOTO_TURN_RATE: f32 = 0.008
-const PHOTO_RISE_RATE: f32 = 0.004
-const PHOTO_REACH: f32 = 4000000.0
-const PHOTO_FAR: f64 = 1.5
-const PHOTO_PASSES: u64 = 8
+priv const PHOTO_REACH: f32 = 4000000.0
+priv const PHOTO_STEEPEST: f32 = 1.562
+priv const PHOTO_HIGHEST_TURNTABLE: f32 = 1.05
+priv const PHOTO_CREEP_MM: f32 = 150.0
+priv const PHOTO_FRAME_MARGIN: f32 = 1.08
+priv const PHOTO_STANDARD_DEPTH: f32 = 40000.0
 
 pub struct Photo {
     on: bool = true,
     refining: bool = true,
     reframe: bool = false,
     traced_us: u64 = 0,
+    drawn: u64 = 0,
     tick: bool = false,
     shade: u64 = 0,
     grade: u64 = 0,
@@ -19,9 +21,6 @@ pub struct Photo {
     lost: bool = false,
     strained: bool = false,
     scene: Option<hemaform.RenderScene> = .None,
-    shown: Option<PhotoShown> = .None,
-    lens: u64 = 35,
-    zoomed: Option<Hold> = .None,
     cut: Option<u64> = .None,
     pick: Option<ui.canvas.Pt> = .None,
     peek: Option<(u64, ui.canvas.Pt)> = .None,
@@ -30,147 +29,171 @@ pub struct Photo {
 }
 
 @derive(Copy, Eq)
+pub struct CameraPose { x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0, yaw: f32 = 0.0, pitch: f32 = 0.0, reach: f32 = 10000.0 }
+
+@derive(Copy, Eq)
 pub struct PhotoNav {
-    turn: f32 = 0.0,
-    rise: f32 = 0.0,
-    zoom: f32 = 1.0,
-    start_turn: f32 = 0.0,
-    start_rise: f32 = 0.0,
-    dragging: bool = false,
+    pose: Option<CameraPose> = .None,
+    before: Option<CameraPose> = .None,
+    drag_x: f32 = 0.0,
+    drag_y: f32 = 0.0,
     parallel: bool = false,
+    level: bool = false,
     underground: bool = false,
-    pan_x: f32 = 0.0,
-    pan_y: f32 = 0.0,
-    push: f32 = 0.0,
-    start_push: f32 = 0.0,
-    start_x: f32 = 0.0,
-    start_y: f32 = 0.0,
+    walk: bool = false,
+    dragging: bool = false,
 }
 
 @derive(Copy)
-pub struct PhotoShown { eye: hemaform.RenderPoint, target: hemaform.RenderPoint, lens: u64, nav: PhotoNav, rest: Option<PhotoRest> = .None }
+pub struct Hold { point: SculptPoint, x: f32, y: f32, depth: f64 = 0.0 }
 
-@derive(Copy)
-pub struct PhotoRest { eye: hemaform.RenderPoint, target: hemaform.RenderPoint }
-
-@derive(Copy)
-pub struct Hold { point: SculptPoint, x: f32, y: f32, depth: f64 = 0.0, stamp: u64 = 0 }
-
-priv fn photo_rise(from: f32, delta: f32, turntable: bool) -> f32 {
-    std.num.clamp(from + delta, std.num.min(from, if turntable { -0.4 } else { -1.2 }), 1.2)
+priv fn pose_ahead(p: CameraPose) -> SculptPoint {
+    let flat = p.pitch.cos()
+    spot((flat * p.yaw.cos()).to_f64(), (flat * p.yaw.sin()).to_f64(), p.pitch.sin().to_f64())
 }
 
-priv fn photo_drag(mut nav: PhotoNav, e: ui.DragEvent, pan: bool, turntable: bool = true) {
-    match e.kind {
-        .Start => {
-            nav.start_x = nav.pan_x
-            nav.start_y = nav.pan_y
-            nav.start_push = nav.push
-            nav.start_turn = nav.turn
-            nav.start_rise = nav.rise
-            nav.dragging = false
-        },
-        .Move => {
-            if !nav.dragging && e.dx * e.dx + e.dy * e.dy < 16.0 { return }
-            nav.dragging = true
-            if pan {
-                let span = std.num.max(1.0, e.rect.w) * nav.zoom
-                nav.pan_x = nav.start_x - e.dx / span
-                nav.pan_y = nav.start_y + e.dy / span
-                return
-            }
-            nav.turn = nav.start_turn + e.dx * PHOTO_TURN_RATE
-            nav.rise = photo_rise(nav.start_rise, e.dy * PHOTO_RISE_RATE, turntable)
-        },
-        .End => nav.dragging = false,
-        .Cancel => {
-            nav.pan_x = nav.start_x
-            nav.pan_y = nav.start_y
-            nav.push = nav.start_push
-            nav.turn = nav.start_turn
-            nav.rise = nav.start_rise
-            nav.dragging = false
-        },
+priv fn pose_right(p: CameraPose) -> SculptPoint { spot(p.yaw.sin().to_f64(), -p.yaw.cos().to_f64(), 0.0) }
+
+priv fn pose_up(p: CameraPose) -> SculptPoint {
+    let lean = -p.pitch.sin()
+    spot((lean * p.yaw.cos()).to_f64(), (lean * p.yaw.sin()).to_f64(), p.pitch.cos().to_f64())
+}
+
+priv fn pose_eye(p: CameraPose) -> SculptPoint { spot(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()) }
+
+priv fn pose_at(p: CameraPose, eye: SculptPoint) -> CameraPose {
+    CameraPose { x: photo_within(eye.x.to_f32()), y: photo_within(eye.y.to_f32()), z: photo_within(eye.z.to_f32()), ..p }
+}
+
+priv fn photo_within(value: f32) -> f32 { std.num.clamp(value, -PHOTO_REACH, PHOTO_REACH) }
+
+priv fn photo_mm(value: f32) -> i64 { photo_within(value).round().to_i64() }
+
+priv fn camera_of(scene: hemaform.RenderScene) -> CameraPose {
+    let dx = (scene.target.x - scene.eye.x).to_f32()
+    let dy = (scene.target.y - scene.eye.y).to_f32()
+    let dz = (scene.target.z - scene.eye.z).to_f32()
+    let flat = std.num.max(1.0, (dx * dx + dy * dy).sqrt())
+    CameraPose {
+        x: scene.eye.x.to_f32(), y: scene.eye.y.to_f32(), z: scene.eye.z.to_f32(),
+        yaw: std.f32.atan2(dy, dx), pitch: std.f32.atan2(dz, flat), reach: std.num.max(1.0, (flat * flat + dz * dz).sqrt()),
+    }
+}
+
+priv fn pose_apply(mut scene: hemaform.RenderScene, p: CameraPose) {
+    let ahead = pose_ahead(p)
+    let eye = hemaform.RenderPoint { x: photo_mm(p.x), y: photo_mm(p.y), z: photo_mm(p.z) }
+    scene.eye = eye
+    scene.target = hemaform.RenderPoint {
+        x: eye.x + photo_mm(ahead.x.to_f32() * p.reach),
+        y: eye.y + photo_mm(ahead.y.to_f32() * p.reach),
+        z: eye.z + photo_mm(ahead.z.to_f32() * p.reach),
+    }
+}
+
+priv fn standard_angles(view: u64) -> (f32, f32) {
+    let quarter: f32 = 1.5707964
+    match view {
+        0 => (1.5 * quarter, -0.61548),
+        1 => (quarter, -PHOTO_STEEPEST),
+        3 => (-quarter, 0.0),
+        4 => (0.0, 0.0),
+        5 => (2.0 * quarter, 0.0),
+        6 => (quarter, PHOTO_STEEPEST),
+        _ => (quarter, 0.0),
     }
 }
 
 priv fn photo_home(mut nav: PhotoNav) {
-    nav = PhotoNav { parallel: nav.parallel }
-}
-
-priv fn photo_turn(mut nav: PhotoNav, delta: f32) {
-    nav.turn += delta
-}
-
-priv fn photo_zoom(mut nav: PhotoNav, factor: f32, lens: u64) {
-    let low = std.num.max(0.4, 10.0 / lens.to_f32())
-    let high = std.num.min(4.0, 200.0 / lens.to_f32())
-    nav.zoom = std.num.clamp(nav.zoom * factor, std.num.min(low, nav.zoom), std.num.max(high, nav.zoom))
-}
-
-priv fn photo_mm(value: f32) -> i64 {
-    std.num.clamp(value, -PHOTO_REACH, PHOTO_REACH).to_i64()
-}
-
-priv fn photo_slide(dx: f32, dy: f32, nav: PhotoNav, lens: u64) -> (f32, f32, f32) {
-    let flat = std.num.max(1.0, (dx * dx + dy * dy).sqrt())
-    let shift = 36.0 / lens.to_f32()
-    let slope = 0.62 + nav.rise
-    (
-        -dy * nav.pan_x * shift - dx * nav.push,
-        dx * nav.pan_x * shift - dy * nav.push,
-        flat * nav.pan_y * shift * if nav.parallel { (1.0 + slope * slope).sqrt() } else { 1.0 },
-    )
+    nav = PhotoNav { parallel: nav.parallel, level: nav.level, underground: nav.underground }
 }
 
 priv fn photo_pose(mut scene: hemaform.RenderScene, nav: PhotoNav) {
-    let dx = (scene.eye.x - scene.target.x).to_f32()
-    let dy = (scene.eye.y - scene.target.y).to_f32()
-    let c = nav.turn.cos()
-    let s = nav.turn.sin()
-    let height = scene.eye.z.to_f32()
-    let flat = std.num.max(1.0, (dx * dx + dy * dy).sqrt())
-    let slope = 0.62 + nav.rise
-    let raised = if nav.parallel { scene.target.z.to_f32() + slope * flat } else { height + nav.rise * flat }
+    if nav.pose is .Some(p) { pose_apply(mut scene, p) }
     scene.parallel = .Some(nav.parallel)
-    scene.eye = hemaform.RenderPoint {
-        x: photo_mm(scene.target.x.to_f32() + dx * c - dy * s),
-        y: photo_mm(scene.target.y.to_f32() + dx * s + dy * c),
-        z: photo_mm(std.num.max(raised, std.num.min(height, 300.0))),
-    }
-    let (tx, ty, tz) = photo_slide(dx * c - dy * s, dx * s + dy * c, nav, scene.lens)
-    scene.eye.x = photo_mm(scene.eye.x.to_f32() + tx)
-    scene.eye.y = photo_mm(scene.eye.y.to_f32() + ty)
-    scene.eye.z = photo_mm(scene.eye.z.to_f32() + tz)
-    scene.target.x = photo_mm(scene.target.x.to_f32() + tx)
-    scene.target.y = photo_mm(scene.target.y.to_f32() + ty)
-    scene.target.z = photo_mm(scene.target.z.to_f32() + tz)
-    scene.lens = std.num.clamp(scene.lens.to_f32() * nav.zoom + 0.5, 10.0, 200.0).to_u64()
+    scene.tilt = .Some(nav.parallel || !nav.level)
 }
 
-priv fn photo_lens(lens: u64, zoom: f32, w: f32, h: f32) -> u64 {
-    let set: f32 = std.num.clamp(lens.to_f32() * zoom + 0.5, 10.0, 200.0)
+priv fn pose_tip(p: CameraPose, tip: f32, turntable: bool) -> f32 {
+    let high = if turntable { PHOTO_HIGHEST_TURNTABLE } else { PHOTO_STEEPEST }
+    std.num.clamp(p.pitch + tip, std.num.min(p.pitch, -PHOTO_STEEPEST), std.num.max(p.pitch, high)) - p.pitch
+}
+
+priv fn pose_look(p: CameraPose, turn: f32, tip: f32) -> CameraPose {
+    CameraPose { yaw: p.yaw + turn, pitch: p.pitch + pose_tip(p, tip, false), ..p }
+}
+
+priv fn pose_orbit(p: CameraPose, pivot: SculptPoint, turn: f32, tip: f32, turntable: bool) -> CameraPose {
+    let rise = pose_tip(p, tip, turntable)
+    let out = spot_sub(pose_eye(p), pivot)
+    let c = turn.cos().to_f64()
+    let s = turn.sin().to_f64()
+    let spun = spot(out.x * c - out.y * s, out.x * s + out.y * c, out.z)
+    let yaw = p.yaw + turn
+    let hx = yaw.cos().to_f64()
+    let hy = yaw.sin().to_f64()
+    let along = spun.x * hx + spun.y * hy
+    let aside = spun.x * hy - spun.y * hx
+    let rc = rise.cos().to_f64()
+    let rs = rise.sin().to_f64()
+    let level = along * rc - spun.z * rs
+    let height = along * rs + spun.z * rc
+    let eye = spot_add(pivot, spot(hx * level + hy * aside, hy * level - hx * aside, height))
+    pose_at(CameraPose { yaw, pitch: p.pitch + rise, ..p }, eye)
+}
+
+priv fn pose_slide(p: CameraPose, right: f64, up: f64) -> CameraPose {
+    pose_at(p, spot_add(pose_eye(p), spot_add(spot_scale(pose_right(p), right), spot_scale(pose_up(p), up))))
+}
+
+priv fn pose_dolly(p: CameraPose, toward: SculptPoint, factor: f32) -> CameraPose {
+    let way = spot_sub(toward, pose_eye(p))
+    let distance = spot_dot(way, way).sqrt()
+    if distance < 1.0 { return p }
+    let creep = PHOTO_CREEP_MM * (factor.ln().abs() / 0.105)
+    let share = (distance.to_f32() * (1.0 - 1.0 / factor)).abs()
+    let step = std.num.max(share, creep) * if factor >= 1.0 { 1.0 } else { -1.0 }
+    let moved = pose_at(p, spot_add(pose_eye(p), spot_scale(way, step.to_f64() / distance)))
+    let depth = spot_dot(way, pose_ahead(p)).to_f32()
+    CameraPose { reach: std.num.clamp(depth - step * (depth / distance.to_f32()), 1000.0, PHOTO_REACH), ..moved }
+}
+
+priv fn pose_magnify(p: CameraPose, toward: SculptPoint, factor: f32) -> CameraPose {
+    let way = spot_sub(toward, pose_eye(p))
+    let keep = 1.0 - 1.0 / factor.to_f64()
+    let moved = pose_slide(p, spot_dot(way, pose_right(p)) * keep, spot_dot(way, pose_up(p)) * keep)
+    CameraPose { reach: std.num.clamp(p.reach / factor, 100.0, PHOTO_REACH), ..moved }
+}
+
+priv fn pose_frame(p: CameraPose, low: SculptPoint, high: SculptPoint, lens: u64, w: f32, h: f32, parallel: bool) -> CameraPose {
+    let middle = spot_scale(spot_add(low, high), 0.5)
+    let ahead = pose_ahead(p)
+    let right = pose_right(p)
+    let up = pose_up(p)
+    let across = 18.0 / lens.to_f32().to_f64().to_f32()
+    let upright = across * std.num.max(1.0, h) / std.num.max(1.0, w)
+    let distance: f32 = 500.0
+    let span: f32 = 100.0
+    for corner in 0..8u64 {
+        let v = spot_sub(spot(
+            if corner & 1 != 0 { high.x } else { low.x },
+            if corner & 2 != 0 { high.y } else { low.y },
+            if corner & 4 != 0 { high.z } else { low.z }), middle)
+        let x = spot_dot(v, right).to_f32().abs() * PHOTO_FRAME_MARGIN
+        let y = spot_dot(v, up).to_f32().abs() * PHOTO_FRAME_MARGIN
+        let z = spot_dot(v, ahead).to_f32()
+        distance = std.num.max(distance, std.num.max(x / across, y / upright) - z)
+        span = std.num.max(span, std.num.max(x / across, y / upright))
+    }
+    let back = if parallel { std.num.max(span, PHOTO_STANDARD_DEPTH) } else { distance }
+    let eye = spot_add(middle, spot_scale(ahead, -back.to_f64()))
+    let framed = pose_at(p, eye)
+    CameraPose { reach: if parallel { span } else { distance }, ..framed }
+}
+
+priv fn photo_lens(lens: u64, w: f32, h: f32) -> u64 {
+    let set: f32 = std.num.clamp(lens.to_f32(), 10.0, 200.0)
     if w > h * 2.0 { std.num.max(10.0f32, set.floor() * h * 2.0 / w).to_u64() } else { set.to_u64() }
-}
-
-priv fn photo_rest(shown: PhotoShown, lens: u64) -> PhotoRest {
-    let nav = shown.nav
-    let dx = (shown.eye.x - shown.target.x).to_f32()
-    let dy = (shown.eye.y - shown.target.y).to_f32()
-    let c = nav.turn.cos()
-    let s = nav.turn.sin()
-    let (tx, ty, tz) = photo_slide(dx, dy, nav, lens)
-    let x = shown.target.x.to_f32() - tx
-    let y = shown.target.y.to_f32() - ty
-    let raised = if nav.parallel { 0.0 } else { nav.rise * std.num.max(1.0, (dx * dx + dy * dy).sqrt()) }
-    PhotoRest {
-        eye: hemaform.RenderPoint {
-            x: photo_mm((x + dx * c + dy * s).round()),
-            y: photo_mm((y - dx * s + dy * c).round()),
-            z: photo_mm((shown.eye.z.to_f32() - tz - raised).round()),
-        },
-        target: hemaform.RenderPoint { x: photo_mm(x.round()), y: photo_mm(y.round()), z: photo_mm((shown.target.z.to_f32() - tz).round()) },
-    }
 }
 
 priv fn default_scene(blocks: [hemaform.Block], solids: [hemaform.Solid]) -> hemaform.RenderScene {

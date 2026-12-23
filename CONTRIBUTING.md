@@ -293,7 +293,8 @@ For a local preview without a key, use `./hemaform propose house.json '{"changes
 | 5, 6 | Clay, parallel | U | Push and pull a face in 3D |
 | 7 | Elevation | G, K, Q, X | Move, copy, rotate, mirror |
 | 8 | Sheet layout | A, E, J, Y | Array, offset, trim, split wall |
-| F, Home | Fit, reset the camera | L, H | Room name, dimension |
+| F, Home | Fit keeping the view direction, reset the camera | L, H | Room name, dimension |
+| Shift+V | Walk through: W A S D, drag to look, Escape leaves | | |
 
 Ctrl+K searches every command. `?` or F1 shows the shortcut sheet.
 
