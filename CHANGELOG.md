@@ -35,7 +35,7 @@ The first release, for Linux on x86-64.
 - Balanced 3D sharpens when the camera stops. You can keep navigating while the view changes.
 - Shaded, Hidden line, X-ray and Wireframe are working views: neutral light on the light or dark theme background, soft shadows and ambient occlusion, heavier silhouettes than joints, faint planting and faded hidden lines, at full resolution while orbiting.
 - Cut (Shift+K) in those views shows hatched poché by material, a strip of soil where the ground is cut, and no edges from the removed side.
-- A cut or floor peek in the rendered view stays photoreal: sun, sky and lamps light the opened rooms, and cut solids show flat poché by material.
+- A cut or floor peek in the rendered view stays photoreal: sun, sky and lamps light the opened rooms, cut solids show flat poché by material and cut ground an earth strip. A floor cut names the storey it opens.
 - Light the rendered view from a physically based sky with real sun, sky and lamp units. Exposure and white balance follow the hour, the weather and whether you stand indoors, never what is in the frame, so the picture holds while you orbit and each view keeps its own.
 - Leaves let the sky through and shadows keep their detail, so backlit trees and lawns stay readable without brightening the sunny side.
 
