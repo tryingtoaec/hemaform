@@ -2,6 +2,7 @@ namespace studio
 
 priv const MORPH_NS: u64 = 250000000
 priv const MORPH_SLOW_NS: u64 = 60000000
+priv const MORPH_HOLD_NS: u64 = 1500000000
 priv const MORPH_PIXELS: f32 = 1280.0
 priv const MORPH_AREA: f32 = 921600.0
 priv const ORTHO_BACK: f32 = 200000.0
@@ -10,10 +11,10 @@ priv const ORTHO_BACK: f32 = 200000.0
 pub struct Pose { yaw: f32, pitch: f32, shear: f32, pxmm: f32, aim: hemaform.R3, near: f32, clip: Option<hemaform.Clip> }
 
 @derive(Copy)
-priv struct Morph { pane: u64, serial: u64, from: Pose, now: Pose, source: Mode, target: Mode, start: u64 }
+priv struct Morph { pane: u64, serial: u64, from: Pose, now: Pose, source: Mode, target: Mode, start: u64, epoch: u64, lead: bool, rest: Option<Pose> = .None, rested: u64 = 0, fading: u64 = 0 }
 
 @derive(Copy)
-pub struct MorphShot { serial: u64, pose: Pose, camera: hemaform.RefCamera, width: u64, height: u64, chosen: u64, fade: f32, alpha: u8 }
+pub struct MorphShot { serial: u64, pose: Pose, camera: hemaform.RefCamera, width: u64, height: u64, chosen: u64, fade: f32, opacity: f32, under: bool, arrival: Option<Pose> }
 
 pub struct MorphFrame { model: hemaform.LightModel, shot: MorphShot, rgba: Vec<u8>, ns: u64 }
 
@@ -121,10 +122,15 @@ priv fn morph_ease(t: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-priv fn morph_alpha(source: Mode, target: Mode, t: f32) -> f32 {
-    if target == .Orbit { return morph_ease(t / 0.3) }
-    if source == .Orbit { return 1.0 - morph_ease((t - 0.6) / 0.4) }
-    std.f32.min(morph_ease(t / 0.2), 1.0 - morph_ease((t - 0.6) / 0.4))
+priv fn morph_alpha(source: Mode, target: Mode, lead: bool, t: f32) -> f32 {
+    if target == .Orbit { return 1.0 }
+    let out = 1.0 - morph_ease((t - 0.6) / 0.4)
+    if source == .Orbit && !lead { return out }
+    std.f32.min(morph_ease(t / 0.2), out)
+}
+
+priv fn pose_same(a: Pose, b: Pose) -> bool {
+    a.yaw == b.yaw && a.pitch == b.pitch && a.shear == b.shear && a.pxmm == b.pxmm && a.aim.x == b.aim.x && a.aim.y == b.aim.y && a.aim.z == b.aim.z
 }
 
 priv fn morph_watch(mut s: Studio) {
@@ -154,11 +160,14 @@ priv fn morph_begin(mut s: Studio, pane: u64, before: Camera, cam: Camera) {
     let .Some(size) = stage_size(s, pane) else { return }
     let from: Option<Pose> = if held is .Some(pose) { Option.Some(pose) } else { pose_of(s, pane, before, size) }
     let .Some(start) = from else { return }
-    if before.mode == .Orbit {
-        s.stage.shown = if held is .Some(_) { last } else if pane_image(s, pane).is_none() { .None } else { .Some(StageBox { pane, x: 0.0, y: 0.0, w: size.w, h: size.h, still: true }) }
+    let lead = held is .None && before.mode == .Orbit && !pane_image(s, pane).is_none()
+    if held is .Some(_) {
+        if last is .Some(at) && (!at.still || before.mode == .Orbit) { s.stage.shown = .Some(StageBox { under: false, opacity: 1.0, ..at }) }
+    } else if lead {
+        s.stage.shown = .Some(StageBox { pane, x: 0.0, y: 0.0, w: size.w, h: size.h, still: true })
     }
     s.stage.serial += 1
-    s.stage.morph = .Some(Morph { pane, serial: s.stage.serial, from: start, now: start, source: before.mode, target: cam.mode, start: 0 })
+    s.stage.morph = .Some(Morph { pane, serial: s.stage.serial, from: start, now: start, source: before.mode, target: cam.mode, start: 0, epoch: s.doc.epoch, lead })
 }
 
 priv fn morph_stop(mut s: Studio) {
@@ -171,7 +180,6 @@ priv fn morph_paint(move model: hemaform.LightModel, scene: hemaform.RenderScene
     let began = std.sys.Clock.now()
     let rgba: Vec<u8> = painter.draw(scene, shot.width, shot.height, shot.chosen, .Shaded, false, .Some(shot.camera), shot.fade) catch { std.Malformed { .. } => [] }
     painter.whole()
-    for i in 0..rgba.len() / 4 { rgba[i * 4 + 3] = shot.alpha }
     MorphFrame { model: move painter, shot, rgba: move rgba, ns: std.sys.Clock.now() - began }
 }
 
@@ -183,8 +191,8 @@ priv fn morph_land(mut s: Studio, mut window: ui.Window) needs { ui.WindowHost }
     if s.stage.morph is .Some(m) && m.serial == shot.serial {
         if rgba.is_empty() || ns > MORPH_SLOW_NS { morph_stop(mut s) }
         else if stage_size(s, m.pane) is .Some(size) {
-            stage_show(mut s, mut window, StageBox { pane: m.pane, x: 0.0, y: 0.0, w: size.w, h: size.h }, rgba.view_of(), shot.width, shot.height)
-            s.stage.morph = .Some(Morph { now: shot.pose, ..m })
+            stage_show(mut s, mut window, StageBox { pane: m.pane, x: 0.0, y: 0.0, w: size.w, h: size.h, under: shot.under, opacity: shot.opacity }, rgba.view_of(), shot.width, shot.height)
+            s.stage.morph = .Some(Morph { now: shot.pose, rest: shot.arrival, ..m })
         }
     }
     if s.stage.base is .None {
@@ -193,18 +201,32 @@ priv fn morph_land(mut s: Studio, mut window: ui.Window) needs { ui.WindowHost }
     }
 }
 
-priv fn morph_draw(mut s: Studio, tree: hemaform.RayIndex) needs { std.sys.Clock } {
+priv fn morph_dissolve(mut s: Studio, m: Morph, to: Pose, ready: bool) needs { std.sys.Clock } {
+    let .Some(rest) = m.rest else { return }
+    if !pose_same(rest, to) || m.epoch != s.doc.epoch || s.stage.held is .Some(_) || s.stage.knife.blade is .Some(_) { morph_stop(mut s); return }
+    let now = std.sys.Clock.now()
+    let rested = if m.rested == 0 { now } else { m.rested }
+    let fading = if m.fading == 0 && (ready || now - rested > MORPH_HOLD_NS) { now } else { m.fading }
+    let k = if fading == 0 { 0.0 } else { (now - fading).to_f32() / std.num.max(s.stage.morph_ns * 2 / 5, 1u64).to_f32() }
+    if k >= 1.0 { morph_stop(mut s); return }
+    if s.stage.shown is .Some(at) { s.stage.shown = .Some(StageBox { opacity: 1.0 - morph_ease(k), ..at }) }
+    s.stage.morph = .Some(Morph { rested, fading, ..m })
+}
+
+priv fn morph_draw(mut s: Studio, tree: hemaform.RayIndex, ready: bool) needs { std.sys.Clock } {
     let .Some(m) = s.stage.morph else { return }
     if m.start == 0 && s.stage.lent { return }
     let now = std.sys.Clock.now()
     let start = if m.start == 0 { now } else { m.start }
-    let t = (now - start).to_f32() / std.num.max(s.stage.morph_ns, 1u64).to_f32()
+    let t = std.f32.min(1.0, (now - start).to_f32() / std.num.max(s.stage.morph_ns, 1u64).to_f32())
     let cam = pane_camera(s, m.pane)
     let .Some(size) = stage_size(s, m.pane) else { morph_stop(mut s); return }
     let goal = pose_of(s, m.pane, cam, size)
     let scene = stage_scene(s, m.pane)
-    if t >= 1.0 || cam.mode != m.target { morph_stop(mut s); return }
+    if cam.mode != m.target { morph_stop(mut s); return }
     let .Some(to) = goal else { morph_stop(mut s); return }
+    if m.rest is .Some(_) { morph_dissolve(mut s, m, to, ready); return }
+    if t >= 1.0 && m.target != .Orbit { morph_stop(mut s); return }
     let .Some(look) = scene else { morph_stop(mut s); return }
     if s.stage.lent { return }
     let slot = s.stage.base.take()
@@ -216,7 +238,8 @@ priv fn morph_draw(mut s: Studio, tree: hemaform.RayIndex) needs { std.sys.Clock
     let toward = if m.target == .Orbit { 1.0 - morph_ease(t) } else if m.source == .Orbit { morph_ease(t) } else { 1.0 }
     let shot = MorphShot {
         serial: m.serial, pose, camera: pose_camera(pose, size.w, width), width, height, chosen: s.cam.selected, fade: toward,
-        alpha: (morph_alpha(m.source, m.target, t) * 255.0 + 0.5).to_u64().to_u8(),
+        opacity: morph_alpha(m.source, m.target, m.lead, t), under: m.lead && t < 0.4,
+        arrival: if t >= 1.0 { .Some(to) } else { .None },
     }
     if pose.clip is .Some(c) { model.slice(tree, c) }
     jobs_submit(mut s.jobs, "morph", m.serial, .Morph { model: move model, scene: move look, shot })
