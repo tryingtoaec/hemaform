@@ -1,0 +1,368 @@
+namespace hemaform
+
+priv const COORD_CONTACT: f64 = 1.0
+priv const COORD_CLEARANCE: f64 = 25.0
+priv const COORD_APPROACH: f64 = 600.0
+
+pub struct Coordination { host: u64, other: u64, level: u64, text: str }
+
+@derive(Copy, Eq)
+priv enum CoordRole { Wall, Slab, Roof, Stair, Column, Beam, Footing, Lintel }
+
+priv struct CoordProbe { at: u64, service: bool, name: str, solid: Solid, bounds: SolidBounds }
+
+@derive(Copy)
+priv struct CoordSpot { bounds: SolidBounds, top: f64, at: u64 }
+
+priv struct CoordDoor { id: u64, level: u64, through: Solid, approach: Solid, swings: Vec<Solid> }
+
+@derive(Copy)
+priv struct CoordHit { host: u64, role: CoordRole, clash: bool, gap: f64 }
+
+priv fn coord_service(kind: str) -> bool {
+    match kind {
+        "cold_pipe" | "hot_pipe" | "drain_pipe" | "conduit" | "duct" | "riser" => true,
+        _ => false,
+    }
+}
+
+priv fn coord_title(kind: str) -> str {
+    match kind {
+        "cold_pipe" => "cold pipe",
+        "hot_pipe" => "hot pipe",
+        "drain_pipe" => "drain pipe",
+        _ => if item_spec(kind) is .Some(spec) { std.text.lower(spec.title) } else { kind.clone() },
+    }
+}
+
+priv fn coord_furnishing(kind: str) -> bool {
+    if kind == "component" { return false }
+    let .Some(spec) = item_spec(kind) else { return false }
+    spec.group != "Site" && spec.finish != .Foliage
+}
+
+priv fn coord_sorted(move spots: Vec<CoordSpot>) -> Vec<CoordSpot> {
+    spots.sort_by_key { s => (s.bounds.lz * 1000.0).floor().to_i64() }
+    let top: f64 = -f64.MAX
+    for s in mut spots {
+        top = top.max(s.bounds.hz)
+        s.top = top
+    }
+    spots
+}
+
+priv fn coord_near(spots: [CoordSpot], around: SolidBounds, margin: f64, mut out: Vec<u64>) {
+    out.clear()
+    let low: u64 = 0
+    let high = spots.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if spots[middle].bounds.lz < around.hz + margin { low = middle + 1 } else { high = middle }
+    }
+    while low > 0 && spots[low - 1].top > around.lz - margin {
+        low -= 1
+        let s = spots[low].bounds
+        if s.lx < around.hx + margin && s.hx > around.lx - margin && s.ly < around.hy + margin && s.hy > around.ly - margin
+            && s.hz > around.lz - margin { out.push(spots[low].at) }
+    }
+}
+
+priv fn coord_reach(points: [P2], ring: [P2]) -> f64 {
+    let best: f64 = f64.MAX
+    for p in points {
+        for i in 0..ring.len() {
+            let a = ring[i]
+            let b = ring[(i + 1) % ring.len()]
+            let dx = b.x - a.x
+            let dy = b.y - a.y
+            let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / std.num.max(dx * dx + dy * dy, 0.000001)).max(0.0).min(1.0)
+            let ex = a.x + dx * t - p.x
+            let ey = a.y + dy * t - p.y
+            best = best.min(ex * ex + ey * ey)
+        }
+    }
+    best.sqrt()
+}
+
+priv fn coord_gap(a: Solid, b: Solid) -> f64 {
+    let up = (b.low.c - a.high.c).max(a.low.c - b.high.c).max(0.0)
+    let plan = if solid_inside(a.base.view_of(), b.base.view_of(), 0.0).len() >= 3 { 0.0 }
+        else { coord_reach(a.base.view_of(), b.base.view_of()).min(coord_reach(b.base.view_of(), a.base.view_of())) }
+    (up * up + plan * plan).sqrt()
+}
+
+priv fn coord_section(run: Item) -> f64 {
+    std.num.max(run.depth, if run.kind == "riser" { run.width } else { run.height }).to_f64()
+}
+
+priv fn coord_at_end(run: Item, mine: Solid, other: Solid, reach: f64) -> bool {
+    let low: f64 = f64.MAX
+    let high: f64 = -f64.MAX
+    let half: f64 = 0.0
+    if run.kind == "riser" {
+        half = run.height.to_f64() * 0.5
+        let middle = mine.low.c + half
+        low = other.low.c - middle
+        high = other.high.c - middle
+    } else {
+        half = run.width.to_f64() * 0.5
+        let (c, s) = item_turn(run.angle)
+        for p in other.base {
+            let along = (p.x - run.x.to_f64()) * c + (p.y - run.y.to_f64()) * s
+            low = low.min(along)
+            high = high.max(along)
+        }
+    }
+    low = low.max(-half)
+    high = high.min(half)
+    let end = half - reach - COORD_CLEARANCE
+    high <= -end || low >= end
+}
+
+priv fn coord_embedded(run: Solid, role: CoordRole, around: Solid, axes: Map<u64, WallAxis>) -> bool {
+    if role == .Wall {
+        let .Some(axis) = axes.lookup(around.host) else { return false }
+        for p in run.base {
+            let (_, across, _) = axis_locate(axis, p)
+            if across.abs() > axis.half + COORD_CONTACT { return false }
+        }
+        return true
+    }
+    if role != .Slab && role != .Roof { return false }
+    for p in run.base {
+        if run.low.c < around.low.at(p) - COORD_CONTACT || run.high.c > around.high.at(p) + COORD_CONTACT { return false }
+    }
+    true
+}
+
+priv fn coord_record(mut hits: Vec<CoordHit>, found: CoordHit) {
+    for h in mut hits {
+        if h.host != found.host { continue }
+        h.clash = h.clash || found.clash
+        h.gap = h.gap.min(found.gap)
+        return
+    }
+    hits.push(found)
+}
+
+priv fn coord_test(probe: CoordProbe, role: CoordRole, around: Solid, axes: Map<u64, WallAxis>, mut hits: Vec<CoordHit>) {
+    if probe.solid.overlaps(around) {
+        if !coord_embedded(probe.solid, role, around, axes) { coord_record(mut hits, CoordHit { host: around.host, role, clash: true, gap: 0.0 }) }
+        return
+    }
+    if role == .Wall || role == .Slab || role == .Roof || role == .Stair { return }
+    let gap = coord_gap(probe.solid, around)
+    if gap > COORD_CONTACT && gap < COORD_CLEARANCE { coord_record(mut hits, CoordHit { host: around.host, role, clash: false, gap }) }
+}
+
+priv fn coord_structure_text(name: str, hit: CoordHit) -> str {
+    let what = match hit.role {
+        .Wall => "wall", .Slab => "slab", .Roof => "roof", .Stair => "stair",
+        .Column => "column", .Beam => "beam", .Footing => "footing", .Lintel => "lintel",
+    }
+    if !hit.clash { return "Clearance: $name is ${hit.gap.round().to_i64()} mm from $what ${hit.host}" }
+    if hit.role == .Wall || hit.role == .Slab || hit.role == .Roof { return "Clash: $name crosses $what ${hit.host} with no opening" }
+    "Clash: $name cuts into $what ${hit.host}"
+}
+
+priv fn coord_parts_hit(parts: [ItemPart], other: Solid) -> bool {
+    for part in parts { if part.solid.overlaps(other) { return true } }
+    false
+}
+
+priv fn coord_zone(host: u64, axis: WallAxis, from: f64, to: f64, across: f64, low: Slope, high: Slope) -> Solid {
+    let ring: Vec<P2> = [axis_point(axis, from, -across), axis_point(axis, to, -across), axis_point(axis, to, across), axis_point(axis, from, across)]
+    if base_area(ring.view_of()) < 0.0 { ring.reverse() }
+    Solid { host, base: move ring, low, high }
+}
+
+priv fn coord_doors(b: Building) -> Vec<CoordDoor> {
+    let hung: Set<u64> = Set.new()
+    for a in b.openings { if access_passage(a) { hung.insert(a.host) } }
+    let wanted: Set<u64> = Set.new()
+    for w in b.walls { if hung.contains(w.id) { wanted.insert(w.level) } }
+    if b.angled is .Some(angled) { for w in angled { if hung.contains(w.id) { wanted.insert(w.level) } } }
+    let out: Vec<CoordDoor> = []
+    if wanted.len() == 0 { return out }
+    let walls = access_walls(b, wanted)
+    let elevations: Map<u64, i64> = Map.new()
+    for level in b.levels { elevations.insert(level.id, level.elevation) }
+    for a in b.openings {
+        if !access_passage(a) { continue }
+        let .Some(i) = walls.at.lookup(a.host) else { continue }
+        let frame = walls.frames[i].clone()
+        let floor = (elevations.lookup(frame.level) ?? 0) + frame.base
+        let low = flat_slope((floor + ACCESS_LOW).to_f64())
+        let high = flat_slope((floor + std.num.min(a.height, ACCESS_HIGH)).to_f64())
+        let from = a.offset.to_f64() + ACCESS_TOUCH
+        let to = (a.offset + a.width).to_f64() - ACCESS_TOUCH
+        let through = coord_zone(a.id, frame.axis, from, to, frame.axis.half, low, high)
+        let approach = coord_zone(a.id, frame.axis, from, to, frame.axis.half + COORD_APPROACH, low, high)
+        let swings: Vec<Solid> = []
+        if door_swing(walls, a) is .Some(swing) {
+            for leaf in swing.leaves {
+                let ring = leaf_sector(leaf)
+                if base_area(ring.view_of()) < 0.0 { ring.reverse() }
+                swings.push(Solid { host: a.id, base: move ring, low, high })
+            }
+        }
+        out.push(CoordDoor { id: a.id, level: frame.level, through: move through, approach: move approach, swings: move swings })
+    }
+    out
+}
+
+priv fn coord_door_text(probe: CoordProbe, parts: [ItemPart], door: CoordDoor) -> str {
+    let name = probe.name
+    let id = door.id
+    for swing in door.swings {
+        if !probe.solid.overlaps(swing) { continue }
+        if probe.service || coord_parts_hit(parts, swing) { return "Clash: $name blocks the swing of door $id" }
+        return "Check: $name envelope reaches the swing of door $id"
+    }
+    if probe.solid.overlaps(door.through) {
+        if probe.service { return "Clash: $name runs through the doorway of door $id" }
+        if coord_parts_hit(parts, door.through) { return "Clash: $name stands in the doorway of door $id" }
+    }
+    if probe.solid.overlaps(door.approach) { return "Check: $name is within ${COORD_APPROACH.to_i64()} mm of door $id" }
+    ""
+}
+
+pub fn Building.coordination(b: Building) -> Vec<Coordination> fails { BuildingError } {
+    let .Some(items) = b.objects else { return [] }
+    let wanted = false
+    for item in items { if coord_service(item.kind) || coord_furnishing(item.kind) { wanted = true } }
+    if !wanted { return [] }
+    let (blocks, solids) = b.geometry()?
+    b.coordination_of(blocks.view_of(), solids.view_of(), items.view_of())
+}
+
+pub fn Building.coordination_of(b: Building, blocks: [Block], solids: [Solid], items: [Item]) -> Vec<Coordination> {
+    let out: Vec<Coordination> = []
+    let elevations: Map<u64, i64> = Map.new()
+    for level in b.levels { elevations.insert(level.id, level.elevation) }
+    let probes: Vec<CoordProbe> = []
+    let services: Vec<CoordSpot> = []
+    for i in 0..items.len() {
+        let service = coord_service(items[i].kind)
+        if !service && !coord_furnishing(items[i].kind) { continue }
+        let solid = item_box_solid(items[i], elevations)
+        let bounds = solid.bounds()
+        if service { services.push(CoordSpot { bounds, top: 0.0, at: probes.len() }) }
+        probes.push(CoordProbe { at: i, service, name: "${coord_title(items[i].kind)} ${items[i].id}", solid: move solid, bounds })
+    }
+    if probes.is_empty() { return out }
+
+    let roles: Map<u64, CoordRole> = Map.new()
+    let axes: Map<u64, WallAxis> = Map.new()
+    for w in b.walls {
+        roles.insert(w.id, .Wall)
+        axes.insert(w.id, plan_wall_axis(w))
+    }
+    if b.angled is .Some(walls) {
+        for w in walls {
+            roles.insert(w.id, .Wall)
+            axes.insert(w.id, wall_axis(w))
+        }
+    }
+    for p in b.plates { roles.insert(p.id, if p.roof { .Roof } else { .Slab }) }
+    if b.outlines is .Some(plates) { for p in plates { roles.insert(p.id, if p.roof { .Roof } else { .Slab }) } }
+    if b.pitched is .Some(roofs) { for r in roofs { roles.insert(r.id, .Roof) } }
+    if b.stairs is .Some(stairs) { for s in stairs { roles.insert(s.id, .Stair) } }
+    if b.members is .Some(parts) {
+        for m in parts {
+            match m.kind {
+                "column" => { roles.insert(m.id, .Column) },
+                "beam" => { roles.insert(m.id, .Beam) },
+                "footing" => { roles.insert(m.id, .Footing) },
+                "lintel" => { roles.insert(m.id, .Lintel) },
+                _ => {},
+            }
+        }
+    }
+    let structure: Vec<CoordSpot> = []
+    for i in 0..blocks.len() {
+        if !roles.contains(blocks[i].host) { continue }
+        let k = blocks[i]
+        let bounds = SolidBounds {
+            lx: k.x.to_f64(), ly: k.y.to_f64(), lz: k.z.to_f64(), hx: (k.x + k.dx).to_f64(), hy: (k.y + k.dy).to_f64(), hz: (k.z + k.dz).to_f64(),
+        }
+        structure.push(CoordSpot { bounds, top: 0.0, at: i })
+    }
+    for i in 0..solids.len() {
+        if roles.contains(solids[i].host) { structure.push(CoordSpot { bounds: solids[i].bounds(), top: 0.0, at: blocks.len() + i }) }
+    }
+    let structure = coord_sorted(move structure)
+    let services = coord_sorted(move services)
+
+    let doors = coord_doors(b)
+    let openings: Vec<CoordSpot> = []
+    for i in 0..doors.len() {
+        let bounds = doors[i].approach.bounds()
+        for swing in doors[i].swings {
+            let s = swing.bounds()
+            bounds = SolidBounds {
+                lx: bounds.lx.min(s.lx), ly: bounds.ly.min(s.ly), lz: bounds.lz,
+                hx: bounds.hx.max(s.hx), hy: bounds.hy.max(s.hy), hz: bounds.hz,
+            }
+        }
+        openings.push(CoordSpot { bounds, top: 0.0, at: i })
+    }
+    let openings = coord_sorted(move openings)
+
+    let near: Vec<u64> = []
+    let hits: Vec<CoordHit> = []
+    for n in 0..probes.len() {
+        let i = probes[n].at
+        let id = items[i].id
+        let level = items[i].level
+        let parts: Vec<ItemPart> = []
+        coord_near(structure.view_of(), probes[n].bounds, COORD_CLEARANCE, mut near)
+        if !probes[n].service && (!near.is_empty() || !doors.is_empty()) { parts = item_parts(items[i], elevations.lookup(level) ?? 0) }
+        hits.clear()
+        for at in near {
+            let host = if at < blocks.len() { blocks[at].host } else { solids[at - blocks.len()].host }
+            let .Some(role) = roles.lookup(host) else { continue }
+            if probes[n].service {
+                if at < blocks.len() { coord_test(probes[n], role, block_solid(blocks[at]), axes, mut hits) }
+                else { coord_test(probes[n], role, solids[at - blocks.len()], axes, mut hits) }
+            } else if (role == .Column || role == .Beam || role == .Footing || role == .Lintel) && at < blocks.len() {
+                let member = block_solid(blocks[at])
+                if probes[n].solid.overlaps(member) {
+                    coord_record(mut hits, CoordHit { host, role, clash: coord_parts_hit(parts.view_of(), member), gap: 0.0 })
+                }
+            }
+        }
+        for hit in hits {
+            let text = if probes[n].service { coord_structure_text(probes[n].name, hit) } else {
+                let what = if hit.role == .Column { "column" } else if hit.role == .Beam { "beam" } else if hit.role == .Footing { "footing" } else { "lintel" }
+                if hit.clash { "Clash: ${probes[n].name} cuts into $what ${hit.host}" } else { "Check: ${probes[n].name} envelope reaches $what ${hit.host}" }
+            }
+            out.push(Coordination { host: id, other: hit.host, level, text: move text })
+        }
+
+        coord_near(openings.view_of(), probes[n].bounds, 0.0, mut near)
+        for at in near {
+            let text = coord_door_text(probes[n], parts.view_of(), doors[at])
+            if !text.is_empty() { out.push(Coordination { host: id, other: doors[at].id, level: doors[at].level, text: move text }) }
+        }
+
+        if !probes[n].service { continue }
+        coord_near(services.view_of(), probes[n].bounds, COORD_CLEARANCE, mut near)
+        for m in near {
+            if m <= n { continue }
+            let j = probes[m].at
+            let clash = probes[n].solid.overlaps(probes[m].solid)
+            let gap = if clash { 0.0 } else { coord_gap(probes[n].solid, probes[m].solid) }
+            if gap >= COORD_CLEARANCE { continue }
+            let joins = items[i].kind == items[j].kind || items[i].kind == "riser" || items[j].kind == "riser"
+            if (joins || (!clash && gap <= COORD_CONTACT))
+                && (coord_at_end(items[i], probes[n].solid, probes[m].solid, coord_section(items[j]))
+                    || coord_at_end(items[j], probes[m].solid, probes[n].solid, coord_section(items[i]))) { continue }
+            let text = if clash { "Clash: ${probes[n].name} intersects ${probes[m].name}" }
+                else if gap <= COORD_CONTACT { "Clearance: ${probes[n].name} touches ${probes[m].name}" }
+                else { "Clearance: ${probes[n].name} is ${gap.round().to_i64()} mm from ${probes[m].name}" }
+            out.push(Coordination { host: id, other: items[j].id, level, text: move text })
+        }
+    }
+    out
+}
