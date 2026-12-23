@@ -1,0 +1,115 @@
+namespace hemaform
+
+pub struct WorkReview { estimate: WorkEstimate, plan: WorkPlan }
+
+pub fn WorkBook.review_work(w: WorkBook, b: Building, lines: [TakeoffLine]) -> WorkReview fails { WorkError } {
+    let estimate = w.budget.estimate(lines)?
+    let plan = w.plan(b, estimate)?
+    WorkReview { estimate: move estimate, plan: move plan }
+}
+
+pub struct WorkTable { fields: Vec<str> = [], rows: Vec<Vec<str>> = [] }
+
+pub fn work_status(e: WorkEstimate) -> str {
+    if e.prices.is_empty() { return "No items" }
+    if e.unpriced != 0 || e.missing != 0 { return "Partial: ${e.unpriced} unpriced, ${e.missing} without quantities" }
+    "Priced items"
+}
+
+pub fn WorkBook.work_summary(w: WorkBook, r: WorkReview) -> str {
+    let e: view WorkEstimate = r.estimate
+    let p: view WorkPlan = r.plan
+    let out = "${work_status(e)}. ${w.budget.currency} direct ${work_amount(e.direct, 2)}, overhead ${work_amount(e.overhead, 2)}, profit ${work_amount(e.profit, 2)}, tax ${work_amount(e.tax, 2)}, total ${work_amount(e.total, 2)}."
+    out.push("\nCosts: received + expenses ${work_amount(e.spent, 2)}, on order ${work_amount(e.outstanding, 2)}.")
+    if !w.bases.is_empty() {
+        let last = w.bases.len() - 1
+        out.push("\nBaseline ${w.bases[last].name}: ${work_amount(w.bases[last].total, 2)}; change ${work_amount(e.total - w.bases[last].total, 2)}.")
+    }
+    out.push("\n${w.tasks.len()} activities, ${p.late} behind. Direct value planned ${work_amount(p.planned, 2)}, earned ${work_amount(p.earned, 2)}, not scheduled ${work_amount(p.unassigned, 2)}.")
+    out.push("\n${p.open} issues open, ${p.overdue} overdue, ${p.orphaned} missing hosts.")
+    out
+}
+
+pub fn WorkBook.variance(w: WorkBook, e: WorkEstimate, index: u64) -> WorkTable {
+    let t = WorkTable { fields: ["code", "name", "unit", "base_qty", "qty", "base_cost", "cost", "change"] }
+    if index >= w.bases.len() { return move t }
+    let at: Map<str, u64> = Map.new()
+    for i in 0..w.budget.items.len() { at.insert(w.budget.items[i].code.clone(), i) }
+    let known: Set<str> = Set.new()
+    for old in w.bases[index].lines {
+        known.insert(old.code.clone())
+        let n = at.lookup(old.code)
+        let current = if n is .Some(i) { e.prices[i].cost } else { 0 }
+        let qty = if n is .Some(i) { work_amount(e.prices[i].amount, 3) } else { "removed" }
+        if n is .Some(i) && (e.prices[i].missing || e.prices[i].rate < 0) {
+            t.rows.push([old.code.clone(), old.name.clone(), old.unit.clone(), work_amount(old.amount, 3), qty, work_amount(old.cost, 2), "pending", "pending"])
+        } else {
+            t.rows.push([old.code.clone(), old.name.clone(), old.unit.clone(), work_amount(old.amount, 3), qty, work_amount(old.cost, 2), work_amount(current, 2), work_amount(current - old.cost, 2)])
+        }
+    }
+    for i in 0..w.budget.items.len() {
+        let item = w.budget.items[i]
+        if known.contains(item.code) { continue }
+        let p = e.prices[i]
+        let cost = if p.rate < 0 || p.missing { "pending" } else { work_amount(p.cost, 2) }
+        t.rows.push([item.code.clone(), item.name.clone(), item.unit.clone(), "new", work_amount(p.amount, 3), "0.00", cost.clone(), cost])
+    }
+    move t
+}
+
+pub fn WorkBook.work_table(w: WorkBook, r: WorkReview, tab: str) -> WorkTable {
+    let e: view WorkEstimate = r.estimate
+    let p: view WorkPlan = r.plan
+    if tab == "changes" { return w.variance(e, std.num.max(1u64, w.bases.len()) - 1) }
+    let t = WorkTable { fields: work_fields(tab), rows: w.work_rows(tab) }
+    if tab == "items" {
+        for key in ["quantity", "unit_price", "cost", "expenses"] { t.fields.push(key.clone()) }
+        for i in 0..e.prices.len() {
+            let q = e.prices[i]
+            t.rows[i].push(if q.missing { "missing" } else { work_amount(q.amount, 3) })
+            t.rows[i].push(if q.rate < 0 { "unpriced" } else { work_amount(q.rate, 2) })
+            t.rows[i].push(if q.missing || q.rate < 0 { "pending" } else { work_amount(q.cost, 2) })
+            t.rows[i].push(work_amount(q.spent, 2))
+        }
+    } else if tab == "resources" {
+        for key in ["required", "ordered", "received", "to_order", "outstanding", "spent"] { t.fields.push(key.clone()) }
+        for i in 0..e.demand.len() {
+            let d = e.demand[i]
+            for qty in [d.amount, d.ordered, d.received, std.num.max(0, d.amount - d.ordered)] { t.rows[i].push(work_amount(qty, 3)) }
+            t.rows[i].push(work_amount(d.committed - d.spent, 2))
+            t.rows[i].push(work_amount(d.spent, 2))
+        }
+    } else if tab == "tasks" {
+        for key in ["begin", "finish", "slack", "planned", "progress", "blocked", "direct"] { t.fields.push(key.clone()) }
+        for i in 0..p.slots.len() {
+            let slot = p.slots[i]
+            for value in [slot.start.clone(), slot.finish.clone(), "${slot.slack}", "${slot.planned}", "${p.progress[i]}", if slot.blocked { "yes" } else { "no" }, work_amount(p.costs[i], 2)] { t.rows[i].push(value.clone()) }
+        }
+    }
+    move t
+}
+
+fn work_csv_cell(mut text: str, value: str) {
+    let word = value.trim()
+    let formula = word.starts_with("=") || word.starts_with("+") || word.starts_with("@") || (word.starts_with("-") && (try work_decimal(word[1..word.len()], 3)).is_err())
+    if formula || value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
+        text.push(if formula { "\"'" } else { "\"" })
+        text.push(value.replace("\"", "\"\""))
+        text.push("\"")
+    } else { text.push(value) }
+}
+
+pub fn WorkTable.csv(t: WorkTable, limit: u64 = u64.MAX, skip: u64 = 0) -> str {
+    let text = std.text.join(t.fields, ",")
+    text.push("\n")
+    let first = std.num.min(skip, t.rows.len())
+    let end = first + std.num.min(limit, t.rows.len() - first)
+    for i in first..end {
+        for j in 0..t.rows[i].len() {
+            if j != 0 { text.push(",") }
+            work_csv_cell(mut text, t.rows[i][j])
+        }
+        text.push("\n")
+    }
+    text
+}
