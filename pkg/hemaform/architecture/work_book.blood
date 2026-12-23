@@ -1,0 +1,116 @@
+namespace hemaform
+
+@derive(std.Json, Eq)
+pub struct WorkIssue {
+    code: str, name: str, host: u64 = 0, owner: str = "", due: str = "", status: str = "open", resolution: str = "",
+}
+
+@derive(std.Json, Eq)
+pub struct WorkLog { code: str, date: str, task: str, progress: i64, people: i64, note: str }
+
+@derive(std.Json, Eq)
+pub struct WorkBaseLine { code: str, name: str, unit: str, amount: i64, cost: i64 }
+
+@derive(std.Json, Eq)
+pub struct WorkBase { name: str, date: str, lines: Vec<WorkBaseLine>, direct: i64, total: i64 }
+
+@derive(std.Json, Eq)
+pub struct WorkBook {
+    budget: WorkBudget = WorkBudget {},
+    start: str = "", as_of: str = "",
+    tasks: Vec<WorkTask> = [], logs: Vec<WorkLog> = [], issues: Vec<WorkIssue> = [],
+    @std.Json(omit_empty)
+    bases: Vec<WorkBase> = [],
+}
+
+pub struct WorkPlan {
+    slots: Vec<WorkSlot> = [], progress: Vec<i64> = [], costs: Vec<i64> = [],
+    planned: i64 = 0, earned: i64 = 0, unassigned: i64 = 0, late: u64 = 0,
+    open: u64 = 0, overdue: u64 = 0, orphaned: u64 = 0,
+}
+
+fn work_date(date: str) -> i64 fails { WorkError } {
+    work_day(date) catch { ScheduleError.Invalid { message } => fail .Invalid { message: message.clone() } }
+}
+
+priv fn work_recorded(report: i64, date: str, code: str) -> i64 fails { WorkError } {
+    let day = work_date(date)?
+    if day > report { fail .Invalid { message: "$code: $date is after the report date" } }
+    day
+}
+
+pub fn WorkBook.plan(w: WorkBook, b: Building, estimate: WorkEstimate) -> WorkPlan fails { WorkError } {
+    let out = WorkPlan {}
+    if w.start != "" { let _ = work_date(w.start)? }
+    let report = if w.as_of != "" { work_date(w.as_of)? } else { i64.MAX }
+    let codes: Set<str> = Set.new()
+    for p in w.issues {
+        work_key(mut codes, p.code, p.name)?
+        let due = if p.due != "" { work_date(p.due)? } else { i64.MAX }
+        if p.host != 0 && b.element(p.host).is_none() { out.orphaned += 1 }
+        if p.status == "closed" {
+            if p.resolution.trim() == "" { fail .Invalid { message: "${p.code}: record how the issue was resolved" } }
+        } else {
+            if p.status != "open" && p.status != "review" { fail .Invalid { message: "Use open, review or closed" } }
+            out.open += 1
+            if w.as_of != "" && due < report { out.overdue += 1 }
+        }
+    }
+    for order in w.budget.orders { let _ = work_recorded(report, order.date, order.code)? }
+    for entry in w.budget.expenses { let _ = work_recorded(report, entry.date, entry.code)? }
+    let tasks = w.tasks.clone()
+    let at: Map<str, u64> = Map.new()
+    let dates: Vec<i64> = []
+    let task_codes: Set<str> = Set.new()
+    for i in 0..tasks.len() {
+        work_key(mut task_codes, tasks[i].code, tasks[i].name)?
+        at.insert(tasks[i].code.clone(), i)
+        dates.push(i64.MIN)
+        out.costs.push(0)
+    }
+    let reports: Set<str> = Set.new()
+    let days: Set<str> = Set.new()
+    for entry in w.logs {
+        work_key(mut reports, entry.code, entry.note)?
+        let .Some(i) = at.lookup(entry.task) else { fail .Invalid { message: "${entry.code}: unknown activity ${entry.task}" } }
+        let day = work_recorded(report, entry.date, entry.code)?
+        if entry.progress < 0 || entry.progress > 100 || entry.people < 0 { fail .Invalid { message: "${entry.code}: use 0 to 100% complete and a non-negative crew size" } }
+        if !days.insert("${entry.date}:${entry.task}") { fail .Invalid { message: "Update the existing daily log for ${entry.task} on ${entry.date}" } }
+        if day > dates[i] { dates[i] = day; tasks[i].progress = entry.progress }
+    }
+    if !tasks.is_empty() {
+        if w.start == "" || w.as_of == "" { fail .Invalid { message: "Set the project start and report date before scheduling work" } }
+        out.slots = work_schedule(tasks.view_of(), w.start, w.as_of) catch { ScheduleError.Invalid { message } => fail .Invalid { message: message.clone() } }
+    }
+    if estimate.prices.len() != w.budget.items.len() { fail .Invalid { message: "Refresh the estimate before planning" } }
+    for i in 0..w.budget.items.len() {
+        let code = w.budget.items[i].task
+        let value = estimate.prices[i].cost
+        if code == "" { out.unassigned = work_sum(out.unassigned, value)?; continue }
+        let .Some(k) = at.lookup(code) else { fail .Invalid { message: "${w.budget.items[i].code}: unknown activity $code" } }
+        out.costs[k] = work_sum(out.costs[k], value)?
+    }
+    for i in 0..tasks.len() {
+        let actual = tasks[i].progress
+        out.progress.push(actual)
+        if actual < out.slots[i].planned { out.late += 1 }
+        out.planned = work_sum(out.planned, work_product(out.costs[i], out.slots[i].planned, 100)?)?
+        out.earned = work_sum(out.earned, work_product(out.costs[i], actual, 100)?)?
+    }
+    move out
+}
+
+pub fn WorkBook.freeze(mut w: WorkBook, estimate: WorkEstimate, name: str) -> () fails { WorkError } {
+    if name.trim() == "" || w.bases.any({ old => old.name == name }) { fail .Invalid { message: "Choose a new name for this baseline" } }
+    if w.as_of == "" { fail .Invalid { message: "Set the report date before taking a baseline" } }
+    if w.budget.items.is_empty() || estimate.prices.len() != w.budget.items.len() || estimate.unpriced != 0 || estimate.missing != 0 {
+        fail .Invalid { message: "Price every item and resolve missing quantities before taking a baseline" }
+    }
+    let base = WorkBase { name: name.clone(), date: w.as_of.clone(), direct: estimate.direct, total: estimate.total, lines: [] }
+    for i in 0..w.budget.items.len() {
+        let item = w.budget.items[i]
+        let line = estimate.prices[i]
+        base.lines.push(WorkBaseLine { code: item.code.clone(), name: item.name.clone(), unit: item.unit.clone(), amount: line.amount, cost: line.cost })
+    }
+    w.bases.push(move base)
+}
