@@ -1,0 +1,203 @@
+namespace studio
+
+priv const PRESENTED_WIDTH: u64 = 1800
+priv const PRESENTED_EXPORT: u64 = 2400
+priv const PRESENTED_HELD: u64 = 12
+priv const PRESENTED_FONTS: [str; 4] = [
+    "/usr/share/fonts/liberation", "/usr/share/fonts/truetype/liberation", "/usr/share/fonts/liberation-sans", "/usr/local/share/fonts/liberation",
+]
+
+pub struct Presented {
+    key: str,
+    revision: u64,
+    folio: hemaform.Folio,
+    rgba: Vec<u8> = [],
+    across: u64 = 0,
+    down: u64 = 0,
+    image: ui.ImageId = ui.ImageId.none(),
+    error: str = "",
+}
+
+priv fn presented_key(sheet: hemaform.Sheet) -> str { std.json.encode(layout_copy(sheet)) }
+
+priv fn presented_find(views: Views, key: str, revision: u64) -> Option<u64> {
+    for i in 0..views.presented.len() { if views.presented[i].key == key && views.presented[i].revision == revision { return .Some(i) } }
+    .None
+}
+
+priv fn presented_shown(views: Views, key: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..views.presented.len() { if views.presented[i].key == key && !views.presented[i].image.is_none() { found = .Some(i) } }
+    found
+}
+
+priv fn presentation_request(mut s: Studio, sheet: hemaform.Sheet) {
+    if sheet.presentation is .None { return }
+    let key = presented_key(sheet)
+    if presented_find(s.views, key, s.doc.epoch) is .Some(_) { return }
+    let job = "present $key"
+    if jobs_pending(s.jobs, job, s.doc.epoch) { return }
+    let path = if s.doc.path != "" { s.doc.path.clone() } else { files_name(s) }
+    jobs_submit(mut s.jobs, job, s.doc.epoch, .Present { model: s.doc.building.clone(), path: move path, sheet: layout_copy(sheet) })
+}
+
+priv fn presented_face(name: str) -> Option<hemaform.PlateFace> needs { std.sys.Fs } {
+    for folder in PRESENTED_FONTS {
+        let data = try { Option.Some(std.sys.Fs.read("$folder/$name")?) } catch { _ => .None }
+        let .Some(bytes) = data else { continue }
+        let face = try { Option.Some(hemaform.PlateFace.parse(move bytes)?) } catch { _ => .None }
+        if face is .Some(_) { return face }
+    }
+    .None
+}
+
+priv fn presented_faces() -> Option<hemaform.PlateFaces> needs { std.sys.Fs } {
+    let .Some(regular) = presented_face("LiberationSans-Regular.ttf") else { return .None }
+    let .Some(bold) = presented_face("LiberationSans-Bold.ttf") else { return .None }
+    .Some(hemaform.PlateFaces { regular: move regular, bold: move bold })
+}
+
+priv fn presented_scene(b: hemaform.Building, path: str) -> hemaform.RenderScene needs { std.sys.Fs } {
+    let stem = if path.ends_with(".json") { path[0..path.len() - 5].clone() } else { path.clone() }
+    let read = try { Option.Some(std.json.decode<hemaform.RenderScene>(std.sys.Fs.read_text("$stem.scene.json")?)?) } catch { _ => .None }
+    if read is .Some(scene) { return scene }
+    let (x, y, _) = b.ground_centre()
+    hemaform.RenderScene {
+        eye: hemaform.RenderPoint { x: x - 22000, y: y - 26000, z: 7000 }, target: hemaform.RenderPoint { x, y, z: 3000 },
+        sun: hemaform.RenderPoint { x: -350, y: -700, z: 560 }, lens: 32, finishes: [], site: [], rails: [],
+    }
+}
+
+priv fn presentation_work(model: hemaform.Building, path: str, sheet: hemaform.Sheet, revision: u64) -> Presented needs { std.sys.Fs, std.tasks.Tasks } {
+    let key = presented_key(sheet)
+    let scene = presented_scene(model, path)
+    let drawn = try { Option.Some(hemaform.presentation_render(model, scene, sheet, hemaform.presentation_title(path))?) } catch { _ => .None }
+    let empty = hemaform.Folio { wide: 1.0, tall: 1.0, paper: 0xffffff }
+    if drawn is .Some(folio) {
+        if presented_faces() is .Some(faces) {
+            let wide = std.num.min(PRESENTED_WIDTH, (PRESENTED_WIDTH.to_f64() * folio.wide / folio.tall).round().to_u64())
+            let (across, down, rgb) = hemaform.plate_pixels(folio, faces, wide)
+            let rgba: Vec<u8> = Vec.filled(across * down * 4, 255u8)
+            for i in 0..across * down { for k in 0..3u64 { rgba[i * 4 + k] = rgb[i * 3 + k] } }
+            Presented { key: move key, revision, folio: move folio, rgba: move rgba, across, down }
+        } else {
+            Presented { key: move key, revision, folio: move folio, error: "Install the Liberation Sans fonts to draw presentation sheets" }
+        }
+    } else {
+        Presented { key: move key, revision, folio: move empty, error: "Nothing to draw on this sheet" }
+    }
+}
+
+priv fn presented_arrived(mut s: Studio, move fresh: Presented) {
+    for i in 0..s.views.presented.len() {
+        if s.views.presented[i].key != fresh.key { continue }
+        fresh.image = s.views.presented[i].image
+        s.views.presented[i] = move fresh
+        return
+    }
+    if s.views.presented.len() >= PRESENTED_HELD {
+        let dropped = s.views.presented.len() - PRESENTED_HELD + 1
+        let kept: Vec<Presented> = []
+        let at: u64 = 0
+        for held in move std.mem.replace(mut s.views.presented, []) {
+            if at >= dropped { kept.push(move held) }
+            at += 1
+        }
+        s.views.presented = move kept
+    }
+    s.views.presented.push(move fresh)
+}
+
+priv fn presented_upload(mut s: Studio, mut window: ui.Window) needs { ui.WindowHost } {
+    for i in 0..s.views.presented.len() {
+        if s.views.presented[i].rgba.is_empty() { continue }
+        let rgba = std.mem.replace(mut s.views.presented[i].rgba, [])
+        let held = s.views.presented[i].image
+        s.views.presented[i].image = window.replace_image(held, rgba.view_of(), s.views.presented[i].across, s.views.presented[i].down)
+    }
+}
+
+priv fn presented_status(s: Studio, sheet: hemaform.Sheet) -> str {
+    let key = presented_key(sheet)
+    if presented_find(s.views, key, s.doc.epoch) is .Some(at) { return s.views.presented[at].error.clone() }
+    if presented_shown(s.views, key) is .Some(_) { return "" }
+    "Drawing the presentation sheet…"
+}
+
+priv fn presented_show(s: Studio, mut v: ui.View<Msg>, size: ui.Size, cam: Camera) {
+    let sheets = layout_shown_sheets(s)
+    let sheet = layout_copy(sheets[layout_index(s, sheets.len())])
+    if sheet.presentation is .None { return }
+    let .Some(f) = layout_fit(sheet, cam, size.w, size.h) else { return }
+    let .Some(at) = presented_shown(s.views, presented_key(sheet)) else { return }
+    let box = f.rect(0, 0, f.extent.right, f.extent.high)
+    v.stack("presented", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        v.col("page", ui.Box { w: .Hug, h: .Hug }.with_pad(ui.Insets { left: std.num.max(box.left, 0.0), top: std.num.max(box.top, 0.0), right: 0.0, bottom: 0.0 })) { mut v =>
+            v.image("sheet", ui.Size { w: box.w, h: box.h }, s.views.presented[at].image)
+        }
+    }
+}
+
+priv fn presentation_set_add(mut s: Studio) {
+    let sheets: Vec<hemaform.Sheet> = []
+    for sheet in layout_sheets(s) { if sheet.presentation is .None { sheets.push(layout_copy(sheet)) } }
+    let first = sheets.len()
+    for sheet in hemaform.presentation_sheets(s.doc.building) { sheets.push(layout_copy(sheet)) }
+    s.cam.mode = .Layout
+    layout_go(mut s, first)
+    s.notices.text = "Presentation set: ${sheets.len() - first} sheets"
+    layout_store(mut s, move sheets)
+}
+
+priv fn presentation_look(mut s: Studio, field: u64) {
+    let sheet = layout_sheet(s)
+    let current = sheet.presentation
+    if field == 0 {
+        sheet.presentation = if current is .Some(_) { .None } else { .Some(hemaform.SheetStyle { page: hemaform.PRESENTATION_FRAMES.clone() }) }
+        if current is .Some(style) && style.page != hemaform.PRESENTATION_FRAMES {
+            s.notices.text = "This sheet is a presentation page; delete it or duplicate a technical sheet"
+            return
+        }
+        s.notices.text = if sheet.presentation is .None { "Technical style" } else { "Presentation style" }
+        layout_commit(mut s, move sheet)
+        return
+    }
+    let .Some(style) = current else { s.notices.text = "Switch the sheet to Presentation first"; return }
+    let next = hemaform.SheetStyle { page: style.page.clone(), accent: style.accent.clone(), paper: style.paper.clone() }
+    if field == 1 {
+        let at: u64 = 0
+        for i in 0..hemaform.PRESENTATION_ACCENTS.len() { if hemaform.PRESENTATION_ACCENTS[i] == style.accent { at = i } }
+        next.accent = hemaform.PRESENTATION_ACCENTS[(at + 1) % hemaform.PRESENTATION_ACCENTS.len()].clone()
+        s.notices.text = "Accent ${next.accent}"
+    } else {
+        let at: u64 = 0
+        for i in 0..hemaform.PRESENTATION_PAPERS.len() { if hemaform.PRESENTATION_PAPERS[i] == style.paper { at = i } }
+        next.paper = hemaform.PRESENTATION_PAPERS[(at + 1) % hemaform.PRESENTATION_PAPERS.len()].clone()
+        s.notices.text = "Paper ${next.paper}"
+    }
+    sheet.presentation = .Some(move next)
+    layout_commit(mut s, move sheet)
+}
+
+priv fn presentation_export_sheet(mut s: Studio, sheet: hemaform.Sheet, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(at) = presented_find(s.views, presented_key(sheet), s.doc.epoch) else {
+        presentation_request(mut s, layout_copy(sheet))
+        s.notices.text = "Still drawing this sheet; export again when it shows"
+        return
+    }
+    if s.views.presented[at].error != "" { s.notices.text = s.views.presented[at].error.clone(); return }
+    std.sys.Fs.write_durable(target, hemaform.plate_pdf(s.views.presented[at].folio), .Stable)?
+    if presented_faces() is .Some(faces) {
+        let picture = if target.ends_with(".pdf") { "${target[0..target.len() - 4]}.png" } else { "$target.png" }
+        let wide = std.num.min(PRESENTED_EXPORT, (PRESENTED_EXPORT.to_f64() * s.views.presented[at].folio.wide / s.views.presented[at].folio.tall).round().to_u64())
+        std.sys.Fs.write_atomic(picture, hemaform.plate_png(s.views.presented[at].folio, faces, wide).view_of())?
+    }
+    s.notices.text = "Saved $target and a PNG"
+}
+
+priv fn presentation_export_sheets(b: hemaform.Building) -> Vec<hemaform.Sheet> {
+    let out: Vec<hemaform.Sheet> = []
+    if b.sheets is .Some(held) { for sheet in held { if sheet.presentation is .Some(_) { out.push(layout_copy(sheet)) } } }
+    if out.is_empty() { return hemaform.presentation_sheets(b) }
+    out
+}

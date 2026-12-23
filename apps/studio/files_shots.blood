@@ -1,0 +1,214 @@
+namespace studio
+
+priv fn files_cache_dir() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if xdg.starts_with("/") { return "$xdg/hemaform/previews" }
+    let user = files_user()
+    if user == "" { return "" }
+    "$user/.cache/hemaform/previews"
+}
+
+@overflow(wrap)
+priv fn files_hash(text: str) -> u64 {
+    let hash: u64 = 14695981039346656037
+    for i in 0..text.len() { hash = (hash ^ text.byte(i).to_u64()) * 1099511628211 }
+    hash
+}
+
+priv fn files_picture_path(dir: str, key: str) -> str { "$dir/${files_hash(key)}.rgba" }
+
+priv fn files_scale(rgba: [u8], width: u64, height: u64) -> Vec<u8> {
+    if width == 0 || height == 0 || rgba.len() != width * height * 4 { return [] }
+    let crop_w = width
+    let crop_h = height
+    if width * FILES_SHOT_H > height * FILES_SHOT_W { crop_w = height * FILES_SHOT_W / FILES_SHOT_H }
+    else { crop_h = width * FILES_SHOT_H / FILES_SHOT_W }
+    if crop_w == 0 || crop_h == 0 { return [] }
+    let left = (width - crop_w) / 2
+    let top = (height - crop_h) / 2
+    let out: Vec<u8> = []
+    for y in 0..FILES_SHOT_H {
+        let from_y = top + y * crop_h / FILES_SHOT_H
+        let to_y = std.num.max(top + (y + 1) * crop_h / FILES_SHOT_H, from_y + 1)
+        for x in 0..FILES_SHOT_W {
+            let from_x = left + x * crop_w / FILES_SHOT_W
+            let to_x = std.num.max(left + (x + 1) * crop_w / FILES_SHOT_W, from_x + 1)
+            let red: u64 = 0
+            let green: u64 = 0
+            let blue: u64 = 0
+            for sy in from_y..to_y {
+                for sx in from_x..to_x {
+                    let at = (sy * width + sx) * 4
+                    red += rgba[at].to_u64()
+                    green += rgba[at + 1].to_u64()
+                    blue += rgba[at + 2].to_u64()
+                }
+            }
+            let count = (to_x - from_x) * (to_y - from_y)
+            out.push((red / count).to_u8())
+            out.push((green / count).to_u8())
+            out.push((blue / count).to_u8())
+            out.push(255)
+        }
+    }
+    out
+}
+
+priv fn files_write_picture(key: str, pixels: [u8]) needs { std.sys.Env, std.sys.Fs } {
+    let dir = files_cache_dir()
+    if dir == "" { return }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(files_picture_path(dir, key), pixels)?
+    } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn files_cached_picture(key: str, since: i64) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
+    let dir = files_cache_dir()
+    if dir == "" { return [] }
+    let path = files_picture_path(dir, key)
+    try {
+        if std.sys.Fs.stat(path)?.modified.ns < since { return [] }
+        let pixels = std.sys.Fs.read(path)?
+        if pixels.len() == FILES_SHOT_W * FILES_SHOT_H * 4 { pixels } else { [] }
+    } catch { std.sys.IoError { .. } => [] }
+}
+
+priv fn files_mark_stale(mut s: Studio, key: str) {
+    for shot in mut s.files.shots { if shot.key == key { shot.stale = true } }
+}
+
+priv fn files_store_picture(mut s: Studio) needs { std.sys.Env, std.sys.Fs } {
+    if s.doc.path == "" || s.files.shot.is_empty() { return }
+    let key = files_resolve(s.doc.path)
+    files_write_picture(key, s.files.shot.view_of())
+    files_mark_stale(mut s, key)
+}
+
+priv fn files_keep_picture(mut s: Studio, rgba: [u8], width: u64, height: u64) needs { std.sys.Env, std.sys.Fs } {
+    let pixels = files_scale(rgba, width, height)
+    if pixels.is_empty() { return }
+    s.files.shot = move pixels
+    files_store_picture(mut s)
+}
+
+priv fn files_carry_scene(s: Studio) needs { std.sys.Fs } {
+    if s.files.origin == "" || s.doc.path == "" { return }
+    let from = "${std.text.strip_suffix(s.files.origin, ".json") ?? s.files.origin.clone()}.scene.json"
+    let to = "${std.text.strip_suffix(s.doc.path, ".json") ?? s.doc.path.clone()}.scene.json"
+    try {
+        if std.sys.Fs.exists(from)? && !std.sys.Fs.exists(to)? {
+            std.sys.Fs.write_durable(to, std.sys.Fs.read_text(from)?, .Stable)?
+        }
+    } catch { std.sys.IoError { .. } | std.Malformed {} => () }
+}
+
+priv fn files_render(b: hemaform.Building, scene_path: str) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } {
+    let (blocks, solids) = try { b.geometry()? } catch {
+        hemaform.BuildingError.Conflict | hemaform.BuildingError.Collision | hemaform.BuildingError.Opening
+        | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel | hemaform.BuildingError.MissingWall
+        | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate | hemaform.BuildingError.UnknownField => return [],
+    }
+    if blocks.is_empty() && solids.is_empty() { return [] }
+    let framed: Option<hemaform.RenderScene> = .None
+    let sibling = "${std.text.strip_suffix(scene_path, ".json") ?? scene_path.clone()}.scene.json"
+    if scene_path != "" {
+        try { framed = .Some(std.json.decode<hemaform.RenderScene>(std.sys.Fs.read_text(sibling)?)?) } catch {
+            std.sys.IoError { .. } | std.Malformed {} | std.json.Bad { .. } => (),
+        }
+    }
+    let scene = if framed.take() is .Some(found) { found } else { default_scene(blocks.view_of(), solids.view_of()) }
+    try {
+        let tree = hemaform.prepare_solids(b, blocks.view_of(), solids.view_of(), scene, true)?
+        hemaform.draw_view(tree, scene, FILES_SHOT_W, FILES_SHOT_H, FILES_SHOT_SAMPLES, false, 0)?
+    } catch { std.Malformed {} => [] }
+}
+
+priv fn files_render_file(path: str) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        if files_lower_ends(path, ".ifc") {
+            let attempt = try hemaform.building_from_ifc(text, false)
+            match move attempt {
+                .Ok(found) => files_render(found.building, ""),
+                .Err(_) => [],
+            }
+        } else {
+            files_render(std.json.decode<hemaform.Building>(text)?, path)
+        }
+    } catch { std.sys.IoError { .. } | std.Malformed {} | std.json.Bad { .. } => [] }
+}
+
+priv fn files_template_key(kind: Template) -> str { "template:${template_name(kind)}" }
+
+priv fn files_shot_at(s: Studio, key: str) -> Option<u64> {
+    for i in 0..s.files.shots.len() { if s.files.shots[i].key == key { return .Some(i) } }
+    .None
+}
+
+priv fn files_image(s: Studio, key: str) -> ui.ImageId {
+    if files_shot_at(s, key) is .Some(at) { return s.files.shots[at].image }
+    ui.ImageId.none()
+}
+
+priv fn files_wanting(s: Studio, key: str) -> bool {
+    if files_shot_at(s, key) is .Some(at) { return s.files.shots[at].stale }
+    true
+}
+
+priv fn files_pictures_pending(s: Studio) -> bool {
+    if !s.files.home { return false }
+    for card in s.files.recent { if files_wanting(s, card.path) { return true } }
+    for card in s.files.examples { if files_wanting(s, card.path) { return true } }
+    for kind in TEMPLATES { if kind != .Empty && files_wanting(s, files_template_key(kind)) { return true } }
+    false
+}
+
+priv fn files_show_picture(mut s: Studio, mut window: ui.Window, key: str, pixels: [u8]) needs { ui.WindowHost } {
+    let at = files_shot_at(s, key)
+    let old = if at is .Some(i) { s.files.shots[i].image } else { ui.ImageId.none() }
+    let image = if pixels.is_empty() { old } else { window.replace_image(old, pixels, FILES_SHOT_W, FILES_SHOT_H) }
+    let shot = FileShot { key: key.clone(), image }
+    if at is .Some(i) { s.files.shots[i] = move shot } else { s.files.shots.push(move shot) }
+}
+
+priv fn files_release_pictures(mut s: Studio, mut window: ui.Window) needs { ui.WindowHost } {
+    for shot in s.files.shots { window.release_image(shot.image) }
+    s.files.shots = []
+}
+
+priv fn files_upload(mut s: Studio, mut window: ui.Window, width: f32, height: f32) needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    s.files.width = width
+    s.files.height = height
+    s.files.now = std.time.wall_ns()
+    if !s.files.home {
+        files_release_pictures(mut s, mut window)
+        return
+    }
+    let started = std.sys.Clock.now()
+    let cards: Vec<FileCard> = [card.clone() for card in s.files.recent]
+    for card in s.files.examples { cards.push(card.clone()) }
+    for card in cards {
+        if !files_wanting(s, card.path) { continue }
+        let pixels = files_cached_picture(card.path, card.modified)
+        if pixels.is_empty() {
+            if std.sys.Clock.now() - started > FILES_PICTURE_NS { return }
+            pixels = files_render_file(card.path)
+            if !pixels.is_empty() { files_write_picture(card.path, pixels.view_of()) }
+        }
+        files_show_picture(mut s, mut window, card.path, pixels.view_of())
+    }
+    for kind in TEMPLATES {
+        let key = files_template_key(kind)
+        if kind == .Empty || !files_wanting(s, key) { continue }
+        if std.sys.Clock.now() - started > FILES_PICTURE_NS { return }
+        let building = template_building(kind)
+        let stamp = "template:${files_hash(std.json.encode(building))}"
+        let pixels = files_cached_picture(stamp, 0)
+        if pixels.is_empty() {
+            pixels = files_render(building, "")
+            if !pixels.is_empty() { files_write_picture(stamp, pixels.view_of()) }
+        }
+        files_show_picture(mut s, mut window, key, pixels.view_of())
+    }
+}

@@ -5,7 +5,6 @@ pub struct PlateFace { data: Vec<u8>, units: f64, long: bool, metrics: u64, cmap
 pub struct PlateFaces { regular: PlateFace, bold: PlateFace }
 
 priv const PLATE_SUB: u64 = 5
-priv const BAYER: [f64; 16] = [0.03, 0.53, 0.16, 0.66, 0.78, 0.28, 0.91, 0.41, 0.22, 0.72, 0.09, 0.59, 0.97, 0.47, 0.84, 0.34]
 priv const PLATE_LIMIT: u64 = 600000
 
 priv fn face_u16(data: [u8], at: u64) -> u64 {
@@ -287,10 +286,9 @@ priv fn PlateRaster.paint(mut r: PlateRaster, ink: PlateInk) {
             r.cover[x] = 0.0f32
             let a = c.to_f64().min(1.0) * ink.alpha
             let at = (row * r.across + x) * 3
-            let bias = if ink.top == ink.bottom { 0.5 } else { BAYER[(row % 4) * 4 + x % 4] }
             for k in 0..3u64 {
                 let held = r.rgb[at + k].to_f64()
-                r.rgb[at + k] = (held + (color[k] - held) * a + bias).to_u8()
+                r.rgb[at + k] = (held + (color[k] - held) * a + 0.5).to_u8()
             }
         }
     }
@@ -348,7 +346,7 @@ priv fn PlateRaster.path(mut r: PlateRaster, points: [P2], half: f64, closed: bo
     }
 }
 
-priv fn PlateRaster.photo(mut r: PlateRaster, low: P2, high: P2, across: u64, down: u64, rgb: [u8]) {
+priv fn PlateRaster.photo(mut r: PlateRaster, low: P2, high: P2, across: u64, down: u64, rgb: [u8], cover: [u8]) {
     let a = r.point(P2 { x: low.x, y: high.y })
     let b = r.point(P2 { x: high.x, y: low.y })
     let x0 = std.num.clamp(a.x.round().to_i64(), 0, r.across.to_i64()).to_u64()
@@ -365,10 +363,17 @@ priv fn PlateRaster.photo(mut r: PlateRaster, low: P2, high: P2, across: u64, do
             let i = std.num.min(u.floor().to_u64(), across - 1)
             let i1 = std.num.min(i + 1, across - 1)
             let fx = u - u.floor()
+            let w00 = (1.0 - fx) * (1.0 - fy) * if cover.is_empty() { 1.0 } else { cover[j * across + i].to_f64() / 255.0 }
+            let w10 = fx * (1.0 - fy) * if cover.is_empty() { 1.0 } else { cover[j * across + i1].to_f64() / 255.0 }
+            let w01 = (1.0 - fx) * fy * if cover.is_empty() { 1.0 } else { cover[j1 * across + i].to_f64() / 255.0 }
+            let w11 = fx * fy * if cover.is_empty() { 1.0 } else { cover[j1 * across + i1].to_f64() / 255.0 }
+            let alpha = w00 + w10 + w01 + w11
+            if alpha <= 0.001 { continue }
             for k in 0..3u64 {
-                let top = rgb[(j * across + i) * 3 + k].to_f64() * (1.0 - fx) + rgb[(j * across + i1) * 3 + k].to_f64() * fx
-                let bottom = rgb[(j1 * across + i) * 3 + k].to_f64() * (1.0 - fx) + rgb[(j1 * across + i1) * 3 + k].to_f64() * fx
-                r.rgb[(y * r.across + x) * 3 + k] = (top * (1.0 - fy) + bottom * fy + 0.5).to_u8()
+                let seen = (rgb[(j * across + i) * 3 + k].to_f64() * w00 + rgb[(j * across + i1) * 3 + k].to_f64() * w10
+                    + rgb[(j1 * across + i) * 3 + k].to_f64() * w01 + rgb[(j1 * across + i1) * 3 + k].to_f64() * w11) / alpha
+                let held = r.rgb[(y * r.across + x) * 3 + k].to_f64()
+                r.rgb[(y * r.across + x) * 3 + k] = (held + (seen - held) * alpha.min(1.0) + 0.5).to_u8()
             }
         }
     }
@@ -430,7 +435,7 @@ pub fn plate_pixels(f: Folio, faces: PlateFaces, across: u64) -> (u64, u64, Vec<
                 for ring in outlines { r.ring(ring.view_of()) }
                 r.flat(color, 1.0)
             },
-            .Photo { low, high, across: w, down: h, rgb: source } => r.photo(low, high, w, h, source.view_of()),
+            .Photo { low, high, across: w, down: h, rgb: source, cover } => r.photo(low, high, w, h, source.view_of(), cover.view_of()),
         }
     }
     let PlateRaster { rgb, .. } = move r
@@ -443,6 +448,24 @@ priv fn plate_header(across: u64, down: u64, kind: u8) -> Vec<u8> {
     header.push_u32_be(down.to_u32())
     for value in [8u8, kind, 0u8, 0u8, 0u8] { header.push(value) }
     header
+}
+
+priv fn plate_rgba(across: u64, down: u64, rgb: [u8], cover: [u8]) -> Vec<u8> {
+    let lines: Vec<u8> = Vec.with_capacity(down * (across * 4 + 1))
+    for y in 0..down {
+        lines.push(0u8)
+        for x in 0..across {
+            let i = y * across + x
+            for k in 0..3u64 { lines.push(if cover[i] == 0u8 { 0u8 } else { rgb[i * 3 + k] }) }
+            lines.push(cover[i])
+        }
+    }
+    let png: Vec<u8> = []
+    for value in [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8] { png.push(value) }
+    png_chunk(mut png, "IHDR", plate_header(across, down, 6u8).view_of())
+    png_chunk(mut png, "IDAT", std.compress.deflate.deflate_zlib(lines).view_of())
+    png_chunk(mut png, "IEND", b"")
+    png
 }
 
 priv fn plate_cell(r: u8, g: u8, b: u8) -> u64 { (r.to_u64() / 4) * 4096 + (g.to_u64() / 4) * 64 + b.to_u64() / 4 }

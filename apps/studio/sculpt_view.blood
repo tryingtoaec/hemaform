@@ -1,0 +1,287 @@
+namespace studio
+
+priv fn sculpt_ghost(s: Studio, hit: WorldHit) -> (Vec<SculptBox>, bool) {
+    let out: Vec<SculptBox> = []
+    if s.tool == .Door || s.tool == .Window {
+        let .Some((f, a)) = sculpt_slot(s, hit) else { return (move out, false) }
+        let .Some(level) = sheet_level(s.doc.building, f.level) else { return (move out, false) }
+        let low = (level.elevation + a.sill).to_f64()
+        out.push(frame_box(f, a.offset.to_f64(), (a.offset + a.width).to_f64(), f.thickness.to_f64() * 0.5 + 5.0, low, low + a.height.to_f64()))
+        return (move out, sculpt_fits(s, f, a))
+    }
+    let .Some(level) = sheet_level(s.doc.building, s.cam.level) else { return (move out, false) }
+    let p = sculpt_point(s, hit)
+    let floor = level.elevation
+    let top = floor + level.height
+    let types = s.prefs.types
+    if s.tool == .Column {
+        out.push(rect_box(p.u - types.column_width / 2, p.v - types.column_depth / 2, types.column_width, types.column_depth, floor, top))
+        return (move out, true)
+    }
+    if s.tool == .Stair { return ghost_stair_boxes(s, p) }
+    let .Some(a) = s.draw.anchor else { return (move out, true) }
+    let x = std.num.min(a.u, p.u)
+    let y = std.num.min(a.v, p.v)
+    let dx = std.num.max(a.u, p.u) - x
+    let dy = std.num.max(a.v, p.v) - y
+    if s.tool == .Wall {
+        let ux = (p.u - a.u).to_f64()
+        let uy = (p.v - a.v).to_f64()
+        let length = (ux * ux + uy * uy).sqrt()
+        if length < 1.0 { return (move out, false) }
+        let f = SculptFrame { x: a.u.to_f64(), y: a.v.to_f64(), ux: ux / length, uy: uy / length, length, thickness: s.prefs.thickness, level: level.id, angled: true }
+        out.push(frame_box(f, 0.0, length, s.prefs.thickness.to_f64() * 0.5, floor.to_f64(), top.to_f64()))
+    } else if s.tool == .Beam {
+        let width = types.beam_width
+        let low = top - types.beam_depth
+        if dx >= dy {
+            out.push(rect_box(x, a.v - width / 2, dx, width, low, top))
+        } else {
+            out.push(rect_box(a.u - width / 2, y, width, dy, low, top))
+        }
+    } else if s.tool == .Slab && !s.draw.polygon {
+        out.push(rect_box(x, y, dx, dy, floor - types.slab, floor))
+    } else if s.tool == .Roof {
+        let thickness = if s.draw.roof_kind == "flat" { types.roof } else { types.pitched }
+        out.push(rect_box(x, y, dx, dy, top, top + thickness))
+    }
+    (move out, true)
+}
+
+priv fn sculpt_ink(rgb: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(rgb, alpha) }
+
+priv fn sculpt_line(mut mesh: Vec<ui.engine.TriInst>, rig: SculptRig, a: SculptPoint, b: SculptPoint, half: f32, ink: ui.Color) {
+    let da = sculpt_depth(rig, a)
+    let db = sculpt_depth(rig, b)
+    if da < SCULPT_NEAR && db < SCULPT_NEAR { return }
+    let from = a
+    let to = b
+    if da < SCULPT_NEAR { from = spot_add(a, spot_scale(spot_sub(b, a), (SCULPT_NEAR - da) / (db - da))) }
+    if db < SCULPT_NEAR { to = spot_add(b, spot_scale(spot_sub(a, b), (SCULPT_NEAR - db) / (da - db))) }
+    let .Some(p) = sculpt_screen(rig, from) else { return }
+    let .Some(q) = sculpt_screen(rig, to) else { return }
+    orbit_stroke(mut mesh, p, q, half, ink)
+}
+
+priv fn sculpt_fill(mut mesh: Vec<ui.engine.TriInst>, rig: SculptRig, face: [SculptPoint], ink: ui.Color) {
+    let points: Vec<ui.canvas.Pt> = Vec.with_capacity(face.len())
+    for p in face {
+        let .Some(at) = sculpt_screen(rig, p) else { return }
+        points.push(at)
+    }
+    for i in 1..std.num.max(points.len(), 2u64) - 1 {
+        orbit_tri(mut mesh, points[0], points[i], points[i + 1], ink, ink, ink)
+    }
+}
+
+priv fn sculpt_box_marks(mut mesh: Vec<ui.engine.TriInst>, rig: SculptRig, box: SculptBox, fill: ui.Color, line: ui.Color) {
+    let ring = box.ring
+    let low: [SculptPoint; 4] = [spot(ring[0].x, ring[0].y, box.low), spot(ring[1].x, ring[1].y, box.low), spot(ring[2].x, ring[2].y, box.low), spot(ring[3].x, ring[3].y, box.low)]
+    let high: [SculptPoint; 4] = [spot(ring[0].x, ring[0].y, box.high), spot(ring[1].x, ring[1].y, box.high), spot(ring[2].x, ring[2].y, box.high), spot(ring[3].x, ring[3].y, box.high)]
+    for i in 0..4u64 {
+        let j = (i + 1) % 4
+        sculpt_fill(mut mesh, rig, [low[i], low[j], high[j], high[i]], fill)
+    }
+    sculpt_fill(mut mesh, rig, [high[0], high[1], high[2], high[3]], fill)
+    for i in 0..4u64 {
+        let j = (i + 1) % 4
+        sculpt_line(mut mesh, rig, low[i], low[j], 0.6, line)
+        sculpt_line(mut mesh, rig, high[i], high[j], 0.6, line)
+        sculpt_line(mut mesh, rig, low[i], high[i], 0.6, line)
+    }
+}
+
+priv fn sculpt_face_marks(mut mesh: Vec<ui.engine.TriInst>, rig: SculptRig, faces: [Vec<SculptPoint>]) {
+    if faces.len() <= SCULPT_TINTS {
+        for face in faces { sculpt_fill(mut mesh, rig, face.view_of(), sculpt_ink(0xff4354, 0.22)) }
+    }
+    let edges = sculpt_edges(faces)
+    if edges.len() > SCULPT_TINTS { return }
+    for edge in edges { sculpt_line(mut mesh, rig, edge.a, edge.b, 0.9, sculpt_ink(0xff4354, 1.0)) }
+}
+
+priv fn sculpt_strip(s: Studio, hit: WorldHit) -> Option<Vec<SculptPoint>> {
+    let .Some((a, f, high, vertical)) = sculpt_frame_zone(s.doc.building, hit) else { return .None }
+    let .Some(level) = sheet_level(s.doc.building, f.level) else { return .None }
+    let zone = std.num.min(SCULPT_FRAME, a.width.to_f64() * 0.2)
+    let from = a.offset.to_f64()
+    let to = from + a.width.to_f64()
+    let low = (level.elevation + a.sill).to_f64()
+    let top = low + a.height.to_f64()
+    if vertical {
+        if high { low = top - zone } else { top = low + zone }
+    } else {
+        if high { from = to - zone } else { to = from + zone }
+    }
+    let side = (hit.point.x - f.x) * -f.uy + (hit.point.y - f.y) * f.ux
+    let ox = f.x - f.uy * side
+    let oy = f.y + f.ux * side
+    .Some([spot(ox + f.ux * from, oy + f.uy * from, low), spot(ox + f.ux * to, oy + f.uy * to, low), spot(ox + f.ux * to, oy + f.uy * to, top), spot(ox + f.ux * from, oy + f.uy * from, top)])
+}
+
+priv fn sculpt_axis_ink(d: SculptPoint) -> Option<ui.Color> {
+    let length = spot_dot(d, d).sqrt()
+    if length < 0.5 { return .None }
+    if d.x.abs() > length * 0.99999 { return .Some(sculpt_ink(0xff4354, 0.95)) }
+    if d.y.abs() > length * 0.99999 { return .Some(sculpt_ink(0x3ecf6a, 0.95)) }
+    if d.z.abs() > length * 0.99999 { return .Some(sculpt_ink(0x4c8dff, 0.95)) }
+    .None
+}
+
+priv fn sculpt_guide(mut mesh: Vec<ui.engine.TriInst>, rig: SculptRig, through: SculptPoint, d: SculptPoint) {
+    let .Some(ink) = sculpt_axis_ink(d) else { return }
+    let unit = spot_scale(d, 1.0 / spot_dot(d, d).sqrt())
+    sculpt_line(mut mesh, rig, spot_sub(through, spot_scale(unit, 6000.0)), spot_add(through, spot_scale(unit, 6000.0)), 0.5, ink)
+}
+
+priv fn sculpt_snap_name(kind: SnapKind) -> str {
+    match kind {
+        .Endpoint => "Endpoint",
+        .Midpoint => "Midpoint",
+        .Crossing => "Intersection",
+        .Edge => "On edge",
+        .Face => "On face",
+        .Level => "On level",
+    }
+}
+
+priv fn sculpt_marker(mut mesh: Vec<ui.engine.TriInst>, at: ui.canvas.Pt, kind: SnapKind) {
+    let rgb: u32 = match kind {
+        .Endpoint => 0x3ecf6a,
+        .Midpoint => 0x35d0d8,
+        .Crossing => 0xf0b429,
+        .Edge => 0xff4354,
+        .Face => 0x4c8dff,
+        .Level => 0xa1a1ab,
+    }
+    for (radius, ink) in [(4.5f32, sculpt_ink(0x09090b, 0.9)), (3.0f32, sculpt_ink(rgb, 1.0))] {
+        orbit_quad(mut mesh,
+            ui.canvas.Pt.new(at.x - radius, at.y), ui.canvas.Pt.new(at.x, at.y - radius),
+            ui.canvas.Pt.new(at.x + radius, at.y), ui.canvas.Pt.new(at.x, at.y + radius),
+            ink, ink, ink, ink)
+    }
+}
+
+priv fn sculpt_drag_text(drag: SculptDrag) -> str {
+    if drag.typed != "" { return "${drag.title}  ${drag.typed}|  Enter apply" }
+    if drag.gesture == .Slide {
+        let mm = drag.du.abs().round().to_i64()
+        let note = if drag.aligned { "  Aligned" } else { "" }
+        return "Move wall $mm mm$note"
+    }
+    if drag.gesture != .Pull {
+        let du = drag.du.to_i64()
+        let dv = drag.dv.to_i64()
+        return "${drag.title}  X $du  Y $dv mm"
+    }
+    let t = drag.terms.view_of()
+    let value = t[0].base + (t[0].cu * drag.du).round().to_i64()
+    let unit = if t[0].field == "risers" { "" } else { " mm" }
+    let note = if drag.aligned { "  Aligned" } else { "" }
+    "${drag.title} $value$unit$note"
+}
+
+priv fn sculpt_ghost_marks(mut mesh: Vec<ui.engine.TriInst>, rig: SculptRig, s: Studio, du: f64, dv: f64) {
+    let ink = sculpt_ink(0xececef, 0.85)
+    for solid in s.draw.ghost {
+        if mesh.len() > SCULPT_BUDGET { return }
+        let count = solid.base.len()
+        for i in 0..count {
+            let p = solid.base[i]
+            let q = solid.base[(i + 1) % count]
+            sculpt_line(mut mesh, rig, spot(p.x, p.y, solid.low.at(p)), spot(q.x, q.y, solid.low.at(q)), 0.6, ink)
+            sculpt_line(mut mesh, rig, spot(p.x, p.y, solid.high.at(p)), spot(q.x, q.y, solid.high.at(q)), 0.6, ink)
+            sculpt_line(mut mesh, rig, spot(p.x, p.y, solid.low.at(p)), spot(p.x, p.y, solid.high.at(p)), 0.6, ink)
+        }
+        let top: Vec<SculptPoint> = [spot(p.x, p.y, solid.high.at(p)) for p in solid.base]
+        sculpt_fill(mut mesh, rig, top.view_of(), sculpt_ink(0xff4354, 0.18))
+    }
+    let chosen = selection(s)
+    for id in chosen {
+        if mesh.len() > SCULPT_BUDGET { return }
+        let .Some(a) = sculpt_opening(s.doc.building, id) else { continue }
+        if chosen.contains(a.host) { continue }
+        let .Some(f) = sculpt_frame(s.doc.building, a.host) else { continue }
+        let .Some(level) = sheet_level(s.doc.building, f.level) else { continue }
+        let from = a.offset.to_f64() + du * f.ux + dv * f.uy
+        let low = (level.elevation + a.sill).to_f64()
+        sculpt_box_marks(mut mesh, rig, frame_box(f, from, from + a.width.to_f64(), f.thickness.to_f64() * 0.5 + 5.0, low, low + a.height.to_f64()), sculpt_ink(0xff4354, 0.22), ink)
+    }
+}
+
+priv fn sculpt_overlay(mut v: ui.View<Msg>, s: Studio, scene: hemaform.RenderScene, w: f32, h: f32) {
+    let .Some(rig) = sculpt_rig(scene, w, h) else { return }
+    let mesh: Vec<ui.engine.TriInst> = []
+    let text = ""
+    let tag: Option<ui.canvas.Pt> = .None
+    if s.sculpt.drag is .Some(drag) {
+        if !drag.moved || drag.done { return }
+        let travel = if drag.gesture == .Pull || drag.gesture == .Slide { spot_scale(drag.axis, drag.du) } else { spot(drag.du, drag.dv, 0.0) }
+        let at = spot_add(drag.hit.point, travel)
+        if drag.gesture == .Pull || drag.gesture == .Slide {
+            let normal = drag.hit.normal
+            let faces = sculpt_faces(s, drag.hit.host, normal, spot_dot(at, normal))
+            sculpt_face_marks(mut mesh, rig, faces.view_of())
+            sculpt_guide(mut mesh, rig, drag.hit.point, drag.axis)
+        } else {
+            sculpt_guide(mut mesh, rig, drag.hit.point, travel)
+        }
+        if drag.gesture == .Move || drag.gesture == .Copy { sculpt_ghost_marks(mut mesh, rig, s, drag.du, drag.dv) }
+        text = sculpt_drag_text(drag)
+        tag = sculpt_screen(rig, at)
+    } else if s.sculpt.hit is .Some(hit) {
+        if sculpt_builds(s.tool) {
+            let (boxes, fits) = sculpt_ghost(s, hit)
+            let fill = if fits { sculpt_ink(0xff4354, 0.24) } else { sculpt_ink(0x8a93a3, 0.3) }
+            let line = if fits { sculpt_ink(0xececef, 0.9) } else { sculpt_ink(0x8a93a3, 0.9) }
+            for box in boxes { sculpt_box_marks(mut mesh, rig, box, fill, line) }
+            if s.draw.anchor is .Some(a) && sheet_level(s.doc.building, s.cam.level) is .Some(level) {
+                let p = sculpt_point(s, hit)
+                let z = level.elevation.to_f64()
+                let from = spot(a.u.to_f64(), a.v.to_f64(), z)
+                let to = spot(p.u.to_f64(), p.v.to_f64(), z)
+                sculpt_guide(mut mesh, rig, from, spot_sub(to, from))
+                for i in 1..s.draw.trail.len() {
+                    sculpt_line(mut mesh, rig, spot(s.draw.trail[i - 1].u.to_f64(), s.draw.trail[i - 1].v.to_f64(), z), spot(s.draw.trail[i].u.to_f64(), s.draw.trail[i].v.to_f64(), z), 0.9, sculpt_ink(0xececef, 1.0))
+                }
+                sculpt_line(mut mesh, rig, from, to, 0.9, sculpt_ink(0xececef, 1.0))
+            }
+        } else if s.tool == .Sculpt && hit.host != 0 {
+            if sculpt_strip(s, hit) is .Some(strip) {
+                sculpt_face_marks(mut mesh, rig, [move strip])
+            } else {
+                let faces = sculpt_faces(s, hit.host, hit.normal, spot_dot(hit.point, hit.normal))
+                sculpt_face_marks(mut mesh, rig, faces.view_of())
+            }
+        }
+        if sculpt_builds(s.tool) || (s.tool == .Sculpt && hit.host != 0) {
+            tag = sculpt_screen(rig, hit.point)
+            if tag is .Some(at) { sculpt_marker(mut mesh, at, hit.snap) }
+            text = if s.tool == .Sculpt { sculpt_verb(s, hit) } else { sculpt_snap_name(hit.snap) }
+            if sculpt_plans(s.tool) && s.draw.anchor is .Some(a) {
+                let length = measure_mm(a, sculpt_point(s, hit))
+                text = "$text  $length mm"
+            }
+        }
+    }
+    if mesh.is_empty() { return }
+    let font = ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD }
+    let ink = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xececef, 1.0)), font })
+    let place = ui.Insets {}
+    let shown = text != "" && !(tag is .None)
+    if tag is .Some(at) && shown {
+        let width = v.measure_text(text, font)
+        let left = std.num.clamp(at.x + 12.0, 4.0, std.num.max(w - width - 20.0, 4.0))
+        let top = std.num.clamp(at.y + 12.0, 4.0, std.num.max(h - 28.0, 4.0))
+        let chip = sculpt_ink(0x151518, 0.92)
+        orbit_quad(mut mesh, ui.canvas.Pt.new(left, top), ui.canvas.Pt.new(left + width + 14.0, top),
+            ui.canvas.Pt.new(left + width + 14.0, top + 22.0), ui.canvas.Pt.new(left, top + 22.0), chip, chip, chip, chip)
+        place = ui.Insets { left: left + 7.0, top: top + 3.0 }
+    }
+    v.stack("sculpt", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.tris(mesh.view_of())
+        if shown {
+            v.col("sculpt-tag", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: place }) { mut v => v.label_styled(text, ink) }
+        }
+    }
+}

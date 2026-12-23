@@ -1,0 +1,544 @@
+namespace studio
+
+priv struct SculptPull { id: u64, title: str, axis: SculptPoint, terms: Vec<SculptTerm>, face: Option<f64> = .None }
+
+@derive(Copy)
+priv struct SculptFrame { x: f64, y: f64, ux: f64, uy: f64, length: f64, thickness: i64, level: u64, angled: bool }
+
+@derive(Copy)
+priv struct SculptCast { t: f64, normal: SculptPoint, host: u64, id: u64 }
+
+@derive(Copy)
+priv struct SculptEdge { a: SculptPoint, b: SculptPoint }
+
+@derive(Copy)
+priv struct SculptBox { ring: [hemaform.P2; 4], low: f64, high: f64 }
+
+priv fn spot(x: f64, y: f64, z: f64) -> SculptPoint { SculptPoint { x, y, z } }
+
+priv fn spot_add(a: SculptPoint, b: SculptPoint) -> SculptPoint { spot(a.x + b.x, a.y + b.y, a.z + b.z) }
+
+priv fn spot_sub(a: SculptPoint, b: SculptPoint) -> SculptPoint { spot(a.x - b.x, a.y - b.y, a.z - b.z) }
+
+priv fn spot_scale(a: SculptPoint, k: f64) -> SculptPoint { spot(a.x * k, a.y * k, a.z * k) }
+
+priv fn spot_dot(a: SculptPoint, b: SculptPoint) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+priv fn sculpt_rig(scene: hemaform.RenderScene, w: f32, h: f32) -> Option<SculptRig> {
+    if !(w >= 1.0 && h >= 1.0) { return .None }
+    let pixels = std.num.clamp(w, 1.0, 4096.0).to_u64()
+    let view = hemaform.view_camera(scene, pixels) catch { _ => return .None }
+    let eye = spot(view[0].to_f64(), view[1].to_f64(), view[2].to_f64())
+    let forward = spot(view[3].to_f64(), view[4].to_f64(), view[5].to_f64())
+    let right = spot(view[6].to_f64(), view[7].to_f64(), view[8].to_f64())
+    let scale = view[12].to_f64()
+    let dx = (scene.target.x - scene.eye.x).to_f64()
+    let dy = (scene.target.y - scene.eye.y).to_f64()
+    let parallel = scene.parallel is .Some(true)
+    let up = spot(0.0, 0.0, 1.0)
+    let span = (dx * dx + dy * dy).sqrt() * scale
+    if parallel {
+        let d = spot_scale(forward, 1.0 / spot_dot(forward, forward).sqrt())
+        up = spot(right.y * d.z - right.z * d.y, right.z * d.x - right.x * d.z, right.x * d.y - right.y * d.x)
+        forward = d
+        eye = spot_add(eye, spot_scale(d, -20000.0))
+    }
+    let ratio = w.to_f64() / pixels.to_f64()
+    .Some(SculptRig { eye, forward, right, up, scale, span, parallel, width: w.to_f64(), height: h.to_f64(), ratio })
+}
+
+priv fn sculpt_ray(rig: SculptRig, x: f32, y: f32) -> (SculptPoint, SculptPoint) {
+    let px = (x.to_f64() - rig.width * 0.5) / rig.ratio
+    let py = (rig.height * 0.5 - y.to_f64()) / rig.ratio
+    if rig.parallel {
+        let origin = spot_add(rig.eye, spot_add(spot_scale(rig.right, px * rig.span), spot_scale(rig.up, py * rig.span)))
+        return (origin, rig.forward)
+    }
+    let dir = spot_add(rig.forward, spot_scale(rig.right, px * rig.scale))
+    dir.z += py * rig.scale
+    (rig.eye, dir)
+}
+
+priv fn sculpt_depth(rig: SculptRig, p: SculptPoint) -> f64 {
+    let v = spot_sub(p, rig.eye)
+    if rig.parallel { spot_dot(v, rig.forward) } else { v.x * rig.forward.x + v.y * rig.forward.y }
+}
+
+priv fn sculpt_screen(rig: SculptRig, p: SculptPoint) -> Option<ui.canvas.Pt> {
+    let v = spot_sub(p, rig.eye)
+    let depth = sculpt_depth(rig, p)
+    if depth < SCULPT_NEAR * 0.5 { return .None }
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    if rig.parallel {
+        x = spot_dot(v, rig.right) / rig.span
+        y = spot_dot(v, rig.up) / rig.span
+    } else {
+        x = spot_dot(v, rig.right) / (depth * rig.scale)
+        y = (v.z / depth - rig.forward.z) / rig.scale
+    }
+    .Some(ui.canvas.Pt.new((rig.width * 0.5 + x * rig.ratio).to_f32(), (rig.height * 0.5 - y * rig.ratio).to_f32()))
+}
+
+priv fn sculpt_reach(rig: SculptRig, p: SculptPoint, points: f32) -> f64 {
+    let size = if rig.parallel { rig.span } else { rig.scale * std.num.max(sculpt_depth(rig, p), SCULPT_NEAR) }
+    points.to_f64() * size / rig.ratio
+}
+
+priv fn sculpt_straight_frame(wall: hemaform.Partition) -> SculptFrame {
+    let half = wall.thickness.to_f64() * 0.5
+    let span = wall.span.to_f64()
+    if wall.vertical {
+        SculptFrame { x: wall.x.to_f64() + half, y: wall.y.to_f64(), ux: 0.0, uy: 1.0, length: span, thickness: wall.thickness, level: wall.level, angled: false }
+    } else {
+        SculptFrame { x: wall.x.to_f64(), y: wall.y.to_f64() + half, ux: 1.0, uy: 0.0, length: span, thickness: wall.thickness, level: wall.level, angled: false }
+    }
+}
+
+priv fn sculpt_frame(b: hemaform.Building, id: u64) -> Option<SculptFrame> {
+    if sheet_wall(b, id) is .Some(wall) { return .Some(sculpt_straight_frame(wall)) }
+    if sheet_angled(b, id) is .Some(wall) { return .Some(sculpt_angled_frame(wall)) }
+    .None
+}
+
+priv fn sculpt_angled_frame(wall: hemaform.AngledWall) -> SculptFrame {
+    let length = wall.length()
+    SculptFrame {
+        x: wall.x.to_f64(), y: wall.y.to_f64(),
+        ux: (wall.x2 - wall.x).to_f64() / length, uy: (wall.y2 - wall.y).to_f64() / length,
+        length, thickness: wall.thickness, level: wall.level, angled: true,
+    }
+}
+
+priv fn frame_along(f: SculptFrame, p: SculptPoint) -> f64 { (p.x - f.x) * f.ux + (p.y - f.y) * f.uy }
+
+priv fn frame_box(f: SculptFrame, from: f64, to: f64, half: f64, low: f64, high: f64) -> SculptBox {
+    let nx = -f.uy * half
+    let ny = f.ux * half
+    let ax = f.x + f.ux * from
+    let ay = f.y + f.uy * from
+    let bx = f.x + f.ux * to
+    let by = f.y + f.uy * to
+    SculptBox {
+        ring: [hemaform.P2 { x: ax - nx, y: ay - ny }, hemaform.P2 { x: bx - nx, y: by - ny }, hemaform.P2 { x: bx + nx, y: by + ny }, hemaform.P2 { x: ax + nx, y: ay + ny }],
+        low, high,
+    }
+}
+
+priv fn rect_box(x: i64, y: i64, dx: i64, dy: i64, low: i64, high: i64) -> SculptBox {
+    let lx = x.to_f64()
+    let ly = y.to_f64()
+    let hx = (x + dx).to_f64()
+    let hy = (y + dy).to_f64()
+    SculptBox {
+        ring: [hemaform.P2 { x: lx, y: ly }, hemaform.P2 { x: hx, y: ly }, hemaform.P2 { x: hx, y: hy }, hemaform.P2 { x: lx, y: hy }],
+        low: low.to_f64(), high: high.to_f64(),
+    }
+}
+
+priv fn opening_box(f: SculptFrame, elevation: i64, a: hemaform.Aperture) -> SculptBox {
+    let low = (elevation + a.sill).to_f64()
+    let half = std.num.min(SCULPT_LEAF, f.thickness).to_f64() * 0.5
+    frame_box(f, a.offset.to_f64(), (a.offset + a.width).to_f64(), half, low, low + a.height.to_f64())
+}
+
+priv fn prism_clip(mut near: f64, mut far: f64, mut normal: SculptPoint, facing: f64, gap: f64, out: SculptPoint) -> bool {
+    if facing < -0.000000001 {
+        let t = gap / facing
+        if t > near {
+            near = t
+            normal = out
+        }
+    } else if facing > 0.000000001 {
+        far = far.min(gap / facing)
+    } else if gap < 0.0 {
+        return false
+    }
+    near <= far
+}
+
+priv fn prism_cast(ring: [hemaform.P2], low: hemaform.Slope, high: hemaform.Slope, o: SculptPoint, d: SculptPoint) -> Option<(f64, SculptPoint)> {
+    let near: f64 = -1.0e18
+    let far: f64 = 1.0e18
+    let normal = spot(0.0, 0.0, 1.0)
+    for i in 0..ring.len() {
+        let p = ring[i]
+        let q = ring[(i + 1) % ring.len()]
+        let ex = q.x - p.x
+        let ey = q.y - p.y
+        let length = (ex * ex + ey * ey).sqrt()
+        if length < 0.000001 { continue }
+        let out = spot(ey / length, -ex / length, 0.0)
+        if !prism_clip(mut near, mut far, mut normal, out.x * d.x + out.y * d.y, out.x * (p.x - o.x) + out.y * (p.y - o.y), out) { return .None }
+    }
+    let top = (high.a * high.a + high.b * high.b + 1.0).sqrt()
+    let above = spot(-high.a / top, -high.b / top, 1.0 / top)
+    if !prism_clip(mut near, mut far, mut normal, spot_dot(above, d), (high.c + high.a * o.x + high.b * o.y - o.z) / top, above) { return .None }
+    let bottom = (low.a * low.a + low.b * low.b + 1.0).sqrt()
+    let below = spot(low.a / bottom, low.b / bottom, -1.0 / bottom)
+    if !prism_clip(mut near, mut far, mut normal, spot_dot(below, d), (o.z - low.c - low.a * o.x - low.b * o.y) / bottom, below) { return .None }
+    if near <= 0.0 { return .None }
+    .Some((near, normal))
+}
+
+priv fn sculpt_axis_clip(mut near: f64, mut far: f64, mut axis: u64, this: u64, o: f64, d: f64, low: i64, size: i64) -> bool {
+    if d.abs() < 0.000000001 { return o >= low.to_f64() && o <= (low + size).to_f64() }
+    let a = (low.to_f64() - o) / d
+    let b = ((low + size).to_f64() - o) / d
+    let enter = a.min(b)
+    if enter > near {
+        near = enter
+        axis = this
+    }
+    far = far.min(a.max(b))
+    near <= far
+}
+
+priv fn block_cast(k: hemaform.Block, o: SculptPoint, d: SculptPoint) -> Option<(f64, SculptPoint)> {
+    let near: f64 = -1.0e18
+    let far: f64 = 1.0e18
+    let axis: u64 = 0
+    if !sculpt_axis_clip(mut near, mut far, mut axis, 0, o.x, d.x, k.x, k.dx) { return .None }
+    if !sculpt_axis_clip(mut near, mut far, mut axis, 1, o.y, d.y, k.y, k.dy) { return .None }
+    if !sculpt_axis_clip(mut near, mut far, mut axis, 2, o.z, d.z, k.z, k.dz) { return .None }
+    if near <= 0.0 { return .None }
+    let normal = if axis == 0 {
+        spot(if d.x > 0.0 { -1.0 } else { 1.0 }, 0.0, 0.0)
+    } else if axis == 1 {
+        spot(0.0, if d.y > 0.0 { -1.0 } else { 1.0 }, 0.0)
+    } else {
+        spot(0.0, 0.0, if d.z > 0.0 { -1.0 } else { 1.0 })
+    }
+    .Some((near, normal))
+}
+
+priv fn sculpt_offer(s: Studio, mut best: Option<SculptCast>, found: Option<(f64, SculptPoint)>, o: SculptPoint, d: SculptPoint, ceiling: f64, host: u64, id: u64) {
+    let .Some((t, normal)) = found else { return }
+    if best is .Some(held) && held.t <= t { return }
+    if o.z + d.z * t > ceiling || orbit_hidden(s.doc.building, s.cam, host) { return }
+    best = .Some(SculptCast { t, normal, host, id })
+}
+
+priv fn sculpt_cast(s: Studio, o: SculptPoint, d: SculptPoint, ceiling: f64) -> Option<SculptCast> {
+    let best: Option<SculptCast> = .None
+    let cached = false
+    if s.sculpt.pick is .Some(pick) && sculpt_fresh(s, pick.epoch, pick.revision, pick.blocks, pick.openings) {
+        cached = true
+        for c in 0..pick.bounds.len() {
+            if !sculpt_reaches(pick.bounds[c], o, d, best) { continue }
+            for i in c * SCULPT_CHUNK..std.num.min((c + 1) * SCULPT_CHUNK, s.doc.blocks.len()) {
+                let k = s.doc.blocks[i]
+                sculpt_offer(s, mut best, block_cast(k, o, d), o, d, ceiling, k.host, k.host)
+            }
+        }
+    } else {
+        for k in s.doc.blocks { sculpt_offer(s, mut best, block_cast(k, o, d), o, d, ceiling, k.host, k.host) }
+    }
+    for solid in s.doc.solids {
+        sculpt_offer(s, mut best, prism_cast(solid.base.view_of(), solid.low, solid.high, o, d), o, d, ceiling, solid.host, solid.host)
+    }
+    if cached && s.sculpt.pick is .Some(pick) {
+        for c in 0..pick.spans.len() {
+            if !sculpt_reaches(pick.spans[c], o, d, best) { continue }
+            for i in c * SCULPT_CHUNK..std.num.min((c + 1) * SCULPT_CHUNK, pick.leaves.len()) {
+                sculpt_offer_leaf(s, mut best, pick.leaves[i], o, d, ceiling)
+            }
+        }
+    } else {
+        for a in s.doc.building.openings {
+            let .Some(frame) = sculpt_frame(s.doc.building, a.host) else { continue }
+            let .Some(level) = sheet_level(s.doc.building, frame.level) else { continue }
+            sculpt_offer_leaf(s, mut best, sculpt_leaf(frame, level.elevation, a), o, d, ceiling)
+        }
+    }
+    best
+}
+
+priv fn sculpt_leaf(frame: SculptFrame, elevation: i64, a: hemaform.Aperture) -> SculptLeaf {
+    let box = opening_box(frame, elevation, a)
+    SculptLeaf { id: a.id, ring: box.ring, low: box.low, high: box.high }
+}
+
+priv fn sculpt_offer_leaf(s: Studio, mut best: Option<SculptCast>, leaf: SculptLeaf, o: SculptPoint, d: SculptPoint, ceiling: f64) {
+    let ring = leaf.ring
+    sculpt_offer(s, mut best, prism_cast([ring[0], ring[1], ring[2], ring[3]], hemaform.flat_slope(leaf.low), hemaform.flat_slope(leaf.high), o, d), o, d, ceiling, leaf.id, leaf.id)
+}
+
+priv fn sculpt_cover(mut bound: SculptBound, lx: f64, ly: f64, lz: f64, hx: f64, hy: f64, hz: f64) {
+    bound.lx = bound.lx.min(lx)
+    bound.ly = bound.ly.min(ly)
+    bound.lz = bound.lz.min(lz)
+    bound.hx = bound.hx.max(hx)
+    bound.hy = bound.hy.max(hy)
+    bound.hz = bound.hz.max(hz)
+}
+
+priv fn sculpt_slab(mut near: f64, mut far: f64, o: f64, d: f64, low: f64, high: f64) -> bool {
+    if d.abs() < 0.000000001 { return o >= low - 1.0 && o <= high + 1.0 }
+    let a = (low - 1.0 - o) / d
+    let b = (high + 1.0 - o) / d
+    near = near.max(a.min(b))
+    far = far.min(a.max(b))
+    near <= far
+}
+
+priv fn sculpt_reaches(bound: SculptBound, o: SculptPoint, d: SculptPoint, best: Option<SculptCast>) -> bool {
+    let near: f64 = -1.0e18
+    let far: f64 = 1.0e18
+    if !sculpt_slab(mut near, mut far, o.x, d.x, bound.lx, bound.hx) { return false }
+    if !sculpt_slab(mut near, mut far, o.y, d.y, bound.ly, bound.hy) { return false }
+    if !sculpt_slab(mut near, mut far, o.z, d.z, bound.lz, bound.hz) { return false }
+    if far <= 0.0 { return false }
+    !(best is .Some(held) && near > held.t)
+}
+
+priv fn sculpt_fresh(s: Studio, epoch: u64, revision: u64, blocks: u64, openings: u64) -> bool {
+    epoch == s.doc.epoch && revision == s.doc.building.revision && blocks == s.doc.blocks.len() && openings == s.doc.building.openings.len()
+}
+
+priv fn sculpt_index(mut s: Studio) {
+    if s.sculpt.pick is .Some(pick) && sculpt_fresh(s, pick.epoch, pick.revision, pick.blocks, pick.openings) { return }
+    let bounds: Vec<SculptBound> = []
+    for i in 0..s.doc.blocks.len() {
+        if i % SCULPT_CHUNK == 0 { bounds.push(SculptBound {}) }
+        let k = s.doc.blocks[i]
+        sculpt_cover(mut bounds[i / SCULPT_CHUNK], k.x.to_f64(), k.y.to_f64(), k.z.to_f64(), (k.x + k.dx).to_f64(), (k.y + k.dy).to_f64(), (k.z + k.dz).to_f64())
+    }
+    let walls: Map<u64, u64> = Map.new()
+    for i in 0..s.doc.building.walls.len() { walls.insert(s.doc.building.walls[i].id, i) }
+    let elevations: Map<u64, i64> = Map.new()
+    for level in s.doc.building.levels { elevations.insert(level.id, level.elevation) }
+    let leaves: Vec<SculptLeaf> = []
+    let spans: Vec<SculptBound> = []
+    for a in s.doc.building.openings {
+        let frame = if walls.lookup(a.host) is .Some(at) {
+            sculpt_straight_frame(s.doc.building.walls[at])
+        } else {
+            let .Some(wall) = sheet_angled(s.doc.building, a.host) else { continue }
+            sculpt_angled_frame(wall)
+        }
+        let .Some(elevation) = elevations.lookup(frame.level) else { continue }
+        let leaf = sculpt_leaf(frame, elevation, a)
+        if leaves.len() % SCULPT_CHUNK == 0 { spans.push(SculptBound {}) }
+        for p in leaf.ring { sculpt_cover(mut spans[leaves.len() / SCULPT_CHUNK], p.x, p.y, leaf.low, p.x, p.y, leaf.high) }
+        leaves.push(leaf)
+    }
+    s.sculpt.pick = .Some(SculptPick {
+        epoch: s.doc.epoch, revision: s.doc.building.revision, blocks: s.doc.blocks.len(), openings: s.doc.building.openings.len(),
+        bounds: move bounds, leaves: move leaves, spans: move spans,
+    })
+}
+
+priv fn sculpt_opening(b: hemaform.Building, id: u64) -> Option<hemaform.Aperture> {
+    for a in b.openings {
+        if a.id == id { return .Some(a) }
+    }
+    .None
+}
+
+priv fn face_keep(mut out: Vec<Vec<SculptPoint>>, move ring: Vec<SculptPoint>, normal: SculptPoint, plane: f64, along: SculptPoint) {
+    if ring.len() < 3 || spot_dot(along, normal) < 0.999 { return }
+    if (spot_dot(ring[0], normal) - plane).abs() > 1.0 { return }
+    out.push(move ring)
+}
+
+priv fn prism_faces(mut out: Vec<Vec<SculptPoint>>, ring: [hemaform.P2], low: hemaform.Slope, high: hemaform.Slope, normal: SculptPoint, plane: f64) {
+    for i in 0..ring.len() {
+        let p = ring[i]
+        let q = ring[(i + 1) % ring.len()]
+        let ex = q.x - p.x
+        let ey = q.y - p.y
+        let length = (ex * ex + ey * ey).sqrt()
+        if length < 0.000001 { continue }
+        let side = spot(ey / length, -ex / length, 0.0)
+        if spot_dot(side, normal) < 0.999 || (p.x * side.x + p.y * side.y - plane).abs() > 1.0 { continue }
+        out.push([spot(p.x, p.y, low.at(p)), spot(q.x, q.y, low.at(q)), spot(q.x, q.y, high.at(q)), spot(p.x, p.y, high.at(p))])
+    }
+    if normal.z.abs() < 0.001 { return }
+    let slope = if normal.z > 0.0 { high } else { low }
+    let size = (slope.a * slope.a + slope.b * slope.b + 1.0).sqrt()
+    let sign: f64 = if normal.z > 0.0 { 1.0 } else { -1.0 }
+    let along = spot(-slope.a * sign / size, -slope.b * sign / size, sign / size)
+    let face: Vec<SculptPoint> = [spot(p.x, p.y, slope.at(p)) for p in ring]
+    face_keep(mut out, move face, normal, plane, along)
+}
+
+priv fn sculpt_faces(s: Studio, host: u64, normal: SculptPoint, plane: f64) -> Vec<Vec<SculptPoint>> {
+    let out: Vec<Vec<SculptPoint>> = []
+    for k in s.doc.blocks {
+        if k.host != host { continue }
+        let box = rect_box(k.x, k.y, k.dx, k.dy, k.z, k.z + k.dz)
+        let ring = box.ring
+        prism_faces(mut out, [ring[0], ring[1], ring[2], ring[3]], hemaform.flat_slope(box.low), hemaform.flat_slope(box.high), normal, plane)
+    }
+    for solid in s.doc.solids {
+        if solid.host == host { prism_faces(mut out, solid.base.view_of(), solid.low, solid.high, normal, plane) }
+    }
+    if sculpt_opening(s.doc.building, host) is .Some(a) && sculpt_frame(s.doc.building, a.host) is .Some(frame) && sheet_level(s.doc.building, frame.level) is .Some(level) {
+        let box = opening_box(frame, level.elevation, a)
+        let ring = box.ring
+        prism_faces(mut out, [ring[0], ring[1], ring[2], ring[3]], hemaform.flat_slope(box.low), hemaform.flat_slope(box.high), normal, plane)
+    }
+    out
+}
+
+priv fn sculpt_edges(faces: [Vec<SculptPoint>]) -> Vec<SculptEdge> {
+    let raw: Vec<SculptEdge> = []
+    for face in faces {
+        for i in 0..face.len() {
+            let a = face[i]
+            let b = face[(i + 1) % face.len()]
+            let v = spot_sub(b, a)
+            if spot_dot(v, v) > 1.0 { raw.push(SculptEdge { a, b }) }
+        }
+    }
+    let done: Vec<bool> = [false for _ in 0..raw.len()]
+    let out: Vec<SculptEdge> = []
+    for i in 0..raw.len() {
+        if done[i] { continue }
+        let origin = raw[i].a
+        let v = spot_sub(raw[i].b, origin)
+        let u = spot_scale(v, 1.0 / spot_dot(v, v).sqrt())
+        let spans: Vec<[f64; 2]> = []
+        let cuts: Vec<f64> = []
+        for j in i..raw.len() {
+            if done[j] { continue }
+            let p = spot_sub(raw[j].a, origin)
+            let q = spot_sub(raw[j].b, origin)
+            let tp = spot_dot(p, u)
+            let tq = spot_dot(q, u)
+            let off_p = spot_sub(p, spot_scale(u, tp))
+            let off_q = spot_sub(q, spot_scale(u, tq))
+            if spot_dot(off_p, off_p) > 1.0 || spot_dot(off_q, off_q) > 1.0 { continue }
+            done[j] = true
+            spans.push([tp.min(tq), tp.max(tq)])
+            cuts.push(tp)
+            cuts.push(tq)
+        }
+        cuts.sort()
+        let from: f64 = 0.0
+        let open = false
+        for c in 1..cuts.len() {
+            let low = cuts[c - 1]
+            let high = cuts[c]
+            if high - low < 0.5 { continue }
+            let middle = (low + high) * 0.5
+            let covered: u64 = 0
+            for span in spans {
+                if span[0] < middle && middle < span[1] { covered += 1 }
+            }
+            let edge = covered % 2 == 1
+            if edge && !open {
+                from = low
+                open = true
+            } else if !edge && open {
+                out.push(SculptEdge { a: spot_add(origin, spot_scale(u, from)), b: spot_add(origin, spot_scale(u, low)) })
+                open = false
+            }
+        }
+        if open { out.push(SculptEdge { a: spot_add(origin, spot_scale(u, from)), b: spot_add(origin, spot_scale(u, cuts[cuts.len() - 1])) }) }
+    }
+    out
+}
+
+priv struct SculptSnap { x: f32, y: f32, rank: u64 = 9, gap: f32 = 1000000.0, point: SculptPoint, kind: SnapKind }
+
+priv fn SculptSnap.offer(mut s: SculptSnap, rig: SculptRig, p: SculptPoint, kind: SnapKind, rank: u64, reach: f32) {
+    let .Some(at) = sculpt_screen(rig, p) else { return }
+    let dx = at.x - s.x
+    let dy = at.y - s.y
+    let gap = (dx * dx + dy * dy).sqrt()
+    if gap > reach || rank > s.rank || (rank == s.rank && gap >= s.gap) { return }
+    s.rank = rank
+    s.gap = gap
+    s.point = p
+    s.kind = kind
+}
+
+priv fn sculpt_nearest(rig: SculptRig, edge: SculptEdge, o: SculptPoint, d: SculptPoint) -> SculptPoint {
+    let v = spot_sub(edge.b, edge.a)
+    let w = spot_sub(edge.a, o)
+    let a = spot_dot(v, v)
+    let b = spot_dot(v, d)
+    let c = spot_dot(d, d)
+    let denom = a * c - b * b
+    if denom <= a * c * 0.000001 { return edge.a }
+    let t = std.num.clamp((b * spot_dot(d, w) - c * spot_dot(v, w)) / denom, 0.0, 1.0)
+    spot_add(edge.a, spot_scale(v, t))
+}
+
+priv fn sculpt_round(value: f64, step: i64) -> f64 {
+    if step <= 1 { return value.round() }
+    (value / step.to_f64()).round() * step.to_f64()
+}
+
+priv fn sculpt_gridded(p: SculptPoint, normal: SculptPoint, step: i64) -> SculptPoint {
+    let q = p
+    if normal.x.abs() < 0.001 { q.x = sculpt_round(p.x, step) }
+    if normal.y.abs() < 0.001 { q.y = sculpt_round(p.y, step) }
+    if normal.z.abs() < 0.001 { q.z = sculpt_round(p.z, step) }
+    if normal.x.abs() < 0.999 && normal.y.abs() < 0.999 && normal.z.abs() < 0.999 { p } else { q }
+}
+
+priv fn sculpt_plans(tool: Tool) -> bool {
+    tool == .Wall || tool == .Slab || tool == .Roof || tool == .Column || tool == .Beam || tool == .Stair
+}
+
+priv fn sculpt_builds(tool: Tool) -> bool { sculpt_plans(tool) || tool == .Door || tool == .Window }
+
+priv fn sculpt_corners(s: Studio, rig: SculptRig, z: f64, mut snap: SculptSnap) {
+    for wall in s.doc.building.walls {
+        if wall.level != s.cam.level { continue }
+        let dx = if wall.vertical { wall.thickness } else { wall.span }
+        let dy = if wall.vertical { wall.span } else { wall.thickness }
+        for (x, y) in [(wall.x, wall.y), (wall.x + dx, wall.y), (wall.x, wall.y + dy), (wall.x + dx, wall.y + dy)] {
+            snap.offer(rig, spot(x.to_f64(), y.to_f64(), z), .Endpoint, 0, SCULPT_ENDPOINT)
+        }
+    }
+    if s.doc.building.angled is .Some(walls) {
+        for wall in walls {
+            if wall.level != s.cam.level { continue }
+            snap.offer(rig, spot(wall.x.to_f64(), wall.y.to_f64(), z), .Endpoint, 0, SCULPT_ENDPOINT)
+            snap.offer(rig, spot(wall.x2.to_f64(), wall.y2.to_f64(), z), .Endpoint, 0, SCULPT_ENDPOINT)
+        }
+    }
+}
+
+priv fn world_pick(s: Studio, scene: hemaform.RenderScene, w: f32, h: f32, x: f32, y: f32) -> Option<WorldHit> {
+    let .Some(rig) = sculpt_rig(scene, w, h) else { return .None }
+    let (o, d) = sculpt_ray(rig, x, y)
+    let elevation = 0.0f64
+    let ceiling = 1.0e18f64
+    let level = sheet_level(s.doc.building, s.cam.level)
+    if level is .Some(found) {
+        elevation = found.elevation.to_f64()
+        if sculpt_plans(s.tool) { ceiling = (found.elevation + found.height).to_f64() + 1.0 }
+    }
+    let cast = sculpt_cast(s, o, d, ceiling)
+    let hit = if cast is .Some(c) {
+        let point = spot_add(o, spot_scale(d, c.t))
+        WorldHit { point, normal: c.normal, id: c.id, host: c.host, snap: .Face }
+    } else {
+        if level is .None || d.z.abs() < 0.000001 { return .None }
+        let t = (elevation - o.z) / d.z
+        if t <= 0.0 { return .None }
+        WorldHit { point: spot_add(o, spot_scale(d, t)), normal: spot(0.0, 0.0, 1.0), id: 0, host: 0, snap: .Level }
+    }
+    let snap = SculptSnap { x, y, point: hit.point, kind: hit.snap }
+    if hit.host != 0 {
+        let faces = sculpt_faces(s, hit.host, hit.normal, spot_dot(hit.point, hit.normal))
+        for edge in sculpt_edges(faces.view_of()) {
+            snap.offer(rig, edge.a, .Endpoint, 0, SCULPT_ENDPOINT)
+            snap.offer(rig, edge.b, .Endpoint, 0, SCULPT_ENDPOINT)
+            snap.offer(rig, spot_scale(spot_add(edge.a, edge.b), 0.5), .Midpoint, 1, SCULPT_MIDPOINT)
+            if (edge.a.z - elevation) * (edge.b.z - elevation) < 0.0 {
+                let t = (elevation - edge.a.z) / (edge.b.z - edge.a.z)
+                snap.offer(rig, spot_add(edge.a, spot_scale(spot_sub(edge.b, edge.a), t)), .Crossing, 2, SCULPT_CROSSING)
+            }
+            snap.offer(rig, sculpt_nearest(rig, edge, o, d), .Edge, 3, SCULPT_EDGE)
+        }
+    }
+    if sculpt_plans(s.tool) { sculpt_corners(s, rig, elevation, mut snap) }
+    let point = if snap.rank < 9 { snap.point } else { sculpt_gridded(hit.point, hit.normal, s.prefs.snap) }
+    .Some(WorldHit { point, snap: snap.kind, ..hit })
+}

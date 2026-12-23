@@ -1,0 +1,232 @@
+namespace studio
+
+pub struct Document {
+    path: str = "",
+    saved: str = "",
+    building: hemaform.Building,
+    blocks: Vec<hemaform.Block> = [],
+    solids: Vec<hemaform.Solid> = [],
+    massing: hemaform.Massing = hemaform.Massing {},
+    history: Vec<Edit> = [],
+    cursor: u64 = 0,
+    saved_at: u64 = 0,
+    dirty: bool = false,
+    epoch: u64 = 0,
+    shape: u64 = 0,
+}
+
+pub struct Coat { id: u64, before: str, after: str }
+
+pub struct NoteMove { index: u64, before: hemaform.Note, after: Option<hemaform.Note> }
+
+pub enum Edit {
+    Note { index: u64, before: Option<hemaform.Note>, after: Option<hemaform.Note> },
+    Objects { before: Option<Vec<hemaform.Item>>, after: Option<Vec<hemaform.Item>> },
+    Swap { before: Vec<hemaform.Placed>, after: Vec<hemaform.Placed>, coats: Vec<Coat>, was: Vec<u64>, now: Vec<u64>, notes: Vec<NoteMove> },
+    Batch { changes: Vec<hemaform.Change>, previous: Vec<i64> },
+    Names { before: Option<Vec<hemaform.ElementName>>, after: Option<Vec<hemaform.ElementName>> },
+    Model { before: str, after: str },
+    Finish { id: u64, before: str, after: str },
+    Kind { id: u64, before: str, after: str, gable: [i64; 2] },
+    Sheets { before: Option<Vec<hemaform.Sheet>>, after: Option<Vec<hemaform.Sheet>> },
+    Ground { change: hemaform.GroundChange },
+    Families { before: FamilyState, after: FamilyState },
+    Fabric { before: Fabric, after: Fabric },
+    Groups { before: Vec<hemaform.ElementGroup>, after: Vec<hemaform.ElementGroup> },
+    Parametric { before: Option<hemaform.Parametric>, after: Option<hemaform.Parametric>, writes: Vec<hemaform.FieldWrite> },
+    Group { edits: Vec<Edit> },
+}
+
+priv fn modeled(b: hemaform.Building) -> (Vec<hemaform.Block>, Vec<hemaform.Solid>) fails { hemaform.BuildingError } {
+    let (blocks, solids) = b.geometry()?
+    (move blocks, move solids)
+}
+
+priv fn save_model(mut s: Studio) -> () needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, hemaform.BuildingError, std.Overflow } {
+    if !s.doc.dirty { return }
+    let path = s.doc.path
+    let revision = s.doc.building.revision.checked_add(1)?
+    let next = std.sys.Fs.with_lock("$path.lock", .Exclusive) {
+        if std.sys.Fs.read_text(path)? != s.doc.saved { fail hemaform.BuildingError.Conflict }
+        let previous = s.doc.building.revision
+        s.doc.building.revision = revision
+        let text = std.json.encode_pretty(s.doc.building)
+        s.doc.building.revision = previous
+        text.push("\n")
+        std.sys.Fs.write_durable(path, text, .Stable)?
+        text
+    }?
+    s.doc.saved = move next
+    s.doc.building.revision = revision
+    mark_saved(mut s)
+    s.notices.text = "Saved"
+}
+
+priv fn preview_review(mut s: Studio, review: hemaform.Review) -> () fails { hemaform.BuildingError } {
+    if review.base != hemaform.review_key(s.doc.saved) { fail .Conflict }
+    if s.doc.dirty { fail .Conflict }
+    let (next, previous) = hemaform.proposal_values(s.doc.building, review.proposal)?
+    let (blocks, solids) = modeled(next)?
+    s.doc.building = move next
+    s.doc.blocks = move blocks
+    s.doc.solids = move solids
+    s.cam.selected = review.proposal.changes[0].id
+    commit(mut s, .Batch { changes: review.proposal.changes.clone(), previous: move previous })
+    s.notices.text = "Review · ${review.proposal.changes.len()} changes"
+}
+
+priv fn apply_value(mut s: Studio, id: u64, field: str, value: i64) -> i64 fails { hemaform.BuildingError } {
+    let old = s.doc.building.set(id, field, value)?
+    if old == value { return old }
+    let accepted = false
+    defer {
+        if !accepted { s.doc.building.set(id, field, old) ?? { assert false; old } }
+    }
+    refresh(mut s)?
+    accepted = true
+    old
+}
+
+priv fn set_changes(mut b: hemaform.Building, changes: [hemaform.Change], mut previous: Vec<i64>) -> () fails { hemaform.BuildingError } {
+    for change in changes { previous.push(b.set(change.id, change.field, change.value)?) }
+}
+
+priv fn apply_changes(mut s: Studio, changes: [hemaform.Change], mut previous: Vec<i64>) -> bool fails { hemaform.BuildingError } {
+    let accepted = false
+    defer {
+        if !accepted {
+            for i in 0..previous.len() {
+                s.doc.building.set(changes[i].id, changes[i].field, previous[i]) ?? { assert false; 0 }
+            }
+        }
+    }
+    set_changes(mut s.doc.building, changes, mut previous)?
+    let changed = false
+    for i in 0..changes.len() {
+        if changes[i].value != previous[i] { changed = true }
+    }
+    if changed { refresh(mut s)? }
+    accepted = true
+    changed
+}
+
+priv fn commit(mut s: Studio, move edit: Edit) {
+    if s.doc.saved_at > s.doc.cursor { s.doc.saved_at = u64.MAX }
+    forget_redo(mut s)
+    s.doc.history.push(move edit)
+    s.doc.cursor += 1
+    touch(mut s)
+    s.doc.dirty = true
+    s.editors.params.fresh = true
+}
+
+priv fn adjust(mut s: Studio, id: u64, field: str, value: i64) -> () fails { hemaform.BuildingError } {
+    if wall_adjust(mut s, id, field, value)? { return }
+    if joint_changes(s.doc.building, id, field, value) is .Some(changes) {
+        let previous: Vec<i64> = []
+        if !apply_changes(mut s, changes.view_of(), mut previous)? { return }
+        commit(mut s, .Batch { changes: changes.clone(), previous: move previous })
+        s.notices.text = field_notice(field, value)
+        return
+    }
+    let before = apply_value(mut s, id, field, value)?
+    if before == value { return }
+    commit(mut s, .Batch { changes: [hemaform.Change { id, field: field.clone(), value }], previous: [before] })
+    s.notices.text = field_notice(field, value)
+}
+
+priv fn touch(mut s: Studio) { s.doc.epoch += 1 }
+
+priv fn forget_redo(mut s: Studio) { s.doc.history.truncate(s.doc.cursor) }
+
+priv fn mark_saved(mut s: Studio) {
+    s.doc.dirty = false
+    s.doc.saved_at = s.doc.cursor
+}
+
+priv fn can_redo(s: Studio) -> bool { s.doc.cursor < s.doc.history.len() }
+
+priv fn edit_apply(mut s: Studio, move edit: Edit, forward: bool) -> Edit fails { hemaform.BuildingError } {
+    match move edit.clone() {
+        .Note { index: at, before, after } => annotate_travel(mut s, at, before, after, forward),
+        .Objects { before, after } => s.doc.building.objects = if forward { after } else { before },
+        .Names { before, after } => s.doc.building.names = if forward { after } else { before },
+        .Groups { before, after } => {
+            s.doc.building.groups = if forward { after } else { before }
+            s.draw.kit.inside.clear()
+        },
+        .Sheets { before, after } => {
+            s.doc.building.sheets = if forward { after } else { before }
+            s.views.draft = .None
+            s.views.frame = .None
+        },
+        .Model { before, after } => chat_swap(mut s, if forward { after } else { before })?,
+        .Ground { change } => {
+            let held = s.doc.building.swap_ground(move change)
+            return .Ground { change: move held }
+        },
+        .Parametric { before, after, writes } => param_travel(mut s, if forward { after } else { before }, writes.view_of(), forward)?,
+        .Group { edits } => {
+            let count = edits.len()
+            for i in 0..count {
+                let at = if forward { i } else { count - 1 - i }
+                let inner = edits[at].clone()
+                edits[at] = edit_apply(mut s, move inner, forward)?
+            }
+            return .Group { edits: move edits }
+        },
+        .Swap { before, after, coats, was, now, notes } => {
+            let from = if forward { before.view_of() } else { after.view_of() }
+            let to = if forward { after.view_of() } else { before.view_of() }
+            swap_elements(mut s, from, to, coats.view_of(), forward)?
+            put_notes(mut s.doc.building, notes.view_of(), forward)
+            if sheet_level(s.doc.building, s.cam.level) is .None { s.cam.level = s.doc.building.levels[s.doc.building.levels.len() - 1].id }
+            choose(mut s, if forward { now.clone() } else { was.clone() })
+        },
+        .Fabric { before, after } => fabric_travel(mut s, if forward { after } else { before })?,
+        .Families { before, after } => family_travel(mut s, if forward { after } else { before })?,
+        .Kind { id, before, after, gable } => {
+            set_roof_kind(mut s, id, if forward { after } else { before }, if forward { gable[1] } else { gable[0] })?
+            pick_only(mut s, id)
+        },
+        .Finish { id, before, after } => {
+            assign_finish(mut s.doc.building, id, if forward { after } else { before })
+            pick_only(mut s, id)
+        },
+        .Batch { changes, previous } => {
+            let wanted = changes.clone()
+            if !forward { for i in 0..previous.len() { wanted[i].value = previous[i] } }
+            let was: Vec<i64> = []
+            apply_changes(mut s, wanted.view_of(), mut was)?
+            pick_only(mut s, wanted[0].id)
+        },
+
+    }
+    move edit
+}
+
+priv fn travel(mut s: Studio, forward: bool) -> () fails { hemaform.BuildingError } {
+    if (forward && !can_redo(s)) || (!forward && s.doc.cursor == 0) { return }
+    let index = if forward { s.doc.cursor } else { s.doc.cursor - 1 }
+    if s.draw.chain.take() is .Some(_) {
+        s.draw.anchor = .None
+        s.draw.hover = .None
+    }
+    let edit = s.doc.history[index].clone()
+    s.doc.history[index] = edit_apply(mut s, move edit, forward)?
+    s.doc.cursor = if forward { index + 1 } else { index }
+    touch(mut s)
+    s.doc.dirty = s.doc.cursor != s.doc.saved_at
+    s.notices.text = if forward { "Redone" } else { "Undone" }
+}
+
+priv fn refresh(mut s: Studio) -> () fails { hemaform.BuildingError } {
+    s.doc.shape += 1
+    s.doc.massing.update(s.doc.building, mut s.doc.blocks, mut s.doc.solids)?
+}
+
+priv fn amend(mut s: Studio, move edit: Edit) {
+    if s.doc.cursor == 0 || s.doc.cursor != s.doc.history.len() { return }
+    let top = s.doc.history[s.doc.cursor - 1].clone()
+    s.doc.history[s.doc.cursor - 1] = .Group { edits: [move top, move edit] }
+}
