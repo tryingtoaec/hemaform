@@ -8,10 +8,14 @@ The first release, for Linux on x86-64.
 
 - Walls, doors, windows, slabs, roofs, stairs, columns, beams, structural grids, rooms, dimensions and parametric components.
 - Edit in plan, section, elevation or 3D: drag handles, push and pull faces, type exact lengths, or type commands in English or Spanish.
+- Ctrl-click or Ctrl-drag to add to a selection in plan or 3D. Shift-click toggles membership. Press U in 3D, click a face, type a signed distance and press Enter.
+- Filter the door and window schedule by type. Show locates an instance in plan and Next steps through matching openings in split view.
+- New views on a sheet use free space first. If none is left, Studio warns about the overlap.
 - Views, sheets and quantities follow the same model as you edit it.
 - Inspect door landings, narrow ledges and unguarded drops on the plan.
 - Add pipe runs, ducts, conduit, risers, outlets, switches and distribution boards from Library → Services. Exchange them as typed IFC elements.
-- Furnish rooms within their actual boundaries and leave passage through doors. Items above the room no longer prevent placement.
+- Run `furnish all fill=true` to complete partly furnished rooms across floors without replacing existing furniture. Guest toilets get a basin rather than a shower.
+- Orbit and pan without resetting the lighting at each mouse move. The middle-button pan with Shift follows the surface under the cursor.
 - Check balcony landings and edge protection before flagging upper doors. Interior glazing no longer counts as daylight by default.
 - Balanced 3D sharpens when the camera stops. You can keep navigating while the view changes.
 
