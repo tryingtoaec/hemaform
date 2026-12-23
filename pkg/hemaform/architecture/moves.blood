@@ -1,0 +1,407 @@
+namespace hemaform
+
+priv const REHOST_REACH: f64 = 600.0
+
+@derive(Copy)
+struct Turn { angle: i64, x: i64, y: i64 }
+
+fn Turn.point(t: Turn, x: i64, y: i64) -> (i64, i64) {
+    let dx = x - t.x
+    let dy = y - t.y
+    if t.angle % 9000 == 0 {
+        let (u, v) = match (t.angle / 9000 % 4 + 4) % 4 { 1 => (-dy, dx), 2 => (-dx, -dy), 3 => (dy, -dx), _ => (dx, dy) }
+        return (t.x + u, t.y + v)
+    }
+    let a = t.angle.to_f64() * 3.141592653589793 / 18000.0
+    let fx = dx.to_f64()
+    let fy = dy.to_f64()
+    (t.x + (fx * a.cos() - fy * a.sin()).round().to_i64(), t.y + (fx * a.sin() + fy * a.cos()).round().to_i64())
+}
+
+priv fn Turn.rect(t: Turn, x: i64, y: i64, width: i64, depth: i64) -> (i64, i64, i64, i64) {
+    let (ax, ay) = t.point(x, y)
+    let (bx, by) = t.point(x + width, y + depth)
+    (std.num.min(ax, bx), std.num.min(ay, by), (bx - ax).abs(), (by - ay).abs())
+}
+
+priv fn Turn.quarters(t: Turn) -> i64 { (t.angle / 9000 % 4 + 4) % 4 }
+
+pub fn Building.note_at(b: Building, id: u64) -> Option<u64> {
+    let .Some(notes) = b.notes else { return .None }
+    for i in 0..notes.len() { if notes[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Building.note_exists(b: Building, id: u64) -> bool { b.note_at(id).is_some() }
+
+priv fn Building.turn_notes(mut b: Building, ids: Set<u64>, dx: i64, dy: i64, turn: Option<Turn>) {
+    let notes: Vec<Note> = b.notes.take().unwrap_or([])
+    for n in mut notes {
+        if !ids.contains(n.id) { continue }
+        for p in mut n.points {
+            let (x, y) = if turn is .Some(t) { t.point(p.x, p.y) } else { (p.x + dx, p.y + dy) }
+            p.x = x
+            p.y = y
+        }
+    }
+    if !notes.is_empty() { b.notes = .Some(move notes) }
+}
+
+pub fn Building.extent_of(b: Building, ids: [u64]) -> Option<(i64, i64, i64, i64)> {
+    let x0 = i64.MAX
+    let y0 = i64.MAX
+    let x1 = i64.MIN
+    let y1 = i64.MIN
+    let cursor: u64 = 0
+    for id in ids {
+        let ring: Vec<P2> = if b.element(id) is .Some(element) { b.ring_of(element, mut cursor) }
+            else if b.note_at(id) is .Some(at) && b.notes is .Some(notes) { [P2 { x: p.x.to_f64(), y: p.y.to_f64() } for p in notes[at].points] }
+            else { [] }
+        for p in ring {
+            x0 = std.num.min(x0, p.x.round().to_i64())
+            y0 = std.num.min(y0, p.y.round().to_i64())
+            x1 = std.num.max(x1, p.x.round().to_i64())
+            y1 = std.num.max(y1, p.y.round().to_i64())
+        }
+    }
+    if x0 > x1 { return .None }
+    .Some((x0, y0, x1, y1))
+}
+
+struct Aim { x: f64, y: f64, ux: f64, uy: f64, length: f64 }
+
+fn Building.wall_aim(b: Building, id: u64) -> Option<Aim> {
+    for w in b.walls {
+        if w.id != id { continue }
+        let half = w.thickness.to_f64() / 2.0
+        return .Some(if w.vertical { Aim { x: w.x.to_f64() + half, y: w.y.to_f64(), ux: 0.0, uy: 1.0, length: w.span.to_f64() } }
+            else { Aim { x: w.x.to_f64(), y: w.y.to_f64() + half, ux: 1.0, uy: 0.0, length: w.span.to_f64() } })
+    }
+    if b.angled is .Some(walls) {
+        for w in walls {
+            if w.id != id { continue }
+            let dx = (w.x2 - w.x).to_f64()
+            let dy = (w.y2 - w.y).to_f64()
+            let n = (dx * dx + dy * dy).sqrt().max(1.0)
+            return .Some(Aim { x: w.x.to_f64(), y: w.y.to_f64(), ux: dx / n, uy: dy / n, length: n })
+        }
+    }
+    .None
+}
+
+priv fn Building.slid(b: Building, a: Aperture, dx: i64, dy: i64) -> Aperture fails { FieldError } {
+    let .Some(aim) = b.wall_aim(a.host) else { fail FieldError { message: "#${a.id} has no wall" } }
+    let along = (dx.to_f64() * aim.ux + dy.to_f64() * aim.uy).round().to_i64()
+    if along == 0 && (dx != 0 || dy != 0) {
+        fail FieldError { message: "${element_word(.Opening(a))} #${a.id} slides along its wall #${a.host}; to put it on another wall use to=x,y on that wall" }
+    }
+    Aperture { offset: a.offset + along, ..a }
+}
+
+pub fn Building.shift(mut b: Building, ids: [u64], dx: i64, dy: i64, dz: i64, stretch: bool) -> () fails { FieldError } {
+    let chosen: Set<u64> = Set.new()
+    for id in ids { chosen.insert(id) }
+    let notes: Set<u64> = Set.new()
+    let done: Set<u64> = Set.new()
+    for id in ids {
+        if !done.insert(id) { continue }
+        let .Some(element) = b.element(id) else {
+            if !b.note_exists(id) { fail FieldError { message: "there is no element #$id" } }
+            notes.insert(id)
+            continue
+        }
+        let next: Element = match element {
+            .Wall(w) => {
+                let now = if b.element(id) is .Some(.Wall(held)) { held } else { w }
+                let moved = Partition { x: now.x + dx, y: now.y + dy, ..now }
+                let sideways = if w.vertical { Partition { x: now.x + dx, ..now } } else { Partition { y: now.y + dy, ..now } }
+                if stretch { b.follow_faces_except(now, sideways, chosen.clone()) }
+                .Wall(moved)
+            },
+            .Angled(w) => .Angled(AngledWall { x: w.x + dx, y: w.y + dy, x2: w.x2 + dx, y2: w.y2 + dy, ..w }),
+            .Opening(a) => {
+                if chosen.contains(a.host) { continue }
+                .Opening(b.slid(a, dx, dy)?)
+            },
+            .Plate(p) => .Plate(Plate { x: p.x + dx, y: p.y + dy, ..p }),
+            .Stair(s) => .Stair(Stair { x: s.x + dx, y: s.y + dy, ..s }),
+            .Member(m) => .Member(Member { x: m.x + dx, y: m.y + dy, z: m.z + dz, ..m.clone() }),
+            .Item(it) => .Item(Item { x: it.x + dx, y: it.y + dy, z: it.z + dz, ..it.clone() }),
+            .Pitched(r) => .Pitched(PitchedRoof { x: r.x + dx, y: r.y + dy, ..r.clone() }),
+            .Outline(p) => {
+                let q = p.clone()
+                for point in mut q.points { point.x += dx; point.y += dy }
+                for hole in mut q.holes { for point in mut hole { point.x += dx; point.y += dy } }
+                .Outline(move q)
+            },
+            .Axis(g) => .Axis(GridAxis { x: g.x + dx, y: g.y + dy, x2: g.x2 + dx, y2: g.y2 + dy, ..g.clone() }),
+            .Level(l) => fail FieldError { message: "move elements, or set the level's elevation" },
+        }
+        let _ = b.replace_element(next)
+    }
+    if notes.len() > 0 { b.turn_notes(notes, dx, dy, .None) }
+}
+
+pub fn Building.rehost(mut b: Building, id: u64, x: i64, y: i64) -> () fails { FieldError } {
+    let .Some(.Opening(a)) = b.element(id) else { fail FieldError { message: "#$id is not a door or window" } }
+    let level = if b.level_of(a.host) is .Some(found) { found } else { 0 }
+    let best: Option<(u64, f64, f64)> = .None
+    for host in b.ids_on("walls", level) {
+        let .Some(aim) = b.wall_aim(host) else { continue }
+        let px = x.to_f64() - aim.x
+        let py = y.to_f64() - aim.y
+        let t = px * aim.ux + py * aim.uy
+        let off = (py * aim.ux - px * aim.uy).abs()
+        if t < 0.0 || t > aim.length || off > REHOST_REACH { continue }
+        if best is .None || off < (best ?? (0, 0.0, 0.0)).1 { best = .Some((host, off, t)) }
+    }
+    let .Some((host, _, t)) = best else { fail FieldError { message: "no wall on this level near $x,$y" } }
+    let _ = b.replace_element(.Opening(Aperture { host, offset: t.round().to_i64() - a.width / 2, ..a }))
+}
+
+priv fn Building.turned_wall(mut b: Building, w: Partition, t: Turn) {
+    let (x, y, width, depth) = t.rect(w.x, w.y, if w.vertical { w.thickness } else { w.span }, if w.vertical { w.span } else { w.thickness })
+    let odd = t.quarters() % 2 == 1
+    let vertical = w.vertical != odd
+    let next = Partition { x, y, vertical, span: if vertical { depth } else { width }, ..w }
+    let old_u: (i64, i64) = if w.vertical { (0, 1) } else { (1, 0) }
+    let old_side: (i64, i64) = if w.vertical { (1, 0) } else { (0, 1) }
+    let origin = Turn { angle: t.angle, x: 0, y: 0 }
+    let (ux, uy) = origin.point(old_u.0, old_u.1)
+    let (sx, sy) = origin.point(old_side.0, old_side.1)
+    let reversed = ux + uy < 0
+    let swapped = if vertical { sx < 0 } else { sy < 0 }
+    for a in mut b.openings {
+        if a.host != w.id { continue }
+        if reversed {
+            a.offset = w.span - a.offset - a.width
+            a.flip = if a.flip ?? false { Option<bool>.None } else { Option<bool>.Some(true) }
+        }
+        if swapped && a.sill == 0 { a.swing = .Some(!(a.swing ?? true)) }
+    }
+    let _ = b.replace_element(.Wall(next))
+}
+
+pub fn Building.turn_elements(mut b: Building, ids: [u64], angle: i64, x: i64, y: i64) -> () fails { FieldError } {
+    let t = Turn { angle: (angle % 36000 + 36000) % 36000, x, y }
+    let square = t.angle % 9000 == 0
+    let chosen: Set<u64> = Set.new()
+    for id in ids { chosen.insert(id) }
+    let notes: Set<u64> = Set.new()
+    let done: Set<u64> = Set.new()
+    for id in ids {
+        if !done.insert(id) { continue }
+        let .Some(element) = b.element(id) else {
+            if !b.note_exists(id) { fail FieldError { message: "there is no element #$id" } }
+            notes.insert(id)
+            continue
+        }
+        let word = element_word(element)
+        if !square && (element is .Wall(_) || element is .Plate(_) || element is .Stair(_) || element is .Member(_)) {
+            fail FieldError { message: "$word #$id turns in quarter turns: 90deg, 180deg or 270deg" }
+        }
+        let next: Element = match element {
+            .Wall(w) => { b.turned_wall(w, t); continue },
+            .Angled(w) => {
+                let (ax, ay) = t.point(w.x, w.y)
+                let (bx, by) = t.point(w.x2, w.y2)
+                .Angled(AngledWall { x: ax, y: ay, x2: bx, y2: by, ..w })
+            },
+            .Opening(a) => {
+                if chosen.contains(a.host) { continue }
+                fail FieldError { message: "$word #$id turns with its wall; to change how it opens set hinge= or swing=" }
+            },
+            .Plate(p) => {
+                let (px, py, width, depth) = t.rect(p.x, p.y, p.width, p.depth)
+                .Plate(Plate { x: px, y: py, width, depth, ..p })
+            },
+            .Member(m) => {
+                let (px, py, dx, dy) = t.rect(m.x, m.y, m.dx, m.dy)
+                .Member(Member { x: px, y: py, dx, dy, ..m.clone() })
+            },
+            .Stair(s) => {
+                let (across, deep) = s.footprint()
+                let (px, py, _, _) = t.rect(s.x, s.y, across, deep)
+                let turns = ((s.turns ?? 0) + t.quarters()) % 4
+                .Stair(Stair { x: px, y: py, turns: if turns == 0 { Option<i64>.None } else { Option<i64>.Some(turns) }, ..s })
+            },
+            .Item(it) => {
+                let (px, py) = t.point(it.x, it.y)
+                .Item(Item { x: px, y: py, angle: (it.angle + t.angle) % 36000, ..it.clone() })
+            },
+            .Pitched(r) => {
+                let (px, py) = t.point(r.x, r.y)
+                .Pitched(PitchedRoof { x: px, y: py, angle: (r.angle + t.angle) % 36000, ..r.clone() })
+            },
+            .Outline(p) => {
+                let q = p.clone()
+                for point in mut q.points { let (px, py) = t.point(point.x, point.y); point.x = px; point.y = py }
+                for hole in mut q.holes { for point in mut hole { let (px, py) = t.point(point.x, point.y); point.x = px; point.y = py } }
+                .Outline(move q)
+            },
+            .Axis(g) => {
+                let (ax, ay) = t.point(g.x, g.y)
+                let (bx, by) = t.point(g.x2, g.y2)
+                .Axis(GridAxis { x: ax, y: ay, x2: bx, y2: by, ..g.clone() })
+            },
+            .Level(_) => fail FieldError { message: "a level does not turn" },
+        }
+        let _ = b.replace_element(next)
+    }
+    if notes.len() > 0 { b.turn_notes(notes, 0, 0, .Some(t)) }
+}
+
+priv fn Element.renamed(element: Element, id: u64, level: Option<u64>) -> Element {
+    match element {
+        .Level(l) => .Level(Level { id, ..l }),
+        .Wall(w) => .Wall(Partition { id, level: level ?? w.level, ..w }),
+        .Angled(w) => .Angled(AngledWall { id, level: level ?? w.level, ..w }),
+        .Opening(a) => .Opening(Aperture { id, ..a }),
+        .Plate(p) => .Plate(Plate { id, level: level ?? p.level, ..p }),
+        .Stair(s) => .Stair(Stair { id, level: level ?? s.level, ..s }),
+        .Member(m) => .Member(Member { id, level: level ?? m.level, ..m.clone() }),
+        .Item(it) => .Item(Item { id, level: level ?? it.level, ..it.clone() }),
+        .Pitched(r) => .Pitched(PitchedRoof { id, level: level ?? r.level, ..r.clone() }),
+        .Outline(p) => {
+            let q = p.clone()
+            q.id = id
+            if level is .Some(to) { q.level = to }
+            .Outline(move q)
+        },
+        .Axis(g) => .Axis(GridAxis { id, ..g.clone() }),
+    }
+}
+
+pub fn Building.copy_elements(mut b: Building, ids: [u64], level: Option<u64>, from: u64) -> Vec<u64> fails { FieldError } {
+    let next = from
+    let out: Vec<u64> = []
+    let chosen: Set<u64> = Set.new()
+    for id in ids { chosen.insert(id) }
+    for id in ids {
+        let .Some(element) = b.element(id) else {
+            let .Some(at) = b.note_at(id) else { fail FieldError { message: "there is no element #$id" } }
+            fail FieldError { message: "a label is not copied; write room \"Name\" x,y" }
+        }
+        if element is .Level(_) { fail FieldError { message: "copy a level with copy N" } }
+        if element is .Opening(a) && chosen.contains(a.host) { continue }
+        if element is .Opening(_) && level is .Some(_) { fail FieldError { message: "a door or window goes to another level with its wall" } }
+        next += 1
+        let made = next
+        let hosted: Vec<Aperture> = [a for a in b.openings if a.host == id]
+        let finish = b.finish_of(id)
+        b.put(element.renamed(made, level), 1000000000, [])
+        if !finish.is_empty() && !(element is .Item(_)) { b.set_finish(made, finish) }
+        for a in hosted {
+            next += 1
+            let paint = b.finish_of(a.id)
+            b.put(.Opening(Aperture { id: next, host: made, ..a }), 1000000000, [])
+            if !paint.is_empty() { b.set_finish(next, paint) }
+        }
+        out.push(made)
+    }
+    move out
+}
+
+pub fn Stair.owns_hole(stair: Stair, ring: [OutlinePoint]) -> bool {
+    if ring.is_empty() { return false }
+    let low = ring[0]
+    let high = ring[0]
+    for p in ring {
+        low = OutlinePoint { x: std.num.min(low.x, p.x), y: std.num.min(low.y, p.y) }
+        high = OutlinePoint { x: std.num.max(high.x, p.x), y: std.num.max(high.y, p.y) }
+    }
+    let (across, deep) = stair.footprint()
+    let wide = std.num.min(high.x, stair.x + across) - std.num.max(low.x, stair.x)
+    let tall = std.num.min(high.y, stair.y + deep) - std.num.max(low.y, stair.y)
+    if wide <= 0 || tall <= 0 { return false }
+    let shared = wide * tall
+    shared * 5 >= (high.x - low.x) * (high.y - low.y) * 4 && shared * 4 >= across * deep
+}
+
+priv fn stair_frame(stair: Stair) -> (i64, i64) {
+    let (across, deep) = stair.footprint()
+    if (stair.turns ?? 0) % 2 == 1 { (deep, across) } else { (across, deep) }
+}
+
+pub fn Stair.carried(from: Stair, to: Stair, p: OutlinePoint) -> OutlinePoint {
+    let (wide, deep) = stair_frame(from)
+    let ox = p.x - from.x
+    let oy = p.y - from.y
+    let (x, along) = match from.turns ?? 0 {
+        1 => (oy, deep - ox),
+        2 => (wide - ox, deep - oy),
+        3 => (wide - oy, ox),
+        _ => (ox, oy),
+    }
+    let across = if from.mirrored ?? false { wide - x } else { x }
+    let (next_wide, next_deep) = stair_frame(to)
+    let across = if across * 2 > wide { across + next_wide - wide } else { across }
+    let along = if along * 2 > deep { along + next_deep - deep } else { along }
+    let x = if to.mirrored ?? false { next_wide - across } else { across }
+    let (u, v) = match to.turns ?? 0 {
+        1 => (next_deep - along, x),
+        2 => (next_wide - x, next_deep - along),
+        3 => (along, next_wide - x),
+        _ => (x, along),
+    }
+    OutlinePoint { x: to.x + u, y: to.y + v }
+}
+
+priv fn outline_contains(points: [OutlinePoint], ring: [OutlinePoint]) -> bool {
+    let outer: Vec<P2> = [P2 { x: p.x.to_f64(), y: p.y.to_f64() } for p in points]
+    for q in ring { if !ring_contains(outer.view_of(), P2 { x: q.x.to_f64(), y: q.y.to_f64() }) { return false } }
+    true
+}
+
+priv fn Building.take_holes(mut b: Building, stair: Stair) -> Vec<Vec<OutlinePoint>> {
+    let taken: Vec<Vec<OutlinePoint>> = []
+    let plates: Vec<OutlinePlate> = b.outlines.take().unwrap_or([])
+    for i in 0..plates.len() {
+        if plates[i].roof || plates[i].level != stair.upper { continue }
+        let kept: Vec<Vec<OutlinePoint>> = []
+        for k in 0..plates[i].holes.len() {
+            let hole = plates[i].holes[k].clone()
+            if stair.owns_hole(hole.view_of()) { taken.push(move hole) } else { kept.push(move hole) }
+        }
+        plates[i].holes = move kept
+    }
+    if !plates.is_empty() { b.outlines = .Some(move plates) }
+    taken
+}
+
+priv fn Building.put_hole(mut b: Building, level: u64, move ring: Vec<OutlinePoint>) {
+    let plates: Vec<OutlinePlate> = b.outlines.take().unwrap_or([])
+    for plate in mut plates {
+        if plate.roof || plate.level != level || !outline_contains(plate.points.view_of(), ring.view_of()) { continue }
+        plate.holes.push(move ring)
+        b.outlines = .Some(move plates)
+        return
+    }
+    if !plates.is_empty() { b.outlines = .Some(move plates) }
+    let found: Option<Plate> = .None
+    for p in b.plates {
+        if p.roof || p.level != level { continue }
+        let corners: [OutlinePoint; 4] = [OutlinePoint { x: p.x, y: p.y }, OutlinePoint { x: p.x + p.width, y: p.y },
+            OutlinePoint { x: p.x + p.width, y: p.y + p.depth }, OutlinePoint { x: p.x, y: p.y + p.depth }]
+        if outline_contains(corners, ring.view_of()) { found = .Some(p) }
+    }
+    let .Some(p) = found else { return }
+    let points: Vec<OutlinePoint> = [OutlinePoint { x: p.x, y: p.y }, OutlinePoint { x: p.x + p.width, y: p.y },
+        OutlinePoint { x: p.x + p.width, y: p.y + p.depth }, OutlinePoint { x: p.x, y: p.y + p.depth }]
+    let _ = b.take(p.id)
+    b.put(.Outline(OutlinePlate { id: p.id, level: p.level, roof: p.roof, points: move points, thickness: p.thickness, holes: [move ring], assembly: p.assembly, shape: p.shape, base: p.base }), 1000000000, [])
+}
+
+pub fn Building.carry_stair_holes(mut b: Building, before: [Stair]) {
+    for old in before {
+        let now: Option<Stair> = .None
+        if b.stairs is .Some(flights) { for s in flights { if s.id == old.id { now = .Some(s) } } }
+        if now is .Some(s) && s == old { continue }
+        let holes = b.take_holes(old)
+        let .Some(s) = now else { continue }
+        for hole in holes {
+            let ring: Vec<OutlinePoint> = [old.carried(s, p) for p in hole]
+            b.put_hole(s.upper, move ring)
+        }
+    }
+}

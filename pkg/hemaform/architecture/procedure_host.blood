@@ -4,6 +4,7 @@ const SCRIPT_ELEMENTS: u64 = 20000
 const SCRIPT_COMPASS: [str; 4] = ["south", "east", "north", "west"]
 const SCRIPT_DOOR_EXTRAS: [str; 5] = ["swing", "hinge", "style", "type", "guarded"]
 const SCRIPT_WALL_EXTRAS: [str; 6] = ["type", "line", "flip", "top", "top_offset", "curve"]
+const SCRIPT_BOXES: [str; 11] = ["footing", "column", "beam", "guard", "parapet", "finish", "flashing", "deck", "basin", "insulation", "lintel"]
 
 @derive(std.Json, Eq)
 pub struct Made {
@@ -37,12 +38,23 @@ pub struct ScriptHost {
     rooms_level: u64 = 0,
     rooms_stamp: u64 = 0,
     notes: Vec<str> = [],
+    before_stairs: Vec<Stair> = [],
+    editing: str = "",
+    editing_level: Option<u64> = .None,
+    main: Vec<Building> = [],
+    rules: Vec<RuleSet> = [],
+    said: Vec<str> = [],
 }
+
+pub fn ScriptHost.judge_with(mut s: ScriptHost, rules: [RuleSet]) { s.rules = [r.clone() for r in rules] }
+
+pub fn ScriptHost.take_said(mut s: ScriptHost) -> Vec<str> { std.mem.replace(mut s.said, []) }
 
 pub fn script_host(move model: Building) -> ScriptHost {
     let level = if model.levels.len() > 0 { model.levels_up()[0].id } else { 0 }
     let next = model.high_id()
-    ScriptHost { level, next, old_at: Map.new(), keys: Map.new(), own: Set.new(), seen_reads: Set.new(), model: move model }
+    let before_stairs: Vec<Stair> = if model.stairs is .Some(flights) { [s for s in flights] } else { [] }
+    ScriptHost { level, next, old_at: Map.new(), keys: Map.new(), own: Set.new(), seen_reads: Set.new(), before_stairs: move before_stairs, model: move model }
 }
 
 fn script_millimetres(q: Quantity) -> Option<i64> {
@@ -292,7 +304,17 @@ fn ScriptHost.rooms_matching(mut s: ScriptHost, mut heap: ProgramHeap, pattern: 
 fn ScriptHost.room_value(mut s: ScriptHost, mut heap: ProgramHeap, r: ScriptRoom) -> ProgramValue fails { ProgramError } {
     let name = heap.text(r.name)?
     let usage = heap.text(r.usage)?
+    let label: ProgramValue = .Nothing
+    if s.model.notes is .Some(notes) {
+        for n in notes {
+            if n.kind != "room" || n.level != r.level || n.points.is_empty() { continue }
+            if !rings_contain(r.outline.view_of(), P2 { x: n.points[0].x.to_f64(), y: n.points[0].y.to_f64() }) { continue }
+            label = heap.list([program_length(n.points[0].x), program_length(n.points[0].y)])?
+            break
+        }
+    }
     heap.record([
+        ("at", label),
         ("name", name), ("use", usage), ("level", .Element { id: r.level }), ("area", .Amount(.Surface(Area { um2: r.area * 1000000 }))),
         ("x0", program_length(r.x0)), ("y0", program_length(r.y0)), ("x1", program_length(r.x1)), ("y1", program_length(r.y1)),
         ("x", program_length((r.x0 + r.x1) / 2)), ("y", program_length((r.y0 + r.y1) / 2)),
@@ -346,11 +368,6 @@ fn ScriptHost.compass(s: ScriptHost, heap: ProgramHeap, side: str, level: u64) -
     [f.0 for f in side_walls]
 }
 
-fn Building.room_note_exists(b: Building, id: u64) -> bool {
-    if b.notes is .Some(notes) { for n in notes { if n.id == id && n.kind == "room" { return true } } }
-    false
-}
-
 fn ScriptHost.room_note(mut s: ScriptHost, mut heap: ProgramHeap, value: ProgramValue) -> u64 fails { ProgramError } {
     let room = s.room_asked(mut heap, value, 0)?
     if s.model.notes is .Some(notes) {
@@ -369,7 +386,7 @@ fn ScriptHost.target(mut s: ScriptHost, mut heap: ProgramHeap, value: ProgramVal
     if value is .Nothing { fail heap.fault("that element does not exist") }
     if value is .Amount(_) {
         let id = heap.whole(value)?
-        if id > 0 && (s.model.element(id.to_u64()).is_some() || s.model.room_note_exists(id.to_u64())) { return id.to_u64() }
+        if id > 0 && (s.model.element(id.to_u64()).is_some() || s.model.note_exists(id.to_u64())) { return id.to_u64() }
         fail heap.fault("there is no element #$id")
     }
     if value is .Record(_) && heap.member(value, "x0") is .Some(_) { return s.room_note(mut heap, value)? }
@@ -813,8 +830,7 @@ fn ScriptHost.box_make(mut s: ScriptHost, mut heap: ProgramHeap, a: ScriptArgs) 
     let level = s.where_to(heap, a)?
     let finish = if a.get("finish") is .Some(v) { heap.word(v)? } else { "" }
     let kind = if a.get("kind") is .Some(v) { heap.word(v)? } else if a.verb == "box" { "finish" } else { a.verb.clone() }
-    let kinds: [str; 11] = ["footing", "column", "beam", "guard", "parapet", "finish", "flashing", "deck", "basin", "insulation", "lintel"]
-    if !program_has(kinds, kind) { fail heap.fault("unknown box kind '$kind'${program_hint(kind, kinds)}") }
+    if !program_has(SCRIPT_BOXES, kind) { fail heap.fault("unknown box kind '$kind'${program_hint(kind, SCRIPT_BOXES)}") }
     let first = a.at(heap, 0, "a position: ${a.verb} x,y,z dx dy dz")?
     let items = heap.items(first)
     if items.len() < 2 { fail heap.fault("${a.verb} starts at a point x,y or x,y,z") }
@@ -1043,17 +1059,30 @@ fn ScriptHost.room_make(mut s: ScriptHost, mut heap: ProgramHeap, a: ScriptArgs)
     let (x, y) = s.points(heap, place)? ?? { fail heap.fault("room takes a name and a point: room \"Hall\" 2000,3000") }
     s.stamp += 1
     let id = s.model.next_note_id()
+    s.room_list(level.id)
+    let here = P2 { x: x.to_f64(), y: y.to_f64() }
+    let enclosed: Vec<Vec<P2>> = []
+    for r in s.rooms { if rings_contain(r.outline.view_of(), here) { enclosed = [[p for p in ring] for ring in r.outline] } }
     let notes: Vec<Note> = s.model.notes.take().unwrap_or([])
-    let renamed = false
-    for n in mut notes {
+    let held: Option<u64> = .None
+    let extra: Vec<u64> = []
+    for n in notes {
         if n.kind != "room" || n.level != level.id || n.points.is_empty() { continue }
-        if (n.points[0].x - x).abs() < 50 && (n.points[0].y - y).abs() < 50 {
-            n.text = .Some(name.clone())
-            if usage is .Some(id) { n.usage = .Some(id.clone()) }
-            renamed = true
-        }
+        let p = n.points[0]
+        let near = (p.x - x).abs() < 50 && (p.y - y).abs() < 50
+        if !near && !rings_contain(enclosed.view_of(), P2 { x: p.x.to_f64(), y: p.y.to_f64() }) { continue }
+        if held is .None { held = .Some(n.id) } else { extra.push(n.id) }
     }
-    if !renamed { notes.push(Note { id, level: level.id, kind: "room", points: [NotePoint { x, y }], text: .Some(name.clone()), usage: usage.clone() }) }
+    notes.retain { n => !extra.contains(n.id) }
+    if held is .Some(found) {
+        for n in mut notes {
+            if n.id != found { continue }
+            n.text = .Some(name.clone())
+            n.points = [NotePoint { x, y }]
+            if usage is .Some(kind) { n.usage = .Some(kind.clone()) }
+        }
+    } else { notes.push(Note { id, level: level.id, kind: "room", points: [NotePoint { x, y }], text: .Some(name.clone()), usage: usage.clone() }) }
     s.model.notes = .Some(move notes)
+    s.rooms_stamp = 0
     .Nothing
 }
