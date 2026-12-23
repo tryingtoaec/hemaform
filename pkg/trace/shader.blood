@@ -2,7 +2,7 @@ namespace trace
 
 priv fn shader_source() -> str {
     "
-struct Params { eye: vec4f, forward: vec4f, right: vec4f, sun: vec4f, width: u32, height: u32, first: u32, samples: u32, clay: u32, selected: u32, nodes: u32, fast: u32, direct: vec4f, zenith: vec4f, horizon: vec4f, glow: vec4f, up: vec4f, side: vec4f, down: vec4f, solar: vec4f, balance: vec4f, camera: vec4f, stage: u32, denoise: u32, count: u32, lamps: u32, tile: vec2u, full: vec2u, prior_eye: vec4f, prior_forward: vec4f, prior_right: vec4f, history: vec4u, cache: vec4u, pick: vec4u, prior: vec4u, view: vec4f, veil: vec4f, plane: vec4f }
+struct Params { eye: vec4f, forward: vec4f, right: vec4f, sun: vec4f, width: u32, height: u32, first: u32, samples: u32, clay: u32, selected: u32, nodes: u32, fast: u32, direct: vec4f, zenith: vec4f, horizon: vec4f, glow: vec4f, up: vec4f, side: vec4f, down: vec4f, solar: vec4f, balance: vec4f, camera: vec4f, stage: u32, denoise: u32, count: u32, lamps: u32, tile: vec2u, full: vec2u, prior_eye: vec4f, prior_forward: vec4f, prior_right: vec4f, history: vec4u, cache: vec4u, pick: vec4u, prior: vec4u, view: vec4f, veil: vec4f, plane: vec4f, clip: vec4f }
 struct Part { lo: vec3f, surface: u32, hi: vec3f, host: u32 }
 struct Node { lx: array<vec4f, 2>, ly: array<vec4f, 2>, lz: array<vec4f, 2>, hx: array<vec4f, 2>, hy: array<vec4f, 2>, hz: array<vec4f, 2>, link: array<vec4u, 2> }
 struct Hit { found: bool, distance: f32, normal: vec3f, surface: u32, host: u32, part: u32 }
@@ -61,6 +61,7 @@ const OPAL = 20u;
 const CARPET = 21u;
 const VELVET = 22u;
 const LEAF = 2147483648u;
+const POCHE = 31u;
 var<private> spline: array<f32, 3> = array<f32, 3>(0.375, 0.25, 0.0625);
 
 fn mul_wide(a: u32, b: u32) -> vec2u {
@@ -169,8 +170,68 @@ fn bared_part(id: u32, origin: vec3f, direction: vec3f, inverse: vec3f, probe: C
     let normal = part_normal(id - 1u, probe.face, origin, direction, inverse, probe.distance);
     return bares(origin + direction * probe.distance, normal, parts[id - 1u].surface & 255u, parts[id - 1u].host);
 }
+fn clipped() -> bool { return params.clip.w < 1.0e37; }
+fn inside_part(p: vec3f) -> u32 {
+    if params.nodes == 0u { return 0u; }
+    var depth = 0u;
+    var current = 0u;
+    var found = 0u;
+    loop {
+        let at = current & 2147483647u;
+        for (var half = 0u; half < 2u; half += 1u) {
+            var bits = lanes((nodes[at].lx[half] <= vec4f(p.x)) & (nodes[at].hx[half] >= vec4f(p.x)) & (nodes[at].ly[half] <= vec4f(p.y)) & (nodes[at].hy[half] >= vec4f(p.y)) & (nodes[at].lz[half] <= vec4f(p.z)) & (nodes[at].hz[half] >= vec4f(p.z)));
+            if current < LEAF {
+                while bits != 0u {
+                    pending[depth] = nodes[at].link[half][countTrailingZeros(bits)];
+                    depth += 1u;
+                    bits &= bits - 1u;
+                }
+                continue;
+            }
+            bits &= (nodes[at].link[0].y >> (half * 4u)) & 15u;
+            while bits != 0u {
+                let slot = nodes[at].link[0].x + half * 4u + countTrailingZeros(bits);
+                bits &= bits - 1u;
+                let part = parts[slot];
+                if leafy(part.surface) || part.surface == LIGHT { continue; }
+                var inside = true;
+                let tilt = part.surface >> 8u;
+                if tilt != 0u {
+                    for (var i = 0u; i < tilts[tilt - 1u].count; i += 1u) {
+                        let plane = tilts[tilt - 1u].planes[i];
+                        if dot(plane.xyz, p - part.lo) > plane.w { inside = false; break; }
+                    }
+                }
+                if inside && (found == 0u || part.host < parts[found - 1u].host) { found = slot + 1u; }
+            }
+        }
+        if depth == 0u { return found; }
+        depth -= 1u;
+        current = pending[depth];
+    }
+    return found;
+}
+fn poche(origin: vec3f, direction: vec3f) -> Hit {
+    let missed = Hit(false, 0.0, vec3f(0.0), 0u, 0u, 0u);
+    let speed = dot(params.clip.xyz, direction);
+    let room = params.clip.w - dot(params.clip.xyz, origin);
+    if room >= 0.0 || speed >= 0.0 { return missed; }
+    let enter = room / speed;
+    let id = inside_part(origin + direction * enter);
+    if id == 0u { return missed; }
+    return Hit(true, enter, params.clip.xyz, POCHE, parts[id - 1u].host, id);
+}
 fn sight(origin: vec3f, direction: vec3f, skip_glass: bool) -> Hit {
+    if clipped() {
+        let cap = poche(origin, direction);
+        if cap.found { return cap; }
+    }
     var hit = ray_hit(origin, direction, 8000000.0, skip_glass);
+    if !hit.found && clipped() {
+        let speed = dot(params.clip.xyz, direction);
+        let room = params.clip.w - dot(params.clip.xyz, origin);
+        if room < 0.0 && speed < 0.0 && origin.z + direction.z * (room / speed) < 0.0 { return Hit(true, room / speed, params.clip.xyz, POCHE, 0u, 0u); }
+    }
     if !veiled { return hit; }
     var passed = 0.0;
     var last = 0u;
@@ -368,6 +429,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if edges && filtered[3u * layer() + pixel].w < 0.5 { return; }
     let at = id.xy + params.tile;
     let global = at.y * params.full.x + at.x;
+    let traced_edges = params.cache.x != 0u && !clipped();
     veil_at(vec2f(at) + vec2f(0.5));
     let x = f32(at.x) - f32(params.full.x) * 0.5;
     let y = f32(params.full.y) * 0.5 - f32(at.y);
@@ -396,7 +458,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     var first_face = 0u;
     var part = 0u;
     var penumbra = 0.0;
-    if edges && params.cache.x != 0u {
+    if edges && traced_edges {
         let color = border(i32(id.x), i32(id.y), x, y, own);
         filtered[3u * layer() + pixel] = vec4f(mix(own, color, amount), 1.0);
         return;
