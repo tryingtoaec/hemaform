@@ -12,7 +12,7 @@ priv const GRIP_W: f32 = 6.0
 priv const BADGE: f32 = 26.0
 
 @derive(Copy, Eq)
-priv enum Fix { None, Undo, SaveAs, Reload, Walls, AddLevel, KeepWall { item: u64 }, Aligned }
+priv enum Fix { None, Undo { step: u64 }, SaveAs, Reload, Walls, AddLevel, KeepWall { item: u64 }, Aligned }
 
 priv struct Toast { id: u64, bad: bool, text: str, fix: Fix }
 
@@ -32,6 +32,8 @@ pub struct Coach {
     tour: Option<u64> = .None,
     first_run: bool = false,
     drag_from: f32 = 0.0,
+    tool: Tool = .Navigate,
+    cursor: u64 = 0,
 }
 
 @derive(Copy)
@@ -65,6 +67,8 @@ pub enum CoachEvent {
     PaletteVariants { tool: Tool, x: f32, y: f32 },
     PaletteColumns { event: ui.DragEvent },
     Variant { at: u64 },
+    ShowWarning { id: u64, level: u64 },
+    CycleUnder,
 }
 
 priv const TOUR: [(str, str); 5] = [
@@ -166,12 +170,14 @@ priv fn toast_push(mut s: Studio, mut cmds: ui.Cmds<Msg>, bad: bool, full: str, 
     cmds.after(std.time.Duration { ns: wait }, .Coach(.Dismiss { id }))
 }
 
-priv fn toast_class(notice: str) -> Option<(bool, Fix)> {
+priv fn toast_class(notice: str, step: Option<u64>) -> Option<(bool, Fix)> {
     if notice.contains("Cannot write") || notice.contains("Cannot save") || notice.contains("could not be saved") { return .Some((true, .SaveAs)) }
     if notice.contains("Cannot ") || notice.contains("ould not") || notice.contains(" failed") || notice.contains("Invalid ") {
         return .Some((true, .None))
     }
-    if notice.starts_with("Deleted") || notice.starts_with("Removed") { return .Some((false, .Undo)) }
+    if notice.starts_with("Deleted") || notice.starts_with("Removed") {
+        return .Some((false, if step is .Some(made) { .Undo { step: made } } else { .None }))
+    }
     for start in ["Saved", "Exported", "Imported", "Preferences saved", "Updated from disk", "Copied", "Pasted", "Accepted", "Painted", "Render placed"] {
         if notice.starts_with(start) { return .Some((false, .None)) }
     }
@@ -179,10 +185,20 @@ priv fn toast_class(notice: str) -> Option<(bool, Fix)> {
 }
 
 priv fn coach_watch(mut s: Studio, mut cmds: ui.Cmds<Msg>, refused: Option<hemaform.BuildingError>) {
-    if s.notices.coach.first_run && s.notices.coach.tour is .None && !files_home(s) && s.doc.path == "" && empty_plan(s) {
+    if s.notices.coach.first_run && s.notices.coach.tour is .None && !files_home(s) && s.doc.path == "" && s.files.origin == "" {
         s.notices.coach.tour = .Some(0)
         s.notices.coach.first_run = false
     }
+    let cursor = s.doc.cursor
+    let step: Option<u64> = if cursor > s.notices.coach.cursor { .Some(cursor) } else { .None }
+    let switched = s.tool != s.notices.coach.tool
+    s.notices.coach.cursor = cursor
+    s.notices.coach.tool = s.tool
+    s.notices.coach.toasts.retain { t => match t.fix {
+        .Undo { step: made } => made == cursor,
+        .SaveAs | .Reload => true,
+        _ => !(t.bad && switched),
+    } }
     if refused is .Some(e) {
         let (text, fix) = if e is .Stranded { .. } { (s.notices.text.clone(), Fix.None) } else { explain(e) }
         s.notices.coach.seen = s.notices.text.clone()
@@ -202,7 +218,7 @@ priv fn coach_watch(mut s: Studio, mut cmds: ui.Cmds<Msg>, refused: Option<hemaf
     }
     if s.notices.text == s.notices.coach.seen { return }
     s.notices.coach.seen = s.notices.text.clone()
-    let .Some((bad, fix)) = toast_class(s.notices.text) else { return }
+    let .Some((bad, fix)) = toast_class(s.notices.text, step) else { return }
     let text = s.notices.text.clone()
     toast_push(mut s, mut cmds, bad, text, fix)
 }
@@ -237,7 +253,7 @@ priv fn coach_update(mut s: Studio, event: CoachEvent, mut cmds: ui.Cmds<Msg>) n
         .Apply { id } => {
             let .Some(fix) = toast_take(mut s, id) else { return }
             match fix {
-                .Undo => cmds.send(.Undo),
+                .Undo { step } => if step == s.doc.cursor { cmds.send(.Undo) },
                 .SaveAs => cmds.send(.FileEvent { event: .SaveAs }),
                 .Reload => cmds.send(.Reload),
                 .Walls => cmds.send(.Activate(.Wall)),
@@ -259,7 +275,12 @@ priv fn coach_update(mut s: Studio, event: CoachEvent, mut cmds: ui.Cmds<Msg>) n
         },
         .TourSkip => tour_end(mut s),
         .Light { on } => { s.chrome.look.light = on; s.chrome.menu = ""; look_save(mut s) },
-        .Scale { milli } => { s.chrome.look.scale = milli; s.chrome.menu = ""; look_save(mut s) },
+        .Scale { milli } => {
+            s.chrome.look.auto_scale = .Some(milli == 0)
+            if milli != 0 { s.chrome.look.scale = milli }
+            s.chrome.menu = ""
+            look_save(mut s)
+        },
         .Quality { chosen } => { s.chrome.menu = ""; quality_choose(mut s, chosen) },
         .Resize { event } => match event.kind {
             .Start => s.notices.coach.drag_from = s.chrome.look.panel_width.to_f32(),
@@ -268,11 +289,13 @@ priv fn coach_update(mut s: Studio, event: CoachEvent, mut cmds: ui.Cmds<Msg>) n
             .Cancel => s.chrome.look.panel_width = s.notices.coach.drag_from.round().to_i64(),
         },
         .Describe => { s.chrome.panel = true; s.chrome.dock = .Chat },
-        .Focus => if s.tool == .Stair || s.tool == .Door { cmds.send(.Ghost(.Variant)) } else {
+        .Focus => {
             s.chrome.hidden = !s.chrome.hidden
             s.chrome.peek = false
             s.chrome.menu = ""
         },
+        .ShowWarning { id, level } => warnings_show(mut s, id, level, mut cmds),
+        .CycleUnder => context_cycle(mut s),
         .Peek { on } => s.chrome.peek = on,
         .TextMenus => { s.chrome.look.menus = !s.chrome.look.menus; s.chrome.menu = ""; look_save(mut s) },
         .HistoryFade { serial } => if s.chrome.history.serial == serial { s.chrome.history.open = false },
@@ -327,7 +350,9 @@ priv fn step_hint(s: Studio) -> Option<Hint> {
         .Divide => return .Some(Hint { title: "Split wall", step: s.notices.text.clone(), keys }),
         .Extra(_) => return .Some(Hint { title: tool_title(s), step: s.notices.text.clone(), keys }),
     }
-    let keys = if s.tool == .Door || s.tool == .Stair { "F flips · R turns · Esc to finish" } else { keys }
+    let keys = if s.tool == .Door { "F flips · R turns · Tab changes door type · Esc to finish" }
+        else if s.tool == .Stair { "F flips · R turns · Tab changes shape · Esc to finish" }
+        else { keys }
     .Some(Hint { title: title.clone(), step: step.clone(), keys: keys.clone() })
 }
 
@@ -348,18 +373,21 @@ priv fn coach_place(x: f32, y: f32) -> ui.Box {
 
 priv fn cursor_taken(s: Studio) -> bool { s.draw.entry.open || s.draw.placing.reason != "" }
 
+priv fn hint_top(s: Studio, w: f32, h: f32) -> f32 {
+    let full = h + board_top(s)
+    let bottom = history_top(s, w, full) ?? (full - STATUS_PILL - EDGE_GAP)
+    if s.chrome.dock == .Chat && card_shown(s) { bottom = std.num.min(bottom, chat_area(s, w, full).y) }
+    if s.chrome.look.tools_below { bottom = std.num.min(bottom, toolbox_bottom_top(s, toolbox_fit(s, full), w, full)) }
+    std.num.max(TOP_BAND, bottom - board_top(s) - HINT_H - EDGE_GAP)
+}
+
 priv fn hint_view(s: Studio, mut v: ui.View<Msg>, hint: Hint, w: f32, h: f32) {
-    if s.chrome.look.hinted >= HINT_TIMES || panes_many(s) || s.cam.mode != .Plan { return }
-    if cursor_taken(s) { return }
-    let .Some(point) = s.draw.hover else { return }
-    let .Some(f) = sheet_fit(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), s.cam, w, h) else { return }
-    let at = precise_screen(f, point)
+    if s.chrome.look.hinted >= HINT_TIMES && s.tool != .Door && s.tool != .Stair { return }
+    if panes_many(s) || s.cam.mode != .Plan { return }
     let step = theme_text(mut v, TYPE_BODY, ui.FACE_MEDIUM, INK)
     let keys = theme_text(mut v, TYPE_CAPTION, ui.FACE_REGULAR, INK_SOFT)
     let wide = theme_width(mut v, hint.step, TYPE_BODY, ui.FACE_MEDIUM) + theme_width(mut v, hint.keys, TYPE_CAPTION, ui.FACE_REGULAR) + 3.0 * SPACE_M
-    let x = std.num.clamp(at.x + 44.0, 8.0, std.num.max(8.0, w - wide - 8.0))
-    let y = std.num.clamp(at.y + 20.0, TOP_BAND, std.num.max(TOP_BAND, h - HINT_H - 8.0))
-    v.stack("hint", coach_place(x, y)) { mut v =>
+    v.stack("hint", coach_place(std.num.max(EDGE_GAP, (w - wide) * 0.5), hint_top(s, w, h))) { mut v =>
         let card = v.style(ui.Style {
             overlay: true, blocks_input: false, clip_children: true,
             bg: .Some(paint(PAINT_PANEL)), border_w: 1.0, border: .Some(paint(PAINT_EDGE)), radius: RADIUS_M,
@@ -419,7 +447,7 @@ priv fn toast_views(s: Studio, mut v: ui.View<Msg>, w: f32, y: f32) {
                     radius: 8.0, shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.4,
                 })
                 let fix = match t.fix {
-                    .None => "", .Undo => "Undo", .SaveAs => "Save as…", .Reload => "Reload",
+                    .None => "", .Undo { .. } => "Undo", .SaveAs => "Save as…", .Reload => "Reload",
                     .Walls => "Draw walls", .AddLevel => "Add level", .KeepWall { .. } => "Keep the wall", .Aligned => "Move the ${aligned_word(s.notices.aligned.view_of())} too",
                 }
                 let wide: f32 = if t.fix is .Aligned { 220.0 } else if t.fix is .KeepWall { .. } { 112.0 } else { 84.0 }
