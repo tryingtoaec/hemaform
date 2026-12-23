@@ -488,7 +488,7 @@ priv fn facade_sweep(scene: FacadeScene, breaks: [f64], closed: bool) -> FacadeI
 }
 
 @derive(Copy, Eq)
-pub enum Ink { Wall, Slab, Roof, Window, Door, Furniture, Glass, Line, Soft, Faint, Ground, Accent, Paper, Planting, Faded, Wood, Stone, Concrete, Tile, Metal }
+pub enum Ink { Wall, Slab, Roof, Window, Door, Furniture, Glass, Line, Soft, Faint, Ground, Accent, Paper, Planting, Faded, Wood, Stone, Concrete, Tile, Metal, Joinery }
 
 pub enum DrawItem {
     Face { ring: Vec<P2>, ink: Ink, tone: u8 },
@@ -509,6 +509,8 @@ pub const TONE_MID: u8 = 5
 pub const TONE_FAR: u8 = 6
 
 pub struct ViewPick { host: u64, ring: Vec<P2>, depth: f64 }
+
+priv struct ViewCaster { ring: Vec<P2>, front: f64, back: f64 }
 
 @derive(Copy)
 priv struct ViewAxis { dx: f64, dy: f64 }
@@ -673,7 +675,7 @@ priv fn view_group(body: Body, face: u32, host: u64, part: u64) -> u64 {
     group.wrapping_mul(1099511628211u64).wrapping_add(key.source).wrapping_mul(1099511628211u64).wrapping_add(key.copy) | 1
 }
 
-priv fn view_component_faces(mut scene: FacadeScene, b: Building, axis: ViewAxis, cut: Option<i64>, shadows: bool, mut casters: Vec<ViewPick>, mut front: f64) {
+priv fn view_component_faces(mut scene: FacadeScene, b: Building, axis: ViewAxis, cut: Option<i64>, mut front: f64) {
     let part: u64 = 0
     for (whole, kind, host) in view_bodies(b) {
         let body = whole.clone()
@@ -689,11 +691,6 @@ priv fn view_component_faces(mut scene: FacadeScene, b: Building, axis: ViewAxis
             let ring: Vec<P2> = [P2 { x: axis.dx * p.y - axis.dy * p.x, y: p.z } for p in facet.ring]
             let plane = FacadePlane { n0: p3_dot(n, facet.ring[0]) / k, nu: (n.x * axis.dy - n.y * axis.dx) / k, nz: -n.z / k }
             facade_face(mut scene, ring.view_of(), plane, kind, 0, view_group(body, facet.face, host, part))
-            if shadows {
-                let depth: f64 = -f64.MAX
-                for p in facet.ring { depth = depth.max(axis.dx * p.x + axis.dy * p.y) }
-                casters.push(ViewPick { host, ring: move ring, depth })
-            }
         }
     }
 }
@@ -756,15 +753,25 @@ priv fn view_cut_ring(s: Solid, across_x: bool, at: i64, sign: f64) -> Option<Ve
     .Some(move ring)
 }
 
+priv fn view_members(b: Building, kinds: [str]) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let .Some(members) = b.members else { return out }
+    for m in members {
+        for kind in kinds { if m.kind == kind { out.insert(m.id) } }
+    }
+    out
+}
+
 priv fn view_cuts(b: Building, blocks: [Block], solids: [Solid], axis: ViewAxis, at: i64) -> Vec<(u64, u64, Vec<P2>)> {
     let across_x = axis.dy == 0.0
     let sign = axis.dx - axis.dy
     let out: Vec<(u64, u64, Vec<P2>)> = []
     let (stairs, flights) = view_stairs(b, blocks)
+    let guards = view_members(b, ["guard"])
     for k in blocks {
         if stairs.contains(k.host) { continue }
         let s = view_box(k)
-        if view_cut_ring(s, across_x, at, sign) is .Some(ring) { out.push((k.host, section_layer(b, k.host) + 1, move ring)) }
+        if view_cut_ring(s, across_x, at, sign) is .Some(ring) { out.push((k.host, if guards.contains(k.host) { 4 } else { section_layer(b, k.host) + 1 }, move ring)) }
     }
     for (s, kind) in flights {
         if view_cut_ring(s, across_x, at, sign) is .Some(ring) { out.push((s.host, kind, move ring)) }
@@ -834,7 +841,7 @@ pub fn view_hit(picks: [ViewPick], at: P2) -> u64 {
 }
 
 priv fn view_ink(kind: u64) -> Ink {
-    match kind { 1 => .Wall, 2 => .Slab, 3 => .Roof, 4 => .Window, 5 => .Door, 8 => .Paper, _ => .Furniture }
+    match kind { 1 => .Wall, 2 => .Slab, 3 => .Roof, 4 => .Window, 5 => .Door, 8 => .Joinery, _ => .Furniture }
 }
 
 priv fn view_material(look: FacadeLook) -> Ink {
@@ -879,36 +886,52 @@ priv fn view_clip(subject: [P2], clip: [P2]) -> Vec<P2> {
     out
 }
 
-priv fn view_shadows(mut out: Vec<DrawItem>, scene: FacadeScene, ink: FacadeInk, casters: [ViewPick]) {
+@derive(Copy)
+priv struct ViewBox { west: f64, east: f64, low: f64, high: f64 }
+
+priv fn view_shade(c: ViewCaster, near: f64, far: f64) -> Vec<P2> {
+    let swept: Vec<P2> = Vec.with_capacity(c.ring.len() * 2)
+    for reach in [near, far] {
+        for p in c.ring { swept.push(P2 { x: p.x + reach, y: p.y - reach }) }
+    }
+    view_hull(move swept)
+}
+
+priv fn view_bounds(ring: [P2]) -> ViewBox {
+    let box = ViewBox { west: f64.MAX, east: -f64.MAX, low: f64.MAX, high: -f64.MAX }
+    for p in ring {
+        box.west = box.west.min(p.x)
+        box.east = box.east.max(p.x)
+        box.low = box.low.min(p.y)
+        box.high = box.high.max(p.y)
+    }
+    box
+}
+
+priv fn view_shadows(mut out: Vec<DrawItem>, scene: FacadeScene, ink: FacadeInk, casters: [ViewCaster]) {
+    let boxes: Vec<ViewBox> = [view_bounds(c.ring.view_of()) for c in casters]
     for run in ink.runs {
         let look = scene.looks[run.look - 1]
-        if look.kind == 7 { continue }
+        if look.kind == PLANT_KIND || look.kind == FURNITURE_KIND { continue }
         if look.plane.nu.abs() > 0.000001 || look.plane.nz.abs() > 0.000001 { continue }
         let ring = facade_ring(run)
         let low = ring[0].y.min(ring[1].y)
         let high = ring[2].y.max(ring[3].y)
-        for c in casters {
-            let delta = c.depth - look.plane.n0
-            if delta < 50.0 || delta > SHADOW_REACH || c.ring.len() < 3 { continue }
-            let west = f64.MAX
-            let east = -f64.MAX
-            let under = f64.MAX
-            let over = -f64.MAX
-            for p in c.ring {
-                west = west.min(p.x)
-                east = east.max(p.x)
-                under = under.min(p.y)
-                over = over.max(p.y)
-            }
-            if west + delta >= run.to || east + delta <= run.from || under - delta >= high || over - delta <= low { continue }
-            let moved: Vec<P2> = [P2 { x: p.x + delta, y: p.y - delta } for p in c.ring]
-            let shade = view_clip(moved.view_of(), ring)
+        for i in 0..casters.len() {
+            let far = (casters[i].front - look.plane.n0).min(SHADOW_REACH)
+            let near = (casters[i].back - look.plane.n0).max(0.0)
+            if far < SHADOW_LEAST || near >= far { continue }
+            let box = boxes[i]
+            if box.west + near >= run.to || box.east + far <= run.from || box.low - far >= high || box.high - near <= low { continue }
+            let shade = view_clip(view_shade(casters[i], near, far).view_of(), ring)
             if shade.len() >= 3 { out.push(.Face { ring: move shade, ink: view_material(look), tone: TONE_SHADE }) }
         }
     }
 }
 
 priv const SHADOW_REACH: f64 = 3000.0
+priv const SHADOW_LEAST: f64 = 50.0
+priv const SCREEN_TAG: f64 = 0.65
 priv const BAND_NEAR: f64 = 1500.0
 priv const BAND_FAR: f64 = 7000.0
 
@@ -944,7 +967,7 @@ priv fn view_texture(fill: Fill) -> Option<Fill> {
     match fill { .Timber => .Some(.Boards), .Stone => .Some(.Stone), .Tile => .Some(.Tile), .Concrete => .Some(.Concrete), _ => .None }
 }
 
-priv fn view_solved(mut out: Vec<DrawItem>, scene: FacadeScene, ink: FacadeInk, tone: u8, pens: Pens, casters: [ViewPick], proxies: Proxies) {
+priv fn view_solved(mut out: Vec<DrawItem>, scene: FacadeScene, ink: FacadeInk, tone: u8, pens: Pens, casters: [ViewCaster], proxies: Proxies) {
     if scene.faces.is_empty() { return }
     lod_fills(mut out, proxies, tone)
     let depths = view_depths(scene, ink)
@@ -1065,8 +1088,11 @@ pub fn upright_view_held(mut held: UprightHeld, b: Building, blocks: [Block], so
     if b.finishes is .Some(list) { for coat in list { coats.insert(coat.host, view_fill_code(fill_of(coat.finish, .Solid))) } }
     for coat in spec.coats { coats.insert(coat.host, view_fill_code(fill_of(coat.finish, .Solid))) }
     let scene = upright_empty()
-    let casters: Vec<ViewPick> = []
+    let casters: Vec<ViewCaster> = []
     let front: f64 = -f64.MAX
+    let guards = view_members(b, ["guard"])
+    let slender = view_members(b, ["column", "finish", "flashing", "insulation"])
+    let panes: Vec<GlassPane> = []
     let proxies = if lod_curtains(b) { lod_proxies(b, axis, view_limit(axis, cut)) } else { Proxies {} }
     let spans: Vec<(f64, f64)> = []
     let candidates: Vec<u64> = []
@@ -1083,6 +1109,10 @@ pub fn upright_view_held(mut held: UprightHeld, b: Building, blocks: [Block], so
         }
         if tagged { seen.push(view_pick_of(s, axis, s.host)) }
         if lod_covered(proxies, s, axis, mut candidates, mut spans) { continue }
+        if guards.contains(s.host) {
+            panes.push(glass_pane(s, axis))
+            continue
+        }
         let first = scene.faces.len()
         facade_solid(mut scene, s, kind, axis.dx, axis.dy)
         if kind <= 3 && coats.lookup(s.host) is .Some(code) && code != 0 {
@@ -1091,9 +1121,14 @@ pub fn upright_view_held(mut held: UprightHeld, b: Building, blocks: [Block], so
                 scene.faces[i].look = facade_look(mut scene, held.kind, code, held.plane)
             }
         }
-        if shadows && kind <= 3 && proxies.list.is_empty() { casters.push(view_pick_of(s, axis, s.host)) }
+        if shadows && kind <= 3 && !slender.contains(s.host) && proxies.list.is_empty() {
+            let back = f64.MAX
+            for p in s.base { back = back.min(facade_project(axis.dx, axis.dy, p).y) }
+            let ViewPick { ring, depth, .. } = view_pick_of(s, axis, s.host)
+            casters.push(ViewCaster { ring: move ring, front: depth, back })
+        }
     }
-    view_component_faces(mut scene, b, axis, cut, shadows && proxies.list.is_empty(), mut casters, mut front)
+    view_component_faces(mut scene, b, axis, cut, mut front)
     built_west = built_west.min(scene.west)
     built_east = built_east.max(scene.east)
     let items: Vec<DrawItem> = []
@@ -1105,6 +1140,7 @@ pub fn upright_view_held(mut held: UprightHeld, b: Building, blocks: [Block], so
     let low = scene.low
     let ink = facade_resolved(mut held, mut scene)
     view_solved(mut items, scene, ink, if cut is .Some(_) { TONE_BEYOND } else { TONE_PLAIN }, pens, casters.view_of(), proxies)
+    view_glass(mut items, scene, ink, panes.view_of(), spec.screen, pens)
     held.solved = .Some(FacadeSolved { scene: move scene, ink: move ink })
     if built_west <= built_east {
         west = built_west
@@ -1147,7 +1183,7 @@ pub fn upright_view_held(mut held: UprightHeld, b: Building, blocks: [Block], so
         outline.push(ring.clone())
     }
     for edge in outline_union(outline.view_of()) { pens.line(mut items, edge[0], edge[1], LineClass { category: .Wall, cut: true }) }
-    if tagged { upright_tags(mut items, b, axis, seen.view_of(), pens) }
+    if tagged { upright_tags(mut items, b, axis, seen.view_of(), if spec.screen { Pens { table: pens.table, scale: pens.scale * SCREEN_TAG } } else { pens }) }
     if spec.annotate && cut is .Some(at) { section_rooms(mut items, b, axis, at, cuts.view_of(), pens) }
     if spec.annotate { upright_grid(mut items, b, axis, cut, pens) }
     Drawing { items: move items, scale: std.num.max(spec.scale, 1), north: spec.north }
@@ -1280,9 +1316,9 @@ pub fn upright_notes(b: Building, west: f64, east: f64, top: f64, unit: f64) -> 
         if at > z { view_line(mut out, x, z, x + 2.0 * unit, at, 0.13, .Faint, false) }
         out.push(.Face { ring: [P2 { x, y: z }, P2 { x: x + 1.4 * unit, y: z + 2.4 * unit }, P2 { x: x - 1.4 * unit, y: z + 2.4 * unit }], ink: .Accent, tone: TONE_PLAIN })
         let name: str = datums[i].1.clone()
-        view_word(mut out, x + 2.4 * unit, at + 1.0 * unit, LETTER * unit, move name, 0, .Line)
+        view_word(mut out, x + 2.4 * unit, at + 5.0 * unit, LETTER * unit, move name, 0, .Line)
         let sign = if elevation >= 0 { "+" } else { "" }
-        view_word(mut out, x + 2.4 * unit, at - 3.6 * unit, LETTER * unit, "$sign$elevation", 0, .Soft)
+        view_word(mut out, x + 2.4 * unit, at + 1.0 * unit, LETTER * unit, "$sign$elevation", 0, .Soft)
     }
     marks.sort()
     if marks.is_empty() { return out }
