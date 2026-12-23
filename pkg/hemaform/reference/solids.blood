@@ -1,0 +1,282 @@
+namespace hemaform
+
+priv const REF_DEPTH: u64 = 12
+
+pub struct RefShape { surface: RefSurface = RefSurface {}, boxed: Option<IfcSpace> = .None, missing: str = "", partial: str = "" }
+
+fn ref_box_frame(ring: [P2]) -> Option<(P2, P2, P2)> {
+    if ring.len() != 4 { return .None }
+    let a = ring[0]
+    let b = ring[1]
+    let c = ring[2]
+    let d = ring[3]
+    if (a.x + c.x - b.x - d.x).abs() > 0.5 || (a.y + c.y - b.y - d.y).abs() > 0.5 { return .None }
+    let ux = b.x - a.x
+    let uy = b.y - a.y
+    let vx = d.x - a.x
+    let vy = d.y - a.y
+    if (ux * vx + uy * vy).abs() > 0.001 * (std.f64.hypot(ux, uy) * std.f64.hypot(vx, vy)) + 0.001 { return .None }
+    .Some((a, P2 { x: ux, y: uy }, P2 { x: vx, y: vy }))
+}
+
+priv fn ref_prism(mut out: RefSurface, rings: [Vec<P2>], frame: IfcSpace, by: V3f) {
+    let flat: Vec<P2> = []
+    let starts: Vec<u32> = [0u32]
+    for ring in rings {
+        for p in ring { flat.push(p) }
+        starts.push(flat.len().to_u32())
+    }
+    let base = out.points.len().to_u32()
+    let count = flat.len().to_u32()
+    for p in flat { out.points.push(frame.apply(v3(p.x, p.y, 0.0))) }
+    for p in flat { out.points.push(v3_add(frame.apply(v3(p.x, p.y, 0.0)), by)) }
+    let caps: Vec<u32> = []
+    ref_triangulate(flat.view_of(), starts.view_of(), mut caps)
+    for i in caps { out.tris.push(base + i) }
+    for i in caps { out.tris.push(base + count + i) }
+    for r in 0..starts.len() - 1 {
+        let from = starts[r]
+        let to = starts[r + 1]
+        for i in from..to {
+            let j = if i + 1u32 == to { from } else { i + 1u32 }
+            for k in [base + i, base + j, base + count + j, base + i, base + count + j, base + count + i] { out.tris.push(k) }
+        }
+    }
+}
+
+priv fn ref_extrude(f: RefFile, data: [u8], id: u64, mut shape: RefShape) {
+    let parts = f.profiles(data, f.link(data, id, 0))
+    for part in parts { ref_extrude_profile(f, data, id, part, parts.len() == 1, mut shape) }
+}
+
+priv fn ref_extrude_profile(f: RefFile, data: [u8], id: u64, profile: u64, alone: bool, mut shape: RefShape) {
+    let rings: Vec<Vec<P2>> = []
+    if !f.profile(data, profile, mut rings, 0) {
+        shape.missing = "profile ${ref_type_name(data, f.table.at(profile))}"
+        return
+    }
+    let frame = f.axis(data, f.link(data, id, 1))
+    let along = f.heading(data, f.link(data, id, 2), v3(0.0, 0.0, 1.0))
+    let by = v3_scale(frame.turn(along), f.length(data, id, 3))
+    if alone && rings.len() == 1 && shape.surface.tris.is_empty() {
+        if ref_box_frame(rings[0].view_of()) is .Some(corner) {
+            let (a, u, v) = corner
+            shape.boxed = .Some(IfcSpace {
+                o: frame.apply(v3(a.x, a.y, 0.0)), x: frame.turn(v3(u.x, u.y, 0.0)), y: frame.turn(v3(v.x, v.y, 0.0)), z: by,
+            })
+            return
+        }
+    }
+    ref_prism(mut shape.surface, rings.view_of(), frame, by)
+}
+
+fn ref_unbox(mut shape: RefShape) {
+    let slot = shape.boxed.take()
+    let .Some(box) = slot else { return }
+    let ring: Vec<P2> = [P2 { x: 0.0, y: 0.0 }, P2 { x: 1.0, y: 0.0 }, P2 { x: 1.0, y: 1.0 }, P2 { x: 0.0, y: 1.0 }]
+    let rings: Vec<Vec<P2>> = [move ring]
+    let unit = RefSurface {}
+    ref_prism(mut unit, rings.view_of(), ifc_world(), v3(0.0, 0.0, 1.0))
+    let base = shape.surface.points.len().to_u32()
+    for p in unit.points { shape.surface.points.push(box.apply(p)) }
+    for i in unit.tris { shape.surface.tris.push(base + i) }
+}
+
+priv fn ref_loop(f: RefFile, data: [u8], id: u64, mut ring: Vec<V3f>) {
+    let kind = f.table.kind(id)
+    if kind == K_POLYLOOP {
+        let item = ref_first(data, f.field(data, id, 0))
+        while item != 0 {
+            ring.push(f.point(data, ref_id(data, item)))
+            item = ref_after(data, item)
+        }
+        return
+    }
+    if kind == K_EDGELOOP {
+        for oriented in ref_refs(data, f.field(data, id, 0)) {
+            let edge = f.link(data, oriented, 2)
+            let same = !ref_is(data, f.field(data, oriented, 3), ".F.")
+            let vertex = f.link(data, edge, if same { 0 } else { 1 })
+            ring.push(f.point(data, f.link(data, vertex, 0)))
+        }
+    }
+}
+
+priv fn ref_shell(f: RefFile, data: [u8], id: u64, mut out: RefSurface) {
+    let face = ref_first(data, f.field(data, id, 0))
+    let loops: Vec<Vec<V3f>> = []
+    while face != 0 {
+        let face_id = ref_id(data, face)
+        loops.clear()
+        let outer: Vec<V3f> = []
+        let holes: Vec<Vec<V3f>> = []
+        let bound = ref_first(data, f.field(data, face_id, 0))
+        while bound != 0 {
+            let bound_id = ref_id(data, bound)
+            let ring: Vec<V3f> = []
+            ref_loop(f, data, f.link(data, bound_id, 0), mut ring)
+            if ref_is(data, f.field(data, bound_id, 1), ".F.") { ring.reverse() }
+            if ring.len() >= 3 {
+                if f.table.kind(bound_id) == K_OUTER && outer.is_empty() { outer = move ring } else { holes.push(move ring) }
+            }
+            bound = ref_after(data, bound)
+        }
+        if !outer.is_empty() { loops.push(move outer) }
+        for hole in move holes { loops.push(move hole) }
+        ref_face(mut out, loops.view_of())
+        face = ref_after(data, face)
+    }
+}
+
+priv fn ref_faceset(f: RefFile, data: [u8], id: u64, mut out: RefSurface) {
+    let list = f.link(data, id, 0)
+    let points = f.points(data, list)
+    let base = out.points.len().to_u32()
+    for p in points { out.points.push(p) }
+    let polygons = f.table.kind(id) == K_POLYGONS
+    let entry = ref_first(data, f.field(data, id, if polygons { 2 } else { 3 }))
+    let ring: Vec<u32> = []
+    let count = points.len()
+    while entry != 0 {
+        let at = if polygons { f.field(data, ref_id(data, entry), 0) } else { entry }
+        ring.clear()
+        let item = ref_first(data, at)
+        while item != 0 {
+            let n = std.f64.round(ref_real(data, item) ?? 0.0).to_u64()
+            if n >= 1 && n <= count { ring.push(n.to_u32() - 1u32) }
+            item = ref_after(data, item)
+        }
+        if ring.len() == 3 {
+            for i in ring { out.tris.push(base + i) }
+        } else if ring.len() > 3 {
+            let face: Vec<V3f> = [points[i.to_u64()] for i in ring]
+            let loops: Vec<Vec<V3f>> = [move face]
+            ref_face(mut out, loops.view_of())
+        }
+        entry = ref_after(data, entry)
+    }
+}
+
+priv fn ref_sweep(f: RefFile, data: [u8], id: u64, mut out: RefSurface) {
+    let line: Vec<V3f> = []
+    f.curve(data, f.link(data, id, 0), mut line, 0)
+    let radius = f.length(data, id, 1)
+    if line.len() < 2 || !(radius > 0.0) { return }
+    let sides: u64 = if radius > 150.0 { 12 } else if radius > 25.0 { 8 } else { 5 }
+    let base = out.points.len().to_u32()
+    let previous = v3(0.0, 0.0, 0.0)
+    for i in 0..line.len() {
+        let before = if i > 0 { v3_sub(line[i], line[i - 1]) } else { v3_sub(line[1], line[0]) }
+        let after = if i + 1 < line.len() { v3_sub(line[i + 1], line[i]) } else { before }
+        let along = ref_unit(v3_add(ref_unit(before, v3(0.0, 0.0, 1.0)), ref_unit(after, v3(0.0, 0.0, 1.0))), v3(0.0, 0.0, 1.0))
+        let side = v3_sub(previous, v3_scale(along, v3_dot(previous, along)))
+        if v3_dot(side, side) < 0.01 { side = if along.z.abs() < 0.9 { v3_cross(v3(0.0, 0.0, 1.0), along) } else { v3_cross(v3(1.0, 0.0, 0.0), along) } }
+        let a = ref_unit(side, v3(1.0, 0.0, 0.0))
+        previous = a
+        let b = v3_cross(along, a)
+        for k in 0..sides {
+            let t = REF_TURN_FULL * k.to_f64() / sides.to_f64()
+            out.points.push(v3_add(line[i], v3_add(v3_scale(a, radius * std.f64.cos(t)), v3_scale(b, radius * std.f64.sin(t)))))
+        }
+    }
+    let n = sides.to_u32()
+    for i in 0..(line.len() - 1).to_u32() {
+        for k in 0..n {
+            let j = (k + 1u32) % n
+            let a = base + i * n
+            let b = a + n
+            for index in [a + k, a + j, b + j, a + k, b + j, b + k] { out.tris.push(index) }
+        }
+    }
+}
+
+priv const REF_TURN_FULL: f64 = 6.28318530717958647692
+
+priv fn ref_revolve(f: RefFile, data: [u8], id: u64, mut shape: RefShape) {
+    let rings: Vec<Vec<P2>> = []
+    if !f.profile(data, f.link(data, id, 0), mut rings, 0) {
+        shape.missing = "revolved profile"
+        return
+    }
+    let frame = f.axis(data, f.link(data, id, 1))
+    let axis = f.link(data, id, 2)
+    let origin = f.point(data, f.link(data, axis, 0))
+    let spin = f.heading(data, f.link(data, axis, 1), v3(0.0, 1.0, 0.0))
+    let sweep = f.real(data, id, 3) * f.angle
+    let steps = std.num.max(2u64, std.f64.ceil(16.0 * sweep.abs() / REF_TURN_FULL).to_u64())
+    for ring in rings {
+        let n = ring.len().to_u32()
+        let base = shape.surface.points.len().to_u32()
+        for s in 0..steps + 1 {
+            let t = sweep * s.to_f64() / steps.to_f64()
+            let c = std.f64.cos(t)
+            let sn = std.f64.sin(t)
+            for p in ring {
+                let d = v3_sub(v3(p.x, p.y, 0.0), origin)
+                let turned = v3_add(v3_add(v3_scale(d, c), v3_scale(v3_cross(spin, d), sn)), v3_scale(spin, v3_dot(spin, d) * (1.0 - c)))
+                shape.surface.points.push(frame.apply(v3_add(origin, turned)))
+            }
+        }
+        for s in 0..steps.to_u32() {
+            for k in 0..n {
+                let j = (k + 1u32) % n
+                let a = base + s * n
+                let b = a + n
+                for index in [a + k, a + j, b + j, a + k, b + j, b + k] { shape.surface.tris.push(index) }
+            }
+        }
+    }
+}
+
+pub fn RefFile.solid(f: RefFile, data: [u8], id: u64, mut shape: RefShape, depth: u64) {
+    if depth > REF_DEPTH {
+        shape.missing = "geometry nests too deeply"
+        return
+    }
+    let kind = f.table.kind(id)
+    if kind == K_EXTRUDED {
+        ref_extrude(f, data, id, mut shape)
+    } else if kind == K_BREP {
+        ref_shell(f, data, f.link(data, id, 0), mut shape.surface)
+    } else if kind == K_FACE_MODEL || kind == K_SHELL_MODEL {
+        for shell in ref_refs(data, f.field(data, id, 0)) { ref_shell(f, data, shell, mut shape.surface) }
+    } else if kind == K_SHELL {
+        ref_shell(f, data, id, mut shape.surface)
+    } else if kind == K_TRIANGLES || kind == K_POLYGONS {
+        ref_faceset(f, data, id, mut shape.surface)
+    } else if kind == K_SWEPT_DISK {
+        ref_sweep(f, data, id, mut shape.surface)
+    } else if kind == K_REVOLVED {
+        ref_revolve(f, data, id, mut shape)
+    } else if kind == K_BOOLEAN {
+        let op = f.field(data, id, 0)
+        if ref_is(data, op, ".UNION.") {
+            let second = RefShape {}
+            f.solid(data, f.link(data, id, 1), mut shape, depth + 1)
+            ref_unbox(mut shape)
+            f.solid(data, f.link(data, id, 2), mut second, depth + 1)
+            ref_unbox(mut second)
+            let base = shape.surface.points.len().to_u32()
+            for p in second.surface.points { shape.surface.points.push(p) }
+            for i in second.surface.tris { shape.surface.tris.push(base + i) }
+            return
+        }
+        f.solid(data, f.link(data, id, 1), mut shape, depth + 1)
+        let cutter = f.link(data, id, 2)
+        if ref_is(data, op, ".DIFFERENCE.") && f.table.kind(cutter) == K_HALFSPACE {
+            let plane = f.link(data, cutter, 0)
+            if f.table.kind(plane) != K_PLANE {
+                shape.partial = "clipping by a curved surface not applied"
+                return
+            }
+            let at = f.axis(data, f.link(data, plane, 0))
+            let keep = if ref_is(data, f.field(data, cutter, 1), ".T.") { 1.0 } else { -1.0 }
+            ref_unbox(mut shape)
+            ref_clip(mut shape.surface, at.o, v3_scale(at.z, keep))
+        } else {
+            shape.partial = if f.table.kind(cutter) == K_BOUNDED_HALFSPACE { "bounded clipping not applied" } else { "boolean cut not applied" }
+        }
+    } else {
+        shape.missing = ref_type_name(data, f.table.at(id))
+    }
+}

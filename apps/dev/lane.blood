@@ -1,0 +1,217 @@
+namespace dev
+
+priv const RECIPE: str = "2"
+priv const WGPU_URL: str = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip"
+priv const WGPU_SHA: str = "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
+priv const MOUSE_URL: str = "https://github.com/anomalyco/blood/compare/021e3302e3bb1f4f415061eff9b15635bac7048b...1a83d96128ae1e6af56cc71faaab805f63843c99.diff"
+priv const MOUSE_SHA: str = "39c7c236e9f3e932cb5a9113b3f362f4c2b92df52e4975960a3e577e27822236"
+
+pub struct Paths { tree: str, root: str, cache: str, state: str }
+
+priv struct Package { hash: str, path: str }
+
+priv struct Lane { dir: str, lock: std.os.Fd }
+
+priv fn lane_close(move lane: Lane) needs { std.sys.Fs } {
+    let Lane { lock, .. } = move lane
+    std.sys.Fs.close_quiet(move lock)
+}
+
+priv fn find_tree(from: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = from.clone()
+    loop {
+        if there("$dir/.devbase") || (there("$dir/package.lock") && there("$dir/apps")) { return .Some(move dir) }
+        let up = parent_of(dir)
+        if up == dir || up == "." { return .None }
+        dir = move up
+    }
+}
+
+priv fn paths_at(tree: str) -> Paths needs { std.sys.Env, std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let home = env_or("HOME", "/tmp")
+    let cache = "${env_or("XDG_CACHE_HOME", "$home/.cache")}/hemaform-dev"
+    let states = "${env_or("XDG_STATE_HOME", "$home/.local/state")}/hemaform-dev"
+    let root = tree.clone()
+    if there("$tree/.devbase") {
+        let base = read_base(tree)?
+        root = base.root.clone()
+    }
+    let key = std.bytes.of_str(root)
+    let tag = hash_of(key.view_of())
+    Paths { tree: tree.clone(), root, cache, state: "$states/${tag[0..12]}" }
+}
+
+priv fn paths_here() -> Paths needs { std.sys.Env, std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let cwd = std.path.resolve(".")?
+    let .Some(tree) = find_tree(cwd) else { return stop("Run this inside the Hemaform repository")? }
+    paths_at(tree)?
+}
+
+priv fn lane_dir(p: Paths, name: str) -> str {
+    let key = std.bytes.of_str(p.tree)
+    let tag = hash_of(key.view_of())
+    "${p.cache}/lanes/${tag[0..12]}-$name"
+}
+
+priv fn locked_packages(text: str) -> Vec<Package> {
+    let out: Vec<Package> = []
+    let hash = ""
+    for line in text.lines() {
+        let entry = line.trim()
+        if entry.starts_with("hash: \"blake3:") { hash = entry[14..entry.len() - 1].clone() }
+        if entry.starts_with("path: \"") && hash != "" {
+            out.push(Package { hash: std.mem.replace(mut hash, ""), path: entry[7..entry.len() - 1].clone() })
+        }
+    }
+    move out
+}
+
+priv fn package_store(p: Paths, source: str, hash: str) -> Option<str> needs { std.sys.Fs } {
+    for base in [source.clone(), p.root.clone()] {
+        let at = "$base/.blood/pkgs/$hash"
+        if there(at) { return .Some(move at) }
+    }
+    .None
+}
+
+priv fn blood_pkg(p: Paths, verb: str, dir: str) needs { std.sys.Fs, std.sys.Process } fails { Stop, std.sys.IoError } {
+    let lock = lock_file("${p.cache}/pkg.lock")?
+    let failed = try { let _ = must(["blood", "pkg", verb.clone()], dir)?; "" } catch {
+        Stop.Why { text } => text.clone(),
+        std.sys.IoError { kind, path } => "${kind.message()}: $path",
+    }
+    std.sys.Fs.close_quiet(move lock)
+    if failed != "" { stop<()>(failed)? }
+}
+
+priv fn packages_ready(p: Paths, source: str, packages: [Package]) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let missing = false
+    for pkg in packages { if package_store(p, source, pkg.hash).is_none() { missing = true } }
+    if missing {
+        say("Fetching the pinned SDK packages")
+        blood_pkg(p, "fetch", source)?
+    }
+    let out: Vec<str> = []
+    for pkg in packages {
+        let .Some(at) = package_store(p, source, pkg.hash) else { return stop("Missing SDK package ${pkg.path}")? }
+        out.push(move at)
+    }
+    move out
+}
+
+priv fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for entry in std.sys.Fs.list(from)? {
+        let source = "$from/${entry.name}"
+        let target = "$to/${entry.name}"
+        if entry.kind == .Dir { copy_tree(source, target)? }
+        else if entry.kind == .File {
+            let bytes = if is_test(entry.name) { [] } else { std.sys.Fs.read(source)? }
+            std.sys.Fs.write(target, bytes)?
+        }
+    }
+}
+
+priv fn edit_file(path: str, from: str, to: str) needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let text = read_string(path)
+    if !text.contains(from) { stop<()>("SDK adjustment no longer applies to $path: $from")? }
+    write_string(path, text.replace(from, to))?
+}
+
+priv fn sha256_file(path: str) -> str needs { std.sys.Fs } {
+    let .Some(bytes) = read_bytes(path) else { return "" }
+    let sha = std.crypto.Sha256.new()
+    sha.update(bytes.view_of())
+    let digest = sha.finish()
+    hex(digest[0..32])
+}
+
+priv fn download(p: Paths, url: str, sha: str, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let path = "${p.cache}/downloads/$name"
+    if sha256_file(path) == sha { return move path }
+    say("Downloading $name")
+    std.sys.Fs.make_dir_all("${p.cache}/downloads")?
+    let part = "$path.part"
+    let _ = must(["curl", "-fsSL", url.clone(), "-o", part.clone()], "")?
+    let got = sha256_file(part)
+    if got != sha { stop<()>("$name has SHA-256 $got, expected $sha")? }
+    std.sys.Fs.rename(part, path)?
+    move path
+}
+
+priv fn adjust_sdk(p: Paths, dir: str, mouse: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let ui_dir = "$dir/pkg/ui"
+    if mouse {
+        let patch = download(p, MOUSE_URL, MOUSE_SHA, "blood-299.diff")?
+        let _ = must(["git", "apply", "--include=pkg/ui/linux/*.c", "--include=pkg/ui/linux/*.h", "--include=pkg/ui/field/host.blood", patch.clone()], dir)?
+    }
+    let manifest = "$ui_dir/package.blood"
+    edit_file(manifest, "name: \"verify\"", "name: \"verify\", source: .Blood")?
+    edit_file(manifest, "\"linux/third_party\", \"mac\"]", "\"linux/third_party\", \"mac\", \"include\"]\n            lib_dirs: [\"lib\"]")?
+    let wayland = "$ui_dir/linux/wayland_linux.c"
+    edit_file(wayland, "if (memchr(str, '\\0', (size_t)size) != NULL) {", "{")?
+    edit_file(wayland, "xkb_keymap_new_from_string(s->xkb_ctx, str, ", "xkb_keymap_new_from_buffer(s->xkb_ctx, str, strnlen(str, (size_t)size), ")?
+    let shell = "$ui_dir/linux/shell_linux.c"
+    let held = "s->xkb_st ? xkb_mods(s->xkb_st) : 0u"
+    if mouse { edit_file(shell, ".kind = kind, .mods = mods, .a = clamp_fp16(x_pt)", ".kind = kind, .mods = mods | ($held), .a = clamp_fp16(x_pt)")? }
+    else { edit_file(shell, ".kind = kind, .a = clamp_fp16(x_pt)", ".kind = kind, .mods = $held, .a = clamp_fp16(x_pt)")? }
+    let zip = download(p, WGPU_URL, WGPU_SHA, "wgpu-native-29.0.1.1.zip")?
+    let _ = must(["unzip", "-q", "-o", zip.clone(), "include/*", "lib/libwgpu_native.a", "-d", ui_dir.clone()], "")?
+    std.sys.Fs.make_dir_all("$dir/pkg/trace/lib")?
+    let _ = std.sys.Fs.copy_file("$ui_dir/lib/libwgpu_native.a", "$dir/pkg/trace/lib/libwgpu_native.a")?
+}
+
+priv fn prepare(p: Paths, source: str, name: str, mouse: bool) -> Lane needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let dir = lane_dir(p, name)
+    let lock = lock_file("$dir.lock")?
+    let filled = try { fill(p, source, dir, mouse)?; true } catch {
+        Stop.Why { text } => {
+            std.sys.Fs.close_quiet(move lock)
+            fail Stop.Why { text: text.clone() }
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Fs.close_quiet(move lock)
+            fail std.sys.IoError { kind, path: path.clone() }
+        },
+    }
+    let _ = filled
+    Lane { dir, lock: move lock }
+}
+
+priv fn prune_lanes(p: Paths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lanes = "${p.cache}/lanes"
+    if !there(lanes) { return }
+    for entry in std.sys.Fs.list(lanes)? {
+        if entry.kind != .Dir { continue }
+        let tree = read_string("$lanes/${entry.name}/.tree")
+        if tree == "" || there(tree) { continue }
+        std.sys.Fs.remove_tree("$lanes/${entry.name}")?
+    }
+}
+
+priv fn fill(p: Paths, source: str, dir: str, mouse: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let lock_text = read_string("$source/package.lock")
+    let packages = locked_packages(lock_text)
+    let generated: Vec<str> = ["out", "pkg/trace/lib"]
+    for pkg in packages { generated.push(pkg.path.clone()) }
+    let marker = "$lock_text$RECIPE $mouse"
+    let marker_bytes = std.bytes.of_str(marker)
+    let stamp = hash_of(marker_bytes.view_of())
+    let fresh = read_string("$dir/.sdk") != stamp
+    std.sys.Fs.make_dir_all(dir)?
+    write_string("$dir/.tree", p.tree)?
+    if fresh {
+        prune_lanes(p)?
+        let stores = packages_ready(p, source, packages.view_of())?
+        try { std.sys.Fs.remove("$dir/.sdk")? } catch { std.sys.IoError { .. } => () }
+        if there("$dir/pkg") { std.sys.Fs.remove_tree("$dir/pkg")? }
+        for i in 0..packages.len() { copy_tree(stores[i], "$dir/${packages[i].path}")? }
+        adjust_sdk(p, dir, mouse)?
+        write_string("$dir/package.lock", lock_text)?
+    }
+    let done = mirror(source, dir, generated.view_of())?
+    if fresh || done.manifests {
+        blood_pkg(p, "lock", dir)?
+        write_string("$dir/.sdk", stamp)?
+    }
+}

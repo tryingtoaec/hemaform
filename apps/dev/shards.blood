@@ -1,0 +1,130 @@
+namespace dev
+
+priv const SHARD_FILES: u64 = 16
+priv const SHARD_WIDTH: u64 = 4
+
+@derive(std.Json)
+priv struct Slow { ms: u64, name: str }
+
+priv struct Verdict {
+    ok: bool = true,
+    passed: u64 = 0,
+    failed: u64 = 0,
+    shards: u64 = 0,
+    ms: u64 = 0,
+    detail: str = "",
+    slowest: Vec<Slow> = [],
+}
+
+priv fn sharded(files: [str]) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    if files.len() == 0 { return move out }
+    let current: Vec<str> = []
+    let group = ""
+    for f in files {
+        let dir = parent_of(f)
+        if current.len() > 0 && (current.len() >= SHARD_FILES || (files.len() > SHARD_FILES && dir != group)) {
+            out.push(std.mem.replace(mut current, []))
+        }
+        group = move dir
+        current.push(f.clone())
+    }
+    out.push(move current)
+    move out
+}
+
+priv fn failure_lines(text: str) -> str {
+    let kept = ""
+    for line in text.split("\n") {
+        if line.starts_with("refused ui.app") || line.starts_with("query-v2") || line.trim() == "" { continue }
+        if line.starts_with("slowest tests") { break }
+        kept.push(line)
+        kept.push("\n")
+    }
+    tail(kept, 40)
+}
+
+priv fn slow_lines(text: str, mut out: Vec<Slow>) {
+    let inside = false
+    for line in text.split("\n") {
+        if line.starts_with("slowest tests") { inside = true; continue }
+        if !inside { continue }
+        let entry = line.trim()
+        let at = std.text.find(entry, " ms  ") catch { std.NotFound {} => continue }
+        out.push(Slow { ms: parse_number(entry[..at], 0), name: entry[at + 5..entry.len()].clone() })
+    }
+}
+
+priv fn summary_line(text: str) -> str {
+    for line in text.split("\n") { if line.contains("picked=") { return line.clone() } }
+    ""
+}
+
+priv fn absorb(mut verdict: Verdict, files: [str], out: std.sys.Output) {
+    let summary = summary_line(out.stdout)
+    verdict.passed += number_after(summary, "passed=")
+    verdict.failed += number_after(summary, "failed=")
+    slow_lines(out.stdout, mut verdict.slowest)
+    let empty = number_after(summary, "picked=") == 0 && (out.stdout.contains("no matching tests") || out.stderr.contains("no matching tests"))
+    if succeeded(out) || empty { return }
+    verdict.ok = false
+    let names = ""
+    for f in files { names.push(" "); names.push(base_name(f)) }
+    if out.timed_out {
+        verdict.detail.push("TIMED OUT after ${seconds(out.elapsed_ms)}:$names\n")
+    } else {
+        let said = failure_lines(out.stdout)
+        let errors = failure_lines(out.stderr)
+        verdict.detail.push("FAILED:$names\n$said$errors")
+    }
+}
+
+priv fn run_tests(dir: str, files: [str], filter: str, timeout_s: u64) -> Verdict needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let started = now_ms()
+    let verdict = Verdict {}
+    let plan = sharded(files)
+    let commands: Vec<std.sys.Command> = []
+    for shard in plan {
+        let cmd = command(["blood", "test", "--slowest", "8"], dir)
+        for f in shard { std.sys.arg(mut cmd, f) }
+        if filter != "" { std.sys.arg(mut cmd, "-k"); std.sys.arg(mut cmd, filter) }
+        std.sys.timeout(mut cmd, timeout_s * 1000000000)
+        commands.push(move cmd)
+    }
+    if commands.len() > 0 {
+        let outputs = std.sys.run_batch(commands, SHARD_WIDTH)?
+        for i in 0..outputs.len() {
+            if outputs[i].stdout.contains("superseded K2 test selection") {
+                let again = std.sys.Process.run_status(commands[i])?
+                absorb(mut verdict, plan[i].view_of(), again)
+            } else {
+                absorb(mut verdict, plan[i].view_of(), outputs[i])
+            }
+        }
+    }
+    verdict.shards = plan.len()
+    verdict.slowest.sort_by { a, b => b.ms.cmp(a.ms) }
+    verdict.slowest.truncate(8)
+    verdict.ms = now_ms() - started
+    move verdict
+}
+
+priv fn run_check(dir: str, packages: [str], mut verdict: Verdict) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    if packages.len() == 0 { return }
+    let started = now_ms()
+    let cmd = command(["blood", "check"], dir)
+    for p in packages { std.sys.arg(mut cmd, p) }
+    let out = std.sys.Process.run_status(cmd)?
+    verdict.ms += now_ms() - started
+    if !succeeded(out) {
+        verdict.ok = false
+        let said = failure_lines(out.stdout)
+        let errors = failure_lines(out.stderr)
+        verdict.detail.push("CHECK FAILED:\n$said$errors")
+    }
+}
+
+priv fn verdict_line(v: Verdict) -> str {
+    let state = if v.ok { "PASS" } else { "FAIL" }
+    "$state ${v.passed} passed, ${v.failed} failed, ${v.shards} shards, ${seconds(v.ms)}"
+}

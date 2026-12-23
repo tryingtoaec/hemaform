@@ -1,11 +1,33 @@
 namespace studio
 
 priv const PHOTO_TICK_NS: i64 = 8000000
-priv const WATCH_NS: i64 = 400000000
-priv const PHOTO_WARM_NS: i64 = 40000000
+priv const WATCH_NS: u64 = 400000000
+priv const PHOTO_WARM_MS: u64 = 40
+priv const JOBS_WAIT_MS: u64 = 8
+priv const IDLE_WAIT_MS: u64 = 400
+priv const HIDDEN_WAIT_MS: u64 = 120
+priv const HIDDEN_AFTER: u64 = 4
 
-priv fn run_studio(move initial: Studio, mut job: ChatJob) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, trace.Gpu } {
-    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+priv struct Watched { at: u64 = 0, saved_at: u64 = 0, stamp: i64 = 0, size: u64 = 0, path: str = "" }
+
+priv fn watch_ready(s: Studio) -> bool {
+    s.path != "" && !s.dirty && s.grab is .None && s.note_grab is .None && s.sculpt.drag is .None && s.editing == "" && s.anchor is .None
+}
+
+priv fn watch_moved(s: Studio, mut seen: Watched) -> bool needs { std.sys.Fs } {
+    try {
+        let file = std.sys.Fs.stat(s.path)?
+        let fresh = seen.path != s.path
+        let moved = !fresh && (seen.stamp != file.modified.ns || seen.size != file.len)
+        if fresh { seen.path = s.path.clone() }
+        seen.stamp = file.modified.ns
+        seen.size = file.len
+        moved
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn run_studio(move initial: Studio, mut job: ChatJob) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.tasks.Tasks, trace.Gpu } {
+    let r = remote_runner()
     defer r.close()
     let s = move initial
     let cache = PhotoCache {}
@@ -13,16 +35,19 @@ priv fn run_studio(move initial: Studio, mut job: ChatJob) -> u8 needs { ui.Wind
     defer export_close(mut s)
     let ready: std.sync.Channel<Option<trace.Tracer>> = std.sync.Channel.new(1)
     let sink = ready.sink()
+    let wanted: std.sync.Channel<bool> = std.sync.Channel.new(1)
     defer {
         sink.release()
         ready.release()
+        wanted.release()
     }
     let inbox: std.sync.Channel<Job> = std.sync.Channel.new(0)
     let outbox: std.sync.Channel<JobResult> = std.sync.Channel.new(0)
     let code = scope {
-        let build = fork { photo_build(sink.share()) }
+        let build = fork { photo_build(wanted, sink.share()) }
         let draws = fork { jobs_worker(inbox, outbox) }
-        let code = studio_loop(mut r, mut s, mut cache, mut job, ready, inbox, outbox)
+        let code = studio_loop(mut r, mut s, mut cache, mut job, ready, wanted, inbox, outbox)
+        wanted.close()
         inbox.close()
         draws.join_ok()
         build.join_ok()
@@ -33,24 +58,29 @@ priv fn run_studio(move initial: Studio, mut job: ChatJob) -> u8 needs { ui.Wind
     code
 }
 
-priv fn studio_loop(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Studio, mut cache: PhotoCache, mut job: ChatJob, ready: std.sync.Channel<Option<trace.Tracer>>, inbox: std.sync.Channel<Job>, outbox: std.sync.Channel<JobResult>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, trace.Gpu } {
+priv fn studio_loop(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Studio, mut cache: PhotoCache, mut job: ChatJob, ready: std.sync.Channel<Option<trace.Tracer>>, wanted: std.sync.Channel<bool>, inbox: std.sync.Channel<Job>, outbox: std.sync.Channel<JobResult>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.tasks.Tasks, trace.Gpu } {
     let opened = false
     let branded = false
     let clean = true
     defer { if !clean { r.abort_turn() } }
+    let remote = remote_open(mut r, mut s)
+    defer remote_close(move remote)
+    let seen = Watched {}
+    let unshown: u64 = 0
+    let dog = watchdog_open()
 
     while !r.should_exit() {
         clean = false
         r.sh.clear()
-        photo_arrive(mut s, mut cache, ready)
-        if cache.warming { r.sh.every("warming", std.time.Duration { ns: PHOTO_WARM_NS }, .Refine) }
+        if opened {
+            photo_request(mut s, mut cache, wanted)
+            if photo_arrive(mut s, mut cache, ready) { r.invalidate(ui.app.MAIN) }
+        }
+        r.set_idle_wait_ms(if !(remote.listener is .None) { REMOTE_WAIT_MS } else if jobs_busy(s.jobs) { JOBS_WAIT_MS } else if cache.warming { PHOTO_WARM_MS } else { IDLE_WAIT_MS })
         r.sh.window(ui.app.MAIN, "Hemaform Studio", 1280.0, 820.0)
         r.sh.on_close(.FileEvent { event: .Quit })
         if files_pictures_pending(s) { r.sh.every("pictures", std.time.Duration { ns: PHOTO_TICK_NS }, .FileEvent { event: .Picture }) }
-        r.sh.every("autosave", std.time.Duration { ns: FILES_AUTOSAVE_NS }, .FileEvent { event: .Autosave })
-        if s.refining { r.sh.every("refine", std.time.Duration { ns: PHOTO_TICK_NS }, .Refine) }
-        r.sh.every("watch", std.time.Duration { ns: WATCH_NS }, .Watch)
-        if jobs_busy(s.jobs) { r.sh.every("jobs", std.time.Duration { ns: JOBS_TICK_NS }, .View { event: .Arrived }) }
+        if s.refining && unshown < HIDDEN_AFTER && (!s.photo_nav.dragging || quality_traces(quality(s))) { r.sh.every("refine", std.time.Duration { ns: PHOTO_TICK_NS }, .Refine) }
         r.reconcile_windows()
         if !opened {
             if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
@@ -83,7 +113,7 @@ priv fn studio_loop(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Studio, mut c
                         refresh_photo(mut s, mut lw.sh, mut cache, size)
                         files_upload(mut s, mut lw.sh, size.w, size.h)
                         jobs_collect(mut s, outbox)
-                        views_refresh(mut s, s.cam.mode == .Layout || (s.split && s.other == .Layout))
+                        views_refresh(mut s, shows(s, .Layout))
                         jobs_send(mut s.jobs, inbox)
                         views_upload(mut s, mut lw.sh)
                         draw(s, mut lw.session.scene.draft)
@@ -91,8 +121,10 @@ priv fn studio_loop(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Studio, mut c
                         let _ = lw.sh.set_min_size(736.0, 520.0)
                     }
                     pump = r.after_draw()
+                    watchdog_finish(mut dog)
                 }
                 .On { slot, msg } => {
+                    watchdog_start(mut dog, msg)
                     let sink = r.begin_on_any(slot)
                     match move msg {
                         .ExportEvent(event) => export_update(mut s, move event, mut sink),
@@ -106,6 +138,37 @@ priv fn studio_loop(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Studio, mut c
             }
         }
         clean = true
+        if r.find_slot(ui.app.MAIN) is .Some(ix) {
+            if move r.take_slot(ix) is .Some(lw) {
+                unshown = if lw.sh.has_pending_submit() { unshown + 1 } else { 0 }
+                r.restore_slot(ix, move lw)
+            }
+        }
+        if unshown >= HIDDEN_AFTER { ui.WindowHost.wait(HIDDEN_WAIT_MS) }
+        if jobs_busy(s.jobs) {
+            let before = s.jobs.received
+            jobs_collect(mut s, outbox)
+            jobs_send(mut s.jobs, inbox)
+            if s.jobs.received != before { r.invalidate(ui.app.MAIN) }
+        }
+        if s.look_dirty {
+            s.look_dirty = false
+            look_save(mut s)
+        }
+        let now = std.sys.Clock.now()
+        if now - seen.at >= WATCH_NS {
+            seen.at = now
+            if watch_moved(s, mut seen) && watch_ready(s) {
+                let cmds = ui.Cmds.new<Msg>()
+                handle(mut s, mut cmds, mut job, .Watch)
+                r.invalidate(ui.app.MAIN)
+            }
+        }
+        if now - seen.saved_at >= FILES_AUTOSAVE_NS.to_u64() {
+            seen.saved_at = now
+            files_autosave(mut s)
+        }
+        if remote_turn(mut remote, mut r, mut s, cache) { return 0u8 }
     }
     0u8
 }

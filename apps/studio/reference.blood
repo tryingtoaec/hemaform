@@ -1,0 +1,469 @@
+namespace studio
+
+priv const REFERENCE_LIMIT: u64 = 50000000
+priv const REFERENCE_BAR: f32 = 44.0
+priv const REFERENCE_TICK_NS: i64 = 16000000
+priv const REFERENCE_INK: u32 = 0x101010
+priv const REFERENCE_MOVING: u64 = 921600
+
+@derive(Eq, Copy)
+priv enum ReferenceMode { Orbit, Plan, Section }
+
+priv enum ReferenceMsg {
+    Tick,
+    Quit,
+    Show { mode: ReferenceMode },
+    Step { up: bool },
+    Pan,
+    Cancel,
+    Fit,
+    Down { x: f32, y: f32 },
+    Drag { x: f32, y: f32, width: f32, height: f32 },
+    Up { x: f32, y: f32 },
+    Wheel { dy: f32 },
+}
+
+priv struct ReferenceView {
+    name: str,
+    model: hemaform.RefModel = hemaform.RefModel {},
+    mode: ReferenceMode = .Orbit,
+    level: u32 = 0,
+    yaw: f32 = 0.9,
+    pitch: f32 = 0.45,
+    zoom: f32 = 1.0,
+    pan_x: f32 = 0.0,
+    pan_y: f32 = 0.0,
+    center: hemaform.R3 = hemaform.R3 { x: 0.0, y: 0.0, z: 0.0 },
+    size: hemaform.R3 = hemaform.R3 { x: 1000.0, y: 1000.0, z: 1000.0 },
+    panning: bool = false,
+    held: bool = false,
+    moved: bool = false,
+    last_x: f32 = 0.0,
+    last_y: f32 = 0.0,
+    chosen: u32 = 0,
+    picked: str = "",
+    status: str = "Reading",
+    loading: bool = true,
+    cached: bool = false,
+    framed: bool = false,
+    dirty: bool = true,
+    frame_ms: u64 = 0,
+    loaded_ms: u64 = 0,
+    width: u64 = 0,
+    height: u64 = 0,
+    shown_width: u64 = 0,
+    shown_height: u64 = 0,
+}
+
+priv fn reference_big(path: str) -> bool needs { std.sys.Fs } {
+    if !files_lower_ends(path, ".ifc") { return false }
+    let size = try {
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        let n = std.ReadMap.len(map)
+        std.ReadMap.close(move map) catch { _ => () }
+        n
+    } catch { std.sys.IoError { .. } => 0u64 }
+    size > REFERENCE_LIMIT
+}
+
+priv fn reference_launch(path: str) -> () needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(std.sys.Process.self_path()?)
+    std.sys.arg(mut command, path)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    options.stderr = .Null
+    options.detached = true
+    let child = std.sys.spawn_io(command, options)?
+    match child.detach() {
+        .Ok(_) => (),
+        .Err(failed) => {
+            let std.sys.IoDetachError { child, .. } = move failed
+            child.abort()
+        },
+    }
+}
+
+priv fn reference_key(data: [u8]) -> str needs { std.tasks.Tasks } {
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < data.len() {
+        starts.push(at)
+        at += 4194304
+    }
+    let sums = std.tasks.par_map(starts.view_of(), |from| std.hash.crc32(data[from..std.num.min(data.len(), from + 4194304)]))
+    let h: u64 = 14695981039346656037
+    for s in sums { h = (h ^ s.to_u64()).wrapping_mul(1099511628211) }
+    "${data.len()}-$h.hfref"
+}
+
+priv fn reference_cache_dir() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if base == "" { base = std.path.join(std.sys.Env.var("HOME") ?? ".", ".cache") }
+    std.path.join(base, "hemaform/ifc")
+}
+
+priv fn reference_cached(path: str) -> Option<hemaform.RefModel> needs { std.sys.Fs } {
+    try {
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        defer std.ReadMap.close(move map) catch { _ => () }
+        Option.Some(hemaform.ref_cache_model(std.ReadMap.view_of(map))?)
+    } catch { std.sys.IoError { .. } | std.Malformed {} => .None }
+}
+
+priv fn reference_store(dir: str, path: str, model: hemaform.RefModel) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let partial = "$path.partial"
+        std.sys.Fs.write(partial, hemaform.ref_cache_bytes(model))?
+        std.sys.Fs.rename(partial, path)?
+    } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn reference_read(data: [u8], progress: hemaform.RefProgress, parts: std.sync.Channel<hemaform.RefModel>, finished: std.sync.Channel<str>) needs { std.tasks.Tasks } {
+    let message = ""
+    try { hemaform.ref_load(data, progress, parts)? } catch {
+        hemaform.RefError.Duplicate { id } => { message = "record #$id is defined twice" },
+        hemaform.RefError.NotStep => { message = "not a STEP physical file" },
+        hemaform.RefError.Truncated => { message = "the file is truncated" },
+        hemaform.RefError.Large => { message = "the file is too large" },
+        hemaform.RefError.Units => { message = "no supported length unit" },
+        hemaform.RefError.Cancelled => { message = "cancelled" },
+    }
+    let _ = finished.send(message)
+}
+
+priv fn reference_fit(mut s: ReferenceView) {
+    let (lo, hi) = s.model.bounds()
+    s.center = hemaform.R3 { x: (lo.x + hi.x) / 2.0, y: (lo.y + hi.y) / 2.0, z: (lo.z + hi.z) / 2.0 }
+    s.size = hemaform.R3 { x: hi.x - lo.x, y: hi.y - lo.y, z: hi.z - lo.z }
+    s.zoom = 1.0
+    s.pan_x = 0.0
+    s.pan_y = 0.0
+    s.dirty = true
+}
+
+priv fn reference_camera(s: ReferenceView) -> hemaform.RefCamera {
+    let w = s.width.to_f32()
+    let h = s.height.to_f32()
+    let center = hemaform.R3 { x: s.center.x + s.pan_x, y: s.center.y + s.pan_y, z: s.center.z }
+    match s.mode {
+        .Orbit => {
+            let span = std.f32.max(s.size.x, std.f32.max(s.size.y, s.size.z))
+            hemaform.ref_orbit(center, s.yaw, s.pitch, span * 1.9 / s.zoom, s.height)
+        },
+        .Plan => {
+            let scale = 0.9 * std.f32.min(w / std.f32.max(s.size.x, 1.0), h / std.f32.max(s.size.y, 1.0))
+            let level = if s.level.to_u64() < s.model.levels.len() { s.model.levels[s.level.to_u64()].elevation } else { 0.0 }
+            hemaform.ref_plan_camera(center, level + 1200.0, scale * s.zoom)
+        },
+        .Section => {
+            let scale = 0.9 * std.f32.min(w / std.f32.max(s.size.x, 1.0), h / std.f32.max(s.size.z, 1.0))
+            hemaform.ref_section_camera(center, true, s.center.y + s.pan_y, scale * s.zoom)
+        },
+    }
+}
+
+priv fn reference_frame(mut s: ReferenceView, mut pixels: Vec<hemaform.RefPixel>, mut rgba: Vec<u8>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let started = std.sys.Clock.now()
+    let width = s.width
+    let height = s.height
+    let shrink = s.held && s.moved && width * height > REFERENCE_MOVING
+    if shrink {
+        s.width = width * 2 / 3
+        s.height = height * 2 / 3
+    }
+    let camera = reference_camera(s)
+    hemaform.ref_draw(s.model, camera, s.width, s.height, mut pixels, if s.held { 1.4 } else { 0.8 }, .None)
+    if s.mode != .Orbit {
+        let lines = hemaform.ref_slice(s.model, if s.mode == .Plan { 2u32 } else { 1u32 }, if s.mode == .Plan { camera.eye.z } else { camera.eye.y }, .None)
+        hemaform.ref_ink(mut pixels, s.width, s.height, camera, lines.view_of(), REFERENCE_INK)
+    }
+    hemaform.ref_rgba(pixels.view_of(), s.width, mut rgba, s.chosen)
+    s.shown_width = s.width
+    s.shown_height = s.height
+    s.width = width
+    s.height = height
+    s.frame_ms = (std.sys.Clock.now() - started) / 1000000
+}
+
+priv fn reference_pick(mut s: ReferenceView, pixels: [hemaform.RefPixel], x: f32, y: f32) {
+    if !(x >= 0.0 && y >= 0.0 && x < s.width.to_f32() && y < s.height.to_f32()) { return }
+    let at = y.to_u64() * s.width + x.to_u64()
+    if at >= pixels.len() { return }
+    let hit = pixels[at].hit
+    s.chosen = hit
+    s.picked = ""
+    s.dirty = true
+    if hit == 0u32 || hit.to_u64() > s.model.places.len() { return }
+    let place = s.model.places[hit.to_u64() - 1]
+    let product = s.model.products[place.product.to_u64()]
+    let level = if place.level.to_u64() < s.model.levels.len() { s.model.levels[place.level.to_u64()].name.clone() } else { "" }
+    s.picked = "${s.model.classes[product.class.to_u64()]} #${product.id} on $level"
+}
+
+priv fn reference_update(mut s: ReferenceView, msg: ReferenceMsg, progress: hemaform.RefProgress, pixels: [hemaform.RefPixel]) {
+    match msg {
+        .Tick | .Quit => {},
+        .Show { mode } => {
+            s.mode = mode
+            s.zoom = 1.0
+            s.pan_x = 0.0
+            s.pan_y = 0.0
+            s.chosen = 0
+            s.picked = ""
+            s.dirty = true
+        },
+        .Step { up } => {
+            let count = s.model.levels.len().to_u32()
+            if up && s.level + 1u32 < count { s.level += 1u32 }
+            if !up && s.level > 0u32 { s.level -= 1u32 }
+            s.mode = .Plan
+            s.dirty = true
+        },
+        .Pan => s.panning = !s.panning,
+        .Cancel => progress.stop(),
+        .Fit => reference_fit(mut s),
+        .Down { x, y } => {
+            s.held = true
+            s.moved = false
+            s.last_x = x
+            s.last_y = y
+        },
+        .Drag { x, y, width, height } => {
+            if !s.held { return }
+            let dx = x - s.last_x
+            let dy = y - s.last_y
+            if !s.moved && dx * dx + dy * dy < 9.0 { return }
+            s.moved = true
+            s.last_x = x
+            s.last_y = y
+            if s.mode == .Orbit && !s.panning {
+                s.yaw -= dx * 0.008
+                s.pitch = std.num.clamp(s.pitch + dy * 0.006, -1.4f32, 1.5f32)
+            } else {
+                let camera = reference_camera(s)
+                let span = std.f32.max(s.size.x, std.f32.max(s.size.y, s.size.z))
+                let per = if camera.ortho { 1.0 / camera.focal } else { span * 1.9 / s.zoom / camera.focal }
+                s.pan_x -= (camera.right.x * dx - camera.up.x * dy) * per
+                s.pan_y -= (camera.right.y * dx - camera.up.y * dy) * per
+                s.center.z -= (camera.right.z * dx - camera.up.z * dy) * per
+            }
+            s.dirty = true
+        },
+        .Up { x, y } => {
+            if s.held && !s.moved { reference_pick(mut s, pixels, x, y) }
+            s.held = false
+            s.dirty = true
+        },
+        .Wheel { dy } => {
+            s.zoom = std.num.clamp(s.zoom * (if dy > 0.0 { 0.85f32 } else { 1.18 }), 0.05f32, 200.0f32)
+            s.dirty = true
+        },
+    }
+}
+
+priv fn reference_draw(s: ReferenceView, progress: hemaform.RefProgress, mut v: ui.View<ReferenceMsg>, image: ui.ImageId, size: ui.Size) {
+    let page = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x101114, 1.0)) })
+    let text = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xececef, 1.0)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let button = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x26272c, 1.0)), color: .Some(ui.Color.from_rgb(0xececef, 1.0)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let chosen = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x3a5bd9, 1.0)), color: .Some(ui.Color.from_rgb(0xffffff, 1.0)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let level = if s.level.to_u64() < s.model.levels.len() { s.model.levels[s.level.to_u64()].name.clone() } else { "" }
+    let done = progress.done.load(std.sync.Ordering.Relaxed)
+    let total = progress.total.load(std.sync.Ordering.Relaxed)
+    let state = if s.loading { "Loading $done of $total elements, ${s.model.levels.len()} levels" }
+        else if s.status != "" { "${s.status}. ${s.model.shown} elements shown" }
+        else if s.cached { "${s.model.shown} elements from cache in ${s.loaded_ms} ms" }
+        else { "${s.model.shown} of ${s.model.total} elements in ${s.loaded_ms} ms" }
+    v.col("reference", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, style: page }) { mut v =>
+        v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: REFERENCE_BAR } }) { mut v =>
+            v.button_box("orbit", "3D", .Fixed(48.0), .Fixed(32.0), if s.mode == .Orbit { chosen } else { button }, .Show { mode: .Orbit })
+            v.button_box("plan", "Plan", .Fixed(56.0), .Fixed(32.0), if s.mode == .Plan { chosen } else { button }, .Show { mode: .Plan })
+            v.button_box("section", "Section", .Fixed(72.0), .Fixed(32.0), if s.mode == .Section { chosen } else { button }, .Show { mode: .Section })
+            v.button_box("lower", "Level −", .Fixed(72.0), .Fixed(32.0), button, .Step { up: false })
+            v.button_box("upper", "Level +", .Fixed(72.0), .Fixed(32.0), button, .Step { up: true })
+            v.button_box("pan", "Pan", .Fixed(48.0), .Fixed(32.0), if s.panning { chosen } else { button }, .Pan)
+            v.button_box("fit", "Fit", .Fixed(48.0), .Fixed(32.0), button, .Fit)
+            if s.loading { v.button_box("cancel", "Cancel", .Fixed(72.0), .Fixed(32.0), button, .Cancel) }
+            v.text("state", "  $state", text)
+            if s.mode == .Plan { v.text("level", "  Level $level", text) }
+            if s.picked != "" { v.text("picked", "  ${s.picked}", text) }
+            v.text("speed", "  ${s.frame_ms} ms", text)
+        }
+        if !image.is_none() {
+            v.image("model", ui.Size { w: size.w, h: std.f32.max(size.h - REFERENCE_BAR, 1.0) }, image)
+            v.on_input { move e =>
+                let x = e.x - e.rect.x
+                let y = e.y - e.rect.y
+                match move e.kind {
+                    .Down { .. } => .Send(.Down { x, y }),
+                    .Move => .Send(.Drag { x, y, width: e.rect.w, height: e.rect.h }),
+                    .Up { .. } => .Send(.Up { x, y }),
+                    .Cancel => .Send(.Up { x: -1.0, y: -1.0 }),
+                    .Wheel { dy, .. } => if dy == 0.0 { .Pass } else { .Send(.Wheel { dy }) },
+                    _ => .Pass,
+                }
+            }
+        }
+    }
+}
+
+priv fn reference_viewer(path: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let started = std.sys.Clock.now()
+    let opened = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))
+    let map = match move opened {
+        .Ok(found) => move found,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("Cannot read $path")
+            return 2
+        },
+    }
+    defer std.ReadMap.close(move map) catch { _ => () }
+    let data = std.ReadMap.view_of(map)
+    let dir = reference_cache_dir()
+    let cache = std.path.join(dir, reference_key(data))
+    let s = ReferenceView { name: files_base(path) }
+    let parts: std.sync.Channel<hemaform.RefModel> = std.sync.Channel.new(0)
+    let progress = hemaform.RefProgress.new()
+    let finished: std.sync.Channel<str> = std.sync.Channel.new(0)
+    if reference_cached(cache) is .Some(found) {
+        s.model = move found
+        s.cached = true
+        s.loading = false
+        s.status = ""
+        s.loaded_ms = (std.sys.Clock.now() - started) / 1000000
+        reference_fit(mut s)
+    }
+    let cached = s.cached
+    let code = scope {
+        let reader = fork { if !cached { reference_read(data, progress, parts, finished) } }
+        let code = reference_loop(mut s, progress, parts, finished, started, dir, cache)
+        progress.stop()
+        reader.join_ok()
+        code
+    }
+    finished.release()
+    parts.release()
+    code
+}
+
+priv fn reference_loop(
+    mut s: ReferenceView, progress: hemaform.RefProgress, parts: std.sync.Channel<hemaform.RefModel>, finished: std.sync.Channel<str>,
+    started: u64, dir: str, cache: str,
+) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let r = ui.app.Runner.open<ui.app.Main, ReferenceMsg>()
+    defer r.close()
+    let pixels: Vec<hemaform.RefPixel> = []
+    let rgba: Vec<u8> = []
+    let image = ui.ImageId.none()
+    let opened = false
+    let clean = true
+    let arrived = false
+    let code: u8 = 0
+    defer { if !clean { r.abort_turn() } }
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, "${s.name} — Hemaform reference", 1280.0, 820.0)
+        r.sh.on_close(.Quit)
+        if s.loading { r.sh.every("load", std.time.Duration { ns: REFERENCE_TICK_NS }, .Tick) }
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) {
+                clean = true
+                code = 2
+                break
+            }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        let quit = false
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { quit = true; break }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        let size = ui.Size { w: lw.session.scene.draft.width(), h: lw.session.scene.draft.height() }
+                        let received = false
+                        for _ in 0..4u64 {
+                            let part = parts.try_recv()
+                            match move part {
+                                .Ok(found) => {
+                                    s.model.absorb(move found)
+                                    received = true
+                                },
+                                .Err(_) => break,
+                            }
+                        }
+                        if received {
+                            if !arrived || !s.framed {
+                                reference_fit(mut s)
+                                arrived = true
+                                s.framed = s.model.places.len() > 500
+                            }
+                            s.dirty = true
+                        }
+                        if s.loading && !received {
+                            let ended = finished.try_recv()
+                            if ended is .Ok(message) {
+                                loop {
+                                    let part = parts.try_recv()
+                                    match move part {
+                                        .Ok(found) => s.model.absorb(move found),
+                                        .Err(_) => break,
+                                    }
+                                }
+                                s.status = message.clone()
+                                s.loading = false
+                                s.loaded_ms = (std.sys.Clock.now() - started) / 1000000
+                                reference_fit(mut s)
+                                if s.status == "" { reference_store(dir, cache, s.model) }
+                            }
+                        }
+                        let width = std.f32.max(size.w, 64.0).to_u64()
+                        let height = std.f32.max(size.h - REFERENCE_BAR, 64.0).to_u64()
+                        if width != s.width || height != s.height {
+                            s.width = width
+                            s.height = height
+                            s.dirty = true
+                        }
+                        if s.dirty && !s.model.places.is_empty() {
+                            reference_frame(mut s, mut pixels, mut rgba)
+                            image = lw.sh.replace_image(image, rgba.view_of(), s.shown_width, s.shown_height)
+                            s.dirty = false
+                        }
+                        reference_draw(s, progress, mut lw.session.scene.draft, image, size)
+                        let _ = lw.sh.set_min_size(800.0, 500.0)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    match move msg {
+                        .Quit => sink.quit(),
+                        other => reference_update(mut s, other, progress, pixels.view_of()),
+                    }
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => pump = .Done,
+            }
+        }
+        clean = true
+        if quit { break }
+    }
+    progress.stop()
+    code
+}

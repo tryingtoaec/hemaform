@@ -42,6 +42,16 @@ The last two arguments are width in pixels (64â€“4096) and samples per pixel (1â
 
 Set `eye` and `target` in millimetres, `lens` in 35 mm equivalent focal length, and `sun` to a direction above the horizon. The camera keeps vertical lines straight. `finishes` assigns materials by element ID. `site` adds boxes and `rails` adds glass guards to the image only. These do not change the building or its quantities.
 
+## Generate the Burj Khalifa
+
+```sh
+./hemaform example burj > examples/burj.json
+./hemaform example burj scene lake > examples/burj.scene.json
+./hemaform building examples/burj.json render examples/burj.scene.json 2560 40 > burj.png
+```
+
+Sources and inferred dimensions are in [examples/burj.md](examples/burj.md). Other scenes are `base`, `scale`, `street` and `section`; `section` renders the cut model from `./hemaform example burj section`. Run from the repository root.
+
 ## Export IFC4
 
 ```sh
@@ -62,6 +72,8 @@ The file contains storeys, typed walls, slabs, roofs, stairs and furniture, quan
 ```
 
 Files exported by Hemaform come back unchanged. For other files, import keeps what fits the model exactly, approximates the rest with straight walls, plates and boxes, and lists every loss on stderr. Pipes, ducts and rebar are not imported. Add `--round` to move faces that fall between millimetres by up to 0.5 mm.
+
+Studio opens IFC files over 50 MB, or any IFC as `./studio model.ifc reference`, in a read-only reference view with 3D, plan, section and picking. It draws pipes, ducts and BREP geometry, never writes the source file and caches the tessellated model under `$XDG_CACHE_HOME/hemaform/ifc`. `./hemaform reference model.ifc` prints load and frame times with everything it could not draw; `./hemaform reference bench` checks them against budgets on a generated 300 MB file.
 
 ## Connect an agent
 
@@ -156,3 +168,15 @@ done
 cp "$dir/studio" ./studio
 ./studio house.json
 ```
+
+## Development tools
+
+Build the tool once with `blood pkg fetch` and `blood build dev.main --release -o dev`, then:
+
+- `./dev build [studio|hemaform] [--wip|--from REV]` runs the whole Linux recipe and installs the binaries. It needs curl, unzip, tar and git.
+- `./dev test` runs the tests affected by your changes; `--all` runs every test in shards.
+- `./dev gate start DIR` copies the tree. Edit there, then `./dev gate submit PATHS... --message TEXT` checks the change and writes it back, or reports a conflict. See also `gate rebase`, `gate log` and `gate undo ID`.
+- `./dev drive [SCRIPT...]` runs Studio headless from `apps/dev/scripts`. `--update` records new golden images.
+- `./dev watch` rebuilds on save and restarts a Studio started with `--control`.
+- `./dev perf [--base REV]` prints only the benchmarks that moved.
+- `./dev status` shows tree health and recent results.

@@ -1,0 +1,575 @@
+namespace studio
+
+priv const ASSEMBLY_PREVIEW_W: f32 = 460.0
+priv const ASSEMBLY_PREVIEW_H: f32 = 440.0
+
+pub struct AssemblyEditor {
+    open: bool = false,
+    draft: Option<hemaform.Assembly> = .None,
+    layer: u64 = 0,
+    editing: str = "",
+    text: str = "",
+    notice: str = "",
+}
+
+@derive(Copy, Eq)
+pub enum WallTop { Storey, Above, Fixed, Attached }
+
+pub enum AssemblyEvent {
+    Open,
+    Close,
+    Pick { project: bool, index: u64 },
+    Layer { index: u64 },
+    AddLayer,
+    RemoveLayer,
+    MoveLayer { delta: i64 },
+    Function { value: hemaform.LayerFunction },
+    Material { name: str },
+    Step { field: str, delta: i64 },
+    Type { field: str, text: str },
+    Wrap,
+    Save,
+    Duplicate,
+    Drop,
+    Assign,
+    Line { line: hemaform.LocationLine },
+    Flip,
+    Top { top: WallTop },
+    Curve { delta: i64 },
+    Straighten,
+}
+
+priv enum WallChange {
+    Put { next: hemaform.Assembly },
+    Drop { id: u64 },
+    Assign { ids: Vec<u64>, id: u64 },
+    Side { ids: Vec<u64>, line: Option<hemaform.LocationLine> },
+    Top { ids: Vec<u64>, top: WallTop },
+    Rise { ids: Vec<u64>, field: str, value: i64 },
+    Curve { ids: Vec<u64>, delta: i64, straight: bool },
+    Material { next: hemaform.Material },
+}
+
+priv fn assembly_walls(b: hemaform.Building, ids: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in ids {
+        if b.element(id) is .Some(element) && (element is .Wall(_) || element is .Angled(_)) { out.push(id) }
+    }
+    out
+}
+
+priv fn assembly_hosts(b: hemaform.Building, ids: [u64], kind: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in ids {
+        let .Some(element) = b.element(id) else { continue }
+        let found = match element {
+            .Wall(_) | .Angled(_) => "wall",
+            .Plate(p) => if p.roof { "roof" } else { "slab" },
+            .Outline(p) => if p.roof { "roof" } else { "slab" },
+            .Pitched(_) => "roof",
+            _ => "",
+        }
+        if found == kind { out.push(id) }
+    }
+    out
+}
+
+priv fn wall_rise_of(b: hemaform.Building, id: u64) -> (Option<hemaform.WallRise>, Option<hemaform.WallBuild>, u64, i64) {
+    if b.element(id) is .Some(element) {
+        match element {
+            .Wall(w) => return (w.rise, w.build, w.level, 0),
+            .Angled(w) => return (w.rise, w.build, w.level, w.bulge ?? 0),
+            _ => {},
+        }
+    }
+    (.None, .None, 0, 0)
+}
+
+priv fn wall_topped(b: hemaform.Building, id: u64, top: WallTop) -> Option<hemaform.WallRise> fails { hemaform.BuildingError } {
+    let (rise, _, level, _) = wall_rise_of(b, id)
+    let next = rise ?? hemaform.WallRise {}
+    next.height = .None
+    next.upto = .None
+    next.offset = .None
+    next.attach = .None
+    let storey = sheet_level(b, level)
+    let .Some(own) = storey else { fail .MissingLevel }
+    match top {
+        .Storey => {},
+        .Fixed => next.height = .Some(if b.host_band(id) is .Some(band) { band.height } else { own.height }),
+        .Above => {
+            let above: Option<hemaform.Level> = .None
+            for l in b.levels {
+                if l.elevation > own.elevation && (above is .None || above is .Some(found) && l.elevation < found.elevation) { above = .Some(l) }
+            }
+            let .Some(upper) = above else { fail .MissingLevel }
+            next.upto = .Some(upper.id)
+        },
+        .Attached => {
+            let target: u64 = 0
+            let cursor: u64 = 0
+            let (from, to) = if b.element(id) is .Some(element) && wall_seg(element) is .Some(g) {
+                (hemaform.P2 { x: (g.ax + g.bx) * 0.5, y: (g.ay + g.by) * 0.5 }, own.elevation)
+            } else {
+                (hemaform.P2 { x: 0.0, y: 0.0 }, own.elevation)
+            }
+            if b.pitched is .Some(roofs) {
+                for r in roofs {
+                    if r.level == level && hemaform.ring_contains(b.ring_of(.Pitched(r.clone()), mut cursor).view_of(), from) { target = r.id }
+                }
+            }
+            if target == 0 {
+                for p in b.plates {
+                    if p.level == level && p.roof && hemaform.ring_contains(b.ring_of(.Plate(p), mut cursor).view_of(), from) { target = p.id }
+                }
+            }
+            if target == 0 && b.outlines is .Some(plates) {
+                for p in plates {
+                    if p.level == level && p.roof && hemaform.ring_contains(b.ring_of(.Outline(p.clone()), mut cursor).view_of(), from) { target = p.id }
+                }
+            }
+            if target == 0 || to != own.elevation { fail .Conflict }
+            next.attach = .Some(target)
+        },
+    }
+    if next.plain() { Option<hemaform.WallRise>.None } else { Option<hemaform.WallRise>.Some(next) }
+}
+
+priv fn assembly_perform(mut b: hemaform.Building, change: WallChange) -> () fails { hemaform.BuildingError } {
+    match change {
+        .Put(next) => b.put_assembly(next)?,
+        .Drop(id) => b.drop_assembly(id)?,
+        .Material(next) => b.put_material(next)?,
+        .Assign { ids, id } => for host in ids { b.assign_assembly(host, id)? },
+        .Side { ids, line } => for id in ids {
+            let (_, build, _, _) = wall_rise_of(b, id)
+            let held = build ?? hemaform.WallBuild {}
+            if line is .Some(wanted) {
+                b.set_wall_side(id, wanted, held.flip ?? false)?
+            } else {
+                b.set_wall_side(id, held.line ?? hemaform.LocationLine.Centre, !(held.flip ?? false))?
+            }
+        },
+        .Top { ids, top } => for id in ids {
+            let next = wall_topped(b, id, top)?
+            b.shape_wall(id, next)?
+        },
+        .Rise { ids, field, value } => for id in ids {
+            let (rise, _, _, _) = wall_rise_of(b, id)
+            let next = rise ?? hemaform.WallRise {}
+            match field {
+                "base" => next.base = if value == 0 { Option<i64>.None } else { Option<i64>.Some(value) },
+                "height" => {
+                    next.height = .Some(value)
+                    next.upto = .None
+                    next.attach = .None
+                    next.offset = .None
+                },
+                _ => next.offset = if value == 0 { Option<i64>.None } else { Option<i64>.Some(value) },
+            }
+            b.shape_wall(id, .Some(next))?
+        },
+        .Curve { ids, delta, straight } => for id in ids {
+            let (_, _, _, bulge) = wall_rise_of(b, id)
+            b.curve_wall(id, if straight { 0 } else { bulge + delta })?
+        },
+    }
+    let _ = b.geometry()?
+}
+
+priv fn assembly_commit(mut s: Studio, move change: WallChange, notice: str) -> () {
+    let before = std.json.encode(s.building)
+    let next = std.json.decode<hemaform.Building>(before) catch { _ => return }
+    let done = try {
+        assembly_perform(mut next, change)?
+        chat_swap(mut s, std.json.encode(next))?
+    }
+    if done is .Err(e) {
+        s.assemblies.notice = building_notice(e).clone()
+        s.notice = s.assemblies.notice.clone()
+        return
+    }
+    record(mut s, .Model { before: move before, after: std.json.encode(s.building) })
+    s.assemblies.notice = notice.clone()
+    s.notice = notice.clone()
+}
+
+priv fn assembly_list(b: hemaform.Building, project: bool) -> Vec<hemaform.Assembly> {
+    if !project { return hemaform.assembly_catalogue() }
+    b.assemblies.clone() ?? []
+}
+
+priv fn assembly_number(mut a: hemaform.Assembly, layer: u64, thickness: i64) {
+    if layer < a.layers.len() { a.layers[layer].thickness = std.num.clamp(thickness, 1, 1000) }
+}
+
+priv fn assembly_material(mut s: Studio, field: str, value: i64) {
+    let .Some(draft) = s.assemblies.draft.clone() else { return }
+    if s.assemblies.layer >= draft.layers.len() { return }
+    let .Some(found) = s.building.material(draft.layers[s.assemblies.layer].material) else { return }
+    let next = found.clone()
+    match field {
+        "density" => next.density = value,
+        "conductivity" => next.conductivity = value,
+        _ => next.cost = value,
+    }
+    assembly_commit(mut s, .Material { next: move next }, "Material updated")
+}
+
+priv fn assembly_update(mut s: Studio, move event: AssemblyEvent) {
+    s.assemblies.notice = ""
+    match move event {
+        .Open => {
+            activate(mut s, .Navigate)
+            s.assemblies.open = true
+            s.assemblies.editing = ""
+            let wanted: u64 = 0
+            let (_, build, _, _) = wall_rise_of(s.building, s.cam.selected)
+            if build is .Some(found) { wanted = found.assembly ?? 0 }
+            for p in s.building.plates { if p.id == s.cam.selected { wanted = p.assembly ?? 0 } }
+            if s.building.assembly(wanted) is .Some(found) {
+                s.assemblies.draft = .Some(found.clone())
+            } else if s.assemblies.draft is .None {
+                s.assemblies.draft = .Some(hemaform.assembly_catalogue()[1].clone())
+            }
+            s.assemblies.layer = 0
+        },
+        .Close => s.assemblies.open = false,
+        .Pick { project, index } => {
+            let list = assembly_list(s.building, project)
+            if index < list.len() {
+                s.assemblies.draft = .Some(list[index].clone())
+                s.assemblies.layer = 0
+                s.assemblies.editing = ""
+            }
+        },
+        .Layer { index } => {
+            s.assemblies.layer = index
+            s.assemblies.editing = ""
+        },
+        .AddLayer => if move s.assemblies.draft.take() is .Some(draft) {
+            let at = std.num.min(s.assemblies.layer, draft.layers.len())
+            try { draft.layers.insert(at, hemaform.Layer { material: "plaster", thickness: 15, function: .Finish })? } catch { std.NotFound {} => {} }
+            s.assemblies.draft = .Some(move draft)
+        },
+        .RemoveLayer => if move s.assemblies.draft.take() is .Some(draft) {
+            if draft.layers.len() > 1 && s.assemblies.layer < draft.layers.len() {
+                try { let _ = draft.layers.remove(s.assemblies.layer)? } catch { std.NotFound {} => {} }
+                s.assemblies.layer = std.num.min(s.assemblies.layer, draft.layers.len() - 1)
+            }
+            s.assemblies.draft = .Some(move draft)
+        },
+        .MoveLayer { delta } => if move s.assemblies.draft.take() is .Some(draft) {
+            let at = s.assemblies.layer.to_i64() + delta
+            if at >= 0 && at.to_u64() < draft.layers.len() && s.assemblies.layer < draft.layers.len() {
+                draft.layers.swap(s.assemblies.layer, at.to_u64())
+                s.assemblies.layer = at.to_u64()
+            }
+            s.assemblies.draft = .Some(move draft)
+        },
+        .Function { value } => if move s.assemblies.draft.take() is .Some(draft) {
+            if s.assemblies.layer < draft.layers.len() { draft.layers[s.assemblies.layer].function = value }
+            s.assemblies.draft = .Some(move draft)
+        },
+        .Material { name } => if move s.assemblies.draft.take() is .Some(draft) {
+            if s.assemblies.layer < draft.layers.len() { draft.layers[s.assemblies.layer].material = name.clone() }
+            s.assemblies.draft = .Some(move draft)
+        },
+        .Step { field, delta } => {
+            let ids = assembly_walls(s.building, selection(s).view_of())
+            let (rise, _, _, _) = wall_rise_of(s.building, if ids.is_empty() { 0 } else { ids[0] })
+            let held = rise ?? hemaform.WallRise {}
+            match field {
+                "thickness" => if move s.assemblies.draft.take() is .Some(draft) {
+                    let now = if s.assemblies.layer < draft.layers.len() { draft.layers[s.assemblies.layer].thickness } else { 0 }
+                    assembly_number(mut draft, s.assemblies.layer, now + delta)
+                    s.assemblies.draft = .Some(move draft)
+                },
+                "density" | "conductivity" | "cost" => if s.assemblies.draft is .Some(draft) && s.assemblies.layer < draft.layers.len() {
+                    if s.building.material(draft.layers[s.assemblies.layer].material) is .Some(m) {
+                        let now = if field == "density" { m.density } else if field == "conductivity" { m.conductivity } else { m.cost }
+                        assembly_material(mut s, field, now + delta)
+                    }
+                },
+                "base" => assembly_commit(mut s, .Rise { ids: move ids, field: "base", value: (held.base ?? 0) + delta }, "Base offset"),
+                "offset" => assembly_commit(mut s, .Rise { ids: move ids, field: "offset", value: (held.offset ?? 0) + delta }, "Top offset"),
+                "height" => if !ids.is_empty() {
+                    let now = if s.building.host_band(ids[0]) is .Some(band) { band.height } else { 0 }
+                    assembly_commit(mut s, .Rise { ids: move ids, field: "height", value: now + delta }, "Wall height")
+                },
+                _ => {},
+            }
+        },
+        .Type { field, text } => {
+            s.assemblies.editing = field.clone()
+            s.assemblies.text = text.clone()
+            if field == "name" {
+                if move s.assemblies.draft.take() is .Some(draft) {
+                    draft.name = text.clone()
+                    s.assemblies.draft = .Some(move draft)
+                }
+                return
+            }
+            let value = std.text.parse_i64(std.text.trim(text)) ?? { return }
+            match field {
+                "thickness" => if move s.assemblies.draft.take() is .Some(draft) {
+                    assembly_number(mut draft, s.assemblies.layer, value)
+                    s.assemblies.draft = .Some(move draft)
+                },
+                "density" | "conductivity" | "cost" => assembly_material(mut s, field, value),
+                "base" | "height" | "offset" => {
+                    let ids = assembly_walls(s.building, selection(s).view_of())
+                    assembly_commit(mut s, .Rise { ids: move ids, field: field.clone(), value }, "Wall height")
+                },
+                _ => {},
+            }
+        },
+        .Wrap => if move s.assemblies.draft.take() is .Some(draft) {
+            draft.wrap = if draft.wrap ?? false { Option<bool>.None } else { Option<bool>.Some(true) }
+            s.assemblies.draft = .Some(move draft)
+        },
+        .Save => if move s.assemblies.draft.take() is .Some(draft) {
+            if s.building.assembly(draft.id) is .None { draft.id = s.building.next_assembly_id() }
+            let next = draft.clone()
+            s.assemblies.draft = .Some(move draft)
+            assembly_commit(mut s, .Put { next: move next }, "Type saved")
+        },
+        .Duplicate => if move s.assemblies.draft.take() is .Some(draft) {
+            draft.id = s.building.next_assembly_id()
+            draft.name = "${draft.name} copy"
+            let next = draft.clone()
+            s.assemblies.draft = .Some(move draft)
+            assembly_commit(mut s, .Put { next: move next }, "Type duplicated")
+        },
+        .Drop => if s.assemblies.draft is .Some(draft) && s.building.assembly(draft.id) is .Some(_) {
+            assembly_commit(mut s, .Drop { id: draft.id }, "Type removed")
+        },
+        .Assign => if move s.assemblies.draft.take() is .Some(draft) {
+            let ids = assembly_hosts(s.building, selection(s).view_of(), draft.kind)
+            if ids.is_empty() {
+                s.assemblies.notice = "Select a ${draft.kind} first"
+                s.assemblies.draft = .Some(move draft)
+                return
+            }
+            if s.building.assembly(draft.id) is .None { draft.id = s.building.next_assembly_id() }
+            let next = draft.clone()
+            s.assemblies.draft = .Some(move draft)
+            let wanted = next.id
+            if s.building.assembly(wanted) is .None || s.building.assembly(wanted) is .Some(held) && held != next {
+                assembly_commit(mut s, .Put { next: move next }, "Type saved")
+            }
+            assembly_commit(mut s, .Assign { ids: move ids, id: wanted }, "Type assigned")
+        },
+        .Line { line } => assembly_commit(mut s, .Side { ids: assembly_walls(s.building, selection(s).view_of()), line: .Some(line) }, "Location line"),
+        .Flip => assembly_commit(mut s, .Side { ids: assembly_walls(s.building, selection(s).view_of()), line: .None }, "Wall flipped"),
+        .Top { top } => assembly_commit(mut s, .Top { ids: assembly_walls(s.building, selection(s).view_of()), top }, "Top constraint"),
+        .Curve { delta } => assembly_commit(mut s, .Curve { ids: assembly_walls(s.building, selection(s).view_of()), delta, straight: false }, "Wall curved"),
+        .Straighten => assembly_commit(mut s, .Curve { ids: assembly_walls(s.building, selection(s).view_of()), delta: 0, straight: true }, "Wall straightened"),
+    }
+}
+
+priv fn assembly_chip(mut v: ui.View<Msg>, st: InspectorStyles, key: str, title: str, on: bool, width: f32, move event: AssemblyEvent) {
+    v.button_box(key, title, .Fixed { pt: width }, .Fixed { pt: 22.0 }, if on { st.segment_on } else { st.stepper }, Msg.AssemblyEvent { event: move event })
+}
+
+priv fn assembly_field(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, input: ui.StyleId, field: str, title: str, value: i64, step: i64) {
+    v.row(field, ui.Box { h: .Fixed { pt: 24.0 }, gap: 4.0, align: .Center }) { mut v =>
+        v.text_box("label", title, .Fill, .Hug, st.label)
+        assembly_chip(mut v, st, "minus", "−", false, 24.0, .Step { field: field.clone(), delta: -step })
+        let spec = ui.FieldSpec { w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 22.0 }, style: input }
+        let shown = if s.assemblies.editing == field { s.assemblies.text.clone() } else { "$value" }
+        v.field("value", title, shown, spec) { move text => Msg.AssemblyEvent { event: .Type { field: field.clone(), text } } }
+        assembly_chip(mut v, st, "plus", "+", false, 24.0, .Step { field: field.clone(), delta: step })
+    }
+}
+
+priv fn assembly_ink(function: hemaform.LayerFunction) -> ui.Color {
+    let hex: u32 = match function {
+        .Structure => 0x8a8d93,
+        .Insulation => 0xd9a441,
+        .Finish => 0xb8735a,
+        .Membrane => 0x3a3f4a,
+        .Air => 0xdfe7ee,
+    }
+    ui.Color.from_rgb(hex, 1.0)
+}
+
+priv fn assembly_section(a: hemaform.Assembly, picked: u64) -> (Vec<FamilyShape>, Vec<FamilyStroke>) {
+    let shapes: Vec<FamilyShape> = []
+    let strokes: Vec<FamilyStroke> = []
+    let total = a.thickness()
+    if total <= 0 { return (move shapes, move strokes) }
+    let scale = (ASSEMBLY_PREVIEW_W - 60.0) / total.to_f32()
+    let above: i64 = 0
+    for i in 0..a.layers.len() {
+        let left = 30.0 + above.to_f32() * scale
+        above += a.layers[i].thickness
+        let right = 30.0 + above.to_f32() * scale
+        let top: f32 = 60.0
+        let bottom: f32 = ASSEMBLY_PREVIEW_H - 60.0
+        let ring = [ui.canvas.Pt { x: left, y: top }, ui.canvas.Pt { x: right, y: top }, ui.canvas.Pt { x: right, y: bottom }, ui.canvas.Pt { x: left, y: bottom }]
+        shapes.push(FamilyShape { ring: [p for p in ring], ink: assembly_ink(a.layers[i].function) })
+        let width: f32 = if i == picked { 3.0 } else { 1.0 }
+        let ink = ui.Color.from_rgb(if i == picked { 0xd01030 } else { 0x0b0b0d }, 1.0)
+        family_box(mut strokes, ring[0], ring[2], width, ink)
+    }
+    (move shapes, move strokes)
+}
+
+priv fn assembly_properties(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, input: ui.StyleId, a: hemaform.Assembly) {
+    v.row("name", ui.Box { h: .Fixed { pt: 24.0 }, gap: 6.0, align: .Center }) { mut v =>
+        v.text_box("label", "Name", .Fixed { pt: 56.0 }, .Hug, st.label)
+        let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 22.0 }, style: input }
+        let shown = if s.assemblies.editing == "name" { s.assemblies.text.clone() } else { a.name.clone() }
+        v.field("value", "Name", shown, spec) { move text => Msg.AssemblyEvent { event: .Type { field: "name", text } } }
+    }
+    inspector_heading(mut v, st, "h-layers", if a.kind == "wall" { "Layers, outside to inside" } else { "Layers, top to bottom" }, "mm")
+    for i in 0..a.layers.len() {
+        let l = a.layers[i].clone()
+        v.row_at("layer", i, ui.Box { h: .Fixed { pt: 22.0 } }) { mut v =>
+            assembly_chip(mut v, st, "pick", "${l.material}  ${l.thickness}", i == s.assemblies.layer, 270.0, .Layer { index: i })
+        }
+    }
+    v.row("layer-actions", ui.Box { h: .Fixed { pt: 22.0 }, gap: 3.0 }) { mut v =>
+        assembly_chip(mut v, st, "add", "Add", false, 60.0, .AddLayer)
+        assembly_chip(mut v, st, "remove", "Remove", false, 70.0, .RemoveLayer)
+        assembly_chip(mut v, st, "up", "Up", false, 50.0, .MoveLayer { delta: -1 })
+        assembly_chip(mut v, st, "down", "Down", false, 50.0, .MoveLayer { delta: 1 })
+    }
+    if a.kind == "wall" {
+        v.row("wrap", ui.Box { h: .Fixed { pt: 22.0 } }) { mut v => assembly_chip(mut v, st, "wrap", "Wrap ends", a.wrap ?? false, 130.0, .Wrap) }
+    }
+    if s.assemblies.layer < a.layers.len() {
+        let l = a.layers[s.assemblies.layer].clone()
+        assembly_field(s, mut v, st, input, "thickness", "Thickness", l.thickness, 5)
+        v.row("functions", ui.Box { h: .Fixed { pt: 22.0 }, gap: 3.0 }) { mut v =>
+            for (value, title) in [(hemaform.LayerFunction.Structure, "Structure"), (hemaform.LayerFunction.Insulation, "Insul."), (hemaform.LayerFunction.Finish, "Finish"), (hemaform.LayerFunction.Membrane, "Membr."), (hemaform.LayerFunction.Air, "Air")] {
+                assembly_chip(mut v, st, title.clone(), title.clone(), l.function == value, 54.0, .Function { value })
+            }
+        }
+        inspector_heading(mut v, st, "h-material", "Material", l.material)
+        let names: Vec<str> = [m.name.clone() for m in hemaform.material_table()]
+        for row in 0..(names.len() + 2) / 3 {
+            v.row_at("materials", row, ui.Box { h: .Fixed { pt: 22.0 }, gap: 3.0 }) { mut v =>
+                for k in 0..3u64 {
+                    let at = row * 3 + k
+                    if at >= names.len() { continue }
+                    assembly_chip(mut v, st, names[at].clone(), names[at].clone(), names[at] == l.material, 90.0, .Material { name: names[at].clone() })
+                }
+            }
+        }
+        if s.building.material(l.material) is .Some(m) {
+            assembly_field(s, mut v, st, input, "density", "Density kg/m³", m.density, 50)
+            assembly_field(s, mut v, st, input, "conductivity", "Conductivity mW/mK", m.conductivity, 1)
+            assembly_field(s, mut v, st, input, "cost", "Cost cents/m³", m.cost, 500)
+        }
+    }
+    let found = s.building.performance(a)
+    inspector_heading(mut v, st, "h-performance", "Performance", "per m²")
+    v.text("u", "U ${found.u_milli / 1000}.${(found.u_milli % 1000) / 10} W/m²K · ${found.mass_g_m2 / 1000} kg · cost ${found.cost_m2 / 100}", st.context)
+    v.text("total", "Total ${found.thickness} mm", st.context)
+}
+
+priv fn assembly_instance(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, input: ui.StyleId) {
+    let ids = assembly_walls(s.building, selection(s).view_of())
+    if ids.is_empty() { return }
+    let (rise, build, _, bulge) = wall_rise_of(s.building, ids[0])
+    let held = rise ?? hemaform.WallRise {}
+    let side = build ?? hemaform.WallBuild {}
+    let top: WallTop = if held.attach is .Some(_) { .Attached } else if held.upto is .Some(_) { .Above } else if held.height is .Some(_) { .Fixed } else { .Storey }
+    inspector_heading(mut v, st, "h-wall", "Selected wall", "${ids.len()}")
+    v.row("tops", ui.Box { h: .Fixed { pt: 22.0 }, gap: 3.0 }) { mut v =>
+        for (value, title) in [(WallTop.Storey, "Storey"), (WallTop.Above, "Level above"), (WallTop.Fixed, "Fixed"), (WallTop.Attached, "Attach")] {
+            assembly_chip(mut v, st, title.clone(), title.clone(), top == value, 68.0, .Top { top: value })
+        }
+    }
+    assembly_field(s, mut v, st, input, "base", "Base offset", held.base ?? 0, 100)
+    if top == .Fixed {
+        assembly_field(s, mut v, st, input, "height", "Height", held.height ?? 0, 100)
+    } else if top != .Attached {
+        assembly_field(s, mut v, st, input, "offset", "Top offset", held.offset ?? 0, 100)
+    }
+    let line = side.line ?? hemaform.LocationLine.Centre
+    v.row("lines", ui.Box { h: .Fixed { pt: 22.0 }, gap: 3.0 }) { mut v =>
+        for (value, title) in [(hemaform.LocationLine.Centre, "Centre"), (hemaform.LocationLine.Exterior, "Exterior"), (hemaform.LocationLine.Interior, "Interior"), (hemaform.LocationLine.Core, "Core")] {
+            assembly_chip(mut v, st, title.clone(), title.clone(), line == value, 68.0, .Line { line: value })
+        }
+    }
+    v.row("shape", ui.Box { h: .Fixed { pt: 22.0 }, gap: 3.0 }) { mut v =>
+        assembly_chip(mut v, st, "flip", "Flip", side.flip ?? false, 60.0, .Flip)
+        assembly_chip(mut v, st, "curve-more", "Curve +", false, 70.0, .Curve { delta: 250 })
+        assembly_chip(mut v, st, "curve-less", "Curve −", false, 70.0, .Curve { delta: -250 })
+        assembly_chip(mut v, st, "straight", "Straight", bulge == 0, 70.0, .Straighten)
+    }
+}
+
+priv fn assembly_view(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32) {
+    if !s.assemblies.open { return }
+    let st = inspector_styles(mut v)
+    let input = inspector_button(mut v, 0x09090b, 0x101114, 0x303035, 0xececef, .Left, ui.FACE_TABULAR_MONO)
+    let title = inspector_text(mut v, 16.0, ui.FACE_SEMIBOLD, 0xececef)
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.6)) })
+    let card = v.style(ui.Style {
+        overlay: true, blocks_input: true,
+        bg: .Some(ui.Color.from_rgb(0x151518, 1.0)),
+        border_w: 1.0, border: .Some(ui.Color.from_rgb(0x9f1020, 1.0)),
+        radius: 4.0,
+    })
+    let sheet = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x23252b, 1.0)), radius: 3.0 })
+    v.stack("assemblies", ui.Box { h: .Fixed { pt: 0.0 } }) { mut v =>
+        v.stack("scrim", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: scrim }) { mut v =>
+            v.rect("backdrop", ui.Box { w: .Fill, h: .Fill })
+            v.decorative()
+            v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.row("middle", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                    let width = std.num.min(1060.0, w - 16.0)
+                    let height = std.num.min(700.0, h - 16.0)
+                    v.col("card", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, gap: 8.0, style: card }.with_pad_all(12.0)) { mut v =>
+                        v.describe_dialog()
+                        v.key(.Escape, ui.Mods {}, .AssemblyEvent { event: .Close })
+                        v.row("head", ui.Box { h: .Fixed { pt: 26.0 }, gap: 6.0, align: .Center }) { mut v =>
+                            v.text_box("title", "Wall, slab and roof types", .Fill, .Hug, title)
+                            assembly_chip(mut v, st, "close", "Close", false, 70.0, .Close)
+                        }
+                        v.row("body", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+                            v.scroll("list", ui.Box { w: .Fixed { pt: 236.0 }, h: .Fill, gap: 2.0 }) { mut v =>
+                                for (project, heading) in [(true, "PROJECT"), (false, "CATALOGUE")] {
+                                    let key: str = if project { "project" } else { "catalogue" }
+                                    v.text("t$key", heading, st.eyebrow)
+                                    let list = assembly_list(s.building, project)
+                                    if list.is_empty() { v.text("n$key", "Nothing yet", st.context) }
+                                    for i in 0..list.len() {
+                                        let on = if s.assemblies.draft is .Some(d) { d.name == list[i].name } else { false }
+                                        v.row_at(key, i, ui.Box { h: .Fixed { pt: 22.0 } }) { mut v =>
+                                            assembly_chip(mut v, st, "pick", list[i].name.clone(), on, 228.0, .Pick { project, index: i })
+                                        }
+                                    }
+                                }
+                            }
+                            v.col("preview", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                                v.stack("canvas", ui.Box { w: .Fixed { pt: ASSEMBLY_PREVIEW_W }, h: .Fixed { pt: ASSEMBLY_PREVIEW_H }, style: sheet }) { mut v =>
+                                    if s.assemblies.draft is .Some(a) {
+                                        let (shapes, strokes) = assembly_section(a, s.assemblies.layer)
+                                        family_canvas(mut v, move shapes, move strokes)
+                                    }
+                                }
+                                v.text("hint", "Exterior on the left. Structure joins first, finishes wrap around it.", st.context)
+                                if s.assemblies.notice != "" { v.text("notice", s.assemblies.notice, st.picked_meta) }
+                                v.row("save", ui.Box { h: .Fixed { pt: 22.0 }, gap: 4.0 }) { mut v =>
+                                    assembly_chip(mut v, st, "save", "Save to project", false, 130.0, .Save)
+                                    assembly_chip(mut v, st, "duplicate", "Duplicate", false, 90.0, .Duplicate)
+                                    assembly_chip(mut v, st, "assign", "Assign to selection", false, 140.0, .Assign)
+                                    assembly_chip(mut v, st, "drop", "Remove type", false, 100.0, .Drop)
+                                }
+                            }
+                            v.scroll("properties", ui.Box { w: .Fixed { pt: 290.0 }, h: .Fill, gap: 3.0 }) { mut v =>
+                                assembly_instance(s, mut v, st, input)
+                                if s.assemblies.draft is .Some(a) { assembly_properties(s, mut v, st, input, a) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

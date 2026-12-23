@@ -1,0 +1,678 @@
+namespace studio
+
+priv const REMOTE_WAIT_MS: u64 = 4
+priv const REMOTE_SETTLE: u64 = 3
+priv const REMOTE_DRAG_STEPS: u64 = 12
+priv const REMOTE_TIMEOUT_NS: u64 = 30000000000
+priv const REMOTE_LINE_MAX: u64 = 65536
+
+@derive(Copy, Eq)
+priv struct RemoteEvent { kind: u32, mods: u32 = 0u32, a: i32 = 0i32, b: i32 = 0i32 }
+
+priv enum RemoteWait { Idle, Samples { count: u64 }, Node { label: str } }
+
+priv struct RemoteNode { role: u8, x: f32, y: f32, w: f32, h: f32, label: str, value: str }
+
+priv struct Remote {
+    listener: Option<std.os.Fd> = .None,
+    client: Option<std.os.Fd> = .None,
+    socket: str = "",
+    carry: str = "",
+    input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    queue: Vec<RemoteEvent> = [],
+    at: u64 = 0,
+    waiting: Option<RemoteWait> = .None,
+    deadline: u64 = 0,
+    settle: u64 = 0,
+    quitting: bool = false,
+}
+
+priv fn remote_value(args: [str], flag: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() { return args[i + 1].clone() }
+    }
+    ""
+}
+
+priv fn remote_flag(args: [str], flag: str) -> bool {
+    for a in args { if a == flag { return true } }
+    false
+}
+
+priv fn remote_args(args: Vec<str>) -> Vec<str> {
+    let kept: Vec<str> = []
+    let skip = false
+    for a in args {
+        if skip { skip = false; continue }
+        if a == "--control" || a == "--carry" { skip = true; continue }
+        if a == "--headless" { continue }
+        kept.push(a.clone())
+    }
+    move kept
+}
+
+priv fn remote_runner() -> ui.app.Runner<ui.app.Main, Msg> needs { std.sys.Env } {
+    let args = std.os.args()
+    if remote_flag(args.view_of(), "--headless") { ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x) }
+    else { ui.app.Runner.open<ui.app.Main, Msg>() }
+}
+
+priv fn remote_uid() -> Option<u32> needs { std.sys.Fs } {
+    let found: Option<u32> = .None
+    let text = try { std.sys.Fs.read_text("/proc/self/status")? } catch { std.sys.IoError { .. } | std.Malformed {} => return .None }
+    for line in text.lines() {
+        if !line.starts_with("Uid:") || found.is_some() { continue }
+        let rest = line[4..line.len()].clone()
+        for part in rest.split("\t") {
+            if part == "" { continue }
+            found = try { .Some(std.num.parse_u64(part)?.to_u32()) } catch { std.Malformed {} | std.Overflow {} => .None }
+            break
+        }
+    }
+    found
+}
+
+priv fn remote_listen(path: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    try { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } } catch { std.sys.IoError { .. } => () }
+    try {
+        let fd = std.sys.Unix.listen(path, 2)?
+        try { std.sys.Net.set_nonblocking(fd, true)? } catch { std.sys.IoError { .. } => { std.sys.Fs.close_quiet(move fd); return .None } }
+        .Some(move fd)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn remote_open(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Studio) -> Remote needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    let args = std.os.args()
+    let socket = remote_value(args.view_of(), "--control")
+    let carry = remote_value(args.view_of(), "--carry")
+    let listener = if socket == "" { Option<std.os.Fd>.None } else { remote_listen(socket) }
+    if socket != "" {
+        r.set_idle_wait_ms(REMOTE_WAIT_MS)
+        if listener.is_none() { s.notice = "Cannot listen on the control socket" }
+        if carry != "" { remote_resume(mut s, carry) }
+    }
+    Remote { listener: move listener, socket: move socket, carry: move carry }
+}
+
+priv fn remote_unlisten(mut remote: Remote) needs { std.sys.Fs } {
+    if remote.client.take() is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    if remote.listener.take() is .Some(fd) {
+        std.sys.Fs.close_quiet(move fd)
+        try { std.sys.Fs.remove(remote.socket)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+priv fn remote_close(move remote: Remote) needs { std.sys.Fs } {
+    remote_unlisten(mut remote)
+    let Remote { listener, client, .. } = move remote
+    if move listener is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    if move client is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+priv fn remote_resume(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(snapshot) = files_read_snapshot(path) else { s.notice = "Cannot restore the session"; return }
+    let fresh = try { load_model(snapshot.path, snapshot.model.clone())? } catch {
+        std.json.Bad { .. } | hemaform.BuildingError.Conflict | hemaform.BuildingError.Collision
+        | hemaform.BuildingError.Opening | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel
+        | hemaform.BuildingError.MissingWall | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate
+        | hemaform.BuildingError.UnknownField => { s.notice = "Cannot restore the session"; return },
+    }
+    fresh.saved = snapshot.saved.clone()
+    if snapshot.dirty {
+        fresh.dirty = true
+        fresh.saved_at = u64.MAX
+    }
+    let mode = s.cam.mode
+    files_adopt(mut s, move fresh)
+    s.cam.mode = mode
+    s.files.source = snapshot.source.clone()
+    s.files.title = snapshot.title.clone()
+    s.files.origin = snapshot.origin.clone()
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn remote_send(remote: Remote, bytes: [u8]) needs { std.sys.Net } {
+    if remote.client is .Some(fd) {
+        try {
+            std.sys.Net.set_nonblocking(fd, false)?
+            std.sys.Net.send(fd, bytes)?
+            std.sys.Net.set_nonblocking(fd, true)?
+        } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+priv fn remote_ok(remote: Remote) needs { std.sys.Net } { remote_send(remote, b"ok 0\n") }
+
+priv fn remote_reply(remote: Remote, payload: str) needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("ok ")
+    out.push_u64(payload.len())
+    out.push_str("\n")
+    out.push_str(payload)
+    remote_send(remote, out.view_of())
+}
+
+priv fn remote_err(remote: Remote, message: str) needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("err ")
+    out.push_str(message)
+    out.push_str("\n")
+    remote_send(remote, out.view_of())
+}
+
+priv fn remote_words(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let quoted = false
+    let open = false
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == 34u8 { quoted = !quoted; open = true; continue }
+        if (c == 32u8 || c == 9u8) && !quoted {
+            if open { words.push(remote_text(word.view_of())); word.clear(); open = false }
+            continue
+        }
+        word.push_byte(c)
+        open = true
+    }
+    if open { words.push(remote_text(word.view_of())) }
+    move words
+}
+
+priv fn remote_text(bytes: [u8]) -> str {
+    let kept = std.bytes.Bytes.new()
+    kept.push_bytes(bytes)
+    try { kept.to_str()? } catch { std.Malformed {} => "" }
+}
+
+priv fn remote_mods(words: str) -> Option<u32> {
+    let bits = 0u32
+    for part in words.split("+") {
+        if part == "ctrl" || part == "cmd" { bits = bits | 1u32 }
+        else if part == "shift" { bits = bits | 2u32 }
+        else if part == "alt" { bits = bits | 4u32 }
+        else if part == "super" { bits = bits | 8u32 }
+        else { return .None }
+    }
+    .Some(bits)
+}
+
+priv fn remote_named(name: str) -> Option<i32> {
+    let code: i32 = match name {
+        "Tab" => 9, "Enter" => 13, "Escape" => 27, "Backspace" => 127, "Space" => 32,
+        "Up" => 63232, "Down" => 63233, "Left" => 63234, "Right" => 63235,
+        "Delete" => 63272, "Home" => 63273, "End" => 63275, "PageUp" => 63276, "PageDown" => 63277,
+        "F1" => 63236, "F2" => 63237, "F3" => 63238, "F4" => 63239, "F5" => 63240, "F6" => 63241,
+        "F7" => 63242, "F8" => 63243, "F9" => 63244, "F10" => 63245, "F11" => 63246, "F12" => 63247,
+        _ => return .None,
+    }
+    .Some(code)
+}
+
+priv fn remote_chord(chord: str) -> Option<RemoteEvent> {
+    let split = 0u64
+    for i in 0..chord.len() { if chord.byte(i) == 43u8 && i + 1 < chord.len() { split = i + 1 } }
+    let key = chord[split..chord.len()]
+    let mods = 0u32
+    if split > 0 {
+        let .Some(bits) = remote_mods(chord[..split - 1]) else { return .None }
+        mods = bits
+    }
+    if remote_named(key) is .Some(code) { return .Some(RemoteEvent { kind: ui.engine.EV_KEY, mods, a: code }) }
+    if key.len() == 0 { return .None }
+    let ch = 0u32
+    let count = 0u64
+    for c in key.chars() { let code: u32 = c; ch = code; count += 1 }
+    if count != 1 { return .None }
+    let chorded = (mods & 9u32) != 0u32
+    let upper = (mods & 2u32) != 0u32 && ch >= 97u32 && ch <= 122u32
+    let lower = chorded && ch >= 65u32 && ch <= 90u32
+    let code = if lower { ch + 32u32 } else if upper && !chorded { ch - 32u32 } else { ch }
+    if chorded { .Some(RemoteEvent { kind: ui.engine.EV_KEY, mods, a: code.to_i32() }) }
+    else { .Some(RemoteEvent { kind: ui.engine.EV_TEXT, mods, b: code.to_i32() }) }
+}
+
+priv fn remote_typed(mut queue: Vec<RemoteEvent>, text: str) {
+    for scalar in text.chars() {
+        let c: u32 = scalar
+        let mods: u32 = if c >= 65u32 && c <= 90u32 { 2u32 } else { 0u32 }
+        queue.push(RemoteEvent { kind: ui.engine.EV_TEXT, mods, b: c.to_i32() })
+    }
+}
+
+priv fn remote_fixed(v: f32) -> i32 { (v * 16.0).round().to_i64().to_i32() }
+
+priv fn remote_pointer(kind: u32, x: f32, y: f32, mods: u32) -> RemoteEvent {
+    RemoteEvent { kind, mods, a: remote_fixed(x), b: remote_fixed(y) }
+}
+
+priv fn remote_click(mut queue: Vec<RemoteEvent>, x: f32, y: f32, button: u32, mods: u32, count: u64) {
+    queue.push(remote_pointer(ui.engine.EV_MOVE, x, y, mods))
+    for _ in 0..count {
+        queue.push(remote_pointer(ui.engine.EV_DOWN, x, y, mods | (button << 16u32)))
+        queue.push(remote_pointer(ui.engine.EV_UP, x, y, mods | (button << 16u32)))
+    }
+}
+
+priv fn remote_drag(mut queue: Vec<RemoteEvent>, x: f32, y: f32, to_x: f32, to_y: f32, button: u32, mods: u32) {
+    queue.push(remote_pointer(ui.engine.EV_MOVE, x, y, mods))
+    queue.push(remote_pointer(ui.engine.EV_DOWN, x, y, mods | (button << 16u32)))
+    for step in 1..REMOTE_DRAG_STEPS + 1 {
+        let t = step.to_f32() / REMOTE_DRAG_STEPS.to_f32()
+        queue.push(remote_pointer(ui.engine.EV_MOVE, x + (to_x - x) * t, y + (to_y - y) * t, mods))
+    }
+    queue.push(remote_pointer(ui.engine.EV_UP, to_x, to_y, mods | (button << 16u32)))
+}
+
+priv fn remote_nodes(scene: ui.Scene<Msg>) -> Vec<RemoteNode> {
+    let raw: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = scene.a11y.pack_full(mut raw, mut removed, mut bytes)
+    let origins: Map<u64, (f32, f32)> = Map.new()
+    let nodes: Vec<RemoteNode> = []
+    for n in raw {
+        let (ox, oy) = origins.lookup(n.parent) ?? (0.0, 0.0)
+        let x = ox + n.x
+        let y = oy + n.y
+        origins.insert(n.id, (x, y))
+        nodes.push(RemoteNode {
+            role: n.role, x, y, w: n.w, h: n.h,
+            label: remote_slice(bytes.view_of(), n.label_at, n.label_len),
+            value: remote_slice(bytes.view_of(), n.value_at, n.value_len),
+        })
+    }
+    move nodes
+}
+
+priv fn remote_slice(bytes: [u8], at: u32, len: u32) -> str {
+    let from = at.to_u64()
+    let end = from + len.to_u64()
+    if end > bytes.len() { "" } else { remote_text(bytes[from..end]) }
+}
+
+priv fn remote_find(nodes: [RemoteNode], label: str) -> Option<u64> {
+    let want = 1u64
+    let name = label.clone()
+    for i in 0..label.len() {
+        if label.byte(i) == 35u8 {
+            want = try { std.num.parse_u64(label[i + 1..label.len()])? } catch { std.Malformed {} | std.Overflow {} => 1u64 }
+            name = label[..i].clone()
+        }
+    }
+    let seen = 0u64
+    for i in 0..nodes.len() {
+        if nodes[i].label == name && nodes[i].w > 0.0 && nodes[i].h > 0.0 {
+            seen += 1
+            if seen == want { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn remote_rect(s: Studio, scene: ui.Scene<Msg>, name: str) -> Option<ui.Rect> {
+    if name == "view" { return scene.rect_of(viewport_id(s, s.panes.focus)) }
+    if name.starts_with("pane") && name.len() > 4 {
+        let at = remote_count(name[4..name.len()].clone(), 0)
+        let visible = panes_visible(s)
+        if at == 0 || at > visible.len() { return .None }
+        return scene.rect_of(viewport_id(s, visible[at - 1]))
+    }
+    if name == "window" { let v = scene.vp(); return .Some(ui.Rect.new(0.0, 0.0, v.w, v.h)) }
+    let path = std.text.strip_prefix(name, "path:") catch { std.NotFound {} => "" }
+    if path != "" {
+        let id = ui.Id.root()
+        let first = true
+        for part in path.split("/") {
+            id = if first { ui.key(part) } else { id.child(part) }
+            first = false
+        }
+        return scene.rect_of(id)
+    }
+    let nodes = remote_nodes(scene)
+    let .Some(i) = remote_find(nodes.view_of(), name) else { return .None }
+    .Some(ui.Rect.new(nodes[i].x, nodes[i].y, nodes[i].w, nodes[i].h))
+}
+
+priv fn remote_point(s: Studio, scene: ui.Scene<Msg>, words: [str], mut at: u64) -> Option<(f32, f32)> {
+    if at >= words.len() { return .None }
+    let word = words[at].clone()
+    if word.starts_with("@") || word.starts_with("#") {
+        let fx: f32 = 0.5
+        let fy: f32 = 0.5
+        let name = word[1..word.len()].clone()
+        let comma = std.text.rfind(name, ",") ?? 0
+        let colon = std.text.rfind(name, ":") ?? 0
+        if colon > 0 && comma > colon {
+            fx = remote_number(name[colon + 1..comma]) ?? 0.5
+            fy = remote_number(name[comma + 1..name.len()]) ?? 0.5
+            name = name[..colon].clone()
+        }
+        let .Some(r) = remote_rect(s, scene, name) else { return .None }
+        at += 1
+        return .Some((r.x + r.w * fx, r.y + r.h * fy))
+    }
+    if at + 1 >= words.len() { return .None }
+    let .Some(x) = remote_number(word) else { return .None }
+    let .Some(y) = remote_number(words[at + 1]) else { return .None }
+    at += 2
+    .Some((x, y))
+}
+
+priv fn remote_number(text: str) -> Option<f32> {
+    try { .Some(std.num.parse_f64(text)?.to_f32()) } catch { std.Malformed {} => .None }
+}
+
+priv fn remote_count(text: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(text)? } catch { std.Malformed {} | std.Overflow {} => fallback }
+}
+
+priv fn remote_trailing(words: [str], mut button: u32, mut mods: u32, from: u64) -> bool {
+    for i in from..words.len() {
+        if words[i] == "right" { button = 1u32 }
+        else if words[i] == "middle" { button = 2u32 }
+        else if remote_mods(words[i]) is .Some(bits) { mods = bits }
+        else { return false }
+    }
+    true
+}
+
+priv fn remote_command(mut remote: Remote, line: str, s: Studio, scene: ui.Scene<Msg>, traced: u64) -> Result<Option<str>, str> {
+    let words = remote_words(line)
+    if words.len() == 0 { return .Err("empty command") }
+    let verb = words[0].clone()
+    let at = 1u64
+    let button = 0u32
+    let mods = 0u32
+    if verb == "move" || verb == "down" || verb == "up" || verb == "click" || verb == "dblclick" {
+        let .Some((x, y)) = remote_point(s, scene, words.view_of(), mut at) else { return .Err("no target") }
+        if !remote_trailing(words.view_of(), mut button, mut mods, at) { return .Err("bad button or modifier") }
+        if verb == "move" { remote.queue.push(remote_pointer(ui.engine.EV_MOVE, x, y, mods)) }
+        else if verb == "down" || verb == "up" {
+            let kind = if verb == "down" { ui.engine.EV_DOWN } else { ui.engine.EV_UP }
+            remote.queue.push(remote_pointer(kind, x, y, mods | (button << 16u32)))
+        } else { remote_click(mut remote.queue, x, y, button, mods, if verb == "dblclick" { 2u64 } else { 1u64 }) }
+        return .Ok(.None)
+    }
+    if verb == "drag" {
+        let .Some((x, y)) = remote_point(s, scene, words.view_of(), mut at) else { return .Err("no start target") }
+        let .Some((to_x, to_y)) = remote_point(s, scene, words.view_of(), mut at) else { return .Err("no end target") }
+        if !remote_trailing(words.view_of(), mut button, mut mods, at) { return .Err("bad button or modifier") }
+        remote_drag(mut remote.queue, x, y, to_x, to_y, button, mods)
+        return .Ok(.None)
+    }
+    if verb == "scroll" {
+        let .Some((x, y)) = remote_point(s, scene, words.view_of(), mut at) else { return .Err("no target") }
+        if at >= words.len() { return .Err("no amount") }
+        let .Some(dy) = remote_number(words[at]) else { return .Err("bad amount") }
+        let dx = if at + 1 < words.len() { remote_number(words[at + 1]) ?? 0.0 } else { 0.0 }
+        remote.queue.push(remote_pointer(ui.engine.EV_MOVE, x, y, 0u32))
+        remote.queue.push(remote_pointer(ui.engine.EV_SCROLL, dx, dy, 0u32))
+        return .Ok(.None)
+    }
+    if verb == "text" {
+        if line.len() < 6 { return .Err("no text") }
+        remote_typed(mut remote.queue, line[5..line.len()])
+        return .Ok(.None)
+    }
+    if verb == "key" {
+        if words.len() != 2 { return .Err("key needs one chord") }
+        let .Some(event) = remote_chord(words[1]) else { return .Err("unknown key") }
+        remote.queue.push(event)
+        return .Ok(.None)
+    }
+    if verb == "resize" {
+        let .Some((w, h)) = remote_point(s, scene, words.view_of(), mut at) else { return .Err("resize needs W H") }
+        remote.queue.push(remote_pointer(ui.engine.EV_RESIZE, w, h, 0u32))
+        return .Ok(.None)
+    }
+    if verb == "wait" {
+        let what = if words.len() > 1 { words[1].clone() } else { "idle" }
+        let seconds = if what == "idle" { 2u64 } else { 3u64 }
+        remote.deadline = if words.len() > seconds { remote_count(words[seconds], 30) * 1000000000 } else { REMOTE_TIMEOUT_NS }
+        if what == "idle" { remote.waiting = .Some(.Idle) }
+        else if what == "samples" && words.len() > 2 { remote.waiting = .Some(.Samples { count: remote_count(words[2], 1) }) }
+        else if what == "node" && words.len() > 2 { remote.waiting = .Some(.Node { label: words[2].clone() }) }
+        else { return .Err("wait idle | samples N | node NAME") }
+        return .Ok(.None)
+    }
+    if verb == "rect" {
+        if words.len() != 2 { return .Err("rect needs a name") }
+        let name = words[1][1..words[1].len()]
+        let .Some(r) = remote_rect(s, scene, name) else { return .Err("not found") }
+        return .Ok(.Some("${r.x} ${r.y} ${r.w} ${r.h}\n"))
+    }
+    if verb == "tree" {
+        let out = ""
+        for n in remote_nodes(scene) {
+            if n.label == "" && n.value == "" { continue }
+            out.push("${n.role} ${n.x} ${n.y} ${n.w} ${n.h} \"${n.label}\" \"${n.value}\"\n")
+        }
+        return .Ok(.Some(move out))
+    }
+    if verb == "model" { return .Ok(.Some(std.json.encode(s.building))) }
+    if verb == "notice" { return .Ok(.Some(s.notice.clone())) }
+    if verb == "state" {
+        let state = RemoteState {
+            tool: tool_title(s), mode: remote_mode(s.cam.mode), notice: s.notice.clone(), path: s.path.clone(),
+            dirty: s.dirty, samples: traced, width: scene.vp().w, height: scene.vp().h,
+        }
+        return .Ok(.Some(std.json.encode(state)))
+    }
+    .Err("unknown command $verb")
+}
+
+@derive(std.Json)
+priv struct RemoteState { tool: str, mode: str, notice: str, path: str, dirty: bool, samples: u64, width: f32, height: f32 }
+
+priv fn remote_mode(mode: Mode) -> str {
+    match mode {
+        .Orbit => "3d",
+        .Plan => "plan",
+        .Section => "section",
+        .Elevation => "elevation",
+        .Layout => "layout",
+        .Page => "page",
+    }
+}
+
+priv fn remote_capture(s: Studio, mut lw: ui.app.WindowSlot<ui.app.Main, Msg>, what: str, path: str) -> Result<Option<str>, str> needs { ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+    let size = lw.sh.pixel_size()
+    let width = size.w.to_u64()
+    let height = size.h.to_u64()
+    if width == 0 || height == 0 { return .Err("no frame yet") }
+    let pixels: Vec<u8> = Vec.filled(width * height * 4, 0u8)
+    let all = pixels.items.slice_mut(0, width * height * 4)
+    if lw.sh.read_pixels(mut all) == 0 { return .Err("cannot read pixels") }
+    let scale = width.to_f32() / std.num.max(1.0f32, lw.session.scene.vp().w)
+    let left = 0u64
+    let top = 0u64
+    let right = width
+    let bottom = height
+    if what != "window" {
+        let .Some(r) = remote_rect(s, lw.session.scene, what) else { return .Err("not found") }
+        left = std.num.min(width, (std.num.max(0.0f32, r.x) * scale).to_u64())
+        top = std.num.min(height, (std.num.max(0.0f32, r.y) * scale).to_u64())
+        right = std.num.min(width, (std.num.max(0.0f32, r.x + r.w) * scale).to_u64())
+        bottom = std.num.min(height, (std.num.max(0.0f32, r.y + r.h) * scale).to_u64())
+    }
+    if right <= left || bottom <= top { return .Err("empty area") }
+    let rgb: Vec<u8> = Vec.with_capacity((right - left) * (bottom - top) * 3)
+    for y in top..bottom {
+        for x in left..right {
+            let at = (y * width + x) * 4
+            rgb.push(pixels[at + 2])
+            rgb.push(pixels[at + 1])
+            rgb.push(pixels[at])
+        }
+    }
+    let png = export_png(right - left, bottom - top, move rgb)
+    while !export_encode(mut png, 1000000000u64) {}
+    try { std.sys.Fs.write(path, png.out.clone())? } catch { std.sys.IoError { .. } => return .Err("cannot write $path") }
+    .Ok(.None)
+}
+
+priv fn remote_idle(s: Studio, cache: PhotoCache) -> bool {
+    !s.refining && !cache.warming && !files_pictures_pending(s) && s.exports.run.is_none()
+}
+
+priv fn remote_accept(mut remote: Remote) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    if remote.client is .Some(_) { return }
+    if remote.listener is .Some(listener) {
+        try {
+            let fd = std.sys.Unix.accept(listener)?
+            let theirs = try { Option<u32>.Some(std.sys.Unix.peer(fd)?.uid()) } catch { std.sys.IoError { .. } => .None }
+            if theirs.is_some() && theirs == remote_uid() {
+                try { std.sys.Net.set_nonblocking(fd, true)? } catch { std.sys.IoError { .. } => () }
+                remote.input.clear()
+                let old = std.mem.replace(mut remote.client, .Some(move fd))
+                if move old is .Some(stale) { std.sys.Fs.close_quiet(move stale) }
+            } else { std.sys.Fs.close_quiet(move fd) }
+        } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+priv fn remote_receive(mut remote: Remote) needs { std.sys.Fs, std.sys.Net } {
+    let gone = false
+    if remote.client is .Some(fd) {
+        try {
+            if std.sys.Net.recv_upto(fd, mut remote.input, 65536)? == 0 { gone = true }
+        } catch { std.sys.IoError { kind: .WouldBlock, .. } => (), std.sys.IoError { .. } => gone = true }
+    }
+    if remote.input.len() > REMOTE_LINE_MAX { gone = true }
+    if gone {
+        if remote.client.take() is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+        remote.input.clear()
+        remote.waiting = .None
+    }
+}
+
+priv fn remote_line(mut remote: Remote) -> Option<str> {
+    let bytes = remote.input.view_of()
+    let end = 0u64
+    let found = false
+    for i in 0..bytes.len() { if bytes[i] == 10u8 { end = i; found = true; break } }
+    if !found { return .None }
+    let line = remote_text(bytes[..end])
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(bytes[end + 1..bytes.len()])
+    remote.input = move rest
+    .Some(move line)
+}
+
+priv fn remote_handoff(mut remote: Remote, mut s: Studio, binary: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix } {
+    let carry = "${remote.socket}.carry"
+    let snapshot = FileSnapshot {
+        path: s.path.clone(), source: s.files.source.clone(), dirty: s.dirty,
+        saved: s.saved.clone(), model: std.json.encode(s.building), title: s.files.title.clone(), origin: s.files.origin.clone(),
+    }
+    try { std.sys.Fs.write_durable(carry, std.json.encode(snapshot), .Stable)? } catch { std.sys.IoError { .. } => return false }
+    let command = std.sys.command(binary)
+    let args = std.os.args()
+    let kept = remote_args(args.clone())
+    for a in kept { std.sys.arg(mut command, a) }
+    std.sys.arg(mut command, "--control")
+    std.sys.arg(mut command, remote.socket)
+    std.sys.arg(mut command, "--carry")
+    std.sys.arg(mut command, carry)
+    if remote_flag(args.view_of(), "--headless") { std.sys.arg(mut command, "--headless") }
+    files_drop_autosave(mut s)
+    remote_unlisten(mut remote)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: true }
+    try {
+        let child = std.sys.spawn_io(command, options)?
+        match child.detach() {
+            .Ok(_) => true,
+            .Err(failed) => {
+                let std.sys.IoDetachError { child: left, error: _ } = move failed
+                left.abort()
+                false
+            },
+        }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn remote_turn(mut remote: Remote, mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Studio, cache: PhotoCache) -> bool needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix } {
+    if remote.listener.is_none() { return remote.quitting }
+    if remote.quitting { return true }
+    remote_accept(mut remote)
+    if remote.client.is_none() { return false }
+    if remote.at < remote.queue.len() {
+        let event = remote.queue[remote.at]
+        remote.at += 1
+        let handle = r.window_handle(ui.app.MAIN)
+        let _ = ui.WindowHost.post_event(handle, event.kind.to_u64(), event.mods.to_u64(), event.a.to_i64(), event.b.to_i64())
+        remote.settle = 0
+        if remote.at == remote.queue.len() {
+            remote.queue.clear()
+            remote.at = 0
+            remote.waiting = .Some(.Idle)
+            remote.deadline = 0
+        }
+        return false
+    }
+    if remote.waiting is .Some(waiting) {
+        remote.settle += 1
+        if remote.settle < REMOTE_SETTLE { return false }
+        let now = std.sys.Clock.now()
+        let done = match waiting {
+            .Idle => remote.deadline == 0 || remote_idle(s, cache),
+            .Samples { count } => cache.traced >= count,
+            .Node { label } => {
+                let found = false
+                let slot = r.find_slot(ui.app.MAIN) ?? 0
+                let leased = r.take_slot(slot)
+                if move leased is .Some(lw) {
+                    found = remote_rect(s, lw.session.scene, label).is_some()
+                    r.restore_slot(slot, move lw)
+                }
+                found
+            },
+        }
+        if done {
+            remote.waiting = .None
+            remote_ok(remote)
+        } else {
+            if remote.deadline > 0 && now > remote.deadline {
+                remote.waiting = .None
+                remote_err(remote, "timeout")
+            }
+        }
+        return false
+    }
+    remote_receive(mut remote)
+    let .Some(line) = remote_line(mut remote) else { return false }
+    remote.settle = 0
+    if line == "quit" {
+        remote_ok(remote)
+        files_drop_autosave(mut s)
+        remote.quitting = true
+        return true
+    }
+    if line.starts_with("restart ") {
+        let binary = line[8..line.len()]
+        remote_ok(remote)
+        if !remote_handoff(mut remote, mut s, binary) { return false }
+        remote.quitting = true
+        return true
+    }
+    let slot = r.find_slot(ui.app.MAIN) ?? 0
+    let leased = r.take_slot(slot)
+    let answer: Result<Option<str>, str> = .Err("no window")
+    if move leased is .Some(lw) {
+        let words = remote_words(line)
+        if words.len() == 3 && words[0] == "save" { answer = remote_capture(s, mut lw, words[1], words[2]) }
+        else { answer = remote_command(mut remote, line, s, lw.session.scene, cache.traced) }
+        r.restore_slot(slot, move lw)
+    }
+    if remote.waiting.is_some() && remote.deadline > 0 { remote.deadline += std.sys.Clock.now() }
+    match answer {
+        .Ok(payload) => {
+            if remote.queue.len() == 0 && remote.waiting.is_none() {
+                if payload is .Some(text) { remote_reply(remote, text) } else { remote_ok(remote) }
+            }
+        },
+        .Err(message) => { remote.queue.clear(); remote_err(remote, message) },
+    }
+    false
+}

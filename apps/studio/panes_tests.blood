@@ -1,0 +1,212 @@
+namespace studio
+
+priv fn panes_house() -> Studio needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, hemaform.BuildingError } {
+    let s = load_model("house", std.sys.Fs.read_text("examples/courtyard.json")?)?
+    s.panes.board = ui.Size { w: 1800.0, h: 950.0 }
+    move s
+}
+
+priv fn panes_send(mut s: Studio, move msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let cmds = ui.Cmds.new<Msg>()
+    let job = ChatJob {}
+    defer chat_close(move job)
+    handle(mut s, mut cmds, mut job, move msg)
+}
+
+priv fn panes_scale(s: Studio, pane: u64) -> f32 {
+    let area = pane_area(s, pane, s.panes.board) ?? { assert false; Area { x: 0.0, y: 0.0, w: 1.0, h: 1.0 } }
+    let fit = sheet_fit(s.building, s.blocks.view_of(), s.solids.view_of(), pane_camera(s, pane), area.w, area.h)
+    if fit is .Some(f) { f.scale } else { 0.0 }
+}
+
+priv fn panes_sound(s: Studio) -> bool {
+    let ids = tile_all(s.panes.root)
+    if !tile_valid(s.panes.root) || ids.len() != s.panes.views.len() { return false }
+    for view in s.panes.views { if !ids.contains(view.id) { return false } }
+    ids.contains(s.panes.focus)
+}
+
+test "splitting, docking, tabbing and closing keep one tree of the open views" {
+    provide { std.sys.Host } {
+        let s = panes_house()?
+        panes_send(mut s, .Panes { act: .Split { pane: 1, down: false } })
+        assert s.panes.views.len() == 2 && s.panes.focus == 2 && s.panes.root.row && panes_sound(s)
+        panes_send(mut s, .Panes { act: .Split { pane: 2, down: true } })
+        assert s.panes.views.len() == 3 && s.panes.root.kids[1].kids.len() == 2 && panes_sound(s)
+
+        assert tile_dock(mut s.panes.root, 3, 1, .Left) && panes_sound(s)
+        assert s.panes.root.kids.len() == 3 && s.panes.root.kids[0].shown == 3
+        assert tile_dock(mut s.panes.root, 2, 1, .Below) && panes_sound(s)
+        assert tile_dock(mut s.panes.root, 2, 3, .Swap) && panes_sound(s)
+        assert s.panes.root.kids[0].shown == 2
+        assert tile_dock(mut s.panes.root, 2, 1, .Tab) && panes_sound(s)
+        assert !tile_dock(mut s.panes.root, 2, 2, .Left)
+
+        panes_send(mut s, .Panes { act: .Close { pane: 2 } })
+        panes_send(mut s, .Panes { act: .Close { pane: 3 } })
+        assert s.panes.views.len() == 1 && s.panes.root.kids.is_empty() && panes_sound(s)
+        panes_send(mut s, .Panes { act: .Close { pane: s.panes.focus } })
+        assert s.panes.views.len() == 1
+    }
+}
+
+test "random splits, docks and closes never break the tree" {
+    let t = tile_spot(1)
+    let next: u64 = 2
+    let state: u64 = 7
+    for step in 0..600u64 {
+        state = (state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)) % 4294967291
+        let ids = tile_all(t)
+        let a = ids[(state / 7) % ids.len()]
+        let b = ids[(state / 131) % ids.len()]
+        match state % 5 {
+            0 | 1 => if ids.len() < PANE_LIMIT {
+                if state % 3 == 0 { assert tile_tab(mut t, a, next) }
+                else { assert tile_split(mut t, a, state % 2 == 0, state % 7 == 0, next) }
+                next += 1
+            },
+            2 => if ids.len() > 1 { let _ = tile_remove(mut t, a) },
+            _ => {
+                let zone = match (state / 17) % 6 { 0 => Zone.Left, 1 => Zone.Right, 2 => Zone.Above, 3 => Zone.Below, 4 => Zone.Swap, _ => Zone.Tab }
+                let _ = tile_dock(mut t, a, b, zone)
+            },
+        }
+        assert tile_valid(t)
+        if step % 50 == 0 {
+            let spots: Vec<PaneSpot> = []
+            let seams: Vec<Seam> = []
+            tile_layout(t, Area { x: 0.0, y: 0.0, w: 1600.0, h: 900.0 }, a, 1, mut spots, mut seams)
+            let shown: u64 = 0
+            for spot in spots {
+                shown += spot.views.len()
+                assert spot.area.x >= 0.0 && spot.area.y >= 0.0 && spot.area.x + spot.area.w <= 1600.5 && spot.area.y + spot.area.h <= 900.5
+            }
+            assert shown == tile_all(t).len()
+        }
+    }
+}
+
+test "a small window folds crowded splits into tabs and a large one restores them" {
+    provide { std.sys.Host } {
+        let s = panes_house()?
+        panes_send(mut s, .Panes { act: .Preset { index: 2 } })
+        let (wide, seams) = panes_layout(s.panes, ui.Size { w: 1600.0, h: 900.0 })
+        assert wide.len() == 4 && seams.len() == 3
+        for spot in wide { assert spot.area.w >= PANE_MIN_W && spot.area.h >= PANE_MIN_H }
+        let (small, _) = panes_layout(s.panes, ui.Size { w: 420.0, h: 300.0 })
+        assert small.len() == 1 && small[0].views.len() == 4 && small[0].views.contains(s.panes.focus)
+        assert s.panes.views.len() == 4 && panes_sound(s)
+    }
+}
+
+test "views keep their own level and camera while the selection is shared" {
+    provide { std.sys.Host } {
+        let s = panes_house()?
+        panes_send(mut s, .Panes { act: .Preset { index: 5 } })
+        assert s.panes.views.len() == 2 && s.cam.mode == .Plan
+        let other = panes_other(s)
+        assert pane_camera(s, other).level != s.cam.level
+        let level = s.cam.level
+        panes_send(mut s, .ZoomAt { pane: other, factor: 2.0, dx: 0.0, dy: 0.0 })
+        assert s.cam.zoom == 1.0 && pane_camera(s, other).zoom == 2.0
+        s.cam.selected = s.building.walls[0].id
+        panes_send(mut s, .Panes { act: .Toward { dir: 1 } })
+        assert s.panes.focus == other && s.cam.zoom == 2.0 && s.cam.selected == s.building.walls[0].id
+        panes_send(mut s, .Panes { act: .Toward { dir: 0 } })
+        assert s.cam.level == level && s.cam.zoom == 1.0
+
+        panes_send(mut s, .Panes { act: .Link { pane: s.panes.focus } })
+        panes_send(mut s, .ZoomAt { pane: s.panes.focus, factor: 3.0, dx: 0.0, dy: 0.0 })
+        assert (panes_scale(s, other) - panes_scale(s, s.panes.focus)).abs() < 0.0005
+
+        panes_send(mut s, .Panes { act: .Maximise { pane: other } })
+        let (one, _) = panes_layout(s.panes, s.panes.board)
+        assert one.len() == 1 && one[0].shown == other
+        panes_send(mut s, .Panes { act: .Maximise { pane: other } })
+        let (two, _) = panes_layout(s.panes, s.panes.board)
+        assert two.len() == 2
+    }
+}
+
+test "a named layout survives a round trip through JSON" {
+    provide { std.sys.Host } {
+        let s = panes_house()?
+        panes_send(mut s, .Panes { act: .Preset { index: 2 } })
+        panes_send(mut s, .Panes { act: .NameTyped { text: "Desk" } })
+        panes_send(mut s, .Panes { act: .NameKeep })
+        assert s.panes.named.len() == 1 && s.panes.named[0].name == "Desk"
+        let text = std.json.encode_pretty(s.panes.named[0])
+        let held = std.json.decode<SavedLayout>(text)?
+        assert layout_fits(held)
+
+        panes_send(mut s, .Panes { act: .Preset { index: 0 } })
+        assert s.panes.views.len() == 1
+        let fresh = panes_house()?
+        panes_adopt(mut fresh, held)
+        assert fresh.panes.views.len() == 4 && panes_sound(fresh)
+        assert std.json.encode_pretty(panes_snapshot(fresh, "Desk")) == text
+
+        let broken = std.json.decode<SavedLayout>(text)?
+        broken.views.truncate(2)
+        let kept = panes_house()?
+        panes_adopt(mut kept, broken)
+        assert kept.panes.views.len() == 1
+    }
+}
+
+test "every tool draws in whichever pane takes the click" {
+    provide { std.sys.Host } {
+        let s = panes_house()?
+        panes_send(mut s, .Panes { act: .Preset { index: 2 } })
+        let w = ui.Scene.open<Msg>(512u64, 1900.0, 1100.0)
+        w.prefer(.Instant)
+        let shell = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut shell, text, draw)
+        let plan = s.panes.focus
+        let seen = panes_visible(s)
+        assert seen.len() == 4
+        for pane in seen {
+            let box = w.rect_of(viewport_id(s, pane)) ?? ui.Rect.zero()
+            assert box.w > 200.0 && box.h > 150.0
+        }
+        panes_send(mut s, .PaneMode { pane: seen[1], mode: .Plan })
+        panes_send(mut s, .Focus { pane: plan })
+        panes_send(mut s, .Activate(.Wall))
+        let _ = w.step_with(s, mut shell, text, draw)
+        let box = w.rect_of(viewport_id(s, seen[1])) ?? ui.Rect.zero()
+        let x = box.x + box.w * 0.3
+        let y = box.y + box.h * 0.5
+        w.input_with(mut s, .Move { x, y }, draw, split_on)
+        assert s.panes.focus == seen[1]
+        let _ = w.step_with(s, mut shell, text, draw)
+        w.input_with(mut s, .Down { x, y }, draw, split_on)
+        w.input_with(mut s, .Up { x, y }, draw, split_on)
+        assert s.anchor is .Some(_)
+    }
+}
+
+priv fn split_on(mut s: Studio, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let job = ChatJob {}
+    defer chat_close(move job)
+    handle(mut s, mut cmds, mut job, move msg)
+    cmds
+}
+
+test "scrolling columns keep the focused one on screen" {
+    provide { std.sys.Host } {
+        let s = panes_house()?
+        panes_send(mut s, .Panes { act: .Preset { index: 1 } })
+        panes_send(mut s, .Panes { act: .Strip })
+        panes_send(mut s, .Panes { act: .Split { pane: s.panes.focus, down: false } })
+        let (spots, _) = panes_layout(s.panes, ui.Size { w: 1600.0, h: 900.0 })
+        assert spots.len() == 3
+        let hidden: u64 = 0
+        for spot in spots {
+            assert spot.area.w >= 700.0
+            if spot.area.x < 0.0 || spot.area.x + spot.area.w > 1600.5 { hidden += 1 }
+            if spot.shown == s.panes.focus { assert spot.area.x >= 0.0 && spot.area.x + spot.area.w <= 1600.5 }
+        }
+        assert hidden >= 1 && panes_sound(s)
+    }
+}

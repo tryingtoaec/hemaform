@@ -66,15 +66,17 @@ fn cell_read(p: vec3f, normal: vec3f, depth: f32, soft: bool) -> vec3f {
     let size = cell_size(depth) * select(1.0, 4.0, soft);
     let n = select(normal, axis_of(normal), soft);
     let fine = cell_blend(p, n, size, soft);
-    if fine.w > 2048.0 { return fine.xyz; }
-    let coarse = cell_blend(p, n, size * 4.0, soft);
+    if fine.w > 3072.0 { return fine.xyz; }
+    var coarse = cell_blend(p, n, size * 4.0, soft);
+    if coarse.w < 3072.0 {
+        let wide = cell_blend(p, n, size * 16.0, soft);
+        if wide.w > 0.0 { coarse = vec4f(mix(wide.xyz, coarse.xyz, coarse.w / (coarse.w + 512.0)), coarse.w + wide.w); }
+    }
     if coarse.w <= 0.0 {
         if fine.w > 0.0 { return fine.xyz; }
-        let wide = cell_blend(p, n, size * 16.0, soft);
-        if wide.w > 0.0 { return wide.xyz; }
-        return max(open_sky(n) * 0.25, open_sky(vec3f(0.0, 0.0, 1.0)) * 0.10);
+        return open_sky(n) * 0.01;
     }
-    return mix(coarse.xyz, fine.xyz, fine.w / (fine.w + 96.0));
+    return mix(coarse.xyz, fine.xyz, fine.w / (fine.w + 512.0));
 }
 fn cell_blend(p: vec3f, n: vec3f, size: f32, soft: bool) -> vec4f {
     let q = tangent(p, n) / size - vec2f(0.5);
@@ -236,11 +238,11 @@ fn gather(x: i32, y: i32, stage: u32) {
                         sun_total += near;
                     }
                 }
-                if params.cache.x != 0u { continue; }
+                if params.cache.x != 0u && stage == 1u { continue; }
                 var other_bounce: vec4f;
                 if stage == 1u { other_bounce = light_at(side, q, 1u); } else if stage == 3u { other_bounce = accum[2u * size + q]; } else { other_bounce = filtered[3u * size + q]; }
                 if other_bounce.w <= 0.0 { continue; }
-                if stage > 1u && bounce.w > 0.0 { weight *= exp(-abs(luminance(other_bounce.xyz) - tone) / spread); }
+                if stage > 1u && bounce.w > 0.0 && params.cache.x == 0u { weight *= exp(-abs(luminance(other_bounce.xyz) - tone) / spread); }
                 sum += other_bounce.xyz * weight;
                 total += weight;
                 samples = max(samples, other_bounce.w);
@@ -265,6 +267,17 @@ fn surface_point(x: i32, y: i32, depth: f32) -> vec3f {
     let ray = primary(at.x - f32(params.full.x) * 0.5, f32(params.full.y) * 0.5 - at.y, 0.5, 0.5, vec2f(0.0));
     return ray[0] + ray[1] * depth;
 }
+fn lookup(x: i32, y: i32) {
+    let pixel = u32(y) * params.width + u32(x);
+    let g = geo(params.history.z, pixel);
+    var light = vec3f(0.0);
+    if g.z != 0u {
+        let n = open_normal(g.x);
+        let depth = bitcast<f32>(g.y);
+        light = cell_read(surface_point(x, y, depth) + n * 0.4, n, depth, cell_soft(g.z));
+    }
+    filtered[3u * layer() + pixel] = vec4f(light, 1.0);
+}
 fn compose(pixel: u32) {
     let size = layer();
     let side = params.history.z;
@@ -276,15 +289,9 @@ fn compose(pixel: u32) {
     var bounce = mix(raw.xyz, accum[2u * size + pixel].xyz, trust);
     var ambient = vec3f(0.0);
     if params.cache.x != 0u {
-        let g = geo(side, pixel);
-        bounce = vec3f(0.0);
-        if g.z != 0u && dot(base, base) > 0.0 {
-            let n = open_normal(g.x);
-            let depth = bitcast<f32>(g.y);
-            bounce = cell_read(surface_point(i32(pixel % params.width), i32(pixel / params.width), depth) + n * 0.4, n, depth, cell_soft(g.z));
-        }
-        ambient = base * bounce;
+        bounce = accum[2u * size + pixel].xyz;
     }
+    ambient = base * bounce;
     var color = spec.xyz / count + base * (filtered[2u * size + pixel].xyz + bounce);
     if params.fast != 0u && raw.w > 0.0 {
         guides[(side * 2u + 1u) * size + pixel] = vec4f(accum[2u * size + pixel].xyz, max(raw.w, 8.0));
@@ -332,24 +339,101 @@ fn covering(x: i32, y: i32, view: View, fallback: vec3f) -> vec3f {
     }
     return color;
 }
+fn bright_part(c: vec3f) -> vec3f {
+    let held = min(max(c, vec3f(0.0)), vec3f(24.0 / max(params.solar.w, 0.000001)));
+    let bright = luminance(held) * params.solar.w;
+    return held * (max(bright - 6.0, 0.0) / max(bright, 0.01));
+}
+fn bloom_size() -> vec2u { return (vec2u(params.width, params.height) + vec2u(6u)) / 4u; }
+fn bloom_at(region: u32, x: i32, y: i32) -> vec3f {
+    let size = bloom_size();
+    let q = vec2u(clamp(vec2i(x, y), vec2i(0), vec2i(size) - vec2i(1)));
+    return accum[2u * layer() + region * size.x * size.y + q.y * size.x + q.x].xyz;
+}
+fn spread_bloom(q: vec2u, stage: u32) {
+    let size = bloom_size();
+    if q.x >= size.x || q.y >= size.y { return; }
+    let at = q.y * size.x + q.x;
+    if stage == 10u {
+        let base = vec2i(q * 4u) - vec2i(params.tile % vec2u(4u));
+        var sum = vec3f(0.0);
+        var total = 0.0;
+        for (var k = 0; k < 16; k += 1) {
+            let c = bright_part(color_at(base.x + (k & 3), base.y + (k >> 2u)));
+            let w = 1.0 / (1.0 + luminance(c) * params.solar.w * 0.25);
+            sum += c * w;
+            total += w;
+        }
+        accum[2u * layer() + at] = vec4f(sum / total, 0.0);
+        return;
+    }
+    let reach = clamp(i32(params.full.x) / 180, 2, 24);
+    let fall = 1.6 / f32(reach * reach);
+    let across = stage == 11u;
+    let axis = select(vec2i(0, 1), vec2i(1, 0), across);
+    var sum = vec3f(0.0);
+    var total = 0.0;
+    for (var k = -reach; k <= reach; k += 1) {
+        let w = exp(-f32(k * k) * fall);
+        sum += bloom_at(select(1u, 0u, across), i32(q.x) + axis.x * k, i32(q.y) + axis.y * k) * w;
+        total += w;
+    }
+    accum[2u * layer() + select(0u, size.x * size.y, across) + at] = vec4f(sum / total, 0.0);
+}
+fn bloom_under(x: i32, y: i32) -> vec3f {
+    let at = (vec2f(f32(x), f32(y)) + vec2f(params.tile % vec2u(4u)) + vec2f(0.5)) * 0.25 - vec2f(0.5);
+    let base = vec2i(floor(at));
+    let f = at - floor(at);
+    return mix(mix(bloom_at(0u, base.x, base.y), bloom_at(0u, base.x + 1, base.y), f.x), mix(bloom_at(0u, base.x, base.y + 1), bloom_at(0u, base.x + 1, base.y + 1), f.x), f.y);
+}
+fn despeckled(x: i32, y: i32, color: vec3f) -> vec3f {
+    if params.count >= 64u || geo(params.history.z, u32(y) * params.width + u32(x)).z == 0u { return color; }
+    var peak = 0.0;
+    for (var k = 0; k < 9; k += 1) {
+        if k != 4 { peak = max(peak, luminance(color_at(x + k % 3 - 1, y + k / 3 - 1))); }
+    }
+    let limit = peak * 1.8 + 0.05 / max(0.05, params.solar.w);
+    let own = luminance(color);
+    if own <= limit { return color; }
+    return color * (limit / own);
+}
+fn marked(x: i32, y: i32) -> u32 {
+    if x < 0 || y < 0 || x >= i32(params.width) || y >= i32(params.height) { return 0u; }
+    let key = geo(params.history.z, u32(y) * params.width + u32(x)).z;
+    if key == 0u { return 0u; }
+    let host = (key - 1u) >> 4u;
+    if host == 0u { return 0u; }
+    if host == params.selected { return 2u; }
+    if host == params.pick.x { return 1u; }
+    return 0u;
+}
+fn outline(x: i32, y: i32) -> u32 {
+    if (params.selected | params.pick.x) == 0u { return 0u; }
+    let own = marked(x, y);
+    var near = 0u;
+    for (var k = 0; k < 12; k += 1) {
+        let step = select(1, 2, k >= 8);
+        var offset = vec2i(k % 3 - 1, k / 3 - 1);
+        if k >= 8 { offset = vec2i(select(0, select(-1, 1, k == 9), k < 10), select(0, select(-1, 1, k == 11), k >= 10)); }
+        near = max(near, marked(x + offset.x * step, y + offset.y * step));
+    }
+    if near <= own { return 0u; }
+    return near;
+}
 fn present(x: i32, y: i32, color: vec3f) {
     let w = i32(params.width);
-    var shown = color;
-    if params.camera.y > 0.0 {
-        let radius = f32(params.full.x) * 0.022;
-        var bloom = vec3f(0.0);
-        let turn = hash2(x, y) * 6.2831853;
-        let stride = select(1, 2, params.fast != 0u);
-        for (var i = 1; i <= 20; i += stride) {
-            let r = sqrt(f32(i) / 20.0) * radius;
-            let a = f32(i) * 2.3999632 + turn;
-            let c = color_at(x + i32(cos(a) * r), y + i32(sin(a) * r));
-            let bright = luminance(c) * params.solar.w;
-            bloom += c * (f32(stride) * params.solar.w * (max(bright - 1.9, 0.0) / max(bright, 0.01)));
-        }
-        shown += bloom * (params.camera.y * 0.032 / max(0.05, params.solar.w));
+    let edge = outline(x, y);
+    if edge != 0u {
+        pixels[u32(y * w + x)] = select(0xffe8e8e8u, 0xff5e4dffu, edge == 2u);
+        return;
     }
-    pixels[u32(y * w + x)] = display(shown, vec2f(f32(x), f32(y)) + vec2f(params.tile));
+    var shown = despeckled(x, y, color);
+    if params.camera.y > 0.0 { shown += bloom_under(x, y) * (params.camera.y * 0.64); }
+    var word = display(shown, vec2f(f32(x), f32(y)) + vec2f(params.tile));
+    if params.selected != 0u && marked(x, y) == 2u {
+        word = pack4x8unorm(mix(unpack4x8unorm(word), vec4f(1.0, 0.30, 0.37, 1.0), 0.10));
+    }
+    pixels[u32(y * w + x)] = word;
 }
 fn border(px: i32, py: i32, x: f32, y: f32, own: vec3f) -> vec3f {
     var near: array<u32, 9>;
@@ -372,7 +456,7 @@ fn border(px: i32, py: i32, x: f32, y: f32, own: vec3f) -> vec3f {
         var found = 0u;
         var face = 0u;
         for (var j = 0u; j < count; j += 1u) {
-            let c = probe_part(near[j] - 1u, ray[0], ray[1], inverse);
+            let c = probe_part(near[j] - 1u, ray[0], ray[1], inverse, best);
             if c.distance >= 0.05 && (c.distance < best || (c.distance == best && parts[near[j] - 1u].host < parts[found - 1u].host)) { best = c.distance; found = near[j]; face = c.face; }
         }
         if found != 0u {
@@ -413,12 +497,12 @@ fn gleam(@builtin(global_invocation_id) id: vec3u) {
         held = stored[slot].w;
     }
     let turn = hash2(i32(pixel), i32(params.cache.z));
-    if held > select(512.0, 64.0, params.fast != 0u) && turn > 0.25 { return; }
-    if held > 2048.0 && turn > 0.02 { return; }
+    if held > select(2048.0, 64.0, params.fast != 0u) && turn > 0.25 { return; }
+    if held > 3072.0 && turn > 0.02 { return; }
     var light = indirect(p, n, at, params.cache.z + u32(hash2(i32(at.x), i32(at.y)) * 1024.0));
     let peak = max(light.x, max(light.y, light.z));
     if peak > 12.0 { light *= 12.0 / peak; }
-    let scaled = vec3u(light * 256.0 + vec3f(0.5));
+    let scaled = vec3u(light * 4096.0 + vec3f(0.5));
     cell_add(slot, scaled);
     cell_add(wide, scaled);
     cell_add(vast, scaled);
@@ -437,7 +521,7 @@ fn settle(@builtin(global_invocation_id) id: vec3u) {
     if atomicLoad(&cells[slot * 6u]) == 0u { return; }
     let n = atomicLoad(&cells[slot * 6u + 4u]);
     if n != 0u {
-        let sum = vec3f(f32(atomicLoad(&cells[slot * 6u + 1u])), f32(atomicLoad(&cells[slot * 6u + 2u])), f32(atomicLoad(&cells[slot * 6u + 3u]))) / 256.0;
+        let sum = vec3f(f32(atomicLoad(&cells[slot * 6u + 1u])), f32(atomicLoad(&cells[slot * 6u + 2u])), f32(atomicLoad(&cells[slot * 6u + 3u]))) / 4096.0;
         let old = stored[slot];
         let total = old.w + f32(n);
         stored[slot] = vec4f((old.xyz * old.w + sum) / total, min(total, 4096.0));
@@ -449,8 +533,10 @@ fn settle(@builtin(global_invocation_id) id: vec3u) {
 }
 @compute @workgroup_size(8, 8)
 fn post(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= params.width || id.y >= params.height { return; }
     let stage = params.stage;
+    if stage >= 10u && stage <= 12u { spread_bloom(id.xy, stage); return; }
+    if id.x >= params.width || id.y >= params.height { return; }
+    if stage == 13u { lookup(i32(id.x), i32(id.y)); return; }
     if stage >= 1u && stage <= 4u { gather(i32(id.x), i32(id.y), stage); return; }
     let pixel = id.y * params.width + id.x;
     if stage == 5u { compose(pixel); return; }

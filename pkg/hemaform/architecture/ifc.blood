@@ -3,6 +3,7 @@ namespace hemaform
 pub struct IfcFile {
     text: str, scope: str, count: u64 = 0, context: u64 = 0,
     axis: u64 = 0, up: u64 = 0, east: u64 = 0, origin: u64 = 0,
+    identity: u64 = 0, shared: Map<str, u64> = Map.new(),
 }
 
 pub struct IfcExport {
@@ -178,19 +179,19 @@ priv fn ifc_angled(
             if s.host == w.id { net += s.volume() }
         }
         let host = IfcHost { product: 0, place: 0, level: i, thickness: w.thickness, span, lead, tail }
-        let whole = pierced.contains(w.id) && ifc_voids_match(w, host, b.openings.view_of(), uncut.view_of(), net)
+        let whole = w.bulge is .None && w.rise is .None && pierced.contains(w.id) && ifc_voids_match(w, host, b.openings.view_of(), uncut.view_of(), net)
         let (product, place) = ifc_angled_wall(mut f, w, level, places[i], if whole { uncut.view_of() } else { shapes })
         if pierced.contains(w.id) {
             host.product = product
-            host.place = ifc_wall_face(mut f, place, w.thickness)
+            host.place = if w.bulge is .None { ifc_wall_face(mut f, place, w.thickness) } else { place }
             hosts.insert(w.id, host)
         }
         ifc_append(mut contents[i], product)
-        let gross = length * level.height.to_f64()
+        let gross = length * b.wall_band(level, w.rise)?.height.to_f64()
         let thickness = w.thickness.to_f64()
         shaped.push(IfcShaped {
             product, id: w.id, key: "", wall: true, roof: false, thickness: w.thickness,
-            gross, net: angled_face_area(w, shapes), gross_volume: gross * thickness, net_volume: net,
+            gross, net: if w.bulge is .None { angled_face_area(w, shapes) } else { net / thickness }, gross_volume: gross * thickness, net_volume: net,
         })
     }
 }
@@ -371,8 +372,26 @@ priv fn ifc_records(b: Building, opt: IfcExport) -> (IfcFile, u64) fails { Build
     for wall in b.walls {
         let .Some(i) = levels.lookup(wall.level) else { fail .MissingLevel }
         let x = if wall.vertical { wall.x + wall.thickness } else { wall.x }
-        let pos = ifc_place(mut f, places[i], x, wall.y, 0, wall.vertical)
-        let shape = ifc_box(mut f, wall.span, wall.thickness, b.levels[i].height)
+        let band = b.wall_band(b.levels[i], wall.rise)?
+        let lift = band.elevation - b.levels[i].elevation
+        let pos = ifc_place(mut f, places[i], x, wall.y, lift, wall.vertical)
+        let shape: u64 = 0
+        if wall.attached() {
+            let top = b.levels[i].elevation.to_f64()
+            let items = ""
+            let local_x = x.to_f64()
+            let local_y = wall.y.to_f64()
+            for s in shapes {
+                if s.host != wall.id { continue }
+                let ring: Vec<P2> = [if wall.vertical { P2 { x: p.y - local_y, y: local_x - p.x } } else { P2 { x: p.x - local_x, y: p.y - local_y } } for p in s.base]
+                let high = s.high.at(s.base[0])
+                for p in s.base { high = high.min(s.high.at(p)) }
+                ifc_append(mut items, ifc_extruded_ring(mut f, ring.view_of(), s.low.c - top - lift.to_f64(), high - s.low.c))
+            }
+            shape = ifc_body(mut f, items)
+        } else {
+            shape = ifc_box(mut f, wall.span, wall.thickness, band.height)
+        }
         let ref = f.add("IFCWALL('${f.guid("wall", wall.id)}',$$,'Wall ${wall.id}',$$,$$,#$pos,#$shape,'${wall.id}',.NOTDEFINED.)")
         hosts.insert(wall.id, IfcHost { product: ref, place: pos, level: i, thickness: wall.thickness, span: wall.span, lead: 0.0, tail: 0.0 })
         ifc_append(mut contents[i], ref)
@@ -410,7 +429,17 @@ priv fn ifc_records(b: Building, opt: IfcExport) -> (IfcFile, u64) fails { Build
             let place = ifc_place(mut f, places[host.level], 0, 0, 0, false)
             shaped_fill = .Some((place, ifc_brep_shape(mut f, items)))
         }
-        let fill = ifc_opening(mut f, opening, host.thickness, host.product, host.place, lead, tail, shaped_fill)
+        let placed = opening
+        let at_place = host.place
+        if b.angled is .Some(curved) {
+            for w in curved {
+                if w.id != opening.host || w.bulge is .None { continue }
+                at_place = ifc_arc_host(mut f, w, host.place, opening.offset.to_f64(), (opening.offset + opening.width).to_f64())
+                placed = Aperture { offset: 0, ..opening }
+                shaped_fill = .None
+            }
+        }
+        let fill = ifc_opening(mut f, placed, host.thickness, host.product, at_place, lead, tail, shaped_fill)
         if fill == 0 { continue }
         ifc_append(mut contents[host.level], fill)
         if b.typed(opening) is .Some(at) {
@@ -453,5 +482,11 @@ priv fn ifc_records(b: Building, opt: IfcExport) -> (IfcFile, u64) fails { Build
         f.add("IFCRELCONTAINEDINSPATIALSTRUCTURE('${f.guid("contents", b.levels[i].id)}',$$,$$,$$,(${contents[i]}),#${storeys[i]})")
     }
     ifc_definitions(mut f, b, blocks.view_of(), walls.view_of(), plates.view_of(), shaped.view_of(), opt.material)
+    let products: Map<u64, u64> = Map.new()
+    for i in 0..b.walls.len() { products.insert(b.walls[i].id, walls[i]) }
+    for i in 0..b.plates.len() { products.insert(b.plates[i].id, plates[i]) }
+    for s in shaped { products.insert(s.id, s.product) }
+    ifc_layer_sets(mut f, b, products)
+    ifc_connections(mut f, b, products)
     (move f, building)
 }

@@ -1,7 +1,15 @@
 namespace hemaform
 
-@derive(std.Json, Copy)
-pub struct AngledWall { id: u64, level: u64, x: i64, y: i64, x2: i64, y2: i64, thickness: i64 }
+@derive(std.Json, Copy, Eq)
+pub struct AngledWall {
+    id: u64, level: u64, x: i64, y: i64, x2: i64, y2: i64, thickness: i64,
+    @std.Json(omit_empty)
+    bulge: Option<i64> = .None,
+    @std.Json(omit_empty)
+    rise: Option<WallRise> = .None,
+    @std.Json(omit_empty)
+    build: Option<WallBuild> = .None,
+}
 
 @derive(std.Json)
 pub struct PitchedRoof {
@@ -9,38 +17,29 @@ pub struct PitchedRoof {
     x: i64, y: i64, width: i64, depth: i64, angle: i64,
     thickness: i64, rise: i64, overhang: i64, gable: i64,
     along_y: bool,
+    @std.Json(omit_empty)
+    assembly: Option<u64> = .None,
 }
 
-@derive(std.Json)
+@derive(std.Json, Eq)
 pub struct OutlinePlate {
     id: u64, level: u64, roof: bool, points: Vec<OutlinePoint>, thickness: i64,
     @std.Json(omit_empty)
     holes: Vec<Vec<OutlinePoint>> = [],
+    @std.Json(omit_empty)
+    assembly: Option<u64> = .None,
+    @std.Json(omit_empty)
+    shape: Option<SlabShape> = .None,
 }
 
 @derive(std.Json, Copy, Eq)
 pub struct OutlinePoint { x: i64, y: i64 }
 
-@derive(Copy)
-priv struct WallAxis { from: P2, u: P2, length: f64, half: f64 }
-
 pub fn AngledWall.length(w: AngledWall) -> f64 {
+    if w.bulge is .Some(_) { return wall_axis(w).length }
     let dx = (w.x2 - w.x).to_f64()
     let dy = (w.y2 - w.y).to_f64()
     (dx * dx + dy * dy).sqrt()
-}
-
-priv fn wall_axis(w: AngledWall) -> WallAxis {
-    let length = w.length()
-    WallAxis {
-        from: P2 { x: w.x.to_f64(), y: w.y.to_f64() },
-        u: P2 { x: (w.x2 - w.x).to_f64() / length, y: (w.y2 - w.y).to_f64() / length },
-        length, half: w.thickness.to_f64() * 0.5,
-    }
-}
-
-priv fn axis_point(a: WallAxis, along: f64, across: f64) -> P2 {
-    P2 { x: a.from.x + a.u.x * along - a.u.y * across, y: a.from.y + a.u.y * along + a.u.x * across }
 }
 
 priv fn wall_joints(b: [AngledWall], index: u64, start: bool, bands: Map<u64, Level>) -> Vec<[f64; 3]> fails { BuildingError } {
@@ -57,8 +56,10 @@ priv fn wall_joints(b: [AngledWall], index: u64, start: bool, bands: Map<u64, Le
         if !at_start && !(o.x2 == jx && o.y2 == jy) { continue }
         let other = wall_axis(o)
         let turn: f64 = if at_start { 1.0 } else { -1.0 }
-        let mx = axis.u.x * sign - other.u.x * turn
-        let my = axis.u.y * sign - other.u.y * turn
+        let mine = if start { axis.u } else { axis.tail }
+        let theirs = if at_start { other.u } else { other.tail }
+        let mx = mine.x * sign - theirs.x * turn
+        let my = mine.y * sign - theirs.y * turn
         let size = (mx * mx + my * my).sqrt()
         if size < 0.25 { fail .Collision }
         planes.push([mx / size, my / size, -(mx * jx.to_f64() + my * jy.to_f64()) / size])
@@ -66,23 +67,26 @@ priv fn wall_joints(b: [AngledWall], index: u64, start: bool, bands: Map<u64, Le
     if !planes.is_empty() { return planes }
     let .Some(own) = bands.lookup(w.level) else { fail .MissingLevel }
     let joint = P2 { x: jx.to_f64(), y: jy.to_f64() }
-    let away = P2 { x: axis.u.x * sign, y: axis.u.y * sign }
+    let leaving = if start { axis.u } else { axis.tail }
+    let away = P2 { x: leaving.x * sign, y: leaving.y * sign }
+    let band = own
     for i in 0..b.len() {
         if i == index { continue }
-        let .Some(band) = bands.lookup(b[i].level) else { fail .MissingLevel }
+        if b[i].level != band.id {
+            let .Some(found) = bands.lookup(b[i].level) else { fail .MissingLevel }
+            band = found
+        }
         if band.elevation >= own.elevation + own.height || own.elevation >= band.elevation + band.height { continue }
         let other = wall_axis(b[i])
-        let dx = joint.x - other.from.x
-        let dy = joint.y - other.from.y
-        let along = dx * other.u.x + dy * other.u.y
-        let across = dy * other.u.x - dx * other.u.y
+        let (along, across, tangent) = axis_locate(other, joint)
         if along < 0.0 || along > other.length || across.abs() > other.half + 0.000001 { continue }
-        let side = away.y * other.u.x - away.x * other.u.y
+        let side = away.y * tangent.x - away.x * tangent.y
         if side.abs() < 0.087 { continue }
         let turn: f64 = if side > 0.0 { 1.0 } else { -1.0 }
-        let nx = -other.u.y * turn
-        let ny = other.u.x * turn
-        planes.push([nx, ny, -(nx * other.from.x + ny * other.from.y) - other.half])
+        let nx = -tangent.y * turn
+        let ny = tangent.x * turn
+        let foot = axis_point(other, along, 0.0)
+        planes.push([nx, ny, -(nx * foot.x + ny * foot.y) - other.half])
     }
     planes
 }
@@ -122,13 +126,16 @@ priv fn angled_solids(mut out: Vec<Solid>, b: Building, walls: [AngledWall], ind
     }
     cuts.sort_by { p, q => p.offset.cmp(q.offset) }
     let pieces: Vec<Block> = []
-    building_cut_wall(mut pieces, Partition { id: w.id, level: w.level, x: 0, y: 0, vertical: false, span, thickness: w.thickness }, level, cuts.view_of())?
+    let band = b.wall_band(level, w.rise)?
+    building_cut_wall(mut pieces, Partition { id: w.id, level: w.level, x: 0, y: 0, vertical: false, span, thickness: w.thickness }, band, cuts.view_of())?
+    let unders: Vec<Solid> = if w.attached() { b.underside((w.rise ?? WallRise {}).attach ?? 0)? } else { [] }
     let first = wall_joints(walls, index, true, bands)?
     let last = wall_joints(walls, index, false, bands)?
     let reach = axis.half * 9.0
     let boxes: Vec<Block> = []
     for wall in b.walls {
         let .Some(band) = bands.lookup(wall.level) else { fail .MissingLevel }
+        let band = b.wall_band(band, wall.rise)?
         if band.elevation >= level.elevation + level.height || level.elevation >= band.elevation + band.height { continue }
         boxes.push(Block {
             host: wall.id, x: wall.x, y: wall.y, z: band.elevation, dz: band.height,
@@ -169,29 +176,51 @@ priv fn angled_solids(mut out: Vec<Solid>, b: Building, walls: [AngledWall], ind
     for piece in pieces {
         let from = if piece.x == 0 && !first.is_empty() { -reach } else { piece.x.to_f64() }
         let to = if piece.x + piece.dx == span { axis.length + if last.is_empty() { 0.0 } else { reach } } else { (piece.x + piece.dx).to_f64() }
-        let base = wall_strip(axis, from, to, first.view_of(), last.view_of())
-        if piece.dy < w.thickness {
-            let nx = -axis.u.y
-            let ny = axis.u.x
-            let along = nx * axis.from.x + ny * axis.from.y - axis.half
-            base = if piece.y == 0 { clip_base(base.view_of(), nx, ny, -along - piece.dy.to_f64()) }
-                else { clip_base(base.view_of(), -nx, -ny, along + piece.y.to_f64()) }
-        }
-        for box in limits {
-            if base.len() < 3 { break }
-            if solid_inside(base.view_of(), block_solid(box).base.view_of(), 0.001).len() >= 3 { base = trim_at_box(base.view_of(), box) }
-        }
-        if base.len() < 3 || base_area(base.view_of()) < 1.0 { continue }
-        let part: Vec<Solid> = [Solid { host: w.id, base: move base, low: flat_slope(piece.z.to_f64()), high: flat_slope((piece.z + piece.dz).to_f64()) }]
-        for cutter in [columns, notches.view_of()] {
-            for column in cutter {
-                if column.z >= piece.z + piece.dz || column.z + column.dz <= piece.z { continue }
-                let rest: Vec<Solid> = []
-                for s in part { s.carve(block_solid(column).base.view_of(), mut rest) }
-                part = move rest
+        let stations = arc_stations(axis, from, to)
+        for k in 1..stations.len() {
+            let near = stations[k - 1]
+            let far = stations[k]
+            let base: Vec<P2> = if axis.radius == 0.0 {
+                wall_strip(axis, near, far, first.view_of(), last.view_of())
+            } else {
+                let ring: Vec<P2> = [axis_point(axis, near, -axis.half), axis_point(axis, far, -axis.half), axis_point(axis, far, axis.half), axis_point(axis, near, axis.half)]
+                if near <= 0.0 { for plane in first { ring = clip_base(ring.view_of(), plane[0], plane[1], plane[2]) } }
+                if far >= axis.length { for plane in last { ring = clip_base(ring.view_of(), plane[0], plane[1], plane[2]) } }
+                move ring
+            }
+            if piece.dy < w.thickness {
+                if axis.radius == 0.0 {
+                    let nx = -axis.u.y
+                    let ny = axis.u.x
+                    let along = nx * axis.from.x + ny * axis.from.y - axis.half
+                    base = if piece.y == 0 { clip_base(base.view_of(), nx, ny, -along - piece.dy.to_f64()) }
+                        else { clip_base(base.view_of(), -nx, -ny, along + piece.y.to_f64()) }
+                } else {
+                    let low = piece.y.to_f64() - axis.half
+                    let high = low + piece.dy.to_f64()
+                    base = [axis_point(axis, near, low), axis_point(axis, far, low), axis_point(axis, far, high), axis_point(axis, near, high)]
+                }
+            }
+            for box in limits {
+                if base.len() < 3 { break }
+                if solid_inside(base.view_of(), block_solid(box).base.view_of(), 0.001).len() >= 3 { base = trim_at_box(base.view_of(), box) }
+            }
+            if base.len() < 3 || base_area(base.view_of()) < 1.0 { continue }
+            let part: Vec<Solid> = [Solid { host: w.id, base: move base, low: flat_slope(piece.z.to_f64()), high: flat_slope((piece.z + piece.dz).to_f64()) }]
+            for cutter in [columns, notches.view_of()] {
+                for column in cutter {
+                    if column.z >= piece.z + piece.dz || column.z + column.dz <= piece.z { continue }
+                    let rest: Vec<Solid> = []
+                    for s in part { s.carve(block_solid(column).base.view_of(), mut rest) }
+                    part = move rest
+                }
+            }
+            if w.attached() {
+                for s in move part { attach_under(s, unders.view_of(), band, level.elevation + level.height, mut out) }
+            } else {
+                for s in move part { out.push(move s) }
             }
         }
-        for s in move part { out.push(move s) }
     }
 }
 
@@ -511,6 +540,8 @@ pub fn convex_parts(points: [OutlinePoint]) -> Vec<Vec<P2>> fails { BuildingErro
 }
 
 pub fn Building.has_solids(b: Building) -> bool {
+    for w in b.walls { if w.attached() { return true } }
+    for p in b.plates { if p.shape is .Some(_) { return true } }
     (b.angled is .Some(w) && !w.is_empty()) || (b.pitched is .Some(r) && !r.is_empty()) || (b.outlines is .Some(o) && !o.is_empty())
 }
 
@@ -531,6 +562,7 @@ pub fn Building.solids(b: Building, blocks: [Block]) -> Vec<Solid> fails { Build
             angled_solids(mut out, b, walls.view_of(), i, level, levels, columns.view_of())?
         }
     }
+    attached_partitions(b, levels, columns.view_of(), mut out)?
     if b.pitched is .Some(roofs) {
         let raw: Vec<Solid> = []
         for r in roofs {
@@ -559,8 +591,13 @@ pub fn Building.solids(b: Building, blocks: [Block]) -> Vec<Solid> fails { Build
         for plate in plates {
             let .Some(level) = levels.lookup(plate.level) else { fail .MissingLevel }
             let z = if plate.roof { level.elevation + level.height } else { level.elevation - plate.thickness }
+            let low = slab_plane(plate.shape, plate.points[0], z)
+            if plate.shape is .Some(shape) {
+                shape_fits(shape)?
+                edge_beams(mut out, plate.id, plate.points.view_of(), shape, low)?
+            }
             for base in move convex_parts(plate.points.view_of())? {
-                let part: Vec<Solid> = [Solid { host: plate.id, base: move base, low: flat_slope(z.to_f64()), high: flat_slope((z + plate.thickness).to_f64()) }]
+                let part: Vec<Solid> = [Solid { host: plate.id, base: move base, low, high: Slope { c: low.c + plate.thickness.to_f64(), ..low } }]
                 for well in wells {
                     if well.z >= z + plate.thickness || well.z + well.dz <= z { continue }
                     let rest: Vec<Solid> = []
@@ -578,21 +615,44 @@ pub fn Building.solids(b: Building, blocks: [Block]) -> Vec<Solid> fails { Build
             }
         }
     }
+    let wells: Vec<Block> = []
+    if b.stairs is .Some(stairs) {
+        for stair in stairs {
+            let steps: Vec<Block> = []
+            for k in blocks { if k.host == stair.id { steps.push(k) } }
+            if !steps.is_empty() { wells.push(building_bounds(steps.view_of())) }
+        }
+    }
+    shaped_plates(b, levels, wells.view_of(), mut out)?
     reject_solid_overlaps(out.view_of(), blocks)?
     out
 }
 
 priv fn reject_solid_overlaps(solids: [Solid], blocks: [Block]) -> () fails { BuildingError } {
     let bounds: Vec<SolidBounds> = [s.bounds() for s in solids]
-    for i in 0..solids.len() {
-        for j in i + 1..solids.len() {
-            if solids[i].host == solids[j].host || !bounds[i].meets(bounds[j]) { continue }
+    let order: Vec<u64> = [i for i in 0..solids.len()]
+    order.sort_by_key { i => (bounds[i].lz * 1000.0).floor().to_i64() }
+    let swept = massing_sweep(blocks)
+    for at in 0..order.len() {
+        let i = order[at]
+        let r = bounds[i]
+        for next in at + 1..order.len() {
+            let j = order[next]
+            if bounds[j].lz >= r.hz + 0.001 { break }
+            if solids[i].host == solids[j].host || !r.meets(bounds[j]) { continue }
             if solids[i].overlaps(solids[j]) { fail .Collision }
         }
-        let r = bounds[i]
-        for k in blocks {
+        let low: u64 = 0
+        let high = swept.len()
+        while low < high {
+            let middle = (low + high) / 2
+            if swept[middle].block.z.to_f64() < r.hz { low = middle + 1 } else { high = middle }
+        }
+        while low > 0 && swept[low - 1].top.to_f64() > r.lz {
+            low -= 1
+            let k = swept[low].block
             if k.x.to_f64() >= r.hx || (k.x + k.dx).to_f64() <= r.lx || k.y.to_f64() >= r.hy || (k.y + k.dy).to_f64() <= r.ly
-                || k.z.to_f64() >= r.hz || (k.z + k.dz).to_f64() <= r.lz { continue }
+                || (k.z + k.dz).to_f64() <= r.lz { continue }
             if solids[i].overlaps(block_solid(k)) { fail .Collision }
         }
     }
@@ -605,7 +665,7 @@ priv fn check_solid_inputs(b: Building, mut ids: Map<u64, bool>, levels: Map<u64
             if !levels.contains(w.level) { fail .MissingLevel }
             for value in [w.x, w.y, w.x2, w.y2] { building_check_position(value)? }
             building_check_size(w.thickness)?
-            if w.length() < 100.0 || w.length() > 100000.0 { fail .Dimensions }
+            if !w.bulge_fits() || w.length() < 100.0 || w.length() > 100000.0 { fail .Dimensions }
         }
     }
     if b.pitched is .Some(roofs) {
@@ -636,6 +696,7 @@ priv fn solid_opening_fits(b: Building, a: Aperture, levels: Map<u64, Level>) ->
     for w in walls {
         if w.id != a.host { continue }
         let .Some(level) = levels.lookup(w.level) else { return .None }
+        let level = b.wall_band(level, w.rise) catch { _ => return .Some(false) }
         let span = w.length().floor().to_i64()
         return .Some(a.offset >= 0 && a.width > 0 && a.width <= span && a.offset <= span - a.width
             && a.sill >= 0 && a.height > 0 && a.height <= level.height && a.sill <= level.height - a.height)
@@ -654,6 +715,11 @@ priv fn set_solid_field(mut b: Building, id: u64, field: str, value: i64) -> i64
                 "x2" => std.mem.replace(mut w.x2, value),
                 "y2" => std.mem.replace(mut w.y2, value),
                 "thickness" => std.mem.replace(mut w.thickness, value),
+                "bulge" => {
+                    let was = w.bulge ?? 0
+                    w.bulge = if value == 0 { .None } else { .Some(value) }
+                    was
+                },
                 _ => fail .UnknownField,
             }
         }

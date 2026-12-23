@@ -1,0 +1,126 @@
+namespace dev
+
+priv struct Image { width: u64, height: u64, rgb: Vec<u8> }
+
+priv fn big_endian(bytes: [u8], at: u64) -> u64 {
+    (bytes[at].to_u64() << 24u64) | (bytes[at + 1].to_u64() << 16u64) | (bytes[at + 2].to_u64() << 8u64) | bytes[at + 3].to_u64()
+}
+
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a.to_i64() + b.to_i64() - c.to_i64()
+    let pa = if p > a.to_i64() { p - a.to_i64() } else { a.to_i64() - p }
+    let pb = if p > b.to_i64() { p - b.to_i64() } else { b.to_i64() - p }
+    let pc = if p > c.to_i64() { p - c.to_i64() } else { c.to_i64() - p }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+priv fn png_decode(bytes: [u8]) -> Image fails { Stop } {
+    if bytes.len() < 45 || bytes[1] != 80u8 || bytes[2] != 78u8 || bytes[3] != 71u8 { stop<()>("not a PNG")? }
+    let width = big_endian(bytes, 16)
+    let height = big_endian(bytes, 20)
+    let colour = bytes[25]
+    if bytes[24] != 8u8 || (colour != 2u8 && colour != 6u8) || bytes[28] != 0u8 || width == 0 || width > 16384 || height == 0 || height > 16384 {
+        stop<()>("only 8-bit RGB or RGBA PNG without interlacing is supported")?
+    }
+    let channels = if colour == 6u8 { 4u64 } else { 3u64 }
+    let packed: Vec<u8> = []
+    let at = 8u64
+    while at + 12 <= bytes.len() {
+        let length = big_endian(bytes, at)
+        if at + 12 + length > bytes.len() { break }
+        if bytes[at + 4] == 73u8 && bytes[at + 5] == 68u8 && bytes[at + 6] == 65u8 && bytes[at + 7] == 84u8 {
+            packed.push_bytes(bytes[at + 8..at + 8 + length])
+        }
+        at += 12 + length
+    }
+    let stride = width * channels
+    let options = std.compress.deflate.Options { max_out: (stride + 1) * height }
+    let raw = try { std.compress.deflate.inflate_zlib(packed.view_of(), options)? } catch {
+        std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge
+        | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit
+        | std.compress.deflate.Error.UnsupportedDictionary => stop("damaged PNG data")?,
+    }
+    if raw.len() != (stride + 1) * height { stop<()>("short PNG data")? }
+    let pixels: Vec<u8> = Vec.with_capacity(stride * height)
+    for y in 0..height {
+        let filter = raw[y * (stride + 1)]
+        for x in 0..stride {
+            let value = raw[y * (stride + 1) + 1 + x]
+            let left: u8 = if x >= channels { pixels[y * stride + x - channels] } else { 0u8 }
+            let above: u8 = if y > 0 { pixels[(y - 1) * stride + x] } else { 0u8 }
+            let corner: u8 = if y > 0 && x >= channels { pixels[(y - 1) * stride + x - channels] } else { 0u8 }
+            let predicted: u8 = if filter == 1u8 { left }
+                else if filter == 2u8 { above }
+                else if filter == 3u8 { ((left.to_u64() + above.to_u64()) / 2).to_u8() }
+                else if filter == 4u8 { paeth(left, above, corner) }
+                else { 0u8 }
+            pixels.push(value.wrapping_add(predicted))
+        }
+    }
+    if channels == 3 { return Image { width, height, rgb: move pixels } }
+    let rgb: Vec<u8> = Vec.with_capacity(width * height * 3)
+    for i in 0..width * height {
+        rgb.push(pixels[i * 4])
+        rgb.push(pixels[i * 4 + 1])
+        rgb.push(pixels[i * 4 + 2])
+    }
+    Image { width, height, rgb: move rgb }
+}
+
+priv fn png_chunk(mut out: Vec<u8>, kind: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let start = out.len()
+    for i in 0..kind.len() { out.push(kind.byte(i)) }
+    out.push_bytes(data)
+    let crc = std.hash.crc32(out.view_of()[start..out.len()])
+    out.push_u32_be(crc)
+}
+
+priv fn png_encode(image: Image) -> Vec<u8> {
+    let header: Vec<u8> = []
+    header.push_u32_be(image.width.to_u32())
+    header.push_u32_be(image.height.to_u32())
+    for value in [8u8, 2u8, 0u8, 0u8, 0u8] { header.push(value) }
+    let stride = image.width * 3
+    let lines: Vec<u8> = Vec.with_capacity((stride + 1) * image.height)
+    for y in 0..image.height {
+        lines.push(2u8)
+        for i in y * stride..(y + 1) * stride {
+            let above: u8 = if y == 0 { 0u8 } else { image.rgb[i - stride] }
+            lines.push(image.rgb[i].wrapping_sub(above))
+        }
+    }
+    let packed = std.compress.deflate.deflate_zlib(lines.view_of())
+    let out: Vec<u8> = []
+    for value in [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8] { out.push(value) }
+    png_chunk(mut out, "IHDR", header.view_of())
+    png_chunk(mut out, "IDAT", packed.view_of())
+    png_chunk(mut out, "IEND", b"")
+    move out
+}
+
+priv struct Difference { pixels: u64, total: u64, picture: Image }
+
+priv fn gap(a: u8, b: u8) -> u64 { if a > b { (a - b).to_u64() } else { (b - a).to_u64() } }
+
+priv fn compare(golden: Image, actual: Image, tolerance: u64) -> Difference fails { Stop } {
+    if golden.width != actual.width || golden.height != actual.height {
+        stop<()>("size changed from ${golden.width}x${golden.height} to ${actual.width}x${actual.height}")?
+    }
+    let total = golden.width * golden.height
+    let rgb: Vec<u8> = Vec.with_capacity(total * 3)
+    let differing = 0u64
+    for i in 0..total {
+        let at = i * 3
+        let worst = std.num.max(gap(golden.rgb[at], actual.rgb[at]), std.num.max(gap(golden.rgb[at + 1], actual.rgb[at + 1]), gap(golden.rgb[at + 2], actual.rgb[at + 2])))
+        if worst > tolerance {
+            differing += 1
+            rgb.push(255u8)
+            rgb.push(0u8)
+            rgb.push(255u8)
+        } else {
+            for c in 0..3u64 { rgb.push(actual.rgb[at + c] / 3u8) }
+        }
+    }
+    Difference { pixels: differing, total, picture: Image { width: golden.width, height: golden.height, rgb: move rgb } }
+}

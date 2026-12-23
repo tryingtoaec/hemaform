@@ -1,0 +1,147 @@
+namespace hemaform
+
+priv fn ifc_name(text: str) -> str { text.replace("'", " ").replace("\\", " ") }
+
+priv fn ifc_list(ids: [u64]) -> str {
+    let out = ""
+    for id in ids {
+        if !out.is_empty() { out.push(",") }
+        out.push("#$id")
+    }
+    out
+}
+
+priv fn ifc_usage_sense(b: Building, host: u64) -> (str, str, i64) {
+    for w in b.walls {
+        if w.id != host { continue }
+        let flip = w.build is .Some(s) && (s.flip ?? false)
+        let low = w.vertical == flip
+        return (".AXIS2.", if low { ".POSITIVE." } else { ".NEGATIVE." }, if low { 0 } else { w.thickness })
+    }
+    if b.angled is .Some(walls) {
+        for w in walls {
+            if w.id != host { continue }
+            let flip = w.build is .Some(s) && (s.flip ?? false)
+            return (".AXIS2.", if flip { ".NEGATIVE." } else { ".POSITIVE." }, if flip { w.thickness / 2 } else { -(w.thickness / 2) })
+        }
+    }
+    for p in b.plates { if p.id == host { return (".AXIS3.", ".NEGATIVE.", p.thickness) } }
+    if b.outlines is .Some(plates) { for p in plates { if p.id == host { return (".AXIS3.", ".NEGATIVE.", p.thickness) } } }
+    if b.pitched is .Some(roofs) { for r in roofs { if r.id == host { return (".AXIS3.", ".NEGATIVE.", r.thickness) } } }
+    (".AXIS3.", ".NEGATIVE.", 0)
+}
+
+priv fn ifc_layer_sets(mut f: IfcFile, b: Building, products: Map<u64, u64>) {
+    let used = b.built()
+    if used.is_empty() { return }
+    let materials: Map<str, u64> = Map.new()
+    let sets: Map<u64, u64> = Map.new()
+    let usages: Vec<(u64, str, str, i64, Vec<u64>)> = []
+    for (host, _, id, _) in used {
+        let .Some(product) = products.lookup(host) else { continue }
+        let .Some(a) = b.assembly(id) else { continue }
+        if !sets.contains(id) {
+            let layers: Vec<u64> = []
+            for l in a.layers {
+                if !materials.contains(l.material) {
+                    materials.insert(l.material.clone(), f.add("IFCMATERIAL('${ifc_name(l.material)}',$$,$$)"))
+                }
+                let material = materials.lookup(l.material) ?? 0
+                let ventilated = if l.function == .Air { ".T." } else { ".F." }
+                let category = match l.function { .Structure => "Structure", .Insulation => "Insulation", .Finish => "Finish", .Membrane => "Membrane", .Air => "Air" }
+                let priority = 100 - layer_priority(l.function) * 10
+                layers.push(f.add("IFCMATERIALLAYER(#$material,${l.thickness}.,$ventilated,'${ifc_name(l.material)}',$$,'$category',$priority)"))
+            }
+            sets.insert(id, f.add("IFCMATERIALLAYERSET((${ifc_list(layers.view_of())}),'${ifc_name(a.name)}',$$)"))
+        }
+        let (direction, sense, offset) = ifc_usage_sense(b, host)
+        let found = false
+        for u in mut usages {
+            if u.0 == id && u.1 == direction && u.2 == sense && u.3 == offset {
+                u.4.push(product)
+                found = true
+            }
+        }
+        if !found { usages.push((id, direction.clone(), sense.clone(), offset, [product])) }
+    }
+    for i in 0..usages.len() {
+        let set = sets.lookup(usages[i].0) ?? 0
+        let usage = f.add("IFCMATERIALLAYERSETUSAGE(#$set,${usages[i].1},${usages[i].2},${usages[i].3}.,$$)")
+        let guid = f.guid("layers-$i", usages[i].0)
+        let _ = f.add("IFCRELASSOCIATESMATERIAL('$guid',$$,$$,$$,(${ifc_list(usages[i].4.view_of())}),#$usage)")
+    }
+}
+
+priv fn ifc_connections(mut f: IfcFile, b: Building, products: Map<u64, u64>) {
+    for level in b.levels {
+        let walls = b.layer_walls(level.id)
+        let done: Set<str> = Set.new()
+        for i in 0..walls.len() {
+            for start in [true, false] {
+                let mine = if start { ".ATSTART." } else { ".ATEND." }
+                let other: u64 = 0
+                let theirs = ".ATPATH."
+                match end_join(walls.view_of(), i, start) {
+                    .Free => continue,
+                    .Corner { other: o, start: os } => {
+                        other = o
+                        theirs = if os { ".ATSTART." } else { ".ATEND." }
+                    },
+                    .Tee { other: o } => other = o,
+                }
+                let low = std.num.min(walls[i].id, walls[other].id)
+                let high = std.num.max(walls[i].id, walls[other].id)
+                let key = "$low-$high"
+                if done.contains(key) { continue }
+                done.insert(key.clone())
+                let .Some(a) = products.lookup(walls[i].id) else { continue }
+                let .Some(c) = products.lookup(walls[other].id) else { continue }
+                let guid = f.guid("path-$key", level.id)
+                let _ = f.add("IFCRELCONNECTSPATHELEMENTS('$guid',$$,$$,$$,$$,#$a,#$c,(),(),$theirs,$mine)")
+            }
+        }
+    }
+}
+
+priv fn ifc_arc_axis(mut f: IfcFile, w: AngledWall) -> u64 {
+    let axis = wall_axis(w)
+    let x = w.x.to_f64()
+    let y = w.y.to_f64()
+    let chord = w.outline(0.0, axis.length)
+    let ux = (w.x2 - w.x).to_f64()
+    let uy = (w.y2 - w.y).to_f64()
+    let size = (ux * ux + uy * uy).sqrt()
+    ux /= size
+    uy /= size
+    let cx = (axis.centre.x - x) * ux + (axis.centre.y - y) * uy
+    let cy = (axis.centre.y - y) * ux - (axis.centre.x - x) * uy
+    let centre = f.add("IFCCARTESIANPOINT((${ifc_real(cx)},${ifc_real(cy)}))")
+    let position = f.add("IFCAXIS2PLACEMENT2D(#$centre,$$)")
+    let circle = f.add("IFCCIRCLE(#$position,${ifc_real(axis.radius)})")
+    let from = f.add("IFCCARTESIANPOINT((0.,0.))")
+    let to = f.add("IFCCARTESIANPOINT((${ifc_real(size)},0.))")
+    let sense = if axis.turn > 0.0 { ".T." } else { ".F." }
+    let curve = f.add("IFCTRIMMEDCURVE(#$circle,(#$from),(#$to),$sense,.CARTESIAN.)")
+    let context = f.context
+    f.add("IFCSHAPEREPRESENTATION(#$context,'Axis','Curve2D',(#$curve))")
+}
+
+priv fn ifc_arc_host(mut f: IfcFile, w: AngledWall, wall_place: u64, from: f64, to: f64) -> u64 {
+    let ux = (w.x2 - w.x).to_f64()
+    let uy = (w.y2 - w.y).to_f64()
+    let size = (ux * ux + uy * uy).sqrt()
+    ux /= size
+    uy /= size
+    let p = w.along(from, -(w.thickness.to_f64()) * 0.5)
+    let q = w.along(to, -(w.thickness.to_f64()) * 0.5)
+    let px = (p.x - w.x.to_f64()) * ux + (p.y - w.y.to_f64()) * uy
+    let py = (p.y - w.y.to_f64()) * ux - (p.x - w.x.to_f64()) * uy
+    let dx = (q.x - p.x) * ux + (q.y - p.y) * uy
+    let dy = (q.y - p.y) * ux - (q.x - p.x) * uy
+    let length = (dx * dx + dy * dy).sqrt()
+    let point = f.add("IFCCARTESIANPOINT((${ifc_real(px)},${ifc_real(py)},0.))")
+    let direction = f.add("IFCDIRECTION((${ifc_real(dx / length)},${ifc_real(dy / length)},0.))")
+    let up = f.up
+    let frame = f.add("IFCAXIS2PLACEMENT3D(#$point,#$up,#$direction)")
+    f.add("IFCLOCALPLACEMENT(#$wall_place,#$frame)")
+}

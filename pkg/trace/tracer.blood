@@ -3,23 +3,28 @@ namespace trace
 @derive(Copy, Eq)
 pub enum TraceError { Adapter, Device, Pipeline, Scene, Frame, Gpu }
 
+priv const BOUNDS_CHECKS_ONLY: u64 = 1
 priv const SCRATCH: u64 = 1024
+priv const TICKET_AT: u64 = 992
 priv const ERROR_AT: u64 = 1016
 priv const SLOT_AT: u64 = 1008
 priv const STORAGE_LIMIT: u64 = 134217728
 priv const WHOLE_SPEC: u64 = 768
-priv const PARAM_BYTES: u64 = 368
+priv const PARAM_BYTES: u64 = 1360
 priv const TILE_LIMIT: u64 = 2048
 priv const STAGE_AT: u64 = 256
-priv const PARAM_STRIDE: u64 = 512
-priv const PASSES: u64 = 10
+priv const PARAM_STRIDE: u64 = 1536
+priv const PASSES: u64 = 14
 priv const EDGE_PASS: u64 = 6
 priv const GLEAM_PASS: u64 = 8
 priv const SETTLE_PASS: u64 = 9
+priv const PRESENT_PASS: u64 = 7
+priv const BLOOM_PASS: u64 = 10
+priv const LOOKUP_PASS: u64 = 13
 priv const CELLS: u64 = 524288
 priv const CELL_BYTES: u64 = 24
 priv const PATCH_GAP: u64 = 64
-priv const CACHE_SETTLED: u64 = 64
+priv const CACHE_SETTLED: u64 = 128
 priv const PIXEL_BYTES: u64 = 32
 priv const DENSE_BYTES: u64 = 64
 priv const LAMP_BYTES: u64 = 32
@@ -36,7 +41,7 @@ priv const USAGE_STORAGE: u64 = 128
 priv struct Slot { handle: u64, size: u64 }
 
 @derive(Copy)
-priv struct Program { shader: u64 = 0, trace: u64 = 0, post: u64 = 0, gleam: u64 = 0, settle: u64 = 0, trace_layout: u64 = 0, post_layout: u64 = 0, gleam_layout: u64 = 0, settle_layout: u64 = 0, binds: [u64; 10] = [0u64; 10] }
+priv struct Program { shader: u64 = 0, trace: u64 = 0, post: u64 = 0, gleam: u64 = 0, settle: u64 = 0, trace_layout: u64 = 0, post_layout: u64 = 0, gleam_layout: u64 = 0, settle_layout: u64 = 0, binds: [u64; 14] = [0u64; 14] }
 
 pub struct Tracer {
     priv instance: u64,
@@ -53,6 +58,10 @@ pub struct Tracer {
     priv accum: Slot,
     priv out: Slot,
     priv readback: Slot,
+    priv behind: Slot,
+    priv queued: u64,
+    priv ticket: u64,
+    priv submitted: u64,
     priv tilts: Slot,
     priv lamps: Slot,
     priv guides: Slot,
@@ -68,11 +77,12 @@ pub struct Tracer {
     priv look: u64,
     priv side: u32,
     priv sequence: u32,
+    priv hover: u32,
 }
 
 priv fn blank() -> Tracer {
     let none = Slot { handle: 0, size: 0 }
-    Tracer { instance: 0, adapter: 0, device: 0, queue: 0, code: Program {}, spare: Program {}, leafy: true, scratch: 0, params: none, boxes: none, nodes: none, accum: none, out: none, readback: none, tilts: none, lamps: none, guides: none, filtered: none, cells: none, stored: none, fresh: true, lit: 0, lamp_count: 0, node_count: 0, frame: 0, camera: [0.0f32; 16], look: 0, side: 0, sequence: 0 }
+    Tracer { instance: 0, adapter: 0, device: 0, queue: 0, code: Program {}, spare: Program {}, leafy: true, scratch: 0, params: none, boxes: none, nodes: none, accum: none, out: none, readback: none, behind: none, queued: 0, ticket: 0, submitted: 0, tilts: none, lamps: none, guides: none, filtered: none, cells: none, stored: none, fresh: true, lit: 0, lamp_count: 0, node_count: 0, frame: 0, camera: [0.0f32; 16], look: 0, side: 0, sequence: 0, hover: 0 }
 }
 
 priv fn no_text() -> StringView { StringView { data: 0, length: 0 } }
@@ -117,7 +127,7 @@ priv fn compile(mut t: Tracer) needs { Gpu, std.mem.Arena } fails { TraceError }
     Gpu.keep_source(source, [WgslSource { next: 0, kind: 2, code }], 32)
     let held = t.code
     defer { t.code = held }
-    held.shader = Gpu.create_shader(t.device, [ShaderSpec { next: source, label: no_text() }])
+    held.shader = Gpu.create_shader(t.device, [ShaderSpec { next: source, label: no_text() }], BOUNDS_CHECKS_ONLY)
     if held.shader == 0 || failed(t) { fail .Pipeline }
     held.trace = pipeline(t, held.shader, "main")?
     held.post = pipeline(t, held.shader, "post")?
@@ -141,7 +151,7 @@ priv fn drop_bind(mut t: Tracer) needs { Gpu } {
     for bind in t.code.binds {
         if bind != 0 { Gpu.release_bind(bind) }
     }
-    t.code.binds = [0u64; 10]
+    t.code.binds = [0u64; 14]
 }
 
 priv fn grow(mut t: Tracer, leafy: bool) needs { Gpu } fails { TraceError } {
@@ -249,9 +259,12 @@ priv fn frame_buffers(mut t: Tracer, pixels: u64, dense: bool) needs { Gpu } fai
     let readback = t.readback
     let _ = reserve(mut t, mut readback, pixels * 4, USAGE_MAP_READ | USAGE_COPY_DST)?
     t.readback = readback
+    let behind = t.behind
+    let _ = reserve(mut t, mut behind, pixels * 4, USAGE_MAP_READ | USAGE_COPY_DST)?
+    t.behind = behind
 }
 
-priv fn run(mut t: Tracer, width: u64, height: u64, stages: [u32], forget: bool) needs { Gpu } fails { TraceError } {
+priv fn run(mut t: Tracer, width: u64, height: u64, stages: [u32], forget: bool, thorough: bool, bloom: bool) needs { Gpu } fails { TraceError } {
     let encoder = Gpu.create_encoder(t.device, 0)
     if encoder == 0 { fail .Gpu }
     if forget {
@@ -262,7 +275,16 @@ priv fn run(mut t: Tracer, width: u64, height: u64, stages: [u32], forget: bool)
     let held = t.code
     for stage in stages {
         let kind = stage.to_u64()
-        let tiles = if kind == GLEAM_PASS && !forget { 32u64 } else { 8u64 }
+        if kind == PRESENT_PASS && bloom {
+            let low_width = (width + 6) / 4
+            let low_height = (height + 6) / 4
+            for level in BLOOM_PASS..LOOKUP_PASS {
+                Gpu.set_pipeline(pass, held.post)
+                Gpu.set_bind(pass, 0, held.binds[level], 0, 0)
+                Gpu.dispatch(pass, ((low_width + 7) / 8).to_u32(), ((low_height + 7) / 8).to_u32(), 1)
+            }
+        }
+        let tiles = if kind == GLEAM_PASS && !thorough { 32u64 } else { 8u64 }
         Gpu.set_pipeline(pass, if stage == 0 || kind == EDGE_PASS { held.trace } else if kind == GLEAM_PASS { held.gleam } else if kind == SETTLE_PASS { held.settle } else { held.post })
         Gpu.set_bind(pass, 0, held.binds[kind], 0, 0)
         if kind == SETTLE_PASS {
@@ -276,25 +298,41 @@ priv fn run(mut t: Tracer, width: u64, height: u64, stages: [u32], forget: bool)
     Gpu.copy_buffer(encoder, t.out.handle, 0, t.readback.handle, 0, width * height * 4)
     let commands = Gpu.finish(encoder, 0)
     Gpu.release_encoder(encoder)
-    Gpu.submit(t.queue, 1, [commands])
+    t.submitted = Gpu.submit_indexed(t.queue, 1, [commands])
     Gpu.release_commands(commands)
     if failed(t) { fail .Gpu }
+}
+
+priv fn copy_mapped(t: Tracer, handle: u64, size: u64) -> Vec<u8> needs { Gpu } fails { TraceError } {
+    let from = Gpu.mapped(handle, 0, size)
+    if from == 0 || failed(t) { fail .Gpu }
+    let pixels: Vec<u8> = Vec.filled(size, 0u8)
+    Gpu.get_bytes(from, mut pixels.items.slice_mut(0, size))
+    Gpu.unmap(handle)
+    pixels
 }
 
 priv fn read_back(mut t: Tracer, size: u64) -> Vec<u8> needs { Gpu } fails { TraceError } {
     let _ = Gpu.map(t.readback.handle, 1, 0, size, 0, 0, 0, 3, Gpu.map_callback(), 0, 0)
     let _ = Gpu.poll(t.device, 1, 0)
-    let from = Gpu.mapped(t.readback.handle, 0, size)
-    if from == 0 || failed(t) { fail .Gpu }
-    let pixels: Vec<u8> = Vec.filled(size, 0u8)
-    Gpu.get_bytes(from, mut pixels.items.slice_mut(0, size))
-    Gpu.unmap(t.readback.handle)
-    pixels
+    copy_mapped(t, t.readback.handle, size)?
+}
+
+priv fn await_ticket(t: Tracer, ticket: u64) needs { Gpu } {
+    Gpu.put_word(t.scratch + TICKET_AT, [ticket], 8)
+    let _ = Gpu.poll(t.device, 1, t.scratch + TICKET_AT)
+}
+
+priv fn drop_queued(mut t: Tracer) needs { Gpu } {
+    if t.queued == 0 { return }
+    await_ticket(t, t.ticket)
+    Gpu.unmap(t.behind.handle)
+    t.queued = 0
 }
 
 priv fn release(mut t: Tracer) needs { Gpu } {
     drop_bind(mut t)
-    for slot in [t.params, t.boxes, t.nodes, t.accum, t.out, t.readback, t.tilts, t.lamps, t.guides, t.filtered, t.cells, t.stored] {
+    for slot in [t.params, t.boxes, t.nodes, t.accum, t.out, t.readback, t.behind, t.tilts, t.lamps, t.guides, t.filtered, t.cells, t.stored] {
         if slot.handle != 0 { Gpu.release_buffer(slot.handle) }
     }
     for held in [t.code, t.spare] {
@@ -311,6 +349,21 @@ priv fn release(mut t: Tracer) needs { Gpu } {
     if t.adapter != 0 { Gpu.release_adapter(t.adapter) }
     if t.instance != 0 { Gpu.release_instance(t.instance) }
     if t.scratch != 0 { Gpu.free(t.scratch) }
+}
+
+priv const ADAPTER_TYPE_AT: u64 = 76
+priv const ADAPTER_CPU: u64 = 3
+
+pub fn Tracer.software(t: Tracer) -> bool needs { Gpu } {
+    let info = Gpu.calloc(1, 128)
+    if info == 0 { return false }
+    defer Gpu.free(info)
+    let _ = Gpu.adapter_info(t.adapter, info)
+    (load_word(info + ADAPTER_TYPE_AT - 4) >> 32) == ADAPTER_CPU
+}
+
+pub fn trim_heap() needs { Gpu } {
+    let _ = Gpu.trim(0)
 }
 
 pub fn Tracer.open() -> Tracer needs { Gpu } fails { TraceError } {
@@ -413,24 +466,57 @@ priv struct Frame { full_width: u64, full_height: u64, x: u64, y: u64, width: u6
 
 pub fn Tracer.draw(mut t: Tracer, scene: hemaform.RenderScene, width: u64, height: u64, first_sample: u64, samples: u64, clay: bool, selected: u64) -> Vec<u8> needs { Gpu } fails { TraceError } {
     if width > 4096 || height > 4096 { fail .Frame }
+    drop_queued(mut t)
     trace_frame(mut t, scene, Frame { full_width: width, full_height: height, x: 0, y: 0, width, height }, first_sample, samples, clay, selected, false)?
+    read_back(mut t, width * height * 4)?
 }
 
 pub fn Tracer.view(mut t: Tracer, scene: hemaform.RenderScene, width: u64, height: u64, first_sample: u64, samples: u64, clay: bool, selected: u64) -> Vec<u8> needs { Gpu } fails { TraceError } {
     if width > 4096 || height > 4096 { fail .Frame }
+    drop_queued(mut t)
     trace_frame(mut t, scene, Frame { full_width: width, full_height: height, x: 0, y: 0, width, height }, first_sample, samples, clay, selected, width * height * DENSE_BYTES <= STORAGE_LIMIT)?
+    read_back(mut t, width * height * 4)?
+}
+
+pub fn Tracer.stream(mut t: Tracer, scene: hemaform.RenderScene, width: u64, height: u64, first_sample: u64, samples: u64, clay: bool, selected: u64) -> Option<Vec<u8>> needs { Gpu } fails { TraceError } {
+    if width > 4096 || height > 4096 { fail .Frame }
+    let size = width * height * 4
+    if t.queued != size { drop_queued(mut t) }
+    trace_frame(mut t, scene, Frame { full_width: width, full_height: height, x: 0, y: 0, width, height }, first_sample, samples, clay, selected, width * height * DENSE_BYTES <= STORAGE_LIMIT)?
+    let _ = Gpu.map(t.readback.handle, 1, 0, size, 0, 0, 0, 3, Gpu.map_callback(), 0, 0)
+    let earlier = t.queued
+    let ticket = t.ticket
+    let held = t.readback
+    t.readback = t.behind
+    t.behind = held
+    t.queued = size
+    t.ticket = t.submitted
+    if earlier != size { return .None }
+    await_ticket(t, ticket)
+    .Some(copy_mapped(t, t.readback.handle, size)?)
+}
+
+pub fn Tracer.flush(mut t: Tracer) -> Option<Vec<u8>> needs { Gpu } fails { TraceError } {
+    let size = t.queued
+    if size == 0 { return .None }
+    t.queued = 0
+    await_ticket(t, t.ticket)
+    .Some(copy_mapped(t, t.behind.handle, size)?)
 }
 
 pub fn Tracer.draw_tile(mut t: Tracer, scene: hemaform.RenderScene, full_width: u64, full_height: u64, x: u64, y: u64, width: u64, height: u64, first_sample: u64, samples: u64, clay: bool, selected: u64) -> Vec<u8> needs { Gpu } fails { TraceError } {
     if full_width > 16384 || full_height > 16384 || width > TILE_LIMIT || height > TILE_LIMIT || x + width > full_width || y + height > full_height { fail .Frame }
+    drop_queued(mut t)
     let left = x - std.num.min(x, TILE_MARGIN)
     let top = y - std.num.min(y, TILE_MARGIN)
     let across = std.num.min(full_width, x + width + TILE_MARGIN) - left
     let down = std.num.min(full_height, y + height + TILE_MARGIN) - top
     if across * down * DENSE_BYTES > STORAGE_LIMIT {
-        return trace_frame(mut t, scene, Frame { full_width, full_height, x, y, width, height }, first_sample, samples, clay, selected, false)?
+        trace_frame(mut t, scene, Frame { full_width, full_height, x, y, width, height }, first_sample, samples, clay, selected, false)?
+        return read_back(mut t, width * height * 4)?
     }
-    let wide = trace_frame(mut t, scene, Frame { full_width, full_height, x: left, y: top, width: across, height: down }, first_sample, samples, clay, selected, false)?
+    trace_frame(mut t, scene, Frame { full_width, full_height, x: left, y: top, width: across, height: down }, first_sample, samples, clay, selected, false)?
+    let wide = read_back(mut t, across * down * 4)?
     let pixels: Vec<u8> = Vec.with_capacity(width * height * 4)
     for row in 0..height {
         let from = ((row + y - top) * across + x - left) * 4
@@ -439,7 +525,7 @@ pub fn Tracer.draw_tile(mut t: Tracer, scene: hemaform.RenderScene, full_width: 
     pixels
 }
 
-priv fn trace_frame(mut t: Tracer, scene: hemaform.RenderScene, frame: Frame, first_sample: u64, samples: u64, clay: bool, selected: u64, cached: bool) -> Vec<u8> needs { Gpu } fails { TraceError } {
+priv fn trace_frame(mut t: Tracer, scene: hemaform.RenderScene, frame: Frame, first_sample: u64, samples: u64, clay: bool, selected: u64, cached: bool) needs { Gpu } fails { TraceError } {
     let width = frame.width
     let height = frame.height
     if width < 1 || height < 1 || samples < 1 || samples > 256 || first_sample > 1000000 { fail .Frame }
@@ -503,35 +589,41 @@ priv fn trace_frame(mut t: Tracer, scene: hemaform.RenderScene, frame: Frame, fi
     frame_buffers(mut t, width * height, dense)?
     bind(mut t)?
     let forget = cached && (t.fresh || t.lit != look)
-    for word in [if cached { 1u32 } else { 0u32 }, if forget { 1u32 } else { 0u32 }, t.sequence, 0u32] { params.push_u32_le(word) }
-    for pass in 0u32..10u32 {
+    let thorough = forget || fast == 0
+    for word in [if cached { 1u32 } else { 0u32 }, if thorough { 1u32 } else { 0u32 }, t.sequence, 0u32] { params.push_u32_le(word) }
+    for word in [t.hover, 0u32, 0u32, 0u32] { params.push_u32_le(word) }
+    for value in hemaform.view_local(scene) { params.push_u32_le(value.to_bits()) }
+    for pass in 0u32..PASSES.to_u32() {
         let at = pass.to_u64() * PARAM_STRIDE
         Gpu.write_buffer(t.queue, t.params.handle, at, params.view_of())
         let word: Vec<u8> = Vec.with_capacity(4)
         word.push_u32_le(pass)
         Gpu.write_buffer(t.queue, t.params.handle, at + STAGE_AT, word.view_of())
     }
+    let bloom = sky.bloom > 0.0
     if !dense {
-        run(mut t, width, height, [0u32], false)?
+        run(mut t, width, height, [0u32], false, false, bloom)?
     } else if cached && history == 1 && first_sample >= CACHE_SETTLED && !forget {
-        run(mut t, width, height, [0u32, 1, 5, 6, 7], false)?
+        run(mut t, width, height, [0u32, 1, 13, 2, 3, 4, 5, 6, 7], false, false, bloom)?
     } else if cached {
-        run(mut t, width, height, [0u32, 8, 9, 1, 5, 6, 7], forget)?
+        run(mut t, width, height, [0u32, 8, 9, 1, 13, 2, 3, 4, 5, 6, 7], forget, thorough, bloom)?
         t.fresh = false
         t.lit = look
     } else if history == 2 {
-        run(mut t, width, height, [0u32, 1, 2, 5, 6, 7], false)?
+        run(mut t, width, height, [0u32, 1, 2, 5, 6, 7], false, false, bloom)?
     } else if count < WIDE_FILTER_UNTIL {
-        run(mut t, width, height, [0u32, 1, 2, 3, 4, 5, 6, 7], false)?
+        run(mut t, width, height, [0u32, 1, 2, 3, 4, 5, 6, 7], false, false, bloom)?
     } else {
-        run(mut t, width, height, [0u32, 1, 5, 6, 7], false)?
+        run(mut t, width, height, [0u32, 1, 5, 6, 7], false, false, bloom)?
     }
-    let pixels = read_back(mut t, width * height * 4)?
     t.frame = key
     t.look = look
     t.side = side
     t.camera = view
-    pixels
+}
+
+pub fn Tracer.hover(mut t: Tracer, id: u64) {
+    t.hover = if id > 4294967295 { 0u32 } else { id.to_u32() }
 }
 
 pub fn Tracer.close(move t: Tracer) needs { Gpu } {

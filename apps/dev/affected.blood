@@ -1,0 +1,184 @@
+namespace dev
+
+@derive(std.Json)
+priv struct TestRecord { time: str, ok: bool, passed: u64, failed: u64, ms: u64, slowest: Vec<Slow> }
+
+priv fn record_tests(p: Paths, verdict: Verdict) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let slowest: Vec<Slow> = []
+    for s in verdict.slowest { slowest.push(Slow { ms: s.ms, name: s.name.clone() }) }
+    let record = TestRecord { time: wall_time(), ok: verdict.ok, passed: verdict.passed, failed: verdict.failed, ms: verdict.ms, slowest: move slowest }
+    write_string("${p.state}/tests.json", std.json.encode(record))?
+}
+
+priv fn git_lines(p: Paths, argv: [str]) -> Vec<str> needs { std.sys.Process } fails { Stop, std.sys.IoError } {
+    let full: Vec<str> = ["git", "-C", p.root.clone()]
+    for a in argv { full.push(a.clone()) }
+    let out: Vec<str> = []
+    for line in must(full.view_of(), "")?.split("\n") { if line != "" { out.push(line.clone()) } }
+    move out
+}
+
+priv fn changed_sources(p: Paths, since: str) -> Vec<Source> needs { std.sys.Fs, std.sys.Process } fails { Stop, std.sys.IoError } {
+    let out: Vec<Source> = []
+    if p.tree != p.root {
+        let base = read_base(p.tree)?
+        let seen: Set<str> = Set.new()
+        for f in source_files(p.tree)? {
+            let _ = seen.insert(f.clone())
+            let content = read_bytes("${p.tree}/$f")
+            let had = base_hash(base, f)
+            if hash_or_none(content) == had { continue }
+            let before: Option<str> = .None
+            if object(p.state, had) is .Some(bytes) { before = .Some(text_of(bytes.view_of())) }
+            out.push(Source { path: f.clone(), text: read_string("${p.tree}/$f"), before: move before })
+        }
+        for f in base.files {
+            if !seen.contains(f.path) { out.push(Source { path: f.path.clone(), text: "" }) }
+        }
+        return move out
+    }
+    let rev = if since == "" { "HEAD" } else { since.clone() }
+    let names = git_lines(p, ["diff", "--name-only", "--no-renames", rev.clone(), "--"])?
+    for extra in git_lines(p, ["ls-files", "--others", "--exclude-standard"])? { names.push(extra.clone()) }
+    for name in names {
+        let before: Option<str> = .None
+        let shown = run(["git", "-C", p.root.clone(), "show", "$rev:$name"], "")?
+        if succeeded(shown) { before = .Some(shown.stdout.clone()) }
+        out.push(Source { path: name.clone(), text: read_string("${p.tree}/$name"), before: move before })
+    }
+    move out
+}
+
+priv fn all_tests(files: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in files { if is_test(f) { out.push(f.clone()) } }
+    move out
+}
+
+priv fn dev_test(p: Paths, since: str, filter: str, all: bool, timeout_s: u64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let started = now_ms()
+    let lane = prepare(p, p.tree, "test", false)?
+    defer lane_close(move lane)
+    let files = source_files(p.tree)?
+    let tests: Vec<str> = []
+    if all {
+        tests = all_tests(files.view_of())
+    } else {
+        let changed = changed_sources(p, since)?
+        if changed.len() == 0 { say("Nothing changed"); return 0u8 }
+        let code = code_sources(p.tree, files.view_of())
+        tests = affected_tests(changed.view_of(), code.view_of())
+        say("${changed.len()} changed files, ${tests.len()} affected test files")
+    }
+    let verdict = run_tests(lane.dir, tests.view_of(), filter, timeout_s)?
+    if filter == "" { record_tests(p, verdict)? }
+    say(verdict_line(verdict))
+    if !verdict.ok { say(verdict.detail.trim()) }
+    if verdict.slowest.len() > 0 { say("slowest: ${verdict.slowest[0].name} ${verdict.slowest[0].ms} ms") }
+    say("total ${seconds(now_ms() - started)}")
+    if verdict.ok { 0u8 } else { 1u8 }
+}
+
+priv fn app_dirs(manifests: [Source]) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in manifests { if m.path.starts_with("apps/") { out.push(parent_of(m.path)) } }
+    move out
+}
+
+priv fn dev_status(p: Paths) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let changed = git_lines(p, ["status", "--porcelain"])?
+    let head = git_lines(p, ["log", "-1", "--format=%h %s"])?
+    let top = if head.len() > 0 { head[0].clone() } else { "no commits" }
+    say("Tree   ${p.tree}: $top, ${changed.len()} changed files")
+    let lane = prepare(p, p.tree, "test", false)?
+    defer lane_close(move lane)
+    let files = source_files(p.tree)?
+    let manifests = manifest_sources(p.tree, files.view_of())
+    let dirs = app_dirs(manifests.view_of())
+    let health = Verdict {}
+    run_check(lane.dir, dirs.view_of(), mut health)?
+    let state = if health.ok { "ok" } else { "BROKEN" }
+    say("Check  $state, ${dirs.len()} apps in ${seconds(health.ms)}")
+    if !health.ok { say(tail(health.detail, 8).trim()) }
+    let text = read_string("${p.state}/tests.json")
+    let record: Option<TestRecord> = try { .Some(std.json.decode<TestRecord>(text)?) } catch { std.json.Bad { .. } => .None }
+    if record is .Some(r) {
+        let passed = if r.ok { "PASS" } else { "FAIL" }
+        say("Tests  $passed ${r.passed} passed, ${r.failed} failed in ${seconds(r.ms)} at ${r.time}")
+        for i in 0..std.num.min(5u64, r.slowest.len()) { say("       ${r.slowest[i].ms} ms  ${r.slowest[i].name}") }
+    } else { say("Tests  no run yet (dev test)") }
+    let bench = read_string("${p.state}/bench.txt").trim()
+    say("Bench  ${if bench == "" { "no run yet (dev perf)" } else { bench }}")
+    say("Gate")
+    gate_log(p, 5)
+}
+
+priv struct Row { name: str, ms: f64, allocs: u64 }
+
+priv fn words_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in line.split(" ") { if w != "" { out.push(w.clone()) } }
+    move out
+}
+
+priv fn bench_rows(text: str) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for line in text.split("\n") {
+        let words = words_of(line)
+        if words.len() < 5 { continue }
+        let ms = try { std.num.parse_f64(words[2])? } catch { std.Malformed {} => continue }
+        let allocs = try { std.num.parse_u64(words[4])? } catch { std.Malformed {} | std.Overflow {} => continue }
+        out.push(Row { name: words[0].clone(), ms, allocs })
+    }
+    move out
+}
+
+priv fn moved_rows(before: [Row], after: [Row]) -> Vec<str> {
+    let out: Vec<str> = []
+    for now in after {
+        let found = false
+        for old in before {
+            if old.name != now.name { continue }
+            found = true
+            let delta = now.ms - old.ms
+            let percent = if old.ms > 0.0 { delta * 100.0 / old.ms } else { 0.0 }
+            let slower = (percent > 10.0 || percent < -10.0) && (delta > 0.002 || delta < -0.002)
+            let allocs = now.allocs != old.allocs
+            if slower || allocs {
+                let line = "${now.name}: ${old.ms} -> ${now.ms} ms (${percent.round().to_i64()}%)"
+                if allocs { line.push(", allocations ${old.allocs} -> ${now.allocs}") }
+                out.push(move line)
+            }
+        }
+        if !found { out.push("${now.name}: new, ${now.ms} ms") }
+    }
+    move out
+}
+
+priv fn bench_run(p: Paths, source: str, name: str, filter: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let started = now_ms()
+    let lane = prepare(p, source, name, false)?
+    defer lane_close(move lane)
+    let binary = compile(lane, "bench.main", "bench")?
+    let argv: Vec<str> = [binary, "--save", "${lane.dir}/out/report.json"]
+    if filter != "" { argv.push("-k"); argv.push(filter.clone()) }
+    let out = run(argv.view_of(), lane.dir)?
+    if bench_rows(out.stdout).len() == 0 { stop<()>("The benchmarks produced no rows:\n${tail(out.stdout, 20)}${tail(out.stderr, 20)}")? }
+    say("  $name ran in ${seconds(now_ms() - started)}")
+    out.stdout.clone()
+}
+
+priv fn dev_perf(p: Paths, base: str, filter: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let rev = if base == "" { "HEAD" } else { base.clone() }
+    let started = now_ms()
+    say("Comparing the working folder with $rev")
+    let old = export_revision(p, rev)?
+    let before = bench_run(p, old, "perf-base", filter)?
+    let after = bench_run(p, p.tree, "perf-head", filter)?
+    let moved = moved_rows(bench_rows(before).view_of(), bench_rows(after).view_of())
+    for line in moved { say(line) }
+    let lines = after.trim().split("\n")
+    let summary = lines[lines.len() - 1].clone()
+    write_string("${p.state}/bench.txt", summary)?
+    say("${moved.len()} moved; now $summary (${seconds(now_ms() - started)})")
+}

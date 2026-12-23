@@ -1,0 +1,222 @@
+namespace hemaform
+
+priv const REF_PI: f64 = 3.14159265358979323846
+
+pub struct RefFile { table: RefTable, unit: f64, angle: f64 }
+
+pub fn RefFile.field(f: RefFile, data: [u8], id: u64, n: u64) -> u64 { ref_arg(data, f.table.at(id), n) }
+
+pub fn RefFile.link(f: RefFile, data: [u8], id: u64, n: u64) -> u64 { ref_id(data, f.field(data, id, n)) }
+
+pub fn RefFile.real(f: RefFile, data: [u8], id: u64, n: u64) -> f64 { ref_real(data, f.field(data, id, n)) ?? 0.0 }
+
+pub fn RefFile.length(f: RefFile, data: [u8], id: u64, n: u64) -> f64 { f.real(data, id, n) * f.unit }
+
+pub fn RefFile.point(f: RefFile, data: [u8], id: u64) -> V3f {
+    let p = ref_triple(data, f.field(data, id, 0), v3(0.0, 0.0, 0.0))
+    v3_scale(p, f.unit)
+}
+
+pub fn RefFile.heading(f: RefFile, data: [u8], id: u64, fallback: V3f) -> V3f {
+    if id == 0 { return fallback }
+    ref_unit(ref_triple(data, f.field(data, id, 0), fallback), fallback)
+}
+
+fn ref_unit(a: V3f, fallback: V3f) -> V3f {
+    let size = v3_dot(a, a).sqrt()
+    if size > 0.000000001 { v3_scale(a, 1.0 / size) } else { fallback }
+}
+
+fn ref_frame(o: V3f, z: V3f, x: V3f) -> IfcSpace {
+    let up = ref_unit(z, v3(0.0, 0.0, 1.0))
+    let across = v3_sub(x, v3_scale(up, v3_dot(x, up)))
+    if v3_dot(across, across) < 0.000000001 {
+        across = if up.x.abs() < 0.9 { v3_sub(v3(1.0, 0.0, 0.0), v3_scale(up, up.x)) } else { v3_sub(v3(0.0, 1.0, 0.0), v3_scale(up, up.y)) }
+    }
+    let right = ref_unit(across, v3(1.0, 0.0, 0.0))
+    IfcSpace { o, x: right, y: v3_cross(up, right), z: up }
+}
+
+pub fn RefFile.axis(f: RefFile, data: [u8], id: u64) -> IfcSpace {
+    if id == 0 { return ifc_world() }
+    let kind = f.table.kind(id)
+    let origin = f.point(data, f.link(data, id, 0))
+    if kind == K_AXIS2 {
+        return ref_frame(origin, v3(0.0, 0.0, 1.0), f.heading(data, f.link(data, id, 1), v3(1.0, 0.0, 0.0)))
+    }
+    if kind == K_AXIS1 {
+        let z = f.heading(data, f.link(data, id, 1), v3(0.0, 0.0, 1.0))
+        return ref_frame(origin, z, v3(1.0, 0.0, 0.0))
+    }
+    ref_frame(origin, f.heading(data, f.link(data, id, 1), v3(0.0, 0.0, 1.0)), f.heading(data, f.link(data, id, 2), v3(1.0, 0.0, 0.0)))
+}
+
+pub fn RefFile.placement(f: RefFile, data: [u8], id: u64) -> IfcSpace {
+    let frame = ifc_world()
+    let at = id
+    for _ in 0..64u64 {
+        if at == 0 || f.table.kind(at) != K_LOCAL { break }
+        frame = f.axis(data, f.link(data, at, 1)).compose(frame)
+        at = f.link(data, at, 0)
+    }
+    frame
+}
+
+fn ref_arc(mut out: Vec<V3f>, center: V3f, x: V3f, y: V3f, a: f64, b: f64, from: f64, sweep: f64) {
+    let radius = std.f64.max(a, b)
+    let full = if radius > 400.0 { 24.0 } else if radius > 60.0 { 16.0 } else { 10.0 }
+    let steps = std.num.max(2u64, std.f64.ceil(full * sweep.abs() / (2.0 * REF_PI)).to_u64())
+    for i in 0..steps + 1 {
+        let t = from + sweep * i.to_f64() / steps.to_f64()
+        out.push(v3_add(center, v3_add(v3_scale(x, a * std.f64.cos(t)), v3_scale(y, b * std.f64.sin(t)))))
+    }
+}
+
+fn ref_arc_through(mut out: Vec<V3f>, a: V3f, b: V3f, c: V3f) {
+    let ab = v3_sub(b, a)
+    let ac = v3_sub(c, a)
+    let n = v3_cross(ab, ac)
+    let nn = v3_dot(n, n)
+    if !(nn > 0.000001 * v3_dot(ab, ab) * v3_dot(ac, ac)) {
+        out.push(a)
+        out.push(b)
+        out.push(c)
+        return
+    }
+    let to = v3_scale(v3_add(v3_scale(v3_cross(n, ab), v3_dot(ac, ac)), v3_scale(v3_cross(ac, n), v3_dot(ab, ab))), 0.5 / nn)
+    let center = v3_add(a, to)
+    let radius = v3_dot(to, to).sqrt()
+    let x = v3_scale(v3_sub(a, center), 1.0 / radius)
+    let z = ref_unit(n, v3(0.0, 0.0, 1.0))
+    let y = v3_cross(z, x)
+    let end = v3_sub(c, center)
+    let sweep = std.f64.atan2(v3_dot(end, y), v3_dot(end, x))
+    if sweep <= 0.0 { sweep += 2.0 * REF_PI }
+    ref_arc(mut out, center, x, y, radius, radius, 0.0, sweep)
+}
+
+fn ref_join(mut out: Vec<V3f>, part: [V3f]) {
+    for p in part {
+        if out.len() > 0 {
+            let last = out[out.len() - 1]
+            let d = v3_sub(last, p)
+            if v3_dot(d, d) < 0.01 { continue }
+        }
+        out.push(p)
+    }
+}
+
+pub fn RefFile.points(f: RefFile, data: [u8], id: u64) -> Vec<V3f> {
+    let out: Vec<V3f> = []
+    let row = ref_first(data, f.field(data, id, 0))
+    while row != 0 {
+        out.push(v3_scale(ref_triple(data, row, v3(0.0, 0.0, 0.0)), f.unit))
+        row = ref_after(data, row)
+    }
+    out
+}
+
+pub fn RefFile.curve(f: RefFile, data: [u8], id: u64, mut out: Vec<V3f>, depth: u64) {
+    if depth > 6 { return }
+    let kind = f.table.kind(id)
+    if kind == K_POLYLINE {
+        let items = ref_refs(data, f.field(data, id, 0))
+        for p in items { out.push(f.point(data, p)) }
+        return
+    }
+    if kind == K_INDEXED_CURVE {
+        let points = f.points(data, f.link(data, id, 0))
+        let segment = ref_first(data, f.field(data, id, 1))
+        if segment == 0 {
+            for p in points { out.push(p) }
+            return
+        }
+        while segment != 0 {
+            let arc = ref_is(data, segment, "IFCARCINDEX")
+            let inner = segment
+            while inner < data.len() && data[inner] != 40u8 { inner += 1 }
+            let index = ref_first(data, ref_first(data, inner))
+            let picked: Vec<V3f> = []
+            while index != 0 {
+                let n = std.f64.round(ref_real(data, index) ?? 0.0).to_u64()
+                if n >= 1 && n <= points.len() { picked.push(points[n - 1]) }
+                index = ref_after(data, index)
+            }
+            if arc && picked.len() == 3 {
+                let bent: Vec<V3f> = []
+                ref_arc_through(mut bent, picked[0], picked[1], picked[2])
+                ref_join(mut out, bent.view_of())
+            } else {
+                ref_join(mut out, picked.view_of())
+            }
+            segment = ref_after(data, segment)
+        }
+        return
+    }
+    if kind == K_COMPOSITE {
+        for segment in ref_refs(data, f.field(data, id, 0)) {
+            let part: Vec<V3f> = []
+            f.curve(data, f.link(data, segment, 2), mut part, depth + 1)
+            if ref_is(data, f.field(data, segment, 1), ".F.") { part.reverse() }
+            ref_join(mut out, part.view_of())
+        }
+        return
+    }
+    if kind == K_CIRCLE || kind == K_ELLIPSE {
+        let frame = f.axis(data, f.link(data, id, 0))
+        let a = f.length(data, id, 1)
+        let b = if kind == K_ELLIPSE { f.length(data, id, 2) } else { a }
+        ref_arc(mut out, frame.o, frame.x, frame.y, a, b, 0.0, 2.0 * REF_PI)
+        return
+    }
+    if kind == K_TRIMMED {
+        let basis = f.link(data, id, 0)
+        let basis_kind = f.table.kind(basis)
+        let forward = !ref_is(data, f.field(data, id, 3), ".F.")
+        let (start, has_start, from) = f.trim(data, f.field(data, id, 1))
+        let (finish, has_finish, to) = f.trim(data, f.field(data, id, 2))
+        if basis_kind == K_CIRCLE || basis_kind == K_ELLIPSE {
+            let frame = f.axis(data, f.link(data, basis, 0))
+            let a = f.length(data, basis, 1)
+            let b = if basis_kind == K_ELLIPSE { f.length(data, basis, 2) } else { a }
+            let first = if has_start {
+                let d = v3_sub(start, frame.o)
+                std.f64.atan2(v3_dot(d, frame.y) / b, v3_dot(d, frame.x) / a)
+            } else { from * f.angle }
+            let last = if has_finish {
+                let d = v3_sub(finish, frame.o)
+                std.f64.atan2(v3_dot(d, frame.y) / b, v3_dot(d, frame.x) / a)
+            } else { to * f.angle }
+            let sweep = last - first
+            if forward && sweep <= 0.0 { sweep += 2.0 * REF_PI }
+            if !forward && sweep >= 0.0 { sweep -= 2.0 * REF_PI }
+            ref_arc(mut out, frame.o, frame.x, frame.y, a, b, first, sweep)
+            return
+        }
+        if basis_kind == K_LINE {
+            let origin = f.point(data, f.link(data, basis, 0))
+            let vector = f.link(data, basis, 1)
+            let step = v3_scale(f.heading(data, f.link(data, vector, 0), v3(1.0, 0.0, 0.0)), f.length(data, vector, 1))
+            out.push(if has_start { start } else { v3_add(origin, v3_scale(step, from)) })
+            out.push(if has_finish { finish } else { v3_add(origin, v3_scale(step, to)) })
+        }
+    }
+}
+
+pub fn RefFile.trim(f: RefFile, data: [u8], at: u64) -> (V3f, bool, f64) {
+    let point = v3(0.0, 0.0, 0.0)
+    let found = false
+    let value: f64 = 0.0
+    let item = ref_first(data, at)
+    while item != 0 {
+        let id = ref_id(data, item)
+        if id != 0 {
+            point = f.point(data, id)
+            found = true
+        } else {
+            value = ref_real(data, item) ?? 0.0
+        }
+        item = ref_after(data, item)
+    }
+    (point, found, value)
+}

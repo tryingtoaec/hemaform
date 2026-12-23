@@ -1,0 +1,260 @@
+namespace hemaform
+
+priv fn shell_model() -> Building {
+    Building {
+        version: 2, revision: 0,
+        levels: [Level { id: 1, elevation: 0, height: 3000 }, Level { id: 2, elevation: 3000, height: 3000 }],
+        walls: [
+            Partition { id: 10, level: 1, x: 0, y: 0, vertical: false, span: 6000, thickness: 200 },
+            Partition { id: 11, level: 1, x: 0, y: 200, vertical: true, span: 3600, thickness: 200 },
+            Partition { id: 12, level: 1, x: 0, y: 3800, vertical: false, span: 6000, thickness: 200 },
+            Partition { id: 13, level: 1, x: 5800, y: 200, vertical: true, span: 3600, thickness: 200 },
+            Partition { id: 14, level: 1, x: 2900, y: 200, vertical: true, span: 3600, thickness: 200 },
+        ],
+        openings: [Aperture { id: 20, host: 10, offset: 800, width: 900, sill: 0, height: 2100 }],
+        plates: [Plate { id: 30, level: 1, roof: false, x: 0, y: 0, width: 6000, depth: 4000, thickness: 200 }],
+    }
+}
+
+priv fn curved_model() -> Building {
+    Building {
+        version: 2, revision: 0,
+        levels: [Level { id: 1, elevation: 0, height: 2800 }],
+        walls: [], openings: [Aperture { id: 20, host: 11, offset: 1500, width: 1200, sill: 900, height: 1200 }], plates: [],
+        angled: .Some([
+            AngledWall { id: 10, level: 1, x: 0, y: 0, x2: 4000, y2: 0, thickness: 200 },
+            AngledWall { id: 11, level: 1, x: 4000, y: 0, x2: 4000, y2: 4000, thickness: 200, bulge: .Some(-1500) },
+            AngledWall { id: 12, level: 1, x: 4000, y: 4000, x2: 0, y2: 4000, thickness: 200 },
+            AngledWall { id: 13, level: 1, x: 0, y: 4000, x2: 0, y2: 0, thickness: 200 },
+        ]),
+    }
+}
+
+priv fn zs(b: Building, host: u64) -> (f64, f64, f64) fails { BuildingError } {
+    let (blocks, solids) = b.geometry()?
+    let low = f64.MAX
+    let high = -f64.MAX
+    let volume: f64 = 0.0
+    for k in blocks {
+        if k.host != host { continue }
+        low = low.min(k.z.to_f64())
+        high = high.max((k.z + k.dz).to_f64())
+        volume += (k.dx * k.dy).to_f64() * k.dz.to_f64()
+    }
+    for s in solids {
+        if s.host != host { continue }
+        for p in s.base {
+            low = low.min(s.low.at(p))
+            high = high.max(s.high.at(p))
+        }
+        volume += s.volume()
+    }
+    (low, high, volume)
+}
+
+test "a model without the new fields re-encodes byte for byte" {
+    let text = "{\"version\":2,\"revision\":0,\"levels\":[{\"id\":1,\"elevation\":0,\"height\":3000}],\"walls\":[{\"id\":10,\"level\":1,\"x\":0,\"y\":0,\"vertical\":false,\"span\":4000,\"thickness\":200}],\"openings\":[],\"plates\":[{\"id\":3,\"level\":1,\"roof\":false,\"x\":0,\"y\":0,\"width\":4000,\"depth\":3000,\"thickness\":200}],\"stairs\":null,\"members\":null,\"angled\":[{\"id\":4,\"level\":1,\"x\":0,\"y\":1000,\"x2\":3000,\"y2\":2000,\"thickness\":150}]}"
+    let found = std.json.decode<Building>(text) catch { _ => shell_model() }
+    assert std.json.encode(found) == text
+}
+
+test "wall heights follow base offset, fixed height and the level above without moving others" {
+    let b = shell_model()
+    b.shape_wall(14, .Some(WallRise { base: .Some(300), height: .Some(1100) }))?
+    let (low, high, _) = zs(b, 14)?
+    assert low == 300.0 && high == 1400.0
+    let (_, other, _) = zs(b, 13)?
+    assert other == 3000.0
+    b.shape_wall(14, .Some(WallRise { upto: .Some(2), offset: .Some(500) }))?
+    let (_, top, _) = zs(b, 14)?
+    assert top == 3500.0
+    b.shape_wall(14, .Some(WallRise {}))?
+    assert std.json.encode(b) == std.json.encode(shell_model())
+}
+
+test "a wall attached to a gable roof has a sloped top under it" {
+    let b = shell_model()
+    b.pitched = .Some([PitchedRoof { id: 40, level: 1, kind: "gable", x: -300, y: -300, width: 6600, depth: 4600, angle: 0, thickness: 200, rise: 1200, overhang: 300, gable: 0, along_y: false }])
+    let (_, _, flat) = zs(b, 14)?
+    b.shape_wall(14, .Some(WallRise { attach: .Some(40) }))?
+    let (low, high, sloped) = zs(b, 14)?
+    assert low == 0.0 && high > 3900.0 && sloped > flat * 1.15
+    let (_, solids) = b.geometry()?
+    let tilted = 0u64
+    for s in solids { if s.host == 14 && (s.high.a != 0.0 || s.high.b != 0.0) { tilted += 1 } }
+    assert tilted == 2
+}
+
+test "curved walls measure along the arc, host openings and bound rooms" {
+    let b = curved_model()
+    let wall = b.angled.clone().unwrap_or([])[1]
+    assert wall.length() > 4500.0 && wall.length() < 6000.0
+    let (_, _, volume) = zs(b, 11)?
+    let expected = (wall.length() * 2800.0 - 1200.0 * 1200.0) * 200.0
+    assert (volume - expected).abs() < expected * 0.02
+    let rooms = room_regions(b, 1)
+    assert rooms.len() == 1
+    assert rooms[0].area > 14440000 + 3000000
+    let start = P2 { x: 4000.0, y: 0.0 }
+    assert (wall.along(0.0, 0.0).x - start.x).abs() < 0.01
+    assert arc_sagitta(OutlinePoint { x: 0, y: 0 }, OutlinePoint { x: 2000, y: 2000 }, OutlinePoint { x: 4000, y: 0 }) == .Some(2000)
+}
+
+test "assigning a wall type keeps the location line" {
+    for line in [LocationLine.Exterior, .Interior, .Centre, .Core] {
+        let b = shell_model()
+        b.walls[4].thickness = 120
+        b.set_wall_side(14, line, false)?
+        let before = b.walls[4]
+        b.assign_assembly(14, 3)?
+        assert b.walls[4] == Partition { build: .Some(WallBuild { assembly: .Some(3), line: b.walls[4].build.unwrap_or(WallBuild {}).line }), ..before }
+        b.assign_assembly(14, 4)?
+        let after = b.walls[4]
+        assert after.thickness == 200
+        if line == .Exterior { assert after.x == before.x }
+        if line == .Interior { assert after.x + after.thickness == before.x + before.thickness }
+        if line == .Centre { assert after.x == before.x - 40 }
+        let _ = b.blocks()?
+    }
+}
+
+test "weight and transmittance come from the material table" {
+    let b = shell_model()
+    let found = b.performance(assembly_catalogue()[3])
+    assert found.thickness == 200 && found.mass_g_m2 == 480000 && found.u_milli == 3892 && found.cost_m2 == 3600
+    b.assign_assembly(12, 4)?
+    let quantities = b.layer_quantities()?
+    assert quantities.len() == 1 && quantities[0].volume_mm3 == 6000 * 200 * 3000
+    b.put_material(Material { name: "concrete", finish: "concrete", hatch: "concrete", density: 2000, conductivity: 1000, cost: 100 })?
+    assert b.performance(assembly_catalogue()[3]).mass_g_m2 == 400000
+}
+
+priv fn overlap_area(a: [P2], c: [P2]) -> f64 { base_area(clip_convex(a, c).view_of()).abs() }
+
+test "layers join at corners and tees without overlap and fill the walls" {
+    let b = shell_model()
+    b.openings = []
+    for id in [10u64, 11, 12, 13] { b.assign_assembly(id, 2)? }
+    b.assign_assembly(14, 3)?
+    let pieces = b.layer_pieces(1)
+    let total: f64 = 0.0
+    for piece in pieces { total += base_area(piece.ring.view_of()).abs() }
+    let blocks = b.blocks()?
+    let walls: f64 = 0.0
+    for k in blocks { if k.host != 30 { walls += (k.dx * k.dy).to_f64() } }
+    assert (total - walls).abs() < 500.0
+    for i in 0..pieces.len() {
+        for j in i + 1..pieces.len() {
+            assert overlap_area(pieces[i].ring.view_of(), pieces[j].ring.view_of()) < 50.0
+        }
+    }
+    let cut = b.cut_layers(10, [P2 { x: -25.0, y: -25.0 }, P2 { x: 6025.0, y: -25.0 }, P2 { x: 6025.0, y: 225.0 }, P2 { x: -25.0, y: 225.0 }])
+    let filled: f64 = 0.0
+    for layer in cut { filled += base_area(layer.ring.view_of()).abs() }
+    assert (filled - 6050.0 * 250.0).abs() < 500.0
+}
+
+test "slabs slope and carry an edge beam" {
+    let b = shell_model()
+    b.walls = []
+    b.openings = []
+    let (low, high, volume) = zs(b, 30)?
+    assert high - low == 200.0
+    b.shape_slab(30, .Some(SlabShape { rise_x: .Some(100), edge: .Some(300), drop: .Some(250) }))?
+    let (bottom, top, shaped) = zs(b, 30)?
+    assert top - bottom > 1000.0 && shaped > volume * 1.2
+    let cut = b.cut_layers_upright(30, [P2 { x: 0.0, y: -1000.0 }, P2 { x: 100.0, y: -1000.0 }, P2 { x: 100.0, y: 1000.0 }], P2 { x: 0.0, y: 0.0 }, P2 { x: 1.0, y: 0.0 })
+    assert cut.is_empty()
+    b.shape_slab(30, .None)?
+    let (_, _, again) = zs(b, 30)?
+    assert again == volume && low == -200.0
+}
+
+test "separators split rooms and ceilings set height and volume" {
+    let b = shell_model()
+    assert room_regions(b, 1).len() == 2
+    b.notes = .Some([Note { id: 1000000000001, level: 1, kind: "separator", points: [NotePoint { x: 200, y: 2000 }, NotePoint { x: 2900, y: 2000 }] }])
+    let rooms = room_regions(b, 1)
+    assert rooms.len() == 3
+    let space = b.room_space(1, rooms[0])
+    assert space.height == 2800 || space.height == 3000
+    assert space.volume == rooms[0].area * space.height
+}
+
+priv fn draw(mut seed: u64, below: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (seed >> 33u32) % below
+}
+
+priv fn random_edit(mut b: Building, mut seed: u64) -> () fails { BuildingError } {
+    let step = (draw(mut seed, 9).to_i64() - 4) * 50
+    let walls: Vec<u64> = [w.id for w in b.walls]
+    if b.angled is .Some(curved) { for w in curved { walls.push(w.id) } }
+    let id = walls[draw(mut seed, walls.len())]
+    match draw(mut seed, 10) {
+        0 => b.shape_wall(id, .Some(WallRise { base: .Some(step), height: .Some(2200 + step) }))?,
+        1 => b.shape_wall(id, .Some(WallRise { upto: .Some(2), offset: .Some(step) }))?,
+        2 => b.shape_wall(id, .Some(WallRise { attach: .Some(40) }))?,
+        3 => b.shape_wall(id, .None)?,
+        4 => b.assign_assembly(id, 1 + draw(mut seed, 5))?,
+        5 => b.assign_assembly(id, 0)?,
+        6 => b.set_wall_side(id, [LocationLine.Centre, .Exterior, .Interior, .Core][draw(mut seed, 4)], draw(mut seed, 2) == 0)?,
+        7 => { let _ = b.set(id, "bulge", step * 8)? },
+        8 => { let _ = b.set(20, "offset", 1500 + step * 4)? },
+        _ => b.shape_slab(30, .Some(SlabShape { rise_x: .Some(step), rise_y: .Some(0) }))?,
+    }
+}
+
+test "random wall edits stay valid, undo exactly and match incremental geometry" {
+    for round in 0..6u64 {
+        let seed = round * 977 + 5
+        let b = if round % 2 == 0 { shell_model() } else { curved_model() }
+        if round % 2 == 0 {
+            b.pitched = .Some([PitchedRoof { id: 40, level: 2, kind: "gable", x: -300, y: -300, width: 6600, depth: 4600, angle: 0, thickness: 200, rise: 1200, overhang: 300, gable: 0, along_y: false }])
+        }
+        let cache = Massing {}
+        let blocks: Vec<Block> = []
+        let solids: Vec<Solid> = []
+        cache.update(b, mut blocks, mut solids)?
+        for _ in 0..60 {
+            let before = std.json.encode(b)
+            let done = try {
+                random_edit(mut b, mut seed)?
+                let _ = b.geometry()?
+            }
+            if done is .Err(_) {
+                b = decode_building(before)
+                assert std.json.encode(b) == before
+                continue
+            }
+            cache.update(b, mut blocks, mut solids)?
+            let (full, shaped) = b.geometry()?
+            assert blocks.len() == full.len() && solids.len() == shaped.len()
+            let held: f64 = 0.0
+            let fresh: f64 = 0.0
+            for s in solids { held += s.volume() }
+            for s in shaped { fresh += s.volume() }
+            assert (held - fresh).abs() < 1.0
+            let again = decode_building(std.json.encode(b))
+            assert std.json.encode(again) == std.json.encode(b)
+            let _ = b.layer_pieces(1)
+            let _ = room_regions(b, 1)
+        }
+    }
+}
+
+priv fn decode_building(text: str) -> Building {
+    std.json.decode<Building>(text) catch { _ => shell_model() }
+}
+
+test "IFC carries layer sets, arcs and wall connections and round-trips" {
+    let b = curved_model()
+    b.assign_assembly(10, 2)?
+    b.shape_wall(13, .Some(WallRise { height: .Some(2000) }))?
+    let text = building_ifc(b, IfcExport { key: "walls", timestamp: std.time.parse_rfc3339("2026-01-01T00:00:00Z")? })?
+    for entity in ["IFCMATERIALLAYERSET(", "IFCMATERIALLAYERSETUSAGE(", "IFCTRIMMEDCURVE(", "IFCCIRCLE(", "IFCRELCONNECTSPATHELEMENTS("] {
+        assert text.contains(entity)
+    }
+    let back = building_from_ifc(text, false)?
+    assert std.json.encode(back.building) == std.json.encode(b)
+}

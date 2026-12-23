@@ -1,0 +1,173 @@
+namespace dev
+
+priv struct Source { path: str, text: str, before: Option<str> = .None }
+
+priv const GENERIC: [str; 12] = ["new", "open", "main", "get", "len", "push", "close", "next", "run", "load", "find", "default"]
+
+priv fn is_test(path: str) -> bool { path.ends_with("_tests.blood") || path.ends_with("/tests.blood") }
+
+priv fn word_byte(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+}
+
+priv fn identifiers(text: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let from = 0u64
+    let bytes: [u8] = text
+    for i in 0..bytes.len() + 1 {
+        if i < bytes.len() && word_byte(bytes[i]) { continue }
+        if i > from + 2 { let _ = out.insert(text[from..i].clone()) }
+        from = i + 1
+    }
+    move out
+}
+
+priv fn declared_name(line: str) -> str {
+    let rest = line.clone()
+    for prefix in ["@inline ", "@budget ", "pub ", "priv ", "linear ", "shareable "] {
+        if rest.starts_with(prefix) { rest = rest[prefix.len()..rest.len()].clone() }
+    }
+    for keyword in ["fn ", "struct ", "enum ", "const ", "trait ", "service "] {
+        if !rest.starts_with(keyword) { continue }
+        let from = keyword.len()
+        let end = from
+        while end < rest.len() && (word_byte(rest.byte(end)) || rest.byte(end) == 46u8) { end += 1 }
+        for i in from..end { if rest.byte(i) == 46u8 { from = i + 1 } }
+        return rest[from..end].clone()
+    }
+    ""
+}
+
+priv fn usable(name: str) -> bool {
+    if name.len() < 3 { return false }
+    for generic in GENERIC { if name == generic { return false } }
+    true
+}
+
+priv fn blocks(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let name = ""
+    let body = ""
+    for line in text.split("\n") {
+        let next = declared_name(line)
+        if next != "" {
+            keep_block(mut out, name, body)
+            name = move next
+            body = ""
+        }
+        body.push(line)
+        body.push("\n")
+    }
+    keep_block(mut out, name, body)
+    move out
+}
+
+priv fn keep_block(mut out: Map<str, str>, name: str, body: str) {
+    if !usable(name) { return }
+    let joined = (out.lookup(name) ?? "").clone()
+    joined.push(body.trim())
+    out.insert(name.clone(), move joined)
+}
+
+priv fn changed_symbols(source: Source) -> Vec<str> {
+    let now = blocks(source.text)
+    let out: Vec<str> = []
+    if source.before is .Some(before) {
+        let old = blocks(before)
+        for name in now.keys_view() {
+            if !old.contains(name) || old.get_view(name) != now.get_view(name) { out.push(name.clone()) }
+        }
+        for name in old.keys_view() { if !now.contains(name) { out.push(name.clone()) } }
+    } else {
+        for name in now.keys_view() { out.push(name.clone()) }
+    }
+    move out
+}
+
+priv fn package_of(path: str, manifests: [Source]) -> str {
+    let best = ""
+    for m in manifests {
+        let dir = parent_of(m.path)
+        if path.starts_with("$dir/") && dir.len() > best.len() { best = move dir }
+    }
+    move best
+}
+
+priv fn mentions(words: Set<str>, names: [str]) -> bool {
+    for name in names { if words.contains(name) { return true } }
+    false
+}
+
+priv fn affected_tests(changed: [Source], files: [Source]) -> Vec<str> {
+    let present: Set<str> = Set.new()
+    for f in files { let _ = present.insert(f.path.clone()) }
+    let picked: Set<str> = Set.new()
+    let names: Vec<str> = []
+    let touched: Set<str> = Set.new()
+    for c in changed {
+        let _ = touched.insert(c.path.clone())
+        if is_test(c.path) {
+            if present.contains(c.path) { let _ = picked.insert(c.path.clone()) }
+            continue
+        }
+        if c.path.ends_with("/package.blood") {
+            let dir = parent_of(c.path)
+            for f in files { if is_test(f.path) && f.path.starts_with("$dir/") { let _ = picked.insert(f.path.clone()) } }
+        } else if c.path.ends_with(".blood") {
+            for name in changed_symbols(c) { names.push(name.clone()) }
+            let sibling = "${c.path[0..c.path.len() - 6]}_tests.blood"
+            if present.contains(sibling) { let _ = picked.insert(move sibling) }
+        } else {
+            let leaf = base_name(c.path)
+            for f in files { if is_test(f.path) && f.text.contains(leaf) { let _ = picked.insert(f.path.clone()) } }
+        }
+    }
+    if names.len() > 0 {
+        for f in files {
+            if !f.path.ends_with(".blood") || touched.contains(f.path) { continue }
+            if !mentions(identifiers(f.text), names.view_of()) { continue }
+            if is_test(f.path) { let _ = picked.insert(f.path.clone()) }
+            else {
+                let sibling = "${f.path[0..f.path.len() - 6]}_tests.blood"
+                if present.contains(sibling) { let _ = picked.insert(move sibling) }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for f in files { if picked.contains(f.path) { out.push(f.path.clone()) } }
+    move out
+}
+
+priv fn depends_on(manifest: str, name: str) -> bool {
+    manifest.contains("Dep { name: \"$name\"")
+}
+
+priv fn affected_packages(changed: [str], manifests: [Source]) -> Vec<str> {
+    let hit: Set<str> = Set.new()
+    for path in changed {
+        let dir = package_of(path, manifests)
+        if dir != "" { let _ = hit.insert(move dir) }
+    }
+    loop {
+        let grown = false
+        for m in manifests {
+            let dir = parent_of(m.path)
+            if hit.contains(dir) { continue }
+            for other in manifests {
+                let needed = parent_of(other.path)
+                if hit.contains(needed) && depends_on(m.text, base_name(needed)) {
+                    let _ = hit.insert(dir.clone())
+                    grown = true
+                    break
+                }
+            }
+        }
+        if !grown { break }
+    }
+    let out: Vec<str> = []
+    for m in manifests {
+        let dir = parent_of(m.path)
+        if hit.contains(dir) { out.push(move dir) }
+    }
+    move out
+}

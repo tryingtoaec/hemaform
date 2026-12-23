@@ -1,0 +1,335 @@
+namespace hemaform
+
+priv const SLAB_RISE_LIMIT: i64 = 2000
+
+@derive(std.Json, Copy, Eq)
+pub struct WallRise {
+    @std.Json(omit_empty)
+    base: Option<i64> = .None,
+    @std.Json(omit_empty)
+    height: Option<i64> = .None,
+    @std.Json(omit_empty)
+    upto: Option<u64> = .None,
+    @std.Json(omit_empty)
+    offset: Option<i64> = .None,
+    @std.Json(omit_empty)
+    attach: Option<u64> = .None,
+}
+
+@derive(std.Json, Copy, Eq)
+pub struct SlabShape {
+    @std.Json(omit_empty)
+    rise_x: Option<i64> = .None,
+    @std.Json(omit_empty)
+    rise_y: Option<i64> = .None,
+    @std.Json(omit_empty)
+    edge: Option<i64> = .None,
+    @std.Json(omit_empty)
+    drop: Option<i64> = .None,
+}
+
+pub fn WallRise.plain(r: WallRise) -> bool {
+    r.base is .None && r.height is .None && r.upto is .None && r.offset is .None && r.attach is .None
+}
+
+pub fn Partition.attached(w: Partition) -> bool { w.rise is .Some(r) && r.attach is .Some(_) }
+
+pub fn AngledWall.attached(w: AngledWall) -> bool { w.rise is .Some(r) && r.attach is .Some(_) }
+
+priv fn slab_rect(x: i64, y: i64, width: i64, depth: i64) -> [OutlinePoint; 4] {
+    [OutlinePoint { x, y }, OutlinePoint { x: x + width, y }, OutlinePoint { x: x + width, y: y + depth }, OutlinePoint { x, y: y + depth }]
+}
+
+priv fn slab_plane(shape: Option<SlabShape>, pivot: OutlinePoint, z: i64) -> Slope {
+    let a = if shape is .Some(s) { (s.rise_x ?? 0).to_f64() / 1000.0 } else { 0.0 }
+    let b = if shape is .Some(s) { (s.rise_y ?? 0).to_f64() / 1000.0 } else { 0.0 }
+    Slope { a, b, c: z.to_f64() - a * pivot.x.to_f64() - b * pivot.y.to_f64() }
+}
+
+priv fn slab_underside_z(b: Building, level: u64, roof: bool, thickness: i64) -> i64 fails { BuildingError } {
+    for l in b.levels {
+        if l.id == level { return if roof { l.elevation + l.height } else { l.elevation - thickness } }
+    }
+    fail .MissingLevel
+}
+
+priv fn underside_parts(mut out: Vec<Solid>, host: u64, points: [OutlinePoint], shape: Option<SlabShape>, z: i64, thickness: i64) -> () fails { BuildingError } {
+    let low = slab_plane(shape, points[0], z)
+    let high = Slope { c: low.c + thickness.to_f64(), ..low }
+    for base in move convex_parts(points)? { out.push(Solid { host, base: move base, low, high }) }
+}
+
+pub fn Building.underside(b: Building, target: u64) -> Vec<Solid> fails { BuildingError } {
+    let out: Vec<Solid> = []
+    for p in b.plates {
+        if p.id != target { continue }
+        underside_parts(mut out, p.id, slab_rect(p.x, p.y, p.width, p.depth), p.shape, slab_underside_z(b, p.level, p.roof, p.thickness)?, p.thickness)?
+        return out
+    }
+    if b.outlines is .Some(plates) {
+        for p in plates {
+            if p.id != target { continue }
+            underside_parts(mut out, p.id, p.points.view_of(), p.shape, slab_underside_z(b, p.level, p.roof, p.thickness)?, p.thickness)?
+            return out
+        }
+    }
+    if b.pitched is .Some(roofs) {
+        for r in roofs {
+            if r.id != target { continue }
+            for level in b.levels {
+                if level.id != r.level { continue }
+                let parts: Vec<Solid> = []
+                pitched_solids(mut parts, r, level, roofs.view_of())?
+                for s in parts { if is_inclined(s.low) { out.push(s.clone()) } }
+                return out
+            }
+            fail .MissingLevel
+        }
+    }
+    fail .Conflict
+}
+
+pub fn Building.ceiling_of(b: Building, target: u64) -> i64 fails { BuildingError } {
+    let top = -f64.MAX
+    let parts = b.underside(target)?
+    for s in parts {
+        for p in s.base { top = top.max(s.low.at(p)) }
+    }
+    if parts.is_empty() { fail .Conflict }
+    top.ceil().to_i64()
+}
+
+pub fn Building.wall_band(b: Building, level: Level, rise: Option<WallRise>) -> Level fails { BuildingError } {
+    let .Some(r) = rise else { return level }
+    let base = r.base ?? 0
+    if base < -100000 || base > 100000 { fail .Dimensions }
+    let floor = level.elevation + base
+    let top = if r.attach is .Some(target) {
+        b.ceiling_of(target)?
+    } else if r.upto is .Some(id) {
+        let found: Option<i64> = .None
+        for l in b.levels { if l.id == id { found = .Some(l.elevation + (r.offset ?? 0)) } }
+        match found { .Some(z) => z, .None => fail .MissingLevel }
+    } else if r.height is .Some(height) {
+        floor + height
+    } else {
+        level.elevation + level.height + (r.offset ?? 0)
+    }
+    let height = top - floor
+    if height <= 0 || height > 100000 { fail .Dimensions }
+    Level { id: level.id, elevation: floor, height }
+}
+
+pub fn Building.host_band(b: Building, id: u64) -> Option<Level> {
+    let level: u64 = 0
+    let rise: Option<WallRise> = .None
+    for w in b.walls {
+        if w.id == id {
+            level = w.level
+            rise = w.rise
+        }
+    }
+    if level == 0 && b.angled is .Some(walls) {
+        for w in walls {
+            if w.id == id {
+                level = w.level
+                rise = w.rise
+            }
+        }
+    }
+    for l in b.levels {
+        if l.id == level { return .Some(b.wall_band(l, rise) catch { _ => l }) }
+    }
+    .None
+}
+
+priv fn attach_under(piece: Solid, unders: [Solid], band: Level, default_top: i64, mut out: Vec<Solid>) {
+    if piece.high.c < (band.elevation + band.height).to_f64() - 0.5 {
+        out.push(piece.clone())
+        return
+    }
+    let rest: Vec<Solid> = [piece.clone()]
+    for under in unders {
+        let next: Vec<Solid> = []
+        for part in rest {
+            let shared = solid_inside(part.base.view_of(), under.base.view_of(), 0.0)
+            if shared.len() < 3 || base_area(shared.view_of()) < 1.0 {
+                next.push(part.clone())
+                continue
+            }
+            let kept = clip_base(shared.view_of(), under.low.a - part.low.a, under.low.b - part.low.b, under.low.c - part.low.c)
+            if kept.len() >= 3 && base_area(kept.view_of()) > 1.0 {
+                out.push(Solid { host: part.host, base: move kept, low: part.low, high: under.low })
+            }
+            part.carve(shared.view_of(), mut next)
+        }
+        rest = move next
+    }
+    for part in rest {
+        let top = std.num.min(default_top, band.elevation + band.height).to_f64()
+        if top <= part.low.c { continue }
+        out.push(Solid { host: part.host, base: part.base.clone(), low: part.low, high: flat_slope(top) })
+    }
+}
+
+priv fn attached_partitions(b: Building, levels: Map<u64, Level>, columns: [Block], mut out: Vec<Solid>) -> () fails { BuildingError } {
+    for wall in b.walls {
+        if !wall.attached() { continue }
+        let .Some(level) = levels.lookup(wall.level) else { fail .MissingLevel }
+        let band = b.wall_band(level, wall.rise)?
+        let cuts: Vec<Aperture> = []
+        for a in b.openings { if a.host == wall.id { cuts.push(a) } }
+        cuts.sort_by { p, q => p.offset.cmp(q.offset) }
+        let pieces: Vec<Block> = []
+        building_cut_wall(mut pieces, wall, band, cuts.view_of())?
+        let target = if wall.rise is .Some(r) { r.attach ?? 0 } else { 0 }
+        let unders = b.underside(target)?
+        for piece in pieces {
+            let part: Vec<Solid> = [block_solid(piece)]
+            for column in columns {
+                if column.z >= piece.z + piece.dz || column.z + column.dz <= piece.z { continue }
+                let rest: Vec<Solid> = []
+                for s in part { s.carve(block_solid(column).base.view_of(), mut rest) }
+                part = move rest
+            }
+            for s in part { attach_under(s, unders.view_of(), band, level.elevation + level.height, mut out) }
+        }
+    }
+}
+
+priv fn inset_corner(p: P2, q: P2, r: P2, width: f64) -> P2 {
+    let ax = q.x - p.x
+    let ay = q.y - p.y
+    let bx = r.x - q.x
+    let by = r.y - q.y
+    let al = (ax * ax + ay * ay).sqrt()
+    let bl = (bx * bx + by * by).sqrt()
+    let px = p.x - ay / al * width
+    let py = p.y + ax / al * width
+    let cross = ax * by - ay * bx
+    if cross.abs() < 0.000001 * al * bl { return P2 { x: q.x - ay / al * width, y: q.y + ax / al * width } }
+    let qx = q.x - by / bl * width
+    let qy = q.y + bx / bl * width
+    let t = ((qx - px) * by - (qy - py) * bx) / cross
+    P2 { x: px + ax * t, y: py + ay * t }
+}
+
+priv fn edge_beams(mut out: Vec<Solid>, host: u64, points: [OutlinePoint], shape: SlabShape, under: Slope) -> () fails { BuildingError } {
+    let width = shape.edge ?? 0
+    let drop = shape.drop ?? 0
+    if width == 0 && drop == 0 { return }
+    if width <= 0 || width > 5000 || drop <= 0 || drop > 5000 { fail .Dimensions }
+    let ring: Vec<P2> = [P2 { x: p.x.to_f64(), y: p.y.to_f64() } for p in points]
+    let n = ring.len()
+    let twice: f64 = 0.0
+    for i in 0..n {
+        let p = ring[i]
+        let q = ring[(i + 1) % n]
+        twice += p.x * q.y - p.y * q.x
+    }
+    if twice < 0.0 { ring.reverse() }
+    let inner: Vec<P2> = [inset_corner(ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n], width.to_f64()) for i in 0..n]
+    let low = Slope { c: under.c - drop.to_f64(), ..under }
+    for i in 0..n {
+        let next = (i + 1) % n
+        let along = (inner[next].x - inner[i].x) * (ring[next].x - ring[i].x) + (inner[next].y - inner[i].y) * (ring[next].y - ring[i].y)
+        if along <= 0.0 { fail .Dimensions }
+        out.push(Solid { host, base: [ring[i], ring[next], inner[next], inner[i]], low, high: under })
+    }
+}
+
+priv fn shape_fits(shape: SlabShape) -> () fails { BuildingError } {
+    for rise in [shape.rise_x ?? 0, shape.rise_y ?? 0] {
+        if rise < -SLAB_RISE_LIMIT || rise > SLAB_RISE_LIMIT { fail .Dimensions }
+    }
+}
+
+priv fn shaped_plates(b: Building, levels: Map<u64, Level>, wells: [Block], mut out: Vec<Solid>) -> () fails { BuildingError } {
+    for p in b.plates {
+        let .Some(shape) = p.shape else { continue }
+        shape_fits(shape)?
+        let .Some(level) = levels.lookup(p.level) else { fail .MissingLevel }
+        let z = if p.roof { level.elevation + level.height } else { level.elevation - p.thickness }
+        let ring = slab_rect(p.x, p.y, p.width, p.depth)
+        let under = slab_plane(p.shape, ring[0], z)
+        let part: Vec<Solid> = [Solid { host: p.id, base: block_solid(Block { host: p.id, x: p.x, y: p.y, z, dx: p.width, dy: p.depth, dz: p.thickness }).base.clone(), low: under, high: Slope { c: under.c + p.thickness.to_f64(), ..under } }]
+        for well in wells {
+            if well.z >= z + p.thickness || well.z + well.dz <= z { continue }
+            let rest: Vec<Solid> = []
+            for s in part { s.carve(block_solid(well).base.view_of(), mut rest) }
+            part = move rest
+        }
+        for s in move part { out.push(move s) }
+        edge_beams(mut out, p.id, ring, shape, under)?
+    }
+}
+
+pub fn Building.shape_slab(mut b: Building, id: u64, shape: Option<SlabShape>) -> () fails { BuildingError } {
+    let clean = if shape is .Some(s) && s.rise_x is .None && s.rise_y is .None && s.edge is .None && s.drop is .None { Option<SlabShape>.None } else { shape }
+    for p in mut b.plates {
+        if p.id != id { continue }
+        p.shape = clean
+        return
+    }
+    if move b.outlines.take() is .Some(plates) {
+        defer { b.outlines = .Some(move plates) }
+        for p in mut plates {
+            if p.id != id { continue }
+            p.shape = clean
+            return
+        }
+    }
+    fail .Conflict
+}
+
+pub fn Building.shape_wall(mut b: Building, id: u64, rise: Option<WallRise>) -> () fails { BuildingError } {
+    let clean = if rise is .Some(r) && r.plain() { Option<WallRise>.None } else { rise }
+    for w in mut b.walls {
+        if w.id != id { continue }
+        w.rise = clean
+        return
+    }
+    if move b.angled.take() is .Some(walls) {
+        defer { b.angled = .Some(move walls) }
+        for w in mut walls {
+            if w.id != id { continue }
+            w.rise = clean
+            return
+        }
+    }
+    fail .MissingWall
+}
+
+pub fn Building.curve_wall(mut b: Building, id: u64, bulge: i64) -> () fails { BuildingError } {
+    let next: Option<i64> = if bulge == 0 { Option<i64>.None } else { Option<i64>.Some(bulge) }
+    let straight: Option<Partition> = .None
+    for i in 0..b.walls.len() {
+        if b.walls[i].id != id { continue }
+        straight = .Some(b.walls[i])
+        try { b.walls.remove(i)? } catch { std.NotFound {} => { assert false } }
+        break
+    }
+    let walls: Vec<AngledWall> = b.angled.take() ?? []
+    defer { if !walls.is_empty() { b.angled = .Some(move walls) } }
+    if straight is .Some(w) {
+        let half = w.thickness / 2
+        let x = if w.vertical { w.x + half } else { w.x }
+        let y = if w.vertical { w.y } else { w.y + half }
+        let x2 = if w.vertical { x } else { w.x + w.span }
+        let y2 = if w.vertical { w.y + w.span } else { y }
+        let build = w.build
+        if w.vertical && build is .Some(s) {
+            let turned = s
+            turned.flip = if s.flip ?? false { Option<bool>.None } else { Option<bool>.Some(true) }
+            build = .Some(turned)
+        }
+        walls.push(AngledWall { id, level: w.level, x, y, x2, y2, thickness: w.thickness, bulge: next, rise: w.rise, build })
+        return
+    }
+    for w in mut walls {
+        if w.id != id { continue }
+        w.bulge = next
+        return
+    }
+    fail .MissingWall
+}

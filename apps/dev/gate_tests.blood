@@ -1,0 +1,121 @@
+namespace dev
+
+priv fn bytes_of(text: str) -> Option<Vec<u8>> { .Some(std.bytes.of_str(text)) }
+
+priv fn seeded(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_string(path, text)?
+}
+
+priv fn edit(path: str, base: str, after: str) -> Wanted {
+    let had = std.bytes.of_str(base)
+    Wanted { path: path.clone(), base: hash_of(had.view_of()), content: bytes_of(after) }
+}
+
+test "a second submission from the same base is refused and overwrites nothing" {
+    provide { std.sys.MemFs } {
+        seeded("/shared/a.txt", "one\ntwo\nthree\n")?
+        let first = plan_changes("/shared", [edit("a.txt", "one\ntwo\nthree\n", "ONE\ntwo\nthree\n")])
+        assert first.clashes.len() == 0
+        let entry = settle("/shared", "/state", first.staged.view_of(), Result { ok: true }, "first", "t1")?
+        assert entry.outcome == "accepted"
+        let second = plan_changes("/shared", [edit("a.txt", "one\ntwo\nthree\n", "one\ntwo\nTHREE\n")])
+        assert second.staged.len() == 0
+        assert second.clashes.len() == 1
+        assert read_string("/shared/a.txt") == "ONE\ntwo\nthree\n"
+    }
+}
+
+test "a change that fails its checks leaves the tree alone and is journaled" {
+    provide { std.sys.MemFs } {
+        seeded("/shared/a.txt", "old\n")?
+        let plan = plan_changes("/shared", [edit("a.txt", "old\n", "broken\n")])
+        let entry = settle("/shared", "/state", plan.staged.view_of(), Result { ok: false, detail: "check failed" }, "bad", "t")?
+        assert entry.outcome == "rejected"
+        assert read_string("/shared/a.txt") == "old\n"
+        let .Some(kept) = journal_read("/state", entry.id) else { assert false; return }
+        assert kept.outcome == "rejected"
+    }
+}
+
+test "a file edited while the checks ran is not overwritten" {
+    provide { std.sys.MemFs } {
+        seeded("/shared/a.txt", "old\n")?
+        seeded("/shared/b.txt", "old\n")?
+        let plan = plan_changes("/shared", [edit("a.txt", "old\n", "new\n"), edit("b.txt", "old\n", "new\n")])
+        seeded("/shared/b.txt", "someone else\n")?
+        let entry = settle("/shared", "/state", plan.staged.view_of(), Result { ok: true }, "late", "t")?
+        assert entry.outcome == "conflict"
+        assert read_string("/shared/a.txt") == "old\n"
+        assert read_string("/shared/b.txt") == "someone else\n"
+    }
+}
+
+test "undo restores changed, created and deleted files" {
+    provide { std.sys.MemFs } {
+        seeded("/shared/a.txt", "old\n")?
+        seeded("/shared/gone.txt", "bye\n")?
+        let bye = std.bytes.of_str("bye\n")
+        let plan = plan_changes("/shared", [
+            edit("a.txt", "old\n", "new\n"),
+            Wanted { path: "made.txt", base: "", content: bytes_of("hi\n") },
+            Wanted { path: "gone.txt", base: hash_of(bye.view_of()), content: .None },
+        ])
+        let entry = settle("/shared", "/state", plan.staged.view_of(), Result { ok: true }, "three", "t")?
+        assert !there("/shared/gone.txt")
+        let back = plan_changes("/shared", undo_wanted("/state", entry)?)
+        assert back.clashes.len() == 0
+        let undone = settle("/shared", "/state", back.staged.view_of(), Result { ok: true }, "undo", "t")?
+        assert undone.outcome == "accepted"
+        assert read_string("/shared/a.txt") == "old\n"
+        assert read_string("/shared/gone.txt") == "bye\n"
+        assert !there("/shared/made.txt")
+    }
+}
+
+test "undo refuses to drop a later change" {
+    provide { std.sys.MemFs } {
+        seeded("/shared/a.txt", "old\n")?
+        let plan = plan_changes("/shared", [edit("a.txt", "old\n", "new\n")])
+        let entry = settle("/shared", "/state", plan.staged.view_of(), Result { ok: true }, "one", "t")?
+        seeded("/shared/a.txt", "newer\n")?
+        let back = plan_changes("/shared", undo_wanted("/state", entry)?)
+        assert back.staged.len() == 0 && back.clashes.len() == 1
+    }
+}
+
+test "merging keeps both sides when they touch different lines and marks real overlaps" {
+    let apart = merge3("a\nb\nc\nd\n", "A\nb\nc\nd\n", "a\nb\nc\nD\n")
+    assert apart.conflicts == 0
+    assert apart.text == "A\nb\nc\nD\n"
+    let same = merge3("a\nb\n", "a\nB\n", "a\nX\n")
+    assert same.conflicts == 1
+    assert same.text == "a\n<<<<<<< shared\nB\n||||||| base\nb\n=======\nX\n>>>>>>> yours\n"
+    let added = merge3("a\nc\n", "a\nc\nshared\n", "a\nb\nc\n")
+    assert added.conflicts == 0
+    assert added.text == "a\nb\nc\nshared\n"
+}
+
+test "affected tests follow the changed declaration, not the whole file" {
+    let changed: Vec<Source> = [Source {
+        path: "pkg/m/area.blood",
+        before: .Some("pub fn wall_area() -> u64 { 1 }\npub fn roof_area() -> u64 { 2 }\n"),
+        text: "pub fn wall_area() -> u64 { 3 }\npub fn roof_area() -> u64 { 2 }\n",
+    }]
+    let files: Vec<Source> = [
+        Source { path: "pkg/m/walls_tests.blood", text: "test \"w\" { assert m.wall_area() == 3 }" },
+        Source { path: "pkg/m/roofs_tests.blood", text: "test \"r\" { assert m.roof_area() == 2 }" },
+    ]
+    let picked = affected_tests(changed.view_of(), files.view_of())
+    assert picked.len() == 1 && picked[0] == "pkg/m/walls_tests.blood"
+}
+
+test "packages that depend on a changed package are checked" {
+    let manifests: Vec<Source> = [
+        Source { path: "pkg/core/package.blood", text: "Package { name: \"core\" }" },
+        Source { path: "apps/app/package.blood", text: "Package { name: \"app\" deps: [Dep { name: \"core\" }] }" },
+        Source { path: "apps/other/package.blood", text: "Package { name: \"other\" }" },
+    ]
+    let packages = affected_packages(["pkg/core/a.blood"], manifests.view_of())
+    assert packages.len() == 2
+    assert packages.contains("pkg/core") && packages.contains("apps/app")
+}

@@ -16,33 +16,89 @@ written in blood btw
 
 ![Plan, section and elevations of the pavilion at 1:100, exported by Hemaform](assets/barcelona-drawings.png)
 
-## How it fits together
+## One model, no copies
+
+Every kind of element is declared once, and so are the handles you drag. Views, exporters, the assistant and MCP clients read the same tables, so a new kind of element appears everywhere at the same time.
 
 ```mermaid
+%%{init: {'theme':'base','themeVariables':{'primaryColor':'#4a060c','primaryTextColor':'#ffe8e4','primaryBorderColor':'#ff3b4e','lineColor':'#c1121f','secondaryColor':'#7a0a14','tertiaryColor':'#1c0305','tertiaryTextColor':'#ffb3ac','tertiaryBorderColor':'#7a0a14','clusterBkg':'#1c0305','clusterBorder':'#7a0a14','titleColor':'#ff8a80','edgeLabelBackground':'#2a0407','fontFamily':'monospace'}}}%%
 flowchart LR
-    mouse[Mouse and keyboard] --> studio[Studio]
-    assistant[Assistant] --> studio
-    agent[Any MCP client] --> cli[Command line]
-    studio --> engine[Hemaform engine]
-    cli --> engine
-    studio --> tracer[GPU path tracer]
-    tracer --> engine
-    engine --> drawings[SVG, PDF, DXF]
-    engine --> models[IFC, GLB, OBJ]
+    subgraph hands [Who edits]
+        mouse[Mouse and keys]
+        chat[Assistant]
+        mcp[MCP client]
+    end
+    subgraph core [Engine, no window and no GPU]
+        edit[One edit path]
+        elements[(Element table)]
+        grips[(Handle table)]
+        rules[Parameters and rules]
+    end
+    subgraph eyes [Who reads]
+        views[Plan, section, elevation, 3D]
+        files[IFC, DXF, PDF, GLB]
+        tracer[Path tracer]
+    end
+    mouse --> edit
+    chat --> edit
+    mcp --> edit
+    edit <--> rules
+    edit --> elements
+    elements --> views
+    elements --> files
+    elements --> tracer
+    grips --> views
 ```
 
-The engine never touches a window or a graphics card, so the same building opens in Studio, in a terminal or through an agent.
+## An edit touches what it changed
 
-## What one edit does
+Moving a wall in a tower with 2,400 walls does not rebuild the tower. The slow drawings are redone by a worker while the last ones stay on screen.
 
 ```mermaid
+%%{init: {'theme':'base','themeVariables':{'primaryColor':'#4a060c','primaryTextColor':'#ffe8e4','primaryBorderColor':'#ff3b4e','lineColor':'#c1121f','secondaryColor':'#7a0a14','tertiaryColor':'#1c0305','tertiaryTextColor':'#ffb3ac','tertiaryBorderColor':'#7a0a14','clusterBkg':'#1c0305','clusterBorder':'#7a0a14','titleColor':'#ff8a80','edgeLabelBackground':'#2a0407','fontFamily':'monospace'}}}%%
 flowchart LR
-    edit[Drag a wall] --> rules[Driven dimensions and relations follow]
-    rules --> check{Still valid?}
-    check -- no --> reason[Say why and snap back]
-    check -- yes --> history[One undo step]
-    history --> now[Plan, rooms and 3D index]
-    history -. background .-> later[Sections, elevations and sheets]
+    drag[Drag a wall] --> driven[Driven dimensions follow]
+    driven --> valid{Still valid?}
+    valid -- no --> why[Say why, snap back]
+    valid -- yes --> undo[One undo step]
+    undo --> joins[Its joins and openings]
+    joins --> refit[Refit the ray index in place]
+    refit --> frame[Next frame]
+    undo -. worker .-> sheets[Sections and sheets]
+    sheets -. when ready .-> frame
+```
+
+## Light remembers
+
+Bounced light is stored in cells on the surfaces instead of in the picture. Orbit the camera and the light is already there.
+
+```mermaid
+%%{init: {'theme':'base','themeVariables':{'primaryColor':'#4a060c','primaryTextColor':'#ffe8e4','primaryBorderColor':'#ff3b4e','lineColor':'#c1121f','secondaryColor':'#7a0a14','tertiaryColor':'#1c0305','tertiaryTextColor':'#ffb3ac','tertiaryBorderColor':'#7a0a14','clusterBkg':'#1c0305','clusterBorder':'#7a0a14','titleColor':'#ff8a80','edgeLabelBackground':'#2a0407','fontFamily':'monospace'}}}%%
+flowchart LR
+    rays[One ray per pixel] --> sun[Sun, sky and lamps]
+    rays --> cells[(Light cells on surfaces)]
+    cells -- bounces of the last frame --> cells
+    crowded[Table full] -. evict the oldest .-> cells
+    sun --> clean[Edge aware filter]
+    cells --> clean
+    clean --> tone[Exposure and tone]
+    tone --> outline[Selection outline]
+```
+
+## A 343 MB building in under a second
+
+```mermaid
+%%{init: {'theme':'base','themeVariables':{'primaryColor':'#4a060c','primaryTextColor':'#ffe8e4','primaryBorderColor':'#ff3b4e','lineColor':'#c1121f','secondaryColor':'#7a0a14','tertiaryColor':'#1c0305','tertiaryTextColor':'#ffb3ac','tertiaryBorderColor':'#7a0a14','clusterBkg':'#1c0305','clusterBorder':'#7a0a14','titleColor':'#ff8a80','edgeLabelBackground':'#2a0407','fontFamily':'monospace'}}}%%
+flowchart LR
+    ifc[(IFC on disk)] --> map[Map, never copy]
+    map --> cut[Scan chunks in parallel]
+    cut --> guess{Chunk began inside a string?}
+    guess -- yes --> rescan[Rescan that chunk]
+    guess -- no --> offsets[Entity offsets]
+    rescan --> offsets
+    offsets --> level[Tessellate level by level]
+    level --> shared[Repeated parts share one mesh]
+    shared --> cache[(Cache for next time)]
 ```
 
 Lengths are whole millimetres, so nothing drifts no matter how often a wall moves.

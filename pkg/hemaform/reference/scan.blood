@@ -1,0 +1,247 @@
+namespace hemaform
+
+pub enum RefError { NotStep, Truncated, Large, Duplicate { id: u64 }, Units, Cancelled }
+
+pub fn RefError.message(e: RefError) -> str {
+    match e {
+        .NotStep => "not a STEP physical file",
+        .Truncated => "the file is truncated: it does not end with END-ISO-10303-21",
+        .Large => "files above 4 GB or 64 million entity ids are not supported",
+        .Duplicate { id } => "record #$id is defined twice",
+        .Units => "the file has no supported length unit",
+        .Cancelled => "loading was cancelled",
+    }
+}
+
+pub struct RefTable { offsets: Vec<u32>, kinds: Vec<u8>, entities: u64 }
+
+priv const REF_NORMAL: u32 = 0
+priv const REF_STRING: u32 = 1
+priv const REF_COMMENT: u32 = 2
+priv const REF_BINARY: u32 = 3
+
+pub const REF_CHUNK: u64 = 4194304
+priv const REF_IDS: u64 = 67108864
+
+@derive(Copy)
+priv struct RefSeen { id: u32, offset: u32, kind: u8 }
+
+priv struct RefPiece { seen: Vec<RefSeen>, state: u32, stop: u64 }
+
+@derive(Copy)
+priv struct RefRange { from: u64, to: u64 }
+
+priv fn ref_find(data: [u8], mut at: u64, end: u64) {
+    while at + 32 <= end {
+        let v = std.simd.u8x32.load_slice(data, at)
+        let m = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 39u8, 39u8))
+            | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 61u8, 61u8))
+            | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 47u8, 47u8))
+            | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 34u8, 34u8))
+        if m != 0u32 {
+            at += m.trailing_zeros().to_u64()
+            return
+        }
+        at += 32
+    }
+    while at < end {
+        let c = data[at]
+        if c == 39u8 || c == 61u8 || c == 47u8 || c == 34u8 { return }
+        at += 1
+    }
+}
+
+priv fn ref_find_byte(data: [u8], mut at: u64, end: u64, want: u8) {
+    while at + 32 <= end {
+        let v = std.simd.u8x32.load_slice(data, at)
+        let m = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, want, want))
+        if m != 0u32 {
+            at += m.trailing_zeros().to_u64()
+            return
+        }
+        at += 32
+    }
+    while at < end && data[at] != want { at += 1 }
+}
+
+pub fn ref_blank(data: [u8], at: u64) -> u64 {
+    let i = at
+    let n = data.len()
+    while i < n {
+        let c = data[i]
+        if c <= 32u8 {
+            i += 1
+        } else if c == 47u8 && i + 1 < n && data[i + 1] == 42u8 {
+            i += 2
+            while i + 1 < n && !(data[i] == 42u8 && data[i + 1] == 47u8) { i += 1 }
+            i += 2
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn ref_name_byte(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || (c >= 97u8 && c <= 122u8)
+}
+
+priv fn ref_hash(data: [u8], from: u64, to: u64) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in from..to {
+        let c = data[i]
+        let up = if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+        h = (h ^ up.to_u64()).wrapping_mul(1099511628211)
+    }
+    h
+}
+
+priv fn ref_define(data: [u8], equals: u64, names: Map<u64, u8>, mut seen: Vec<RefSeen>) {
+    let j = equals
+    while j > 0 && data[j - 1] <= 32u8 { j -= 1 }
+    let end = j
+    while j > 0 && data[j - 1] >= 48u8 && data[j - 1] <= 57u8 { j -= 1 }
+    if j == end || j == 0 || data[j - 1] != 35u8 || end - j > 9 { return }
+    let id: u64 = 0
+    for i in j..end { id = id * 10 + (data[i] - 48u8).to_u64() }
+    let at = ref_blank(data, equals + 1)
+    let kind: u8 = 0
+    if at < data.len() && data[at] != 40u8 {
+        let start = at
+        while at < data.len() && ref_name_byte(data[at]) { at += 1 }
+        kind = names.lookup(ref_hash(data, start, at)) ?? 0u8
+        at = ref_blank(data, at)
+    }
+    seen.push(RefSeen { id: id.to_u32(), offset: at.to_u32(), kind })
+}
+
+priv fn ref_piece(data: [u8], names: Map<u64, u8>, from: u64, state: u32, end: u64) -> RefPiece {
+    let seen: Vec<RefSeen> = Vec.with_capacity(if end > from { (end - from) / 64 } else { 0u64 })
+    let at = from
+    let mode = state
+    let n = data.len()
+    while at < end {
+        if mode == REF_NORMAL {
+            ref_find(data, mut at, end)
+            if at >= end { break }
+            let c = data[at]
+            if c == 39u8 {
+                mode = REF_STRING
+                at += 1
+            } else if c == 34u8 {
+                mode = REF_BINARY
+                at += 1
+            } else if c == 47u8 {
+                if at + 1 < n && data[at + 1] == 42u8 {
+                    mode = REF_COMMENT
+                    at += 2
+                } else {
+                    at += 1
+                }
+            } else {
+                ref_define(data, at, names, mut seen)
+                at += 1
+            }
+        } else if mode == REF_STRING {
+            ref_find_byte(data, mut at, end, 39u8)
+            if at >= end { break }
+            mode = REF_NORMAL
+            at += 1
+        } else if mode == REF_BINARY {
+            ref_find_byte(data, mut at, end, 34u8)
+            if at >= end { break }
+            mode = REF_NORMAL
+            at += 1
+        } else {
+            ref_find_byte(data, mut at, end, 42u8)
+            if at >= end { break }
+            if at + 1 < n && data[at + 1] == 47u8 {
+                mode = REF_NORMAL
+                at += 2
+            } else {
+                at += 1
+            }
+        }
+    }
+    RefPiece { seen: move seen, state: mode, stop: at }
+}
+
+priv fn ref_complete(data: [u8]) -> bool {
+    let end = data.len()
+    let floor = if end > 4096 { end - 4096 } else { 0u64 }
+    let marker = "END-ISO-10303-21"
+    if end < marker.len() + 1 { return false }
+    let at = end - marker.len()
+    while at > floor {
+        let found = true
+        for i in 0..marker.len() {
+            if data[at + i] != marker.byte(i) {
+                found = false
+                break
+            }
+        }
+        if found {
+            let after = ref_blank(data, at + marker.len())
+            return after < end && data[after] == 59u8 && ref_blank(data, after + 1) >= end
+        }
+        at -= 1
+    }
+    false
+}
+
+pub fn ref_table(data: [u8], chunk: u64) -> RefTable needs { std.tasks.Tasks } fails { RefError } {
+    if data.len() >= 4294967295 { fail .Large }
+    let head = ref_blank(data, if data.len() > 3 && data[0] == 239u8 { 3u64 } else { 0u64 })
+    let magic = "ISO-10303-21"
+    if data.len() < head + magic.len() { fail .NotStep }
+    for i in 0..magic.len() { if data[head + i] != magic.byte(i) { fail .NotStep } }
+    let names = ref_names()
+    let step = if chunk == 0 { REF_CHUNK } else { chunk }
+    let ranges: Vec<RefRange> = []
+    let from: u64 = 0
+    while from < data.len() {
+        ranges.push(RefRange { from, to: std.num.min(data.len(), from + step) })
+        from += step
+    }
+    let pieces = std.tasks.par_map(ranges.view_of(), |range| ref_piece(data, names, range.from, REF_NORMAL, range.to))
+    let state = REF_NORMAL
+    let stop: u64 = 0
+    for i in 0..pieces.len() {
+        if state != REF_NORMAL || stop != ranges[i].from {
+            pieces[i] = ref_piece(data, names, stop, state, ranges[i].to)
+        }
+        state = pieces[i].state
+        stop = pieces[i].stop
+    }
+    if state != REF_NORMAL || !ref_complete(data) { fail .Truncated }
+    let top: u64 = 0
+    let total: u64 = 0
+    for piece in pieces {
+        total += piece.seen.len()
+        for s in piece.seen { top = std.num.max(top, s.id.to_u64()) }
+    }
+    if top >= REF_IDS { fail .Large }
+    let offsets: Vec<u32> = Vec.with_capacity(top + 1)
+    let kinds: Vec<u8> = Vec.with_capacity(top + 1)
+    for _ in 0..top + 1 {
+        offsets.push(0u32)
+        kinds.push(0u8)
+    }
+    for piece in pieces {
+        for s in piece.seen {
+            let id = s.id.to_u64()
+            if offsets[id] != 0u32 { fail .Duplicate { id } }
+            offsets[id] = s.offset
+            kinds[id] = s.kind
+        }
+    }
+    RefTable { offsets: move offsets, kinds: move kinds, entities: total }
+}
+
+pub fn RefTable.at(t: RefTable, id: u64) -> u64 {
+    if id < t.offsets.len() { t.offsets[id].to_u64() } else { 0 }
+}
+
+pub fn RefTable.kind(t: RefTable, id: u64) -> u8 {
+    if id < t.kinds.len() { t.kinds[id] } else { 0u8 }
+}

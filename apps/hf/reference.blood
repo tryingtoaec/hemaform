@@ -1,0 +1,139 @@
+namespace hf
+
+priv fn run_reference(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    if args.len() == 2 && args[1] == "bench" { return run_reference_bench()? }
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("Usage: hemaform reference FILE.ifc [SHOT.png [CACHE]]")
+        return 2
+    }
+    let started = std.sys.Clock.now()
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[1]))?
+    defer std.ReadMap.close(move map) catch { _ => () }
+    let attempt = try hemaform.ref_collect(std.ReadMap.view_of(map))
+    let model = match move attempt {
+        .Err(error) => {
+            std.sys.Stdio.eprintln("Cannot read ${args[1]}: ${error.message()}")
+            return 2
+        },
+        .Ok(found) => move found,
+    }
+    let loaded = std.sys.Clock.now()
+    let (lo, hi) = model.bounds()
+    let target = hemaform.R3 { x: (lo.x + hi.x) / 2.0, y: (lo.y + hi.y) / 2.0, z: (lo.z + hi.z) / 2.0 }
+    let span = std.f32.max(hi.x - lo.x, std.f32.max(hi.y - lo.y, hi.z - lo.z))
+    let pixels: Vec<hemaform.RefPixel> = []
+    let worst: u64 = 0
+    let sum: u64 = 0
+    for i in 0..24u64 {
+        let camera = hemaform.ref_orbit(target, 0.9 + i.to_f32() * 0.26, 0.45, span * 1.9, 720)
+        let t = std.sys.Clock.now()
+        hemaform.ref_draw(model, camera, 1280, 720, mut pixels, 0.9, .None)
+        let took = std.sys.Clock.now() - t
+        worst = std.num.max(worst, took)
+        sum += took
+    }
+    let t = std.sys.Clock.now()
+    let picked: u64 = 0
+    for i in 0..100000u64 { picked += pixels[(i * 7919) % pixels.len()].hit.to_u64() }
+    let pick = (std.sys.Clock.now() - t) / 100000
+    let storey = if model.levels.len() > 2 { 2u32 } else { 0u32 }
+    t = std.sys.Clock.now()
+    let cut = model.levels[storey.to_u64()].elevation + 1200.0
+    let plan = hemaform.ref_plan_camera(target, cut, 660.0 / std.f32.max(hi.y - lo.y, (hi.x - lo.x) * 0.5625))
+    hemaform.ref_draw(model, plan, 1280, 720, mut pixels, 0.6, .None)
+    let lines = hemaform.ref_slice(model, 2u32, cut, .None)
+    hemaform.ref_ink(mut pixels, 1280, 720, plan, lines.view_of(), 0x101010u32)
+    let planned = std.sys.Clock.now() - t
+    t = std.sys.Clock.now()
+    let side = hemaform.ref_section_camera(target, true, target.y, 660.0 / std.f32.max(hi.z - lo.z, (hi.x - lo.x) * 0.5625))
+    let section: Vec<hemaform.RefPixel> = []
+    hemaform.ref_draw(model, side, 1280, 720, mut section, 0.6, .None)
+    let across = hemaform.ref_slice(model, 1u32, target.y, .None)
+    hemaform.ref_ink(mut section, 1280, 720, side, across.view_of(), 0x101010u32)
+    let sectioned = std.sys.Clock.now() - t
+    let out = "entities=${model.entities} products=${model.total} shown=${model.shown} places=${model.places.len()} meshes=${model.meshes.len()} points=${model.points.len()} triangles=${model.triangles()} levels=${model.levels.len()}\n"
+    out.push("load_ms=${(loaded - started) / 1000000} orbit_ms_mean=${sum / 24000000} orbit_ms_worst=${worst / 1000000} pick_ns=$pick plan_ms=${planned / 1000000} section_ms=${sectioned / 1000000} picked=${picked % 2}\n")
+    let status = std.sys.Fs.read_text("/proc/self/status") catch { std.Malformed {} => "", _ => ? }
+    for line in status.lines() { if line.starts_with("VmHWM") { out.push("${line.replace("\t", " ")}\n") } }
+    for g in model.gaps { out.push("gap ${g.count} ${g.class}: ${g.reason}\n") }
+    if args.len() > 2 {
+        let camera = hemaform.ref_orbit(target, 0.9, 0.45, span * 1.9, 720)
+        hemaform.ref_draw(model, camera, 1280, 720, mut pixels, 0.9, .None)
+        ref_shot(args[2], pixels.view_of())?
+        ref_shot("${args[2]}.plan.png", ref_planned(model, plan, cut).view_of())?
+        ref_shot("${args[2]}.section.png", section.view_of())?
+    }
+    if args.len() > 3 {
+        let t = std.sys.Clock.now()
+        let bytes = hemaform.ref_cache_bytes(model)
+        let size = bytes.len()
+        std.sys.Fs.write(args[3], bytes)?
+        let written = std.sys.Clock.now()
+        let again = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[3]))?
+        defer std.ReadMap.close(move again) catch { _ => () }
+        let cached = try hemaform.ref_cache_model(std.ReadMap.view_of(again))
+        out.push("cache_bytes=$size cache_write_ms=${(written - t) / 1000000} cache_load_ms=${(std.sys.Clock.now() - written) / 1000000} ok=${cached.is_ok()}\n")
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    0
+}
+
+priv fn ref_planned(model: hemaform.RefModel, plan: hemaform.RefCamera, cut: f32) -> Vec<hemaform.RefPixel> needs { std.tasks.Tasks } {
+    let pixels: Vec<hemaform.RefPixel> = []
+    hemaform.ref_draw(model, plan, 1280, 720, mut pixels, 0.6, .None)
+    let lines = hemaform.ref_slice(model, 2u32, cut, .None)
+    hemaform.ref_ink(mut pixels, 1280, 720, plan, lines.view_of(), 0x101010u32)
+    pixels
+}
+
+priv fn ref_shot(path: str, pixels: [hemaform.RefPixel]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rgb: Vec<u8> = Vec.with_capacity(pixels.len() * 3)
+    for p in pixels {
+        rgb.push(((p.color >> 16u32) & 255u32).to_u8())
+        rgb.push(((p.color >> 8u32) & 255u32).to_u8())
+        rgb.push((p.color & 255u32).to_u8())
+    }
+    std.sys.Fs.write(path, hemaform.render_png(1280, 720, rgb.view_of()))?
+}
+
+priv fn run_reference_bench() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let data = hemaform.ref_sample(19, 900, 160)
+    let started = std.sys.Clock.now()
+    let attempt = try hemaform.ref_collect(data.view_of())
+    let model = match move attempt {
+        .Err(error) => {
+            std.sys.Stdio.eprintln("Cannot read the sample: ${error.message()}")
+            return 2
+        },
+        .Ok(found) => move found,
+    }
+    let load = (std.sys.Clock.now() - started) / 1000000
+    let (lo, hi) = model.bounds()
+    let target = hemaform.R3 { x: (lo.x + hi.x) / 2.0, y: (lo.y + hi.y) / 2.0, z: (lo.z + hi.z) / 2.0 }
+    let span = std.f32.max(hi.x - lo.x, std.f32.max(hi.y - lo.y, hi.z - lo.z))
+    let pixels: Vec<hemaform.RefPixel> = []
+    let t = std.sys.Clock.now()
+    for i in 0..24u64 {
+        hemaform.ref_draw(model, hemaform.ref_orbit(target, 0.9 + i.to_f32() * 0.26, 0.45, span * 1.9, 720), 1280, 720, mut pixels, 0.9, .None)
+    }
+    let orbit = (std.sys.Clock.now() - t) / 24000000
+    let cut = model.levels[2].elevation + 1200.0
+    let plan = hemaform.ref_plan_camera(target, cut, 660.0 / std.f32.max(hi.y - lo.y, (hi.x - lo.x) * 0.5625))
+    t = std.sys.Clock.now()
+    let planned = ref_planned(model, plan, cut)
+    let plan_ms = (std.sys.Clock.now() - t) / 1000000
+    t = std.sys.Clock.now()
+    let side = hemaform.ref_section_camera(target, true, target.y, 660.0 / std.f32.max(hi.z - lo.z, (hi.x - lo.x) * 0.5625))
+    hemaform.ref_draw(model, side, 1280, 720, mut pixels, 0.6, .None)
+    let across = hemaform.ref_slice(model, 1u32, target.y, .None)
+    hemaform.ref_ink(mut pixels, 1280, 720, side, across.view_of(), 0x101010u32)
+    let section_ms = (std.sys.Clock.now() - t) / 1000000
+    let failed: u8 = 0
+    let out = "sample_mb=${data.len() / 1000000} entities=${model.entities} products=${model.total} planned_pixels=${planned.len()}\n"
+    for (name, got, budget) in [("load_ms", load, 1500u64), ("orbit_ms", orbit, 16), ("plan_ms", plan_ms, 100), ("section_ms", section_ms, 100)] {
+        if got > budget { failed = 1 }
+        out.push("$name=$got budget=$budget ${if got > budget { "OVER" } else { "ok" }}\n")
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    failed
+}

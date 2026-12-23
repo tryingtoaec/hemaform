@@ -1,0 +1,286 @@
+namespace dev
+
+priv const START_TRIES: u64 = 600
+priv const BLANK_MODEL: str = "{\"version\":2,\"revision\":0,\"levels\":[{\"id\":1,\"elevation\":0,\"height\":3000}],\"walls\":[],\"openings\":[],\"plates\":[]}\n"
+
+priv struct Link { fd: std.os.Fd, pending: std.bytes.Bytes }
+
+priv fn link_close(move link: Link) needs { std.sys.Fs } {
+    let Link { fd, .. } = move link
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn parse_reply(bytes: [u8]) -> Option<(bool, str, u64)> {
+    let end = 0u64
+    let found = false
+    for i in 0..bytes.len() { if bytes[i] == 10u8 { end = i; found = true; break } }
+    if !found { return .None }
+    let head = text_of(bytes[..end])
+    if head.starts_with("err ") { return .Some((false, head[4..head.len()].clone(), end + 1)) }
+    let length = parse_number(if head.starts_with("ok ") { head[3..head.len()].clone() } else { "" }, 0)
+    let stop_at = end + 1 + length
+    if bytes.len() < stop_at { return .None }
+    .Some((true, text_of(bytes[end + 1..stop_at]), stop_at))
+}
+
+priv fn request(mut link: Link, line: str) -> str needs { std.sys.Net } fails { Stop, std.sys.IoError } {
+    let out = line.clone()
+    out.push("\n")
+    let bytes = std.bytes.of_str(out)
+    std.sys.Net.send(link.fd, bytes.view_of())?
+    loop {
+        if parse_reply(link.pending.view_of()) is .Some((ok, payload, used)) {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(link.pending.view_of()[used..link.pending.len()])
+            link.pending = move rest
+            if !ok { stop<()>(payload)? }
+            return move payload
+        }
+        if std.sys.Net.recv_upto(link.fd, mut link.pending, 1048576)? == 0 { stop<()>("Studio closed the connection")? }
+    }
+}
+
+priv fn connect(socket: str) -> Link needs { std.sys.Unix, std.sys.Clock } fails { Stop } {
+    for _ in 0..START_TRIES {
+        let opened = try { Option<std.os.Fd>.Some(std.sys.Unix.connect(socket)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }
+        if move opened is .Some(fd) { return Link { fd: move fd, pending: std.bytes.Bytes.new() } }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+    }
+    fail Stop.Why { text: "Studio did not open its control socket" }
+}
+
+priv struct Session { script: str, work: str, out: str, goldens: str, update: bool, images: u64 = 0, checks: u64 = 0 }
+
+priv fn model_path(p: Paths, session: Session, script_dir: str, lines: [Line]) -> str needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let wanted = "new"
+    for l in lines { if l.step is .Open { path } { wanted = path.clone() } }
+    let target = "${session.work}/house.json"
+    if wanted == "new" {
+        write_string(target, BLANK_MODEL)?
+        return move target
+    }
+    for base in [script_dir.clone(), p.tree.clone()] {
+        let from = "$base/$wanted"
+        if !there(from) { continue }
+        copy_over(from, target)?
+        let scene = "${std.text.strip_suffix(from, ".json") ?? from}.scene.json"
+        if there(scene) { copy_over(scene, "${session.work}/house.scene.json")? }
+        return move target
+    }
+    stop("No model $wanted")?
+}
+
+priv fn capture(mut link: Link, area: str, path: str) needs { std.sys.Net, std.sys.Fs } fails { Stop, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent_of(path))?
+    let _ = request(mut link, "save \"$area\" \"$path\"")?
+}
+
+priv fn golden(mut link: Link, mut session: Session, name: str, area: str, tolerance: u64, percent: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let actual = "${session.out}/$name.png"
+    capture(mut link, area, actual)?
+    session.images += 1
+    let reference = "${session.goldens}/$name.png"
+    if session.update || !there(reference) {
+        copy_over(actual, reference)?
+        say("  golden $name recorded at $reference")
+        return
+    }
+    let expected = png_decode(std.sys.Fs.read(reference)?.view_of())?
+    let got = png_decode(std.sys.Fs.read(actual)?.view_of())?
+    let difference = compare(expected, got, tolerance)?
+    if difference.pixels * 100 > difference.total * percent {
+        let picture = "${session.out}/$name.diff.png"
+        write_file(picture, png_encode(difference.picture).view_of())?
+        stop<()>("golden $name differs in ${difference.pixels} of ${difference.total} pixels; see $picture")?
+    }
+    session.checks += 1
+}
+
+priv fn perform(mut link: Link, mut session: Session, step: Step) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    match step {
+        .Open { .. } => (),
+        .Send { line } => { let _ = request(mut link, line)? },
+        .Shot { name, area } => {
+            capture(mut link, area, "${session.out}/$name.png")?
+            session.images += 1
+        },
+        .Golden { name, area, tolerance, percent } => golden(mut link, mut session, name, area, tolerance, percent)?,
+        .Expect { source, path, op, value } => {
+            let text = request(mut link, source)?
+            let parsed = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => stop("Studio sent invalid JSON")? }
+            let actual = lookup(parsed, path)
+            if !holds(actual, op, value) { stop<()>("expected $source $path $op $value, got $actual")? }
+            session.checks += 1
+        },
+        .Node { name, present } => {
+            let found = try { let _ = request(mut link, "rect \"@$name\"")?; true } catch { Stop.Why { .. } => false, _ => ? }
+            if found != present {
+                let wanted = if present { "missing" } else { "still there" }
+                stop<()>("$name is $wanted")?
+            }
+            session.checks += 1
+        },
+        .Output { path, bytes } => {
+            let target = "${session.work}/$path"
+            let size = if read_bytes(target) is .Some(content) { content.len() } else { 0u64 }
+            if size < bytes { stop<()>("$path has $size bytes, expected at least $bytes")? }
+            session.checks += 1
+        },
+    }
+}
+
+priv fn steps_run(mut link: Link, mut session: Session, lines: [Line]) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for l in lines {
+        let failed = ""
+        try { perform(mut link, mut session, l.step)? } catch { Stop.Why { text } => failed = text.clone(), _ => ? }
+        if failed == "" || l.optional { continue }
+        say("  FAIL line ${l.number}: $failed")
+        try { capture(mut link, "window", "${session.out}/failure.png")?; say("  see ${session.out}/failure.png") } catch {
+            Stop.Why { .. } => (),
+            _ => ?,
+        }
+        return false
+    }
+    true
+}
+
+priv fn drive_one(p: Paths, script: str, binary: str, out: str, goldens: str, update: bool) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Unix } fails { Stop, std.sys.IoError } {
+    let started = now_ms()
+    let file = if there(script) { script.clone() } else { "${p.tree}/apps/dev/scripts/$script.drive" }
+    if !there(file) { stop<()>("No script $script")? }
+    let lines = parse_script(std.sys.Fs.read_text(file) catch { std.Malformed {} => stop("$file is not text")?, _ => ? })?
+    let name = base_name(file)
+    name = (std.text.strip_suffix(name, ".drive") ?? name).clone()
+    let work = "${p.cache}/drive/${std.sys.Process.pid()}-$name"
+    if there(work) { std.sys.Fs.remove_tree(work)? }
+    std.sys.Fs.make_dir_all("$work/home")?
+    let session = Session { script: name.clone(), work: work.clone(), out: "$out/$name", goldens: "$goldens/$name", update }
+    std.sys.Fs.make_dir_all(session.out)?
+    let model = model_path(p, session, parent_of(file), lines.view_of())?
+    let socket = "${p.cache}/drive/${std.sys.Process.pid()}.sock"
+    try { if there(socket) { std.sys.Fs.remove(socket)? } } catch { std.sys.IoError { .. } => () }
+    let home = "$work/home"
+    let launch = command([
+        "env", "HOME=$home", "XDG_CONFIG_HOME=$home/config", "XDG_STATE_HOME=$home/state", "XDG_DATA_HOME=$home/data",
+        "XDG_CACHE_HOME=$home/cache", "WAYLAND_DISPLAY=", "DISPLAY=", binary.clone(), model.clone(), "--control", socket.clone(), "--headless",
+    ], work)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: "$work/studio.log" }, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(launch, options)?
+    let passed = false
+    let failure = ""
+    try {
+        let link = connect(socket)?
+        try {
+            let _ = request(mut link, "wait idle 120")?
+            passed = steps_run(mut link, mut session, lines.view_of())?
+            let _ = request(mut link, "quit")?
+        } catch {
+            Stop.Why { text } => failure = text.clone(),
+            std.sys.IoError { .. } => failure = "Studio stopped answering",
+        }
+        link_close(move link)
+    } catch { Stop.Why { text } => failure = text.clone() }
+    let finished = try { child.wait_within(if failure == "" { 10000000000u64 } else { 1000000000u64 })? } catch { std.sys.IoError { .. } => .None }
+    if finished.is_some() {
+        try { let _ = child.wait()? } catch { std.sys.IoError { .. } => () }
+    } else { child.abort() }
+    if failure != "" {
+        say("  FAIL $failure")
+        say(tail(read_string("$work/studio.log"), 10).trim())
+        passed = false
+    }
+    let state = if passed { "PASS" } else { "FAIL" }
+    say("$state $name: ${lines.len()} steps, ${session.checks} checks, ${session.images} images in ${session.out}, ${seconds(now_ms() - started)}")
+    passed
+}
+
+priv fn shipped_scripts(p: Paths) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let dir = "${p.tree}/apps/dev/scripts"
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.ends_with(".drive") { out.push("$dir/${entry.name}") }
+    }
+    out.sort()
+    move out
+}
+
+priv fn dev_drive(p: Paths, move given: Vec<str>, binary: str, out: str, goldens: str, update: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Unix } fails { Stop, std.sys.IoError } {
+    let scripts = move given
+    if scripts.len() == 0 { scripts = shipped_scripts(p)? }
+    let studio = binary.clone()
+    if studio == "" {
+        build(p, "studio", "", false)?
+        studio = "${p.tree}/studio"
+    }
+    let pictures = if out == "" { "${p.cache}/drive/out" } else { std.path.resolve(".")?.clone() }
+    if out != "" { pictures = if out.starts_with("/") { out.clone() } else { std.path.join(std.path.resolve(".")?, out) } }
+    let references = if goldens == "" { "${p.state}/goldens" } else { goldens.clone() }
+    let failed = 0u64
+    for script in scripts {
+        if !drive_one(p, script, studio, pictures, references, update)? { failed += 1 }
+    }
+    if failed > 0 { 1u8 } else { 0u8 }
+}
+
+priv fn stamps(root: str) -> Map<str, u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Map<str, u64> = Map.new()
+    for f in source_files(root)? {
+        let at = "$root/$f"
+        let stamp = try {
+            let stat = std.sys.Fs.stat(at)?
+            stat.modified.ns.to_u64().wrapping_add(stat.len)
+        } catch { std.sys.IoError { .. } => 0u64 }
+        out.insert(f.clone(), stamp)
+    }
+    move out
+}
+
+priv fn touched(before: Map<str, u64>, after: Map<str, u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in after.keys_view() { if before.lookup(name) != after.lookup(name) { out.push(name.clone()) } }
+    for name in before.keys_view() { if !after.contains(name) { out.push(name.clone()) } }
+    move out
+}
+
+priv fn restart_studio(socket: str, binary: str) -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Fs } {
+    let opened = try { Option<std.os.Fd>.Some(std.sys.Unix.connect(socket)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }
+    let .Some(fd) = move opened else { return false }
+    let link = Link { fd: move fd, pending: std.bytes.Bytes.new() }
+    let done = try { let _ = request(mut link, "restart $binary")?; true } catch { Stop.Why { .. } | std.sys.IoError { .. } => false }
+    link_close(move link)
+    done
+}
+
+priv fn dev_watch(p: Paths, socket: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Unix } fails { Stop, std.sys.IoError } {
+    let control = if socket == "" { "${env_or("XDG_RUNTIME_DIR", p.cache)}/hemaform-studio.sock" } else { socket.clone() }
+    say("Watching ${p.tree}. Run Studio with: ./studio FILE --control $control")
+    let seen = stamps(p.tree)?
+    let pause = std.time.Duration { ns: 500000000 }
+    loop {
+        std.sys.Clock.sleep(pause)
+        if !there(p.tree) { break }
+        let now = stamps(p.tree)?
+        if touched(seen, now).len() == 0 { continue }
+        std.sys.Clock.sleep(pause)
+        let settled = stamps(p.tree)?
+        let changed = touched(seen, settled)
+        seen = move settled
+        say("${changed.len()} files changed: ${std.text.join(changed.clone(), " ")}")
+        try {
+            let built = now_ms()
+            build(p, "studio", "", false)?
+            if restart_studio(control, "${p.tree}/studio") { say("Studio restarted ${seconds(now_ms() - built)} after the change") }
+            let files = source_files(p.tree)?
+            let code = code_sources(p.tree, files.view_of())
+            let sources: Vec<Source> = []
+            for f in changed { sources.push(Source { path: f.clone(), text: read_string("${p.tree}/$f") }) }
+            let tests = affected_tests(sources.view_of(), code.view_of())
+            let lane = prepare(p, p.tree, "test", false)?
+            defer lane_close(move lane)
+            let verdict = run_tests(lane.dir, tests.view_of(), "", 300)?
+            record_tests(p, verdict)?
+            say(verdict_line(verdict))
+            if !verdict.ok { say(verdict.detail.trim()) }
+        } catch { Stop.Why { text } => say(text), _ => ? }
+    }
+}

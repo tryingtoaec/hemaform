@@ -1,0 +1,581 @@
+namespace hemaform
+
+priv const REF_BLOCK: u64 = 256
+
+struct RefSpatial {
+    parents: Map<u64, u64>,
+    voids: Map<u64, Vec<u64>>,
+    colors: Map<u64, u32>,
+    storeys: Vec<u64>,
+}
+
+@derive(Copy)
+struct RefTask { id: u64, level: u32, class: u32 }
+
+struct RefDraft { surface: RefSurface, boxed: Option<IfcSpace>, map: u64, frame: IfcSpace, color: u32, styled: bool, task: u64 }
+
+struct RefBatch { drafts: Vec<RefDraft> = [], gaps: Vec<RefGap> = [] }
+
+@derive(Copy)
+struct RefPiece3 { lo: V3f, hi: V3f }
+
+@derive(Copy)
+struct RefShared { mesh: u32, color: u32, styled: bool, shift: V3f, lo: R3, hi: R3 }
+
+priv fn ref_units(data: [u8], table: RefTable) -> RefFile fails { RefError } {
+    let file = RefFile { table: RefTable { offsets: [], kinds: [], entities: 0 }, unit: 0.0, angle: 1.0 }
+    let unit: f64 = 0.0
+    let angle: f64 = 1.0
+    for id in 0..table.kinds.len() {
+        if table.kinds[id] != K_UNITS { continue }
+        for u in ref_refs(data, ref_arg(data, table.at(id), 0)) {
+            let kind = table.kind(u)
+            let what = ref_arg(data, table.at(u), 1)
+            let length = ref_is(data, what, ".LENGTHUNIT.")
+            if !length && !ref_is(data, what, ".PLANEANGLEUNIT.") { continue }
+            let scale: f64 = 0.0
+            if kind == K_SIUNIT {
+                scale = if length { ref_prefix(data, ref_arg(data, table.at(u), 2)) * 1000.0 } else { 1.0 }
+            } else if kind == K_CONVERSION {
+                let measure = ref_id(data, ref_arg(data, table.at(u), 3))
+                let value = ref_real(data, ref_arg(data, table.at(measure), 0)) ?? 0.0
+                let base = ref_id(data, ref_arg(data, table.at(measure), 1))
+                scale = value * (if length { ref_prefix(data, ref_arg(data, table.at(base), 2)) * 1000.0 } else { 1.0 })
+            }
+            if scale > 0.0 { if length { unit = scale } else { angle = scale } }
+        }
+        break
+    }
+    if !(unit > 0.0) { fail .Units }
+    file.unit = unit
+    file.angle = angle
+    file
+}
+
+priv fn ref_prefix(data: [u8], at: u64) -> f64 {
+    if ref_is(data, at, ".MILLI.") { return 0.001 }
+    if ref_is(data, at, ".CENTI.") { return 0.01 }
+    if ref_is(data, at, ".DECI.") { return 0.1 }
+    1.0
+}
+
+priv fn ref_color(data: [u8], table: RefTable, style: u64, depth: u64) -> Option<u32> {
+    if depth > 4 { return .None }
+    let kind = table.kind(style)
+    if kind == K_ASSIGNMENT || kind == K_STYLE {
+        for s in ref_refs(data, ref_arg(data, table.at(style), if kind == K_STYLE { 2 } else { 0 })) {
+            if ref_color(data, table, s, depth + 1) is .Some(found) { return .Some(found) }
+        }
+        return .None
+    }
+    if kind != K_RENDERING { return .None }
+    let colour = ref_id(data, ref_arg(data, table.at(style), 0))
+    if table.kind(colour) != K_COLOUR { return .None }
+    let out: u32 = 0
+    for n in 1..4u64 {
+        let v = std.num.clamp(ref_real(data, ref_arg(data, table.at(colour), n)) ?? 0.5, 0.0, 1.0)
+        out = (out << 8u32) | std.f64.round(v * 255.0).to_u64().to_u32()
+    }
+    .Some(out)
+}
+
+priv fn ref_spatial(data: [u8], table: RefTable) -> RefSpatial {
+    let s = RefSpatial { parents: Map.new(), voids: Map.new(), colors: Map.new(), storeys: [] }
+    let styles: Map<u64, u32> = Map.new()
+    for id in 0..table.kinds.len() {
+        let kind = table.kinds[id]
+        if kind == K_STOREY {
+            s.storeys.push(id)
+        } else if kind == K_CONTAINED {
+            let structure = ref_id(data, ref_arg(data, table.at(id), 5))
+            for child in ref_refs(data, ref_arg(data, table.at(id), 4)) { s.parents.insert(child, structure) }
+        } else if kind == K_AGGREGATES {
+            let parent = ref_id(data, ref_arg(data, table.at(id), 4))
+            for child in ref_refs(data, ref_arg(data, table.at(id), 5)) { if !s.parents.contains(child) { s.parents.insert(child, parent) } }
+        } else if kind == K_VOIDS {
+            let host = ref_id(data, ref_arg(data, table.at(id), 4))
+            let opening = ref_id(data, ref_arg(data, table.at(id), 5))
+            let list = s.voids.remove(host) ?? []
+            list.push(opening)
+            s.voids.insert(host, move list)
+        } else if kind == K_STYLED {
+            let item = ref_id(data, ref_arg(data, table.at(id), 0))
+            if item == 0 { continue }
+            for style in ref_refs(data, ref_arg(data, table.at(id), 1)) {
+                let found = if styles.lookup(style) is .Some(color) { Option.Some(color) } else { ref_color(data, table, style, 0) }
+                if found is .Some(color) {
+                    styles.insert(style, color)
+                    s.colors.insert(item, color)
+                    break
+                }
+            }
+        }
+    }
+    s
+}
+
+priv fn ref_is_product(data: [u8], table: RefTable, id: u64) -> bool {
+    let kind = table.kinds[id]
+    if kind != K_OTHER && kind != K_OPENING && kind != K_SPACE && kind != K_STOREY { return false }
+    let open = table.at(id)
+    let at = ref_first(data, open)
+    if at == 0 || data[at] != 39u8 { return false }
+    for _ in 0..5u64 { at = ref_after(data, at) }
+    let place = ref_id(data, at)
+    if place == 0 || table.kind(place) != K_LOCAL { return false }
+    let shape = ref_id(data, ref_after(data, at))
+    shape != 0 && table.kind(shape) == K_SHAPE
+}
+
+priv fn ref_body(data: [u8], table: RefTable, product: u64) -> Vec<u64> {
+    let shape = ref_id(data, ref_arg(data, table.at(product), 6))
+    let fallback: u64 = 0
+    for rep in ref_refs(data, ref_arg(data, table.at(shape), 2)) {
+        let name = ref_arg(data, table.at(rep), 1)
+        if ref_is(data, name, "'Body'") || ref_is(data, name, "'Facetation'") { return ref_refs(data, ref_arg(data, table.at(rep), 3)) }
+        if !ref_is(data, name, "'Axis'") && !ref_is(data, name, "'Box'") && !ref_is(data, name, "'FootPrint'") && !ref_is(data, name, "'Annotation'") { fallback = rep }
+    }
+    if fallback == 0 { return [] }
+    ref_refs(data, ref_arg(data, table.at(fallback), 3))
+}
+
+priv fn ref_operator(file: RefFile, data: [u8], id: u64) -> IfcSpace {
+    let x = file.heading(data, file.link(data, id, 0), v3(1.0, 0.0, 0.0))
+    let z = file.heading(data, file.link(data, id, 4), v3(0.0, 0.0, 1.0))
+    let y = file.heading(data, file.link(data, id, 1), v3_cross(z, x))
+    let scale = ref_real(data, file.field(data, id, 3)) ?? 1.0
+    let sy = ref_real(data, file.field(data, id, 5)) ?? scale
+    let sz = ref_real(data, file.field(data, id, 6)) ?? scale
+    IfcSpace { o: file.point(data, file.link(data, id, 2)), x: v3_scale(x, scale), y: v3_scale(y, sy), z: v3_scale(z, sz) }
+}
+
+priv fn ref_unit_coords(f: IfcSpace, p: V3f) -> Option<V3f> {
+    let det = v3_dot(f.x, v3_cross(f.y, f.z))
+    if det.abs() < 0.000001 { return .None }
+    let d = v3_sub(p, f.o)
+    .Some(v3(v3_dot(d, v3_cross(f.y, f.z)) / det, v3_dot(d, v3_cross(f.z, f.x)) / det, v3_dot(d, v3_cross(f.x, f.y)) / det))
+}
+
+priv fn ref_hole(wall: IfcSpace, opening: IfcSpace) -> Option<RefPiece3> {
+    let corners: Vec<V3f> = []
+    for k in 0..8u64 {
+        let p = opening.apply(v3((k & 1).to_f64(), ((k >> 1u32) & 1).to_f64(), ((k >> 2u32) & 1).to_f64()))
+        let .Some(c) = ref_unit_coords(wall, p) else { return .None }
+        corners.push(c)
+    }
+    let lo = corners[0]
+    let hi = corners[0]
+    for c in corners {
+        lo = v3(std.f64.min(lo.x, c.x), std.f64.min(lo.y, c.y), std.f64.min(lo.z, c.z))
+        hi = v3(std.f64.max(hi.x, c.x), std.f64.max(hi.y, c.y), std.f64.max(hi.z, c.z))
+    }
+    for c in corners {
+        if std.f64.min(c.x - lo.x, hi.x - c.x) > 0.02 || std.f64.min(c.y - lo.y, hi.y - c.y) > 0.02 || std.f64.min(c.z - lo.z, hi.z - c.z) > 0.02 { return .None }
+    }
+    .Some(RefPiece3 { lo, hi })
+}
+
+priv fn ref_cut(mut pieces: Vec<RefPiece3>, h: RefPiece3) {
+    let out: Vec<RefPiece3> = []
+    for p in pieces {
+        let e = 0.001
+        if !(p.lo.x < h.hi.x - e && h.lo.x < p.hi.x - e && p.lo.y < h.hi.y - e && h.lo.y < p.hi.y - e && p.lo.z < h.hi.z - e && h.lo.z < p.hi.z - e) {
+            out.push(p)
+            continue
+        }
+        let x0 = std.f64.max(p.lo.x, h.lo.x)
+        let x1 = std.f64.min(p.hi.x, h.hi.x)
+        let y0 = std.f64.max(p.lo.y, h.lo.y)
+        let y1 = std.f64.min(p.hi.y, h.hi.y)
+        let z0 = std.f64.max(p.lo.z, h.lo.z)
+        let z1 = std.f64.min(p.hi.z, h.hi.z)
+        if x0 - p.lo.x > e { out.push(RefPiece3 { lo: p.lo, hi: v3(x0, p.hi.y, p.hi.z) }) }
+        if p.hi.x - x1 > e { out.push(RefPiece3 { lo: v3(x1, p.lo.y, p.lo.z), hi: p.hi }) }
+        if y0 - p.lo.y > e { out.push(RefPiece3 { lo: v3(x0, p.lo.y, p.lo.z), hi: v3(x1, y0, p.hi.z) }) }
+        if p.hi.y - y1 > e { out.push(RefPiece3 { lo: v3(x0, y1, p.lo.z), hi: v3(x1, p.hi.y, p.hi.z) }) }
+        if z0 - p.lo.z > e { out.push(RefPiece3 { lo: v3(x0, y0, p.lo.z), hi: v3(x1, y1, z0) }) }
+        if p.hi.z - z1 > e { out.push(RefPiece3 { lo: v3(x0, y0, z1), hi: v3(x1, y1, p.hi.z) }) }
+    }
+    pieces = move out
+}
+
+priv fn ref_openings(file: RefFile, data: [u8], spatial: RefSpatial, product: u64, wall: IfcSpace, class: str, mut batch: RefBatch) -> Vec<IfcSpace> {
+    let pieces: Vec<RefPiece3> = [RefPiece3 { lo: v3(0.0, 0.0, 0.0), hi: v3(1.0, 1.0, 1.0) }]
+    if spatial.voids.get_view(product) is .Some(openings) {
+        for opening in openings.view_of() {
+            let placed = file.placement(data, file.link(data, opening, 5))
+            for item in ref_body(data, file.table, opening) {
+                let shape = RefShape {}
+                file.solid(data, item, mut shape, 0)
+                let hole: Option<RefPiece3> = if shape.boxed is .Some(box) { ref_hole(wall, placed.compose(box)) } else { .None }
+                if hole is .Some(found) {
+                    ref_cut(mut pieces, found)
+                } else {
+                    ref_gap(mut batch.gaps, class, "opening of another shape not cut", 1)
+                }
+            }
+        }
+    }
+    [IfcSpace { o: wall.apply(p.lo), x: v3_scale(wall.x, p.hi.x - p.lo.x), y: v3_scale(wall.y, p.hi.y - p.lo.y), z: v3_scale(wall.z, p.hi.z - p.lo.z) } for p in pieces]
+}
+
+priv fn ref_block(file: RefFile, data: [u8], spatial: RefSpatial, classes: [str], tasks: [RefTask], from: u64, to: u64) -> RefBatch {
+    let batch = RefBatch {}
+    for t in from..to {
+        let task = tasks[t]
+        let class = classes[task.class.to_u64()].clone()
+        let placed = file.placement(data, file.link(data, task.id, 5))
+        let items = ref_body(data, file.table, task.id)
+        if items.is_empty() {
+            ref_gap(mut batch.gaps, class, "no body geometry", 1)
+            continue
+        }
+        let voided = spatial.voids.contains(task.id)
+        for item in items {
+            let style = spatial.colors.lookup(item)
+            let color = style ?? ref_class_color(class)
+            if file.table.kind(item) == K_MAPPED {
+                let map = file.link(data, item, 0)
+                let frame = placed.compose(ref_operator(file, data, file.link(data, item, 1))).compose(file.axis(data, file.link(data, map, 0)))
+                if voided { ref_gap(mut batch.gaps, class, "openings not cut in mapped body", 1) }
+                batch.drafts.push(RefDraft { surface: RefSurface {}, boxed: .None, map, frame, color, styled: style is .Some(_), task: t })
+                continue
+            }
+            let shape = RefShape {}
+            file.solid(data, item, mut shape, 0)
+            if shape.partial != "" { ref_gap(mut batch.gaps, class, shape.partial, 1) }
+            let box = shape.boxed.take()
+            if box is .Some(local) {
+                if voided {
+                    for piece in ref_openings(file, data, spatial, task.id, placed.compose(local), class, mut batch) {
+                        batch.drafts.push(RefDraft { surface: RefSurface {}, boxed: .Some(piece), map: 0, frame: placed, color, styled: false, task: t })
+                    }
+                } else {
+                    batch.drafts.push(RefDraft { surface: RefSurface {}, boxed: .Some(placed.compose(local)), map: 0, frame: placed, color, styled: false, task: t })
+                }
+                continue
+            }
+            if shape.surface.tris.is_empty() {
+                ref_gap(mut batch.gaps, class, "not drawn: ${if shape.missing == "" { "empty geometry" } else { shape.missing.clone() }}", 1)
+                continue
+            }
+            if voided { ref_gap(mut batch.gaps, class, "openings not cut in non-box body", 1) }
+            let RefShape { surface, .. } = move shape
+            batch.drafts.push(RefDraft { surface: move surface, boxed: .None, map: 0, frame: placed, color, styled: false, task: t })
+        }
+    }
+    batch
+}
+
+priv fn ref_shape_of_map(file: RefFile, data: [u8], spatial: RefSpatial, map: u64) -> RefBatch {
+    let batch = RefBatch {}
+    let rep = file.link(data, map, 1)
+    let items = ref_refs(data, file.field(data, rep, 3))
+    for item in items {
+        let style = spatial.colors.lookup(item)
+        let shape = RefShape {}
+        let frame = ifc_world()
+        let source = item
+        if file.table.kind(item) == K_MAPPED {
+            let inner = file.link(data, item, 0)
+            frame = ref_operator(file, data, file.link(data, item, 1)).compose(file.axis(data, file.link(data, inner, 0)))
+            let nested = ref_refs(data, file.field(data, file.link(data, inner, 1), 3))
+            for n in nested { file.solid(data, n, mut shape, 1) }
+        } else {
+            file.solid(data, source, mut shape, 0)
+        }
+        ref_unbox(mut shape)
+        if shape.surface.tris.is_empty() {
+            ref_gap(mut batch.gaps, "mapped body", "not drawn: ${if shape.missing == "" { "empty geometry" } else { shape.missing.clone() }}", 1)
+            continue
+        }
+        let RefShape { surface, .. } = move shape
+        batch.drafts.push(RefDraft { surface: move surface, boxed: .None, map, frame, color: style ?? 0u32, styled: style is .Some(_), task: 0 })
+    }
+    batch
+}
+
+priv fn ref_add_mesh(mut part: RefModel, points: u64, indices: u64, surface: RefSurface, frame: IfcSpace) -> (RefMesh, V3f) {
+    let shift = frame.apply(surface.points[0])
+    let from = (points + part.points.len()).to_u32()
+    let first = (indices + part.indices.len()).to_u32()
+    let lo = rgb3(3.0e38, 3.0e38, 3.0e38)
+    let hi = rgb3(-3.0e38, -3.0e38, -3.0e38)
+    for p in surface.points {
+        let w = v3_sub(frame.apply(p), shift)
+        let q = rgb3(w.x.to_f32(), w.y.to_f32(), w.z.to_f32())
+        lo = rgb3(std.num.min(lo.x, q.x), std.num.min(lo.y, q.y), std.num.min(lo.z, q.z))
+        hi = rgb3(std.num.max(hi.x, q.x), std.num.max(hi.y, q.y), std.num.max(hi.z, q.z))
+        part.points.push(q)
+    }
+    for i in surface.tris { part.indices.push(from + i) }
+    (RefMesh { first, count: surface.tris.len().to_u32(), from, to: from + surface.points.len().to_u32(), lo, hi }, shift)
+}
+
+priv fn ref_likeness(surface: RefSurface, frame: IfcSpace) -> u64 {
+    let origin = surface.points[0]
+    let h: u64 = 14695981039346656037 ^ surface.points.len()
+    for p in surface.points {
+        let w = frame.turn(v3_sub(p, origin))
+        for c in [w.x, w.y, w.z] { h = (h ^ std.f64.round(c * 10.0).to_f32().to_bits().to_u64()).wrapping_mul(1099511628211) }
+    }
+    for i in surface.tris { h = (h ^ i.to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+
+pub fn ref_instance(mesh: RefMesh, index: u32, x: V3f, y: V3f, z: V3f, o: V3f, color: u32, product: u32, level: u32) -> RefPlace {
+    let m: [f32; 12] = [
+        x.x.to_f32(), y.x.to_f32(), z.x.to_f32(), o.x.to_f32(),
+        x.y.to_f32(), y.y.to_f32(), z.y.to_f32(), o.y.to_f32(),
+        x.z.to_f32(), y.z.to_f32(), z.z.to_f32(), o.z.to_f32(),
+    ]
+    let lo: [f32; 3] = [0.0, 0.0, 0.0]
+    let hi: [f32; 3] = [0.0, 0.0, 0.0]
+    for r in 0..3u64 {
+        let low = m[r * 4 + 3]
+        let high = low
+        for (c, a, b) in [(0u64, mesh.lo.x, mesh.hi.x), (1, mesh.lo.y, mesh.hi.y), (2, mesh.lo.z, mesh.hi.z)] {
+            let s = m[r * 4 + c]
+            low += std.num.min(s * a, s * b)
+            high += std.num.max(s * a, s * b)
+        }
+        lo[r] = low
+        hi[r] = high
+    }
+    RefPlace { m, mesh: index, color, product, level, lo: rgb3(lo[0], lo[1], lo[2]), hi: rgb3(hi[0], hi[1], hi[2]) }
+}
+
+fn ref_cube() -> RefModel {
+    let part = RefModel {}
+    let surface = RefSurface {}
+    let ring: Vec<P2> = [P2 { x: 0.0, y: 0.0 }, P2 { x: 1.0, y: 0.0 }, P2 { x: 1.0, y: 1.0 }, P2 { x: 0.0, y: 1.0 }]
+    let rings: Vec<Vec<P2>> = [move ring]
+    ref_prism(mut surface, rings.view_of(), ifc_world(), v3(0.0, 0.0, 1.0))
+    let (mesh, _) = ref_add_mesh(mut part, 0, 0, surface, ifc_world())
+    part.meshes.push(mesh)
+    part
+}
+
+fn ref_class_color(class: str) -> u32 {
+    if class.starts_with("IFCWALL") { return 0xd9d4ca }
+    if class.starts_with("IFCSLAB") || class == "IFCFOOTING" { return 0xb4b1aa }
+    if class == "IFCROOF" { return 0x9c5f4a }
+    if class.starts_with("IFCWINDOW") || class == "IFCPLATE" { return 0x7fa9c4 }
+    if class.starts_with("IFCDOOR") { return 0x8a6a4c }
+    if class.starts_with("IFCCOLUMN") || class.starts_with("IFCBEAM") || class == "IFCMEMBER" { return 0x8f959c }
+    if class == "IFCCOVERING" { return 0xc9c3b4 }
+    if class.starts_with("IFCFLOW") || class.contains("PIPE") || class.contains("VALVE") { return 0x4f9a7a }
+    if class.contains("DUCT") || class.contains("AIR") { return 0x6f8fc0 }
+    if class.contains("CABLE") || class.contains("ELECTRIC") || class.contains("LIGHT") { return 0xd0a840 }
+    if class.starts_with("IFCFURNISHING") || class.starts_with("IFCFURNITURE") { return 0xc09a6a }
+    if class == "IFCRAILING" || class.starts_with("IFCSTAIR") { return 0x8d8680 }
+    if class == "IFCSITE" { return 0x8c9a6e }
+    0xbab6c0
+}
+
+priv fn ref_hidden(class: str) -> str {
+    if class.starts_with("IFCOPENING") { return "voids are not drawn" }
+    if class == "IFCSPACE" { return "rooms are not drawn" }
+    ""
+}
+
+pub fn ref_load(data: [u8], progress: RefProgress, out: std.sync.Channel<RefModel>) -> () needs { std.tasks.Tasks } fails { RefError } {
+    let table = ref_table(data, REF_CHUNK)?
+    if progress.stopped() { fail .Cancelled }
+    let units = ref_units(data, table)?
+    let unit = units.unit
+    let angle = units.angle
+    let spatial = ref_spatial(data, table)
+    let blocks: Vec<u64> = []
+    let at: u64 = 0
+    while at < table.kinds.len() {
+        blocks.push(at)
+        at += 65536
+    }
+    let found = std.tasks.par_map(blocks.view_of(), |start| {
+        let ids: Vec<u64> = []
+        for id in start..std.num.min(start + 65536, table.kinds.len()) { if table.offsets[id] != 0u32 && ref_is_product(data, table, id) { ids.push(id) } }
+        ids
+    })
+    let entities = table.entities
+    let file = RefFile { table: move table, unit, angle }
+    let levels: Vec<(f64, u64, str)> = []
+    for id in spatial.storeys {
+        let z = if file.table.kind(file.link(data, id, 5)) == K_LOCAL { file.placement(data, file.link(data, id, 5)).o.z } else { file.length(data, id, 9) }
+        levels.push((z, id, ref_string(data, file.field(data, id, 2))))
+    }
+    if levels.is_empty() { levels.push((0.0, 0, "Ground")) }
+    levels.sort_by { a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal } }
+    let slot: Map<u64, u32> = Map.new()
+    for i in 0..levels.len() { slot.insert(levels[i].1, i.to_u32()) }
+    let classes: Vec<str> = []
+    let class_of: Map<str, u32> = Map.new()
+    let header = ref_cube()
+    header.entities = entities
+    let grouped: Vec<Vec<RefTask>> = []
+    for _ in 0..levels.len() { grouped.push([]) }
+    let origin: Option<V3f> = .None
+    let total: u64 = 0
+    for ids in found {
+        for id in ids {
+            if file.table.kind(id) == K_STOREY { continue }
+            let name = ref_type_name(data, file.table.at(id))
+            let hidden = ref_hidden(name)
+            if hidden != "" {
+                ref_gap(mut header.gaps, name, hidden, 1)
+                continue
+            }
+            let class = class_of.lookup(name.clone()) ?? {
+                let index = classes.len().to_u32()
+                classes.push(name.clone())
+                class_of.insert(name.clone(), index)
+                index
+            }
+            let above = id
+            let level: Option<u32> = .None
+            for _ in 0..16u64 {
+                if slot.lookup(above) is .Some(found) {
+                    level = .Some(found)
+                    break
+                }
+                let .Some(next) = spatial.parents.lookup(above) else { break }
+                above = next
+            }
+            let index = level ?? {
+                let z = file.placement(data, file.link(data, id, 5)).o.z
+                let best: u32 = 0
+                for i in 0..levels.len() { if levels[i].0 <= z + 1.0 { best = i.to_u32() } }
+                best
+            }
+            grouped[index.to_u64()].push(RefTask { id, level: index, class })
+            total += 1
+        }
+    }
+    for (_, _, name) in levels { header.levels.push(RefLevel { name: name.clone(), elevation: 0.0 }) }
+    for c in classes { header.classes.push(c.clone()) }
+    header.total = total
+    progress.total.store(total, std.sync.Ordering.Relaxed)
+    let base: Option<V3f> = .None
+    for group in grouped {
+        if !group.is_empty() {
+            let p = file.placement(data, file.link(data, group[0].id, 5)).o
+            base = .Some(v3(std.f64.round(p.x / 1000.0) * 1000.0, std.f64.round(p.y / 1000.0) * 1000.0, levels[0].0))
+            break
+        }
+    }
+    let zero = base ?? v3(0.0, 0.0, 0.0)
+    for i in 0..levels.len() { header.levels[i].elevation = (levels[i].0 - zero.z).to_f32() }
+    let cube = header.meshes[0]
+    let points = header.points.len()
+    let indices = header.indices.len()
+    let meshes = header.meshes.len()
+    let products: u64 = 0
+    let _ = out.send(move header)
+    let cache: Map<u64, Vec<RefShared>> = Map.new()
+    let alike: Map<u64, RefShared> = Map.new()
+    for tasks in grouped {
+        let start: u64 = 0
+        while start < tasks.len() {
+            if progress.stopped() { fail .Cancelled }
+            let end = std.num.min(tasks.len(), start + REF_BLOCK * 24)
+            let ranges: Vec<u64> = []
+            let next = start
+            while next < end {
+                ranges.push(next)
+                next += REF_BLOCK
+            }
+            let batches = std.tasks.par_map_dynamic(ranges.view_of(), 1, |from| {
+                if progress.stopped() { RefBatch {} } else { ref_block(file, data, spatial, classes.view_of(), tasks.view_of(), from, std.num.min(end, from + REF_BLOCK)) }
+            })
+            let fresh: Vec<u64> = []
+            let wanted: Set<u64> = Set.new()
+            for batch in batches {
+                for d in batch.drafts { if d.map != 0 && !cache.contains(d.map) && wanted.insert(d.map) { fresh.push(d.map) } }
+            }
+            let shapes = std.tasks.par_map_dynamic(fresh.view_of(), 4, |map| ref_shape_of_map(file, data, spatial, map))
+            let part = RefModel {}
+            for i in 0..fresh.len() {
+                let shared: Vec<RefShared> = []
+                for d in shapes[i].drafts {
+                    let index = (meshes + part.meshes.len()).to_u32()
+                    let (mesh, shift) = ref_add_mesh(mut part, points, indices, d.surface, d.frame)
+                    part.meshes.push(mesh)
+                    shared.push(RefShared { mesh: index, color: d.color, styled: d.styled, shift, lo: mesh.lo, hi: mesh.hi })
+                }
+                for g in shapes[i].gaps { ref_gap(mut part.gaps, g.class, g.reason, g.count) }
+                cache.insert(fresh[i], move shared)
+            }
+            let drawn: Vec<u32> = [0u32 for _ in 0..end - start]
+            for batch in batches {
+                for g in batch.gaps { ref_gap(mut part.gaps, g.class, g.reason, g.count) }
+                for d in batch.drafts {
+                    let task = tasks[d.task]
+                    let product = if drawn[d.task - start] != 0u32 { drawn[d.task - start] - 1u32 } else {
+                        let index = (products + part.products.len()).to_u32()
+                        part.products.push(RefProduct { id: task.id.to_u32(), class: task.class })
+                        drawn[d.task - start] = index + 1u32
+                        index
+                    }
+                    if d.boxed is .Some(box) {
+                        part.places.push(ref_instance(cube, 0u32, box.x, box.y, box.z, v3_sub(box.o, zero), d.color, product, task.level))
+                    } else if d.map != 0 {
+                        if cache.get_view(d.map) is .Some(shared) {
+                            for s in shared.view_of() {
+                                let o = v3_sub(d.frame.apply(s.shift), zero)
+                                let bounds = RefMesh { lo: s.lo, hi: s.hi }
+                                part.places.push(ref_instance(bounds, s.mesh, d.frame.x, d.frame.y, d.frame.z, o, if s.styled { s.color } else { d.color }, product, task.level))
+                            }
+                        }
+                    } else {
+                        let key = ref_likeness(d.surface, d.frame)
+                        let (index, mesh, shift) = if alike.lookup(key) is .Some(same) {
+                            (same.mesh, RefMesh { lo: same.lo, hi: same.hi }, d.frame.apply(d.surface.points[0]))
+                        } else {
+                            let index = (meshes + part.meshes.len()).to_u32()
+                            let (mesh, shift) = ref_add_mesh(mut part, points, indices, d.surface, d.frame)
+                            part.meshes.push(mesh)
+                            alike.insert(key, RefShared { mesh: index, color: 0u32, styled: false, shift, lo: mesh.lo, hi: mesh.hi })
+                            (index, mesh, shift)
+                        }
+                        part.places.push(ref_instance(mesh, index, v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0), v3_sub(shift, zero), d.color, product, task.level))
+                    }
+                }
+            }
+            part.shown = part.products.len()
+            points += part.points.len()
+            indices += part.indices.len()
+            meshes += part.meshes.len()
+            products += part.products.len()
+            progress.done.fetch_add(end - start, std.sync.Ordering.Relaxed)
+            let _ = out.send(move part)
+            start = end
+        }
+    }
+    if progress.stopped() { fail .Cancelled }
+}
+
+pub fn ref_collect(data: [u8]) -> RefModel needs { std.tasks.Tasks } fails { RefError } {
+    let out: std.sync.Channel<RefModel> = std.sync.Channel.new(0)
+    let progress = RefProgress.new()
+    let failed: Option<RefError> = .None
+    try { ref_load(data, progress, out)? } catch {
+        RefError.Duplicate { id } => { failed = .Some(.Duplicate { id }) },
+        RefError.NotStep => { failed = .Some(.NotStep) },
+        RefError.Truncated => { failed = .Some(.Truncated) },
+        RefError.Large => { failed = .Some(.Large) },
+        RefError.Units => { failed = .Some(.Units) },
+        RefError.Cancelled => { failed = .Some(.Cancelled) },
+    }
+    out.close()
+    let model = RefModel {}
+    loop {
+        let received = try out.recv()
+        match move received {
+            .Ok(part) => model.absorb(move part),
+            .Err(_) => break,
+        }
+    }
+    out.release()
+    if failed is .Some(error) { fail error }
+    model
+}

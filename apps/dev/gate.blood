@@ -1,0 +1,264 @@
+namespace dev
+
+priv fn gate_start(p: Paths, dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let started = now_ms()
+    std.sys.Fs.make_dir_all(dir)?
+    if std.sys.Fs.list(dir)?.len() > 0 { stop<()>("$dir is not empty")? }
+    let base = Base { root: p.root.clone(), files: [] }
+    for rel in source_files(p.root)? {
+        let bytes = std.sys.Fs.read("${p.root}/$rel")?
+        let hash = store(p.state, bytes.view_of())?
+        write_file("$dir/$rel", bytes.view_of())?
+        base.files.push(BaseFile { path: rel.clone(), hash: move hash })
+    }
+    write_base(dir, base)?
+    say("Copied ${base.files.len()} files to $dir in ${seconds(now_ms() - started)}")
+    say("Edit there, then run: dev gate submit PATHS... --message TEXT")
+}
+
+priv fn tree_relative(p: Paths, path: str) -> str needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let cwd = std.path.resolve(".")?
+    let full = if path.starts_with("/") { path.clone() } else { std.path.normalize(std.path.join(cwd, path)) }
+    let prefix = "${p.tree}/"
+    if full.starts_with(prefix) { return full[prefix.len()..full.len()].clone() }
+    if there("${p.tree}/$path") || there("${p.root}/$path") { return path.clone() }
+    stop("$path is outside ${p.tree}")?
+}
+
+priv fn expand(p: Paths, paths: [str], base: Base) -> Vec<str> needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for given in paths {
+        let rel = tree_relative(p, given)?
+        let inside: Vec<str> = []
+        let prefix = "$rel/"
+        for f in source_files(p.tree)? { if f == rel || f.starts_with(prefix) { inside.push(f.clone()) } }
+        for f in base.files { if f.path == rel || f.path.starts_with(prefix) { inside.push(f.path.clone()) } }
+        if inside.len() == 0 { stop<()>("No such file: $given")? }
+        for f in inside { if seen.insert(f.clone()) { out.push(f.clone()) } }
+    }
+    move out
+}
+
+priv fn wanted_from(p: Paths, paths: [str], base: Base) -> Vec<Wanted> needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let out: Vec<Wanted> = []
+    for rel in expand(p, paths, base)? {
+        let content = read_bytes("${p.tree}/$rel")
+        let before = base_hash(base, rel)
+        if hash_or_none(content) == before { continue }
+        out.push(Wanted { path: rel.clone(), base: move before, content: move content })
+    }
+    move out
+}
+
+priv fn wall_time() -> str needs { std.sys.Clock } {
+    let full = std.time.format_rfc3339(std.sys.Clock.wall())
+    if full.len() > 19 { "${full[0..19]}Z" } else { full }
+}
+
+priv fn report_clashes(p: Paths, clashes: [Clash], message: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let listed: Vec<Change> = []
+    for c in clashes {
+        listed.push(Change { path: c.path.clone(), before: c.base.clone(), after: hash_or_none(c.mine) })
+    }
+    let entry = Entry { id: 0, time: wall_time(), message: message.clone(), outcome: "conflict", changes: move listed }
+    let id = journal_add(p.state, mut entry)?
+    say("CONFLICT #$id: the shared tree changed since your base; nothing was written")
+    for c in clashes {
+        let base = text_of((object(p.state, c.base) ?? []).view_of())
+        let shared = if c.shared is .Some(bytes) { text_of(bytes.view_of()) } else { "" }
+        let mine = if c.mine is .Some(bytes) { text_of(bytes.view_of()) } else { "" }
+        let merged = merge3(base, shared, mine)
+        let report = "${p.state}/conflicts/$id/${c.path}"
+        write_string(report, merged.text)?
+        say("== ${c.path}: ${merged.conflicts} overlapping regions; merged view in $report")
+        say("-- shared since your base")
+        say(changes(base, shared, 20).trim())
+        say("-- your change")
+        say(changes(base, mine, 20).trim())
+    }
+    say("Bring the shared changes into your copy with: dev gate rebase PATHS...")
+}
+
+priv fn staged_files(root: str, staged: [Staged]) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Set<str> = Set.new()
+    for f in source_files(root)? { let _ = files.insert(f.clone()) }
+    for s in staged {
+        if s.after.is_some() { let _ = files.insert(s.path.clone()) }
+        else { let _ = files.remove(s.path.clone()) }
+    }
+    let out: Vec<str> = []
+    for f in files.items_view() { out.push(f.clone()) }
+    out.sort()
+    move out
+}
+
+priv fn manifest_sources(dir: str, files: [str]) -> Vec<Source> needs { std.sys.Fs } {
+    let out: Vec<Source> = []
+    for f in files {
+        if f.ends_with("/package.blood") { out.push(Source { path: f.clone(), text: read_string("$dir/$f") }) }
+    }
+    move out
+}
+
+priv fn code_sources(dir: str, files: [str]) -> Vec<Source> needs { std.sys.Fs } {
+    let out: Vec<Source> = []
+    for f in files {
+        if f.ends_with(".blood") && !f.ends_with("package.blood") && f != "workspace.blood" {
+            out.push(Source { path: f.clone(), text: read_string("$dir/$f") })
+        }
+    }
+    move out
+}
+
+priv fn verify(dir: str, files: [str], changed: [Source], timeout_s: u64) -> Verdict needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let manifests = manifest_sources(dir, files)
+    let code = code_sources(dir, files)
+    let paths: Vec<str> = []
+    for c in changed { paths.push(c.path.clone()) }
+    let packages = affected_packages(paths.view_of(), manifests.view_of())
+    let tests = affected_tests(changed, code.view_of())
+    say("Checking ${packages.len()} packages, running ${tests.len()} test files")
+    let verdict = Verdict {}
+    run_check(dir, packages.view_of(), mut verdict)?
+    let checked = verdict.ms
+    if verdict.ok {
+        let tested = run_tests(dir, tests.view_of(), "", timeout_s)?
+        verdict = move tested
+    }
+    say("  check ${seconds(checked)}")
+    move verdict
+}
+
+priv fn overlay(p: Paths, lane: Lane, staged: [Staged]) needs { std.sys.Fs, std.sys.Process } fails { Stop, std.sys.IoError } {
+    let manifests = false
+    for s in staged {
+        let target = "${lane.dir}/${s.path}"
+        if s.path == "package.lock" { continue }
+        if s.after is .Some(bytes) {
+            let content = mirrored(s.path, bytes.view_of())
+            write_file(target, content.view_of())?
+        } else if there(target) { std.sys.Fs.remove(target)? }
+        if s.path.ends_with("package.blood") { manifests = true }
+    }
+    if manifests { blood_pkg(p, "lock", lane.dir)? }
+}
+
+priv fn gate_run(p: Paths, move wanted: Vec<Wanted>, message: str, timeout_s: u64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let started = now_ms()
+    let plan = plan_changes(p.root, move wanted)
+    if plan.clashes.len() > 0 {
+        report_clashes(p, plan.clashes.view_of(), message)?
+        return 3u8
+    }
+    if plan.staged.len() == 0 {
+        say("Nothing to submit: the shared tree already has these files")
+        return 0u8
+    }
+    let shared = Paths { tree: p.root.clone(), root: p.root.clone(), cache: p.cache.clone(), state: p.state.clone() }
+    let lane = prepare(shared, p.root, "gate", false)?
+    defer lane_close(move lane)
+    overlay(shared, lane, plan.staged.view_of())?
+    say("Gate workspace ready in ${seconds(now_ms() - started)}")
+    let changed: Vec<Source> = []
+    for s in plan.staged {
+        let before: Option<str> = .None
+        if s.before is .Some(bytes) { before = .Some(text_of(bytes.view_of())) }
+        let text = if s.after is .Some(bytes) { text_of(bytes.view_of()) } else { "" }
+        changed.push(Source { path: s.path.clone(), text: move text, before: move before })
+    }
+    let files = staged_files(p.root, plan.staged.view_of())?
+    let verdict = verify(lane.dir, files.view_of(), changed.view_of(), timeout_s)?
+    record_tests(p, verdict)?
+    say(verdict_line(verdict))
+    if !verdict.ok { say(verdict.detail.trim()) }
+    let result = Result { ok: verdict.ok, passed: verdict.passed, ms: now_ms() - started, detail: verdict.detail.clone() }
+    let entry = settle(p.root, p.state, plan.staged.view_of(), result, message, wall_time())?
+    say("#${entry.id} ${entry.outcome} in ${seconds(entry.ms)}: ${entry.changes.len()} files")
+    if entry.outcome == "conflict" { say(entry.detail) }
+    if entry.outcome == "accepted" { 0u8 } else { 1u8 }
+}
+
+priv fn gate_submit(p: Paths, paths: [str], message: str, timeout_s: u64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    if p.tree == p.root { stop<()>("Run gate submit inside a copy made by dev gate start DIR")? }
+    if message.trim() == "" { stop<()>("gate submit needs --message TEXT")? }
+    if paths.len() == 0 { stop<()>("gate submit needs the files you changed")? }
+    let lock = lock_file("${p.state}/gate.lock")?
+    let code = try { Option<u8>.Some(submit_locked(p, paths, message, timeout_s)?) } catch {
+        Stop.Why { text } => { std.sys.Fs.close_quiet(move lock); fail Stop.Why { text: text.clone() } },
+        std.sys.IoError { kind, path } => { std.sys.Fs.close_quiet(move lock); fail std.sys.IoError { kind, path: path.clone() } },
+    }
+    std.sys.Fs.close_quiet(move lock)
+    code ?? 1u8
+}
+
+priv fn submit_locked(p: Paths, paths: [str], message: str, timeout_s: u64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let base = read_base(p.tree)?
+    let wanted = wanted_from(p, paths, base)?
+    let code = gate_run(p, move wanted, message, timeout_s)?
+    if code == 0 {
+        for rel in expand(p, paths, base)? { set_base(mut base, rel, hash_or_none(read_bytes("${p.tree}/$rel"))) }
+        write_base(p.tree, base)?
+    }
+    code
+}
+
+priv fn gate_undo(p: Paths, id: u64, timeout_s: u64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let lock = lock_file("${p.state}/gate.lock")?
+    let code = try { Option<u8>.Some(undo_locked(p, id, timeout_s)?) } catch {
+        Stop.Why { text } => { std.sys.Fs.close_quiet(move lock); fail Stop.Why { text: text.clone() } },
+        std.sys.IoError { kind, path } => { std.sys.Fs.close_quiet(move lock); fail std.sys.IoError { kind, path: path.clone() } },
+    }
+    std.sys.Fs.close_quiet(move lock)
+    code ?? 1u8
+}
+
+priv fn undo_locked(p: Paths, id: u64, timeout_s: u64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let .Some(entry) = journal_read(p.state, id) else { return stop("No journal entry #$id")? }
+    let wanted = undo_wanted(p.state, entry)?
+    gate_run(p, move wanted, "undo #$id: ${entry.message}", timeout_s)?
+}
+
+priv fn gate_rebase(p: Paths, paths: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    if p.tree == p.root { stop<()>("Run gate rebase inside a copy made by dev gate start DIR")? }
+    let base = read_base(p.tree)?
+    let overlaps = 0u64
+    for rel in expand(p, paths, base)? {
+        let shared = read_bytes("${p.root}/$rel")
+        let have = hash_or_none(shared)
+        let before = base_hash(base, rel)
+        if have == before { continue }
+        let mine = read_bytes("${p.tree}/$rel")
+        let target = "${p.tree}/$rel"
+        if hash_or_none(mine) == before {
+            if shared is .Some(bytes) { write_file(target, bytes.view_of())? } else if there(target) { std.sys.Fs.remove(target)? }
+            say("$rel: took the shared version")
+        } else {
+            let base_bytes = object(p.state, before) ?? []
+            let shared_bytes = if shared is .Some(bytes) { text_of(bytes.view_of()) } else { "" }
+            let mine_bytes = if mine is .Some(bytes) { text_of(bytes.view_of()) } else { "" }
+            let merged = merge3(text_of(base_bytes.view_of()), shared_bytes, mine_bytes)
+            overlaps += merged.conflicts
+            write_string(target, merged.text)?
+            say("$rel: merged, ${merged.conflicts} regions to resolve")
+        }
+        if shared is .Some(bytes) { let _ = store(p.state, bytes.view_of())? }
+        set_base(mut base, rel, have)
+    }
+    write_base(p.tree, base)?
+    if overlaps > 0 { 3u8 } else { 0u8 }
+}
+
+priv fn gate_log(p: Paths, limit: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let ids = journal_ids(p.state)
+    if ids.len() == 0 { say("The journal is empty"); return }
+    let shown = 0u64
+    for back in 0..ids.len() {
+        if shown >= limit { break }
+        let .Some(e) = journal_read(p.state, ids[ids.len() - 1 - back]) else { continue }
+        shown += 1
+        let names = ""
+        for c in e.changes { names.push(" "); names.push(c.path) }
+        say("#${e.id} ${e.time} ${e.outcome} ${seconds(e.ms)} ${e.message} |$names")
+    }
+}
