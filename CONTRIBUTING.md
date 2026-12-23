@@ -64,6 +64,38 @@ Keep the project key stable across revisions and distinct across projects. The o
 
 The file contains storeys, typed walls, slabs, roofs, stairs and furniture, quantities, hosted openings and named spaces. A property set carries the Hemaform model so the file can be opened again without loss.
 
+## Building rules
+
+Rules are data. Hemaform measures the model and compares it with limits from packs; `rules/general.json` is Hemaform's own advice and applies, blocking nothing, until a project chooses packs in the Codes panel. Chosen packs are copied into the model, so a file is judged the same everywhere; untick and tick a pack to take a newer copy. A finding can be waived with a written reason that stays in the model. Hemaform is a design aid, not a legal review.
+
+To write a pack for another country, save a JSON file like this as `rules/NAME.json` next to the program, or as `NAME.rules.json` next to a model and press Load pack:
+
+```json
+{
+  "id": "nz",
+  "name": "Example dwellings",
+  "country": "NZ",
+  "edition": "2026 amendment 1",
+  "read": "2026-12-23",
+  "documents": [{ "id": "B1", "title": "Acceptable solution B1", "edition": "2026", "link": "https://example.org/b1" }],
+  "rules": [
+    { "id": "stair-riser", "name": "Stair riser", "check": "stair_riser", "max": "190", "source": { "document": "B1", "section": "4.1" } },
+    { "id": "bathroom-door", "name": "Bathroom door", "check": "door_width", "use": "bathroom|toilet", "min": "760",
+      "severity": "advice", "source": { "document": "B1", "section": "7.2" } },
+    { "id": "upper-sill", "name": "Sill above 3 m", "check": "window_sill", "where": { "above": 3000 }, "when": { "storeys_min": 2 },
+      "min": "800", "source": { "document": "B1", "section": "9.3" } }
+  ]
+}
+```
+
+Take every limit from the official text and name the article. Leave out what you cannot measure or cannot read.
+
+- `check` is one of `RULE_CHECKS` in `pkg/hemaform/architecture/rules.blood`. `min` and `max` are in that check's unit: mm, m2, %, degrees or a count. A count with `max` 0 flags each offender.
+- `use` selects rooms, or openings with such a room on either side, by the ids in `room_use.blood`; join several with `|`.
+- `where` narrows further: `kind` (`entrance`, `exterior`, `interior`, `blind`, `upper_exterior`, `glazed`, `hinged`; `opening` makes `window_ratio` count every outside opening), `to` (the use on the other side of a door), `except` (uses to leave out), `level` (`ground`, `upper`), `scope` (`level` to count per storey), `having` (only storeys with that use), `per` (the second use of `room_per`, or the private uses of `room_through`), `min_width`, `min_height`, `min_area` (square centimetres), `max_sill`, `above` (height of the sill over the ground), `min_turn`, `max_through`. A count of openings of a minimum size is judged once an opening of that kind exists.
+- `when` applies the rule only to some projects: `dwelling`, `public`, `accessible`, `storeys_min`, `storeys_max`, `units_min`, `units_max`, `occupants_min`, `occupants_max`.
+- `severity` is `required` or `advice`. Required findings from chosen packs stop agents and never people.
+
 ## Room uses
 
 A room has a use besides its name: bedroom, living room, kitchen, corridor and so on. Hemaform reads it from the name in English or Spanish ("Bedroom 2", "Dormitorio") until you choose one in the room's card or write `room "Sala" 2000,2000 use=study`. IFC files carry it as a classification reference on each space, and files from other tools are read back the same way.
@@ -86,7 +118,7 @@ Studio opens IFC files over 50 MB, or any IFC as `./studio model.ifc reference`,
 
 ## Connect an agent
 
-`./hemaform mcp house.json` serves the model over MCP on stdio with five tools: `read`, `run`, `render`, `check` and `export`. An agent changes the model by sending a program to `run`, which is atomic and answers with what changed; `preview` writes nothing. The language is also the resource `hemaform://language`. Pass `revision` to have a write refused if the file has changed.
+`./hemaform mcp house.json` serves the model over MCP on stdio with five tools: `read`, `run`, `render`, `check` and `export`. An agent changes the model by sending a program to `run`, which is atomic and answers with what changed and the rule findings it added; `preview` writes nothing. An edit that adds a required finding from the project's rules is refused unless it passes `waive` with the reason, which is saved in the model. The language is also the resource `hemaform://language`. Pass `revision` to have a write refused if the file has changed.
 
 `./hemaform mcp --live` attaches to the Studio that is open instead of a file. The socket is `$XDG_RUNTIME_DIR/hemaform/live.sock` and only accepts the same user. Studio asks once per session and shows a bar while the agent is connected, with "Auto accept" and "Disconnect". `read` also reports the view and the selection, and `selected()` names the selected elements in a program. A change shows on the canvas until you accept or discard it, or applies at once with auto accept; either way it is one undo step with the agent's name. Further runs add to a waiting proposal. Your own edit discards it.
 
@@ -196,7 +228,7 @@ Settings has keyboard presets (Hemaform, Revit, Archicad, AutoCAD, SketchUp, Ble
 - The floor stack at the bottom left previews a floor on hover, goes there on click, reorders heights by dragging, isolates on Shift+click and copies a floor upwards.
 - Space opens a command line at the pointer: commands, `window 120x150`, `muro 4 m`, `copy up 3`, `sol 18:00`, `select all windows level 2`, and one line programs such as `set windows() width+=200`. Anything else goes to the assistant.
 - Code (the Programs panel) lists stored procedures with their inputs as fields and sliders, adds examples, and has an editor with completion (Tab) that previews as you type: added elements in blue, changed in amber, removed in orange. "Run once" or "Add as procedure", then Accept or Discard. Studio reruns procedures inside every edit, during drags too unless a rerun is slow. A generated element says which procedure made it, jumps to its source line, and keeps your hand edits until you reset it.
-- Walls follow their centreline and chain until Escape or a click on the first point. Escape ends the chain or step in progress and keeps the tool; a second Escape returns to Select. Switching view keeps the tool if it works there. New walls are 250 mm until a level has a closed outline and 150 mm after that, unless you pick a thickness. Type a length such as `5000`, `3.5m`, `11'6"` or `4200<30` and press Enter. F8 frees walls from the axes.
+- Walls follow their centreline and chain until Escape or a click on the first point. Escape ends the chain or step in progress and keeps the tool; a second Escape returns to Select. Switching view keeps the tool if it works there. A door that cannot open fully, or a stair without a stair width of floor at either end, is marked on the plan and listed with the rule findings; nothing is blocked. New walls are 250 mm until a level has a closed outline and 150 mm after that, unless you pick a thickness. Type a length such as `5000`, `3.5m`, `11'6"` or `4200<30` and press Enter. F8 frees walls from the axes.
 - "Wall, slab and roof types" (Build menu or Ctrl+K) edits layered types and materials, assigns them, and sets the selected wall's top (storey, level above, fixed or attached to a roof), base offset, location line, side and curve, or a slab's slope and edge beam.
 - A curtain wall drawn along a solid wall opens it and moves the opening with itself; Keep the wall in the notice closes it again.
 - Drag a wall's height arrow to change that wall, not the storey. Right-click a wall in plan to curve it through the clicked point or draw a room separator. Curved walls have a bulge handle; arcs are drawn with chords within 2 mm.

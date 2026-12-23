@@ -1,0 +1,253 @@
+namespace studio
+
+priv const CODES_LISTED: u64 = 60
+
+priv fn codes_packs(dirs: [str], suffix: str, mut out: Vec<hemaform.RuleSet>) needs { std.sys.Fs } {
+    for dir in dirs {
+        let items = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => continue }
+        let names: Vec<str> = [item.name.clone() for item in items if item.kind == .File && item.name.ends_with(suffix)]
+        names.sort()
+        for name in names {
+            let text = try { std.sys.Fs.read_text(std.path.join(dir, name))? } catch { std.sys.IoError { .. } | std.Malformed {} => continue }
+            let set = try { std.json.decode<hemaform.RuleSet>(text)? } catch { std.json.Bad { .. } => continue }
+            if set.id == "" { set.id = std.text.strip_suffix(name, suffix) ?? name.clone() }
+            if !out.any({ held => held.id == set.id }) { out.push(move set) }
+        }
+    }
+}
+
+priv fn codes_bundled(mut s: Studio) needs { std.sys.Fs, std.sys.Process } {
+    let dirs: Vec<str> = []
+    try { dirs.push(std.path.join(std.path.parent(std.sys.Process.self_path()?)?, "rules")) } catch {
+        std.sys.IoError { .. } | std.NotFound {} => (),
+    }
+    dirs.push("rules")
+    let found: Vec<hemaform.RuleSet> = []
+    codes_packs(dirs.view_of(), ".json", mut found)
+    found.sort_by { a, c => (if a.id == "general" { 0u64 } else { 1u64 }).cmp(if c.id == "general" { 0u64 } else { 1u64 }) }
+    s.editors.params.packs = move found
+}
+
+priv fn codes_beside(mut s: Studio) needs { std.sys.Fs } {
+    if s.doc.path == "" { return }
+    let dir = std.path.parent(s.doc.path) catch { std.NotFound {} => "." }
+    codes_packs([if dir == "" { "." } else { dir }], ".rules.json", mut s.editors.params.packs)
+}
+
+priv fn codes_defaults(s: Studio) -> Vec<hemaform.RuleSet> {
+    let all = codes_visible(s)
+    let out: Vec<hemaform.RuleSet> = []
+    for set in s.editors.params.packs {
+        if set.id != "general" { continue }
+        let kept = set.clone()
+        if !all { kept.rules.retain { r => r.check == "door_swing" || r.check == "stair_access" } }
+        out.push(move kept)
+    }
+    out
+}
+
+priv fn codes_visible(s: Studio) -> bool { s.chrome.panel && s.chrome.dock == .Project && s.editors.params.tab == .Rules }
+
+priv fn codes_choices(s: Studio) -> Vec<(str, str, str, bool)> {
+    let out: Vec<(str, str, str, bool)> = []
+    let chosen = s.doc.building.codes().packs ?? []
+    for set in s.editors.params.packs {
+        let on = chosen.any({ held => held.id == set.id })
+        out.push((set.id.clone(), set.name.clone(), set.edition.clone(), on))
+    }
+    for set in chosen {
+        if !out.any({ row => row.0 == set.id }) { out.push((set.id.clone(), set.name.clone(), set.edition.clone(), true)) }
+    }
+    out
+}
+
+priv fn codes_commit(mut s: Studio, move codes: hemaform.Codes) {
+    let next = s.doc.building.table()
+    next.codes = .Some(move codes)
+    if param_commit(mut s, move next) {
+        s.editors.params.problem = ""
+        param_check(mut s)
+    }
+}
+
+priv fn codes_toggle(mut s: Studio, index: u64) {
+    let rows = codes_choices(s)
+    if index >= rows.len() { return }
+    let id = rows[index].0.clone()
+    let codes = s.doc.building.codes()
+    let chosen: Vec<hemaform.RuleSet> = codes.packs.take() ?? []
+    if chosen.any({ set => set.id == id }) {
+        chosen.retain { set => set.id != id }
+    } else {
+        for set in s.editors.params.packs { if set.id == id { chosen.push(set.clone()) } }
+    }
+    codes.packs = .Some(move chosen)
+    codes_commit(mut s, move codes)
+}
+
+priv fn codes_fact(mut s: Studio, code: u64, delta: i64) {
+    let facts = s.doc.building.facts()
+    let codes = s.doc.building.codes()
+    match code {
+        0 => codes.dwelling = .Some(!facts.dwelling),
+        1 => codes.public = .Some(!facts.public),
+        2 => codes.accessible = .Some(!facts.accessible),
+        3 => codes.units = .Some(std.num.max(facts.units.to_i64() + delta, 1).to_u64()),
+        _ => codes.occupants = .Some(std.num.max(facts.occupants.to_i64() + delta, 0).to_u64()),
+    }
+    codes_commit(mut s, move codes)
+}
+
+priv fn codes_members(s: Studio, index: u64, all: bool) -> Vec<hemaform.Finding> {
+    if index >= s.editors.params.findings.len() { return [] }
+    if !all { return [s.editors.params.findings[index].clone()] }
+    for group in hemaform.finding_groups(s.editors.params.findings.view_of()) {
+        if group.contains(index) { return [s.editors.params.findings[i].clone() for i in group] }
+    }
+    []
+}
+
+priv fn codes_waive(mut s: Studio) {
+    let .Some(index) = s.editors.params.waiving else { return }
+    let members = codes_members(s, index, s.editors.params.every)
+    if members.is_empty() { return }
+    let reason = std.text.trim(s.editors.params.reason)
+    if reason == "" {
+        s.editors.params.problem = "Write why this finding stays"
+        return
+    }
+    let copy = s.doc.building.clone()
+    copy.waive(members.view_of(), reason)
+    s.editors.params.waiving = .None
+    s.editors.params.reason = ""
+    codes_commit(mut s, copy.codes())
+}
+
+priv fn codes_unwaive(mut s: Studio, index: u64, all: bool) {
+    let members = codes_members(s, index, all)
+    if members.is_empty() { return }
+    let codes = s.doc.building.codes()
+    codes.waivers.retain { w => !members.any({ f => w.rule == f.rule && w.id == f.id && (w.id != 0 || w.level == f.level) }) }
+    codes_commit(mut s, move codes)
+}
+
+priv fn codes_guard(mut s: Studio, index: u64) {
+    let writes: Vec<hemaform.FieldWrite> = []
+    for f in codes_members(s, index, true) {
+        let at = hemaform.FieldRef { id: f.id, field: "guarded" }
+        if s.doc.building.field_value(at) is .Some(was) { writes.push(hemaform.FieldWrite { at: move at, value: 1, was }) }
+    }
+    if !writes.is_empty() && param_write(mut s, writes.view_of()) { s.editors.params.fresh = true }
+}
+
+priv fn codes_load(mut s: Studio) needs { std.sys.Fs } {
+    let path = param_rules_path(s)
+    let before = s.editors.params.packs.len()
+    codes_beside(mut s)
+    s.notices.text = if s.editors.params.packs.len() > before { "Pack loaded, tick it to use it" }
+        else if std.sys.Fs.exists(path) catch { _ => false } { "Every pack beside the model is already listed" }
+        else { "Put a pack named *.rules.json beside the model" }
+}
+
+priv fn codes_reason(s: Studio, mut v: ui.View<Msg>, st: ParamStyles) {
+    v.row("waiver", ui.Box { h: .Fixed(PARAM_ROW), gap: SPACE_XS }) { mut v =>
+        param_field(mut v, st, "reason", "Why it stays", s.editors.params.reason, .Reason, .SaveWaiver)
+        param_button(mut v, "save", "Waive", 52.0, st.on, .SaveWaiver)
+    }
+}
+
+priv fn codes_group(s: Studio, mut v: ui.View<Msg>, st: ParamStyles, group: [u64], number: u64) {
+    let first = group[0]
+    let f = s.editors.params.findings[first].clone()
+    let open = s.editors.params.expanded.contains(f.rule)
+    let worst = hemaform.finding_worst(s.editors.params.findings.view_of(), group)
+    v.col_at("group", first, ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+        let mark = if open { "▾" } else { "▸" }
+        v.button_box("expand", "$number. $mark ${f.name}: ${group.len()}", .Fill, .Fixed(PARAM_ROW), st.row, Msg.Params { event: .Expand { index: first } })
+        v.text("source", if f.source == "" { worst.clone() } else if worst == "" { f.source.clone() } else { "$worst · ${f.source}" }, if f.waived != "" { st.soft } else if f.required { st.bad } else { st.warn })
+        v.text("ids", hemaform.finding_subjects(s.editors.params.findings.view_of(), group), st.soft)
+        if f.waived != "" { v.text("reason", "Waived: ${f.waived}", st.soft) }
+        v.row("fix", ui.Box { h: .Hug, gap: SPACE_XS, align: .Center }) { mut v =>
+            v.text_box("mark", if f.waived != "" { "waived" } else if f.required { "required" } else { "advice" }, .Fill, .Hug, st.soft)
+            if f.waived != "" { param_button(mut v, "unwaive", "Undo waivers", 100.0, st.button, .Unwaive { index: first, all: true }) }
+            else {
+                if f.check == "window_sill" { param_button(mut v, "guard", "All guarded", 92.0, st.button, .Guard { index: first }) }
+                param_button(mut v, "waive", "Waive all", 72.0, st.ghost, .Waive { index: first, all: true })
+            }
+        }
+        if s.editors.params.waiving == .Some(first) && s.editors.params.every { codes_reason(s, mut v, st) }
+        if open { for i in group { codes_finding(s, mut v, st, i, number) } }
+    }
+}
+
+priv fn codes_finding(s: Studio, mut v: ui.View<Msg>, st: ParamStyles, i: u64, number: u64) {
+    let f = s.editors.params.findings[i].clone()
+    v.col_ix(i, ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+        v.button_box("show", "$number. ${f.message}", .Fill, .Fixed(PARAM_ROW), st.row, Msg.Params { event: .Show { index: i } })
+        let title = if f.message.contains(f.name) { f.source.clone() } else if f.source == "" { f.name.clone() } else { "${f.name} · ${f.source}" }
+        v.text("source", title, if f.waived != "" { st.soft } else if f.required { st.bad } else { st.warn })
+        if f.waived != "" { v.text("reason", "Waived: ${f.waived}", st.soft) }
+        else if f.hint != "" { v.text("hint", f.hint, st.soft) }
+        v.row("fix", ui.Box { h: .Hug, gap: SPACE_XS, align: .Center }) { mut v =>
+            v.text_box("mark", if f.waived != "" { "waived" } else if f.required { "required" } else { "advice" }, .Fill, .Hug, st.soft)
+            if f.waived != "" { param_button(mut v, "unwaive", "Undo waiver", 92.0, st.button, .Unwaive { index: i, all: false }) }
+            else {
+                if !f.fix.is_empty() { param_button(mut v, "apply", "Fix", 44.0, st.button, .Fix { index: i }) }
+                param_button(mut v, "waive", "Waive", 52.0, st.ghost, .Waive { index: i, all: false })
+            }
+        }
+        if s.editors.params.waiving == .Some(i) && !s.editors.params.every { codes_reason(s, mut v, st) }
+    }
+}
+
+priv fn codes_panel(s: Studio, mut v: ui.View<Msg>, st: ParamStyles) {
+    v.text("note", hemaform.DESIGN_AID, st.soft)
+    v.text("packs", "PACKS", st.head)
+    let rows = codes_choices(s)
+    if rows.is_empty() { v.text("nopacks", "No packs found in the rules folder", st.soft) }
+    for i in 0..rows.len() {
+        let (name, edition, on) = (rows[i].1.clone(), rows[i].2.clone(), rows[i].3)
+        v.col_at("pack", i, ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+            v.button_box("toggle", if on { "● $name" } else { "○ $name" }, .Fill, .Fixed(PARAM_ROW), if on { st.on } else { st.row }, Msg.Params { event: .Pack { index: i } })
+            if on && edition != "" { v.text("edition", edition, st.soft) }
+        }
+    }
+    let chosen = if s.doc.building.parametric is .Some(table) && table.codes is .Some(codes) { codes.packs.is_some() } else { false }
+    if !chosen { v.text("default", "Until you tick a pack, general advice applies and blocks nothing", st.soft) }
+    let facts = s.doc.building.facts()
+    v.text("about", "THIS PROJECT", st.head)
+    v.row("facts", ui.Box { h: .Fixed(PARAM_ROW), gap: 2.0 }) { mut v =>
+        for (i, title, on) in [(0u64, "Dwelling", facts.dwelling), (1, "Public", facts.public), (2, "Accessible", facts.accessible)] {
+            v.button_box("fact$i", title, .Fill, .Fixed(PARAM_ROW), if on { st.on } else { st.button }, Msg.Params { event: .Fact { code: i, delta: 0 } })
+        }
+    }
+    for (i, title, value) in [(3u64, "Dwelling units", facts.units), (4, "Occupants, 0 if unknown", facts.occupants)] {
+        v.row_at("count", i, ui.Box { h: .Fixed(PARAM_ROW), gap: SPACE_XS, align: .Center }) { mut v =>
+            v.text_box("title", "$title: $value", .Fill, .Hug, st.body)
+            param_button(mut v, "less", "−", PARAM_ROW, st.ghost, .Fact { code: i, delta: -1 })
+            param_button(mut v, "more", "+", PARAM_ROW, st.ghost, .Fact { code: i, delta: 1 })
+        }
+    }
+    v.row("files", ui.Box { h: .Fixed(PARAM_ROW), gap: SPACE_XS }) { mut v =>
+        v.button_box("import", "Load pack", .Fill, .Fixed(PARAM_ROW), st.button, Msg.Params { event: .Import })
+        v.button_box("export", "Export my rules", .Fill, .Fixed(PARAM_ROW), st.button, Msg.Params { event: .Export })
+    }
+    let total = s.editors.params.findings.len()
+    let open: u64 = 0
+    for f in s.editors.params.findings { if f.waived == "" { open += 1 } }
+    v.row("badges", ui.Box { h: .Fixed(PARAM_ROW), gap: SPACE_XS, align: .Center }) { mut v =>
+        v.text_box("title", "FINDINGS $open", .Fill, .Hug, st.head)
+        param_button(mut v, "toggle", if s.editors.params.badges { "Hide badges" } else { "Show badges" }, 96.0, st.ghost, .Badges)
+    }
+    let groups = hemaform.finding_groups(s.editors.params.findings.view_of())
+    let headed = false
+    for g in 0..std.num.min(groups.len(), CODES_LISTED) {
+        if !headed && s.editors.params.findings[groups[g][0]].waived != "" {
+            headed = true
+            v.text("waived", "WAIVED ${total - open}", st.head)
+        }
+        if groups[g].len() == 1 { codes_finding(s, mut v, st, groups[g][0], g + 1) }
+        else { codes_group(s, mut v, st, groups[g].view_of(), g + 1) }
+    }
+    if groups.len() > CODES_LISTED { v.text("more", "${groups.len() - CODES_LISTED} more rules", st.soft) }
+}

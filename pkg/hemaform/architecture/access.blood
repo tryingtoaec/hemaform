@@ -1,0 +1,460 @@
+namespace hemaform
+
+priv const ACCESS_TOUCH: f64 = 20.0
+priv const ACCESS_SLACK: f64 = 50.0
+priv const ACCESS_LOW: i64 = 100
+priv const ACCESS_HIGH: i64 = 1900
+priv const ACCESS_ARC: i64 = 15
+
+pub const DOOR_OPENS: f64 = 90.0
+
+priv struct Obstacle { ring: Vec<P2>, what: str, id: u64, box: [f64; 4] }
+
+priv struct Leaf { hinge: P2, along: P2, out: P2, reach: f64 }
+
+priv struct Swing { id: u64, level: u64, leaves: Vec<Leaf> }
+
+priv struct Storey { level: Level, solid: Vec<Obstacle>, swings: Vec<Swing> }
+
+priv struct Frame { level: u64, axis: WallAxis, vertical: bool, natural: bool }
+
+priv struct Walls { frames: Vec<Frame>, at: Map<u64, u64>, hung: Map<u64, Vec<Aperture>> }
+
+priv struct Standing { low: f64, high: f64, obstacle: Obstacle }
+
+@derive(Copy, Eq)
+pub struct DoorTurn { flip: bool, mirror: bool }
+
+pub struct Clearance {
+    id: u64, level: u64, stair: bool, top: bool = false, positive: bool = true, measured: f64, limit: f64, x: i64, y: i64, hits: str,
+    area: Vec<Vec<P2>>, turn: Option<DoorTurn> = .None,
+}
+
+pub fn Clearance.line(c: Clearance) -> str {
+    let free = c.measured.round().to_i64()
+    if c.stair && c.hits == "the stairwell" { return "${if c.top { "Top" } else { "Bottom" }} step has no floor in front of it: a stairwell" }
+    if c.stair { return "${if c.top { "Top" } else { "Bottom" }} step blocked by ${c.hits}: $free mm free" }
+    if free == 0 { return "Door cannot open: ${c.hits}" }
+    "Door stops at $free° against ${c.hits}"
+}
+
+pub fn Clearance.hint(c: Clearance) -> str {
+    if c.turn is .Some(turn) {
+        return if turn.flip && turn.mirror { "Flip the hinge and open it the other way" } else if turn.flip { "Flip the hinge" } else { "Open it the other way" }
+    }
+    if c.stair { "Move the stair or what stands in front of it" } else { "Move the door or what it hits" }
+}
+
+pub fn Clearance.writes(c: Clearance, b: Building) -> Vec<FieldWrite> {
+    let out: Vec<FieldWrite> = []
+    let .Some(turn) = c.turn else { return out }
+    for a in b.openings {
+        if a.id != c.id { continue }
+        if turn.flip { out.push(FieldWrite { at: FieldRef { id: a.id, field: "flip" }, value: if a.flip ?? false { 0 } else { 1 }, was: side_code(a.flip) }) }
+        if turn.mirror { out.push(FieldWrite { at: FieldRef { id: a.id, field: "swing" }, value: if c.positive { 0 } else { 1 }, was: side_code(a.swing) }) }
+    }
+    out
+}
+
+priv fn access_box(ring: [P2]) -> [f64; 4] {
+    let out: [f64; 4] = [f64.MAX, f64.MAX, -f64.MAX, -f64.MAX]
+    for p in ring {
+        out[0] = out[0].min(p.x)
+        out[1] = out[1].min(p.y)
+        out[2] = out[2].max(p.x)
+        out[3] = out[3].max(p.y)
+    }
+    out
+}
+
+priv fn access_near(a: [f64; 4], b: [f64; 4]) -> bool { a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3] }
+
+priv fn access_obstacle(move ring: Vec<P2>, what: str, id: u64) -> Obstacle {
+    let box = access_box(ring.view_of())
+    Obstacle { ring: move ring, what: what.clone(), id, box }
+}
+
+priv fn access_unit(from: P2, to: P2) -> P2 {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let length = (dx * dx + dy * dy).sqrt()
+    if length <= 0.0 { return P2 { x: 0.0, y: 0.0 } }
+    P2 { x: dx / length, y: dy / length }
+}
+
+priv fn leaf_tip(leaf: Leaf, degrees: f64) -> P2 {
+    let turn = degrees * std.f64.PI / 180.0
+    let c = turn.cos()
+    let s = turn.sin()
+    P2 { x: leaf.hinge.x + (leaf.along.x * c + leaf.out.x * s) * leaf.reach, y: leaf.hinge.y + (leaf.along.y * c + leaf.out.y * s) * leaf.reach }
+}
+
+priv fn leaf_sector(leaf: Leaf) -> Vec<P2> {
+    let ring: Vec<P2> = [leaf.hinge]
+    let degrees: i64 = 0
+    while degrees <= 90 {
+        ring.push(leaf_tip(leaf, degrees.to_f64()))
+        degrees += ACCESS_ARC
+    }
+    ring
+}
+
+priv fn access_crosses(from: P2, to: P2, ring: [P2]) -> bool {
+    let turning: f64 = if base_area(ring) > 0.0 { 1.0 } else { -1.0 }
+    let low: f64 = 0.0
+    let high: f64 = 1.0
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let edge = access_unit(a, ring[(i + 1) % ring.len()])
+        let nx = -edge.y * turning
+        let ny = edge.x * turning
+        let first = nx * (from.x - a.x) + ny * (from.y - a.y) - ACCESS_TOUCH
+        let last = nx * (to.x - a.x) + ny * (to.y - a.y) - ACCESS_TOUCH
+        if first <= 0.0 && last <= 0.0 { return false }
+        if first <= 0.0 { low = low.max(first / (first - last)) }
+        else if last <= 0.0 { high = high.min(first / (first - last)) }
+        if low >= high { return false }
+    }
+    true
+}
+
+priv fn access_walls(b: Building, wanted: Set<u64>) -> Walls {
+    let built: Map<u64, LevelExtent> = Map.new()
+    let ends: Map<u64, LevelExtent> = Map.new()
+    for wall in b.walls {
+        if !wanted.contains(wall.level) { continue }
+        let extent = built.lookup(wall.level) ?? empty_extent()
+        cover_extent(mut extent, wall.x, wall.y, if wall.vertical { wall.thickness } else { wall.span }, if wall.vertical { wall.span } else { wall.thickness })
+        built.insert(wall.level, extent)
+    }
+    if b.angled is .Some(walls) {
+        for w in walls {
+            if !wanted.contains(w.level) { continue }
+            let extent = ends.lookup(w.level) ?? empty_extent()
+            cover_extent(mut extent, w.x, w.y, 0, 0)
+            cover_extent(mut extent, w.x2, w.y2, 0, 0)
+            ends.insert(w.level, extent)
+        }
+    }
+    let out = Walls { frames: [], at: Map.new(), hung: Map.new() }
+    for w in b.walls {
+        if !wanted.contains(w.level) { continue }
+        let extent = built.lookup(w.level) ?? empty_extent()
+        out.at.insert(w.id, out.frames.len())
+        out.frames.push(Frame { level: w.level, axis: plan_wall_axis(w), vertical: w.vertical, natural: !w.reverse_swing(extent.right, extent.north) })
+    }
+    if b.angled is .Some(walls) {
+        for w in walls {
+            if !wanted.contains(w.level) { continue }
+            let axis = wall_axis(w)
+            let center = level_center(built.lookup(w.level) ?? empty_extent(), ends.lookup(w.level) ?? empty_extent())
+            let natural = level_swing(axis, center) > 0.0
+            out.at.insert(w.id, out.frames.len())
+            out.frames.push(Frame { level: w.level, axis: move axis, vertical: false, natural })
+        }
+    }
+    for a in b.openings {
+        if !door_leafed(a) { continue }
+        let .Some(i) = out.at.lookup(a.host) else { continue }
+        let level = out.frames[i].level
+        let held = if out.hung.remove(level) is .Some(list) { move list } else { [] }
+        held.push(a)
+        out.hung.insert(level, move held)
+    }
+    out
+}
+
+priv fn door_leafed(a: Aperture) -> bool { a.sill == 0 && a.void is .None && !a.sliding() }
+
+priv fn door_swing(walls: Walls, a: Aperture) -> Option<Swing> {
+    if !door_leafed(a) { return .None }
+    let .Some(i) = walls.at.lookup(a.host) else { return .None }
+    let frame = walls.frames[i].clone()
+    let side: f64 = if (a.swing ?? frame.natural) != frame.vertical { 1.0 } else { -1.0 }
+    let leaves: Vec<Leaf> = []
+    for found in a.leaves() {
+        let at = found.hinge.to_f64()
+        let hinge = axis_point(frame.axis, at, side * frame.axis.half)
+        leaves.push(Leaf {
+            hinge,
+            along: access_unit(hinge, axis_point(frame.axis, at + found.along.to_f64(), side * frame.axis.half)),
+            out: access_unit(hinge, axis_point(frame.axis, at, side * (frame.axis.half + 1.0))),
+            reach: found.reach.to_f64(),
+        })
+    }
+    .Some(Swing { id: a.id, level: frame.level, leaves: move leaves })
+}
+
+priv fn access_within(floors: [i64], low: f64, high: f64) -> bool {
+    for floor in floors { if low < (floor + ACCESS_HIGH).to_f64() && high > (floor + ACCESS_LOW).to_f64() { return true } }
+    false
+}
+
+priv fn access_bodies(b: Building, blocks: [Block], solids: [Solid], wanted: Set<u64>) -> Vec<Standing> {
+    let floors: Vec<i64> = [level.elevation for level in b.levels if wanted.contains(level.id)]
+    let hosts: Map<u64, str> = Map.new()
+    for w in b.walls { if wanted.contains(w.level) { hosts.insert(w.id, "a wall") } }
+    if b.angled is .Some(walls) { for w in walls { if wanted.contains(w.level) { hosts.insert(w.id, "a wall") } } }
+    if b.members is .Some(parts) {
+        for m in parts {
+            if m.kind == "column" { hosts.insert(m.id, "a column") }
+            if m.kind == "guard" || m.kind == "parapet" { hosts.insert(m.id, "a guard") }
+        }
+    }
+    if b.stairs is .Some(stairs) { for stair in stairs { hosts.insert(stair.id, "the stair") } }
+    let out: Vec<Standing> = []
+    for k in blocks {
+        if !access_within(floors.view_of(), k.z.to_f64(), (k.z + k.dz).to_f64()) { continue }
+        if hosts.lookup(k.host) is .Some(what) {
+            out.push(Standing { low: k.z.to_f64(), high: (k.z + k.dz).to_f64(), obstacle: access_obstacle(rect_ring(k.x, k.y, k.dx, k.dy), what, k.host) })
+        }
+    }
+    for s in solids {
+        let .Some(what) = hosts.lookup(s.host) else { continue }
+        let bounds = s.bounds()
+        if !access_within(floors.view_of(), bounds.lz, bounds.hz) { continue }
+        out.push(Standing { low: bounds.lz, high: bounds.hz, obstacle: access_obstacle(s.base.clone(), what, s.host) })
+    }
+    out.sort_by { a, c => a.low.round().to_i64().cmp(c.low.round().to_i64()) }
+    out
+}
+
+priv fn access_first(bodies: [Standing], floor: f64) -> u64 {
+    let below: u64 = 0
+    let above = bodies.len()
+    while below < above {
+        let middle = (below + above) / 2
+        if bodies[middle].low < floor { below = middle + 1 } else { above = middle }
+    }
+    below
+}
+
+priv fn access_stands(item: Item, level: Level) -> bool {
+    item.level == level.id && item.z < ACCESS_HIGH && item.z + item.height > ACCESS_LOW
+}
+
+priv fn access_item(item: Item) -> Obstacle {
+    let title = if item_spec(item.kind) is .Some(spec) { std.text.lower(spec.title) } else { "furniture" }
+    access_obstacle(item_footprint(item), "the $title", item.id)
+}
+
+priv fn access_storey(b: Building, walls: Walls, level: Level, bodies: [Standing], tallest: f64, extra: [Item]) -> Storey {
+    let low = level.elevation + ACCESS_LOW
+    let high = level.elevation + ACCESS_HIGH
+    let solid: Vec<Obstacle> = []
+    let i = access_first(bodies, low.to_f64() - tallest)
+    while i < bodies.len() && bodies[i].low < high.to_f64() {
+        if bodies[i].high > low.to_f64() {
+            let found = bodies[i].obstacle
+            solid.push(access_obstacle(found.ring.clone(), found.what, found.id))
+        }
+        i += 1
+    }
+    if b.objects is .Some(items) { for item in items { if access_stands(item, level) { solid.push(access_item(item)) } } }
+    for item in extra { if access_stands(item, level) { solid.push(access_item(item)) } }
+    if b.stairs is .Some(stairs) {
+        for stair in stairs {
+            if stair.upper != level.id { continue }
+            let (wide, deep) = stair.footprint()
+            solid.push(access_obstacle(rect_ring(stair.x, stair.y, wide, deep), "the stairwell", stair.id))
+        }
+    }
+    let swings: Vec<Swing> = []
+    for a in walls.hung.lookup(level.id) ?? [] { if door_swing(walls, a) is .Some(found) { swings.push(move found) } }
+    Storey { level, solid: move solid, swings: move swings }
+}
+
+priv fn swing_stop(swing: Swing, storey: Storey, need: f64) -> Option<(f64, str, P2)> {
+    let sweep: Vec<P2> = []
+    for leaf in swing.leaves { for p in leaf_sector(leaf) { sweep.push(p) } }
+    let reach = access_box(sweep.view_of())
+    let near: Vec<(Vec<P2>, str)> = []
+    for found in storey.solid { if access_near(reach, found.box) { near.push((found.ring.clone(), found.what.clone())) } }
+    for other in storey.swings {
+        if other.id == swing.id { continue }
+        for leaf in other.leaves {
+            let ring = leaf_sector(leaf)
+            if access_near(reach, access_box(ring.view_of())) { near.push((move ring, "another door")) }
+        }
+    }
+    if near.is_empty() { return .None }
+    let last = need.round().to_i64()
+    for degrees in 0..last + 1 {
+        for leaf in swing.leaves {
+            let tip = leaf_tip(leaf, degrees.to_f64())
+            for i in 0..near.len() {
+                if access_crosses(leaf.hinge, tip, near[i].0.view_of()) {
+                    return .Some((std.num.max(degrees - 1, 0i64).to_f64(), near[i].1.clone(), tip))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn door_turned(a: Aperture, positive: bool, turn: DoorTurn) -> Aperture {
+    let out = a
+    if turn.flip { out.flip = .Some(!(a.flip ?? false)) }
+    if turn.mirror { out.swing = .Some(!positive) }
+    out
+}
+
+priv fn door_clearance(walls: Walls, a: Aperture, storey: Storey, need: f64) -> Option<Clearance> {
+    let .Some(swing) = door_swing(walls, a) else { return .None }
+    let .Some((measured, hits, at)) = swing_stop(swing, storey, need) else { return .None }
+    let .Some(i) = walls.at.lookup(a.host) else { return .None }
+    let positive = a.swing ?? walls.frames[i].natural
+    let found = Clearance {
+        id: a.id, level: swing.level, stair: false, positive, measured, limit: need, x: at.x.round().to_i64(), y: at.y.round().to_i64(), hits: move hits,
+        area: [leaf_sector(leaf) for leaf in swing.leaves],
+    }
+    for turn in [DoorTurn { flip: true, mirror: false }, DoorTurn { flip: false, mirror: true }, DoorTurn { flip: true, mirror: true }] {
+        if turn.flip && a.double() { continue }
+        if door_swing(walls, door_turned(a, positive, turn)) is .Some(next) && swing_stop(next, storey, need) is .None {
+            found.turn = .Some(turn)
+            break
+        }
+    }
+    .Some(move found)
+}
+
+priv fn stair_landing(stair: Stair, top: bool, depth: i64) -> (StairRect, StairRect) {
+    let layout = stair_layout(stair)
+    let run = layout.runs[if top { layout.runs.len() - 1 } else { 0 }]
+    let end = if top { run.from + run.sign * run.count * stair.going } else { run.from }
+    let onward = if top { run.sign } else { -run.sign }
+    let start = if onward > 0 { end } else { end - depth }
+    let (zone, edge) = if run.upright {
+        (StairRect { x: run.across, y: start, dx: stair.width, dy: depth }, StairRect { x: run.across, y: end, dx: stair.width, dy: 0 })
+    } else {
+        (StairRect { x: start, y: run.across, dx: depth, dy: stair.width }, StairRect { x: end, y: run.across, dx: 0, dy: stair.width })
+    }
+    (stair_turned(stair, layout.width, layout.depth, zone), stair_turned(stair, layout.width, layout.depth, edge))
+}
+
+priv fn stair_clearance(stair: Stair, storey: Storey, top: bool, depth: i64) -> Option<Clearance> {
+    let (zone, edge) = stair_landing(stair, top, depth)
+    let from = P2 { x: edge.x.to_f64() + edge.dx.to_f64() * 0.5, y: edge.y.to_f64() + edge.dy.to_f64() * 0.5 }
+    let out = access_unit(from, P2 { x: zone.x.to_f64() + zone.dx.to_f64() * 0.5, y: zone.y.to_f64() + zone.dy.to_f64() * 0.5 })
+    let ring = rect_ring(zone.x, zone.y, zone.dx, zone.dy)
+    let box = access_box(ring.view_of())
+    let free = depth.to_f64()
+    let hits = ""
+    let at = from
+    let near: Vec<(Vec<P2>, str)> = []
+    for found in storey.solid { if found.id != stair.id && access_near(box, found.box) { near.push((found.ring.clone(), found.what.clone())) } }
+    for swing in storey.swings { for leaf in swing.leaves { near.push((leaf_sector(leaf), "a door leaf")) } }
+    for i in 0..near.len() {
+        let inside = clip_base(near[i].0.view_of(), 1.0, 0.0, -(box[0] + ACCESS_TOUCH))
+        inside = clip_base(inside.view_of(), -1.0, 0.0, box[2] - ACCESS_TOUCH)
+        inside = clip_base(inside.view_of(), 0.0, 1.0, -(box[1] + ACCESS_TOUCH))
+        inside = clip_base(inside.view_of(), 0.0, -1.0, box[3] - ACCESS_TOUCH)
+        if inside.len() < 3 || base_area(inside.view_of()).abs() <= 1.0 { continue }
+        for p in inside {
+            let reach = (p.x - from.x) * out.x + (p.y - from.y) * out.y
+            if reach < free {
+                free = reach
+                hits = near[i].1.clone()
+                at = p
+            }
+        }
+    }
+    if hits == "" || free >= depth.to_f64() - ACCESS_SLACK { return .None }
+    .Some(Clearance {
+        id: stair.id, level: storey.level.id, stair: true, top, measured: free.max(0.0), limit: depth.to_f64(),
+        x: at.x.round().to_i64(), y: at.y.round().to_i64(), hits: move hits, area: [move ring],
+    })
+}
+
+priv fn access_at(mut storeys: Vec<Storey>, b: Building, walls: Walls, level: u64, bodies: [Standing], tallest: f64, extra: [Item]) -> Option<u64> {
+    for i in 0..storeys.len() { if storeys[i].level.id == level { return .Some(i) } }
+    for found in b.levels {
+        if found.id != level { continue }
+        storeys.push(access_storey(b, walls, found, bodies, tallest, extra))
+        return .Some(storeys.len() - 1)
+    }
+    .None
+}
+
+pub fn Building.clearances(
+    b: Building, blocks: [Block], solids: [Solid], doors: [Aperture], stairs: [Stair], extra: [Item], need: f64, depth: i64,
+) -> Vec<Clearance> {
+    let out: Vec<Clearance> = []
+    let storeys: Vec<Storey> = []
+    let hung: Set<u64> = Set.new()
+    for a in doors { if door_leafed(a) { hung.insert(a.host) } }
+    let wanted: Set<u64> = Set.new()
+    for w in b.walls { if hung.contains(w.id) { wanted.insert(w.level) } }
+    if b.angled is .Some(angled) { for w in angled { if hung.contains(w.id) { wanted.insert(w.level) } } }
+    for stair in stairs {
+        wanted.insert(stair.level)
+        wanted.insert(stair.upper)
+    }
+    if wanted.len() == 0 { return out }
+    let walls = access_walls(b, wanted)
+    let bodies = access_bodies(b, blocks, solids, wanted)
+    let tallest: f64 = 0.0
+    for body in bodies { tallest = tallest.max(body.high - body.low) }
+    for a in doors {
+        if !door_leafed(a) { continue }
+        let .Some(frame) = walls.at.lookup(a.host) else { continue }
+        let .Some(i) = access_at(mut storeys, b, walls, walls.frames[frame].level, bodies.view_of(), tallest, extra) else { continue }
+        if door_clearance(walls, a, storeys[i], need) is .Some(found) { out.push(move found) }
+    }
+    for stair in stairs {
+        let deep = if depth > 0 { depth } else { stair.width }
+        for (level, top) in [(stair.level, false), (stair.upper, true)] {
+            let .Some(i) = access_at(mut storeys, b, walls, level, bodies.view_of(), tallest, extra) else { continue }
+            if stair_clearance(stair, storeys[i], top, deep) is .Some(found) { out.push(move found) }
+        }
+    }
+    out
+}
+
+priv fn access_mix(h: u64, values: [i64]) -> u64 {
+    let out = h
+    for value in values { out = (out ^ (value + 1000000000000).to_u64()).wrapping_mul(1099511628211) }
+    out
+}
+
+priv fn access_note(mut stamps: Map<u64, u64>, level: u64, values: [i64]) {
+    stamps.insert(level, access_mix(stamps.lookup(level) ?? 14695981039346656037u64, values))
+}
+
+pub fn Building.access_stamps(b: Building) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    for level in b.levels { access_note(mut out, level.id, [level.elevation, level.height]) }
+    let hosts: Map<u64, u64> = Map.new()
+    for w in b.walls {
+        hosts.insert(w.id, w.level)
+        access_note(mut out, w.level, [w.x, w.y, if w.vertical { 1 } else { 0 }, w.span, w.thickness])
+    }
+    if b.angled is .Some(walls) {
+        for w in walls {
+            hosts.insert(w.id, w.level)
+            access_note(mut out, w.level, [w.x, w.y, w.x2, w.y2, w.thickness, w.bulge ?? 0])
+        }
+    }
+    for a in b.openings {
+        let .Some(level) = hosts.lookup(a.host) else { continue }
+        let kind: i64 = match a.kind { .None => 0, .Some(found) => match found { .Swing => 1, .Sliding => 2, .Double => 3 } }
+        access_note(mut out, level, [a.id.to_i64(), a.offset, a.width, a.sill, side_code(a.swing), side_code(a.flip), side_code(if a.void is .Some(_) { .Some(true) } else { .None }), kind])
+    }
+    if b.objects is .Some(items) {
+        for item in items { access_note(mut out, item.level, [item.id.to_i64(), item.x, item.y, item.z, item.angle, item.width, item.depth, item.height]) }
+    }
+    if b.members is .Some(parts) {
+        for m in parts {
+            if m.kind == "column" || m.kind == "guard" || m.kind == "parapet" { access_note(mut out, m.level, [m.id.to_i64(), m.x, m.y, m.z, m.dx, m.dy, m.dz]) }
+        }
+    }
+    if b.stairs is .Some(stairs) {
+        for s in stairs {
+            let shape: i64 = match s.shape ?? .U { .Straight => 0, .L => 1, .U => 2 }
+            let values: [i64; 9] = [s.id.to_i64(), s.x, s.y, s.width, s.going, s.risers, shape, s.turns ?? 0, side_code(s.mirrored)]
+            access_note(mut out, s.level, values)
+            access_note(mut out, s.upper, values)
+        }
+    }
+    out
+}

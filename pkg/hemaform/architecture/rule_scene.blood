@@ -1,0 +1,281 @@
+namespace hemaform
+
+priv const RULE_PROBE: f64 = 120.0
+priv const RULE_OUTSIDE: u64 = 18446744073709551615
+
+priv struct RuleRoom {
+    level: u64,
+    upper: bool,
+    name: str,
+    slug: str,
+    note: u64,
+    uses: Vec<str>,
+    shape: RoomRegion,
+    extent: [f64; 4],
+}
+
+@derive(Copy)
+priv struct RuleOpening { level: u64, x: f64, y: f64, nx: f64, ny: f64, half: f64 }
+
+@derive(Copy)
+priv struct RuleDoor { index: u64, at: RuleOpening, elevation: i64, one: u64, two: u64 }
+
+@derive(Copy)
+priv struct RuleLink { from: u64, to: u64 }
+
+priv struct RuleScene {
+    cleared: Option<Vec<Clearance>> = .None,
+    roomed: bool = false,
+    opened: bool = false,
+    rooms: Vec<RuleRoom> = [],
+    openings: Vec<RuleDoor> = [],
+}
+
+priv fn rule_extent(ring: [P2]) -> [f64; 4] {
+    let out: [f64; 4] = [f64.MAX, f64.MAX, f64.MIN, f64.MIN]
+    for p in ring {
+        out[0] = out[0].min(p.x)
+        out[1] = out[1].min(p.y)
+        out[2] = out[2].max(p.x)
+        out[3] = out[3].max(p.y)
+    }
+    out
+}
+
+priv fn rule_opening(b: Building, a: Aperture) -> Option<RuleOpening> {
+    let centre = a.offset.to_f64() + a.width.to_f64() * 0.5
+    for w in b.walls {
+        if w.id != a.host { continue }
+        let half = w.thickness.to_f64() * 0.5
+        return .Some(if w.vertical {
+            RuleOpening { level: w.level, x: w.x.to_f64() + half, y: w.y.to_f64() + centre, nx: 1.0, ny: 0.0, half }
+        } else {
+            RuleOpening { level: w.level, x: w.x.to_f64() + centre, y: w.y.to_f64() + half, nx: 0.0, ny: 1.0, half }
+        })
+    }
+    if b.angled is .Some(walls) {
+        for w in walls {
+            if w.id != a.host { continue }
+            let length = w.length()
+            if length <= 0.0 { return .None }
+            let ux = (w.x2 - w.x).to_f64() / length
+            let uy = (w.y2 - w.y).to_f64() / length
+            return .Some(RuleOpening { level: w.level, x: w.x.to_f64() + ux * centre, y: w.y.to_f64() + uy * centre, nx: -uy, ny: ux, half: w.thickness.to_f64() * 0.5 })
+        }
+    }
+    .None
+}
+
+priv fn rule_prepare_rooms(b: Building, mut scene: RuleScene) {
+    if scene.roomed { return }
+    scene.roomed = true
+    let base = if rule_ground(b) is .Some(ground) { ground.elevation } else { 0 }
+    for level in b.levels {
+        for shape in move room_regions(b, level.id) {
+            let name = room_name(b, level.id, shape)
+            let note: u64 = 0
+            if b.notes is .Some(notes) {
+                for n in notes {
+                    if n.level != level.id || n.kind != "room" || !n.valid() || !rings_contain(shape.outline.view_of(), note_point(b, n.points[0])) { continue }
+                    note = n.id
+                    break
+                }
+            }
+            let slug = param_slug(name)
+            let uses = room_uses(b, level.id, shape)
+            let extent = rule_extent(shape.outline[0].view_of())
+            scene.rooms.push(RuleRoom { level: level.id, upper: level.elevation > base, name: move name, slug: move slug, note, uses: move uses, shape: move shape, extent })
+        }
+    }
+}
+
+priv fn rule_room_at(scene: RuleScene, level: u64, p: P2) -> u64 {
+    for i in 0..scene.rooms.len() {
+        if scene.rooms[i].level == level && rings_contain(scene.rooms[i].shape.outline.view_of(), p) { return i }
+    }
+    RULE_OUTSIDE
+}
+
+priv fn rule_prepare_openings(b: Building, mut scene: RuleScene) {
+    if scene.opened { return }
+    rule_prepare_rooms(b, mut scene)
+    scene.opened = true
+    let elevations: Map<u64, i64> = Map.new()
+    for level in b.levels { elevations.insert(level.id, level.elevation) }
+    for i in 0..b.openings.len() {
+        let a = b.openings[i]
+        if a.void is .Some(_) { continue }
+        let .Some(at) = rule_opening(b, a) else { continue }
+        let step = at.half + RULE_PROBE
+        let one = rule_room_at(scene, at.level, P2 { x: at.x + at.nx * step, y: at.y + at.ny * step })
+        let two = rule_room_at(scene, at.level, P2 { x: at.x - at.nx * step, y: at.y - at.ny * step })
+        scene.openings.push(RuleDoor { index: i, at, elevation: elevations.lookup(at.level) ?? 0, one, two })
+    }
+}
+
+priv fn rule_buried(level: Level) -> bool { level.elevation < 0 && level.elevation <= -(level.height / 2) }
+
+priv fn rule_ground(b: Building) -> Option<Level> {
+    let found: Option<Level> = .None
+    for level in b.levels {
+        if rule_buried(level) { continue }
+        if found is .Some(best) && best.elevation <= level.elevation { continue }
+        found = .Some(level)
+    }
+    found
+}
+
+priv fn rule_listed(list: str, use: str) -> bool {
+    for part in list.split(" ") { for one in part.clone().split("|") { if one == use { return true } } }
+    false
+}
+
+priv fn rule_uses(uses: [str], wanted: str) -> bool {
+    for use in uses { if rule_listed(wanted, use) { return true } }
+    false
+}
+
+priv fn rule_side_uses(scene: RuleScene, side: u64, wanted: str) -> bool {
+    side != RULE_OUTSIDE && rule_uses(scene.rooms[side].uses.view_of(), wanted)
+}
+
+priv fn rule_stair_points(stair: Stair) -> (P2, P2) {
+    let layout = stair_layout(stair)
+    let first = layout.runs[0]
+    let last = layout.runs[layout.runs.len() - 1]
+    let foot = stair_turned(stair, layout.width, layout.depth, stair_span(first, -600, 0, 0, stair.width))
+    let head = stair_turned(stair, layout.width, layout.depth, stair_span(last, last.count * stair.going, last.count * stair.going + 600, 0, stair.width))
+    (P2 { x: (foot.x + foot.dx / 2).to_f64(), y: (foot.y + foot.dy / 2).to_f64() }, P2 { x: (head.x + head.dx / 2).to_f64(), y: (head.y + head.dy / 2).to_f64() })
+}
+
+priv fn rule_links(b: Building, mut scene: RuleScene) -> Vec<RuleLink> {
+    rule_prepare_openings(b, mut scene)
+    let links: Vec<RuleLink> = []
+    let ground: u64 = if rule_ground(b) is .Some(level) { level.id } else { 0 }
+    for door in scene.openings {
+        if b.openings[door.index].sill != 0 || door.one == door.two { continue }
+        if (door.one == RULE_OUTSIDE || door.two == RULE_OUTSIDE) && door.at.level != ground { continue }
+        links.push(RuleLink { from: door.one, to: door.two })
+    }
+    if b.stairs is .Some(stairs) {
+        for s in stairs {
+            let (foot, head) = rule_stair_points(s)
+            let from = rule_room_at(scene, s.level, foot)
+            let to = rule_room_at(scene, s.upper, head)
+            if from != RULE_OUTSIDE && to != RULE_OUTSIDE { links.push(RuleLink { from, to }) }
+        }
+    }
+    if b.notes is .Some(notes) {
+        for n in notes {
+            if n.kind != "separator" || !n.valid() { continue }
+            let a = note_point(b, n.points[0])
+            let c = note_point(b, n.points[1])
+            let dx = c.x - a.x
+            let dy = c.y - a.y
+            let length = (dx * dx + dy * dy).sqrt()
+            if length < 2.0 { continue }
+            let mx = (a.x + c.x) * 0.5
+            let my = (a.y + c.y) * 0.5
+            let from = rule_room_at(scene, n.level, P2 { x: mx - dy / length * RULE_PROBE, y: my + dx / length * RULE_PROBE })
+            let to = rule_room_at(scene, n.level, P2 { x: mx + dy / length * RULE_PROBE, y: my - dx / length * RULE_PROBE })
+            if from != RULE_OUTSIDE && to != RULE_OUTSIDE && from != to { links.push(RuleLink { from, to }) }
+        }
+    }
+    links
+}
+
+priv fn rule_crossings(b: Building, mut scene: RuleScene, through: str) -> Vec<u64> {
+    let links = rule_links(b, mut scene)
+    let count = scene.rooms.len()
+    let dist: Vec<u64> = [RULE_OUTSIDE for _ in 0..count]
+    loop {
+        let changed = false
+        for link in links {
+            for (from, to) in [(link.from, link.to), (link.to, link.from)] {
+                if to == RULE_OUTSIDE { continue }
+                let so_far: u64 = if from == RULE_OUTSIDE { 0 } else { dist[from] }
+                if so_far == RULE_OUTSIDE { continue }
+                let next = so_far + if from != RULE_OUTSIDE && through != "" && rule_uses(scene.rooms[from].uses.view_of(), through) { 1 } else { 0 }
+                if next < dist[to] {
+                    dist[to] = next
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+    dist
+}
+
+priv fn rule_square(p: P2, outline: [Vec<P2>]) -> f64 {
+    if rings_contain(outline, p) { room_clearance(outline, p) } else { 0.0 }
+}
+
+priv fn rule_turn(room: RuleRoom) -> f64 {
+    let outline = room.shape.outline.view_of()
+    let extent = room.extent
+    let best = room.shape.label
+    let most = rule_square(best, outline)
+    let low = P2 { x: extent[0], y: extent[1] }
+    let high = P2 { x: extent[2], y: extent[3] }
+    let passes: [(f64, f64); 3] = [(100.0, 0.0), (10.0, 100.0), (1.0, 10.0)]
+    for (step, reach) in passes {
+        let from = if reach == 0.0 { low } else { P2 { x: best.x - reach, y: best.y - reach } }
+        let to = if reach == 0.0 { high } else { P2 { x: best.x + reach, y: best.y + reach } }
+        let y = from.y
+        while y <= to.y {
+            let x = from.x
+            while x <= to.x {
+                let found = rule_square(P2 { x, y }, outline)
+                if found > most {
+                    most = found
+                    best = P2 { x, y }
+                }
+                x += step
+            }
+            y += step
+        }
+    }
+    2.0 * most.sqrt()
+}
+
+priv fn rule_ray(from: P2, ux: f64, uy: f64, ring: [P2]) -> Option<f64> {
+    let near: Option<f64> = .None
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let c = ring[(i + 1) % ring.len()]
+        let dx = c.x - a.x
+        let dy = c.y - a.y
+        let cross = ux * dy - uy * dx
+        if cross.abs() < 0.000001 { continue }
+        let t = ((a.x - from.x) * dy - (a.y - from.y) * dx) / cross
+        let along = ((a.x - from.x) * uy - (a.y - from.y) * ux) / cross
+        if t < 0.0 || along < 0.0 || along > 1.0 { continue }
+        if near is .None || (near is .Some(best) && t < best) { near = .Some(t) }
+    }
+    near
+}
+
+priv fn rule_segment(p: P2, a: P2, b: P2) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let along = dx * dx + dy * dy
+    let t = if along > 0.0 { (((p.x - a.x) * dx + (p.y - a.y) * dy) / along).clamp(0.0, 1.0) } else { 0.0 }
+    let ex = a.x + dx * t - p.x
+    let ey = a.y + dy * t - p.y
+    (ex * ex + ey * ey).sqrt()
+}
+
+priv fn rule_storey_clear(b: Building, level: Level) -> (i64, bool) {
+    let clear = level.height
+    let limited = false
+    for above in b.levels {
+        if above.elevation <= level.elevation { continue }
+        for plate in b.plates {
+            if plate.level != above.id || plate.roof { continue }
+            let under = plate.underside(above) - level.elevation
+            if under < clear { clear = under; limited = true }
+        }
+    }
+    (clear, limited)
+}

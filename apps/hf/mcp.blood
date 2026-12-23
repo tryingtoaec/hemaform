@@ -5,9 +5,9 @@ priv const MCP_PROTOCOLS: [str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"]
 priv const MCP_TOOLS: str = """
 {"tools":[
 {"name":"read","description":"Without arguments: outline of levels, counts, rooms, procedures. q: an expression of the program language, returned as a compact table: windows(\\"bed\\"), walls(2), rooms(), el(12). since: changes after that revision. q=help: language reference.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"since":{"type":"integer"}}}},
-{"name":"run","description":"Create, edit and query the model with one program; all or nothing. Returns what changed, warnings and printed values. preview writes nothing. keep stores it as a rerunnable procedure; inputs is name=value pairs. Syntax: resource hemaform://language (or read q=help). Example: set windows(\\"bed\\") width+=200","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"preview":{"type":"boolean"},"keep":{"type":"string"},"inputs":{"type":"string"},"revision":{"type":"integer"}},"required":["code"]}},
+{"name":"run","description":"Create, edit and query the model with one program; all or nothing. Returns what changed, warnings and printed values. An edit that adds a required finding is refused unless waive gives the reason it stays. preview writes nothing. keep stores it as a rerunnable procedure; inputs is name=value pairs. Syntax: resource hemaform://language (or read q=help). Example: set windows(\\"bed\\") width+=200","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"preview":{"type":"boolean"},"keep":{"type":"string"},"inputs":{"type":"string"},"revision":{"type":"integer"},"waive":{"type":"string"}},"required":["code"]}},
 {"name":"render","description":"PNG of the model: view exterior or plan","inputSchema":{"type":"object","properties":{"view":{"type":"string"},"width":{"type":"integer"},"level":{"type":"integer"}}}},
-{"name":"check","description":"Design, rule and parameter problems","inputSchema":{"type":"object"}},
+{"name":"check","description":"Rule findings and parameter problems","inputSchema":{"type":"object"}},
 {"name":"export","description":"CSV: quantities, rooms, schedule, spaces or layers","inputSchema":{"type":"object","properties":{"format":{"type":"string"}},"required":["format"]}}
 ]}
 """
@@ -25,6 +25,7 @@ priv struct RunArguments {
     keep: str = "",
     inputs: str = "",
     revision: Option<u64> = .None,
+    waive: str = "",
 }
 
 @derive(std.Json)
@@ -70,14 +71,18 @@ priv fn mcp_document(mut b: hemaform.Building) -> str fails { std.Overflow } {
     text
 }
 
-priv fn mcp_run(b: hemaform.Building, arguments: str, selected: [u64]) -> McpAnswer fails { std.json.Bad, Refusal, hemaform.ProgramError, std.Overflow } {
+priv fn mcp_run(b: hemaform.Building, arguments: str, selected: [u64], defaults: [hemaform.RuleSet]) -> McpAnswer fails { std.json.Bad, Refusal, hemaform.ProgramError, std.Overflow } {
     let request = std.json.decode<RunArguments>(arguments)?
     if request.revision is .Some(revision) && revision != b.revision {
         fail refuse("Stale revision $revision: the model is at ${b.revision}. Call read and retry.")
     }
     let values = agent_inputs(request.inputs)?
-    let run = agent_run(b, request.code, request.keep, values.view_of(), selected)?
-    let AgentRun { model, report, changed, look } = move run
+    let run = agent_run(b, request.code, request.keep, values.view_of(), selected, defaults, .Hold, request.waive)?
+    let AgentRun { model, report, changed, look, refused } = move run
+    if refused != "" {
+        if request.preview { return McpAnswer { text: "preview, not saved\n$report\n$refused" } }
+        fail refuse(refused)
+    }
     if request.preview { return McpAnswer { text: "preview, not saved\n$report" } }
     if !changed { return McpAnswer { text: move report, look: move look } }
     let document = mcp_document(mut model)?
@@ -101,17 +106,17 @@ priv fn mcp_read(b: hemaform.Building, arguments: str, history: [Snapshot], sele
     agent_read(b, request.q, selected)?
 }
 
-priv fn mcp_check(b: hemaform.Building) -> str {
+priv fn mcp_check(b: hemaform.Building, defaults: [hemaform.RuleSet]) -> str {
     let out: Vec<str> = []
     let built = try b.geometry()
     if built.is_err() { out.push("invalid: the geometry cannot be built") }
-    out.push(design_check(b))
-    if !b.table().is_empty() { out.push(parameter_list(b).trim()) }
-    out.push(parameter_check(b).trim())
+    let table = b.table()
+    if !table.parameters.is_empty() || !table.bindings.is_empty() || !table.relations.is_empty() { out.push(parameter_list(b).trim()) }
+    out.push(parameter_check(b, defaults))
     std.text.join(out, "\n")
 }
 
-priv fn mcp_tool(source: Option<str>, name: str, arguments: str, history: [Snapshot], selected: [u64]) -> McpAnswer fails {
+priv fn mcp_tool(source: Option<str>, name: str, arguments: str, history: [Snapshot], selected: [u64], defaults: [hemaform.RuleSet]) -> McpAnswer fails {
     std.json.Bad, Refusal, hemaform.BuildingError, hemaform.ProgramError, std.Overflow,
 } {
     let .Some(text) = source else { fail refuse("Error: cannot read the model file.") }
@@ -119,9 +124,9 @@ priv fn mcp_tool(source: Option<str>, name: str, arguments: str, history: [Snaps
         std.json.Bad { .. } => fail refuse("Error: the model file is not a building document."),
     }
     let reply = match name {
-        "run" => return mcp_run(b, arguments, selected)?,
+        "run" => return mcp_run(b, arguments, selected, defaults)?,
         "read" => mcp_read(b, arguments, history, selected)?,
-        "check" => mcp_check(b),
+        "check" => mcp_check(b, defaults),
         "render" => {
             let view = std.json.decode<RenderArguments>(arguments)?
             design_valid(b)?
@@ -143,9 +148,9 @@ priv fn mcp_tool(source: Option<str>, name: str, arguments: str, history: [Snaps
     McpAnswer { text: move reply }
 }
 
-priv fn mcp_call(source: Option<str>, id: str, name: str, arguments: str, history: [Snapshot], selected: [u64]) -> McpOutcome {
+priv fn mcp_call(source: Option<str>, id: str, name: str, arguments: str, history: [Snapshot], selected: [u64], defaults: [hemaform.RuleSet]) -> McpOutcome {
     let done = try {
-        try { mcp_tool(source, name, arguments, history, selected)? } catch {
+        try { mcp_tool(source, name, arguments, history, selected, defaults)? } catch {
             Refusal { message } => return McpOutcome { response: mcp_text(id, message, true) },
             hemaform.ProgramError { line, message } => {
                 let fault = hemaform.program_error(line, message)
@@ -192,7 +197,7 @@ priv fn mcp_resource(id: str, request: std.json.Value) -> str {
     mcp_result(id, "{\"contents\":[{\"uri\":\"$MCP_LANGUAGE\",\"mimeType\":\"text/plain\",\"text\":$text}]}")
 }
 
-priv fn mcp_handle(source: Option<str>, line: str, history: [Snapshot], selected: [u64]) -> McpOutcome {
+priv fn mcp_handle(source: Option<str>, line: str, history: [Snapshot], selected: [u64], defaults: [hemaform.RuleSet]) -> McpOutcome {
     let request = try { std.json.decode<std.json.Value>(line)? } catch {
         std.json.Bad { .. } => return McpOutcome { response: mcp_error("null", -32700, "Parse error") },
     }
@@ -227,7 +232,7 @@ priv fn mcp_handle(source: Option<str>, line: str, history: [Snapshot], selected
         arguments = std.json.encode(given.clone())
     }
     match name {
-        "read" | "run" | "render" | "check" | "export" => mcp_call(source, id, name, arguments, history, selected),
+        "read" | "run" | "render" | "check" | "export" => mcp_call(source, id, name, arguments, history, selected, defaults),
         _ => McpOutcome { response: mcp_error(id, -32602, "Unknown tool: $name") },
     }
 }
@@ -269,13 +274,14 @@ priv fn mcp_image(id: str, png: [u8]) -> str {
     mcp_result(id, "{\"content\":[{\"type\":\"image\",\"data\":\"$data\",\"mimeType\":\"image/png\"}],\"isError\":false}")
 }
 
-priv fn mcp_step(path: str, line: str, mut history: Vec<Snapshot>) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn mcp_step(path: str, line: str, mut history: Vec<Snapshot>) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let source = try { Option.Some(std.sys.Fs.read_text(path)?) } catch {
         std.sys.IoError { .. } => .None,
         std.Malformed {} => .None,
     }
     if source is .Some(text) { mcp_remember(mut history, text) }
-    let outcome = mcp_handle(source, line, history.view_of(), [])
+    let defaults = agent_rules()
+    let outcome = mcp_handle(source, line, history.view_of(), [], defaults.view_of())
     let McpOutcome { response, write, look, view, id, .. } = move outcome
     if write is .Some(text) {
         try { std.sys.Fs.write_durable(path, text, .Stable)? } catch {
@@ -309,13 +315,13 @@ priv fn mcp_step(path: str, line: str, mut history: Vec<Snapshot>) -> str needs 
     response
 }
 
-priv fn mcp_serve(path: str, line: [u8], mut history: Vec<Snapshot>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn mcp_serve(path: str, line: [u8], mut history: Vec<Snapshot>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     let response = try {
         let text = std.text.from_utf8_slice(line)?
         let request: view str = text.trim()
         if request.is_empty() { return }
         try { std.sys.Fs.with_lock("$path.lock", .Exclusive) { mcp_step(path, request, mut history) }? } catch {
-            std.sys.IoError { .. } => mcp_handle(.None, request, [], []).response.clone(),
+            std.sys.IoError { .. } => mcp_handle(.None, request, [], [], []).response.clone(),
         }
     } catch {
         std.Malformed {} => mcp_error("null", -32700, "Parse error"),
@@ -325,7 +331,7 @@ priv fn mcp_serve(path: str, line: [u8], mut history: Vec<Snapshot>) needs { std
     std.sys.Stdio.write_out(response)?
 }
 
-priv fn run_mcp(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_mcp(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     if args.len() != 2 {
         std.sys.Stdio.eprintln("Usage: hemaform mcp FILE.json | mcp --live")
         return 2

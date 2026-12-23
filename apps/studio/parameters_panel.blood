@@ -22,9 +22,10 @@ priv const PARAM_VARIANTS: u64 = 8
 pub enum ParamTab { Parameters, Relations, Rules }
 
 @derive(Copy, Eq)
-pub enum ParamDraft { Name, Value, Group, Field, Expression, Gap, Limit, Variant, Bulk }
+pub enum ParamDraft { Name, Value, Group, Field, Expression, Gap, Limit, Variant, Bulk, Reason }
 
 pub enum ParamEvent {
+    Codes,
     Tab { tab: ParamTab },
     Type { slot: ParamDraft, text: str },
     Kind { kind: str },
@@ -37,7 +38,13 @@ pub enum ParamEvent {
     Detach { field: str },
     Relate { kind: str },
     Unrelate { index: u64 },
-    Examples,
+    Pack { index: u64 },
+    Fact { code: u64, delta: i64 },
+    Waive { index: u64, all: bool },
+    SaveWaiver,
+    Unwaive { index: u64, all: bool },
+    Expand { index: u64 },
+    Guard { index: u64 },
     Import,
     Export,
     Limit { index: u64 },
@@ -90,6 +97,12 @@ pub struct Params {
     rule: Option<u64> = .None,
     findings: Vec<hemaform.Finding> = [],
     badges: bool = true,
+    packs: Vec<hemaform.RuleSet> = [],
+    checking: bool = false,
+    waiving: Option<u64> = .None,
+    every: bool = false,
+    reason: str = "",
+    expanded: Vec<str> = [],
     ask: Option<ParamAsk> = .None,
     table: bool = false,
     category: u64 = 0,
@@ -114,7 +127,10 @@ priv fn param_reset(mut s: Studio) {
 }
 
 priv fn param_check(mut s: Studio) {
-    s.editors.params.findings = s.doc.building.check_rules()
+    s.editors.params.checking = codes_visible(s)
+    let defaults = codes_defaults(s)
+    s.editors.params.findings = access_findings(mut s, defaults.view_of())
+    s.editors.params.waiving = .None
     if !s.editors.params.compared.is_empty() && s.editors.params.table { s.editors.params.compared = s.doc.building.compare_variants() }
 }
 
@@ -124,7 +140,10 @@ priv fn param_dragging(s: Studio) -> bool {
 
 priv fn param_after(mut s: Studio) {
     if param_dragging(s) { return }
-    if s.doc.epoch == s.editors.params.epoch && !s.editors.params.fresh { return }
+    if s.doc.epoch == s.editors.params.epoch && !s.editors.params.fresh {
+        if codes_visible(s) != s.editors.params.checking { param_check(mut s) }
+        return
+    }
     let fresh = std.mem.replace(mut s.editors.params.fresh, false)
     if s.doc.building.parametric is .None {
         s.editors.params.driver = .None
@@ -487,16 +506,6 @@ priv fn param_relate(mut s: Studio, kind: str) {
     }
 }
 
-priv fn param_examples(mut s: Studio) {
-    let next = s.doc.building.table()
-    for rule in move hemaform.example_rules() {
-        let known = false
-        for held in next.rules { if held.name == rule.name { known = true } }
-        if !known { next.rules.push(move rule) }
-    }
-    let _ = param_commit(mut s, move next)
-}
-
 priv fn param_rules_path(s: Studio) -> str {
     let stem = std.text.strip_suffix(s.doc.path, ".json") ?? s.doc.path
     "$stem.rules.json"
@@ -507,7 +516,7 @@ priv fn param_export_rules(mut s: Studio) needs { std.sys.Fs } {
         s.editors.params.problem = "Save the model first"
         return
     }
-    let set = hemaform.RuleSet { name: files_name(s), note: hemaform.RULES_NOTE, rules: s.doc.building.table().rules.clone() }
+    let set = hemaform.RuleSet { name: files_name(s), note: hemaform.DESIGN_AID, rules: s.doc.building.table().rules.clone() }
     let text = std.json.encode_pretty(set)
     text.push("\n")
     let path = param_rules_path(s)
@@ -517,24 +526,6 @@ priv fn param_export_rules(mut s: Studio) needs { std.sys.Fs } {
     } catch {
         std.sys.IoError { .. } => s.notices.text = "Cannot write $path",
     }
-}
-
-priv fn param_import_rules(mut s: Studio) needs { std.sys.Fs } {
-    let path = param_rules_path(s)
-    let set = try { std.json.decode<hemaform.RuleSet>(std.sys.Fs.read_text(path)?)? } catch {
-        std.sys.IoError { .. } | std.Malformed {} | std.json.Bad { .. } => {
-            s.editors.params.problem = "Cannot read $path"
-            s.notices.text = s.editors.params.problem.clone()
-            return
-        },
-    }
-    let next = s.doc.building.table()
-    let hemaform.RuleSet { rules, .. } = move set
-    for rule in move rules {
-        next.rules.retain { held => held.name != rule.name }
-        next.rules.push(move rule)
-    }
-    let _ = param_commit(mut s, move next)
 }
 
 priv fn param_show(mut s: Studio, index: u64) {
@@ -656,6 +647,13 @@ priv fn param_bulk(mut s: Studio) {
 priv fn param_update(mut s: Studio, move event: ParamEvent) needs { std.sys.Fs } {
     match move event {
         .Tab(tab) => { s.editors.params.tab = tab; s.editors.params.problem = "" },
+        .Codes => {
+            s.chrome.dock = .Project
+            s.chrome.panel = true
+            s.editors.params.table = false
+            s.editors.params.tab = .Rules
+            s.editors.params.problem = ""
+        },
         .Type { slot, text } => match slot {
             .Name => s.editors.params.name = move text,
             .Value => s.editors.params.value = move text,
@@ -666,6 +664,7 @@ priv fn param_update(mut s: Studio, move event: ParamEvent) needs { std.sys.Fs }
             .Limit => s.editors.params.limit = move text,
             .Variant => s.editors.params.variant = move text,
             .Bulk => s.editors.params.bulk = move text,
+            .Reason => s.editors.params.reason = move text,
         },
         .Kind { kind } => s.editors.params.kind = move kind,
         .Edit(index) => param_begin(mut s, index),
@@ -700,8 +699,23 @@ priv fn param_update(mut s: Studio, move event: ParamEvent) needs { std.sys.Fs }
                 let _ = param_commit(mut s, move next)
             }
         },
-        .Examples => param_examples(mut s),
-        .Import => param_import_rules(mut s),
+        .Pack(index) => codes_toggle(mut s, index),
+        .Fact { code, delta } => codes_fact(mut s, code, delta),
+        .Waive { index, all } => {
+            s.editors.params.waiving = if s.editors.params.waiving == .Some(index) && s.editors.params.every == all { .None } else { .Some(index) }
+            s.editors.params.every = all
+            s.editors.params.reason = ""
+        },
+        .SaveWaiver => codes_waive(mut s),
+        .Unwaive { index, all } => codes_unwaive(mut s, index, all),
+        .Expand(index) => {
+            if index >= s.editors.params.findings.len() { return }
+            let key = s.editors.params.findings[index].rule.clone()
+            if s.editors.params.expanded.contains(key) { s.editors.params.expanded.retain { held => held != key } }
+            else { s.editors.params.expanded.push(move key) }
+        },
+        .Guard(index) => codes_guard(mut s, index),
+        .Import => codes_load(mut s),
         .Export => param_export_rules(mut s),
         .Limit(index) => {
             let table = s.doc.building.table()
@@ -949,28 +963,9 @@ priv fn param_relations(s: Studio, mut v: ui.View<Msg>, st: ParamStyles) {
 
 priv fn param_rules(s: Studio, mut v: ui.View<Msg>, st: ParamStyles) {
     let table = s.doc.building.table()
-    v.text("note", hemaform.RULES_NOTE, st.soft)
-    v.row("actions", ui.Box { h: .Fixed(PARAM_ROW), gap: SPACE_XS }) { mut v =>
-        v.button_box("examples", "Add examples", .Fill, .Fixed(PARAM_ROW), st.button, Msg.Params { event: .Examples })
-        param_button(mut v, "import", "Import", 58.0, st.button, .Import)
-        param_button(mut v, "export", "Export", 58.0, st.button, .Export)
-    }
-    v.row("badges", ui.Box { h: .Fixed(PARAM_ROW), gap: SPACE_XS, align: .Center }) { mut v =>
-        v.text_box("title", "FINDINGS ${s.editors.params.findings.len()}", .Fill, .Hug, st.head)
-        param_button(mut v, "toggle", if s.editors.params.badges { "Hide badges" } else { "Show badges" }, 96.0, st.ghost, .Badges)
-    }
-    for i in 0..s.editors.params.findings.len() {
-        let f = s.editors.params.findings[i]
-        v.col_ix(i, ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
-            let mark = if f.required { "required" } else { "advice" }
-            v.button_box("show", "${i + 1}. ${f.message}", .Fill, .Fixed(PARAM_ROW), st.row, Msg.Params { event: .Show { index: i } })
-            v.row("fix", ui.Box { h: .Hug, gap: SPACE_XS, align: .Center }) { mut v =>
-                v.text_box("mark", if f.hint == "" { mark.clone() } else { "$mark · ${f.hint}" }, .Fill, .Hug, if f.required { st.bad } else { st.warn })
-                if !f.fix.is_empty() { param_button(mut v, "apply", "Fix", 44.0, st.button, .Fix { index: i }) }
-            }
-        }
-    }
-    v.text("listed", "RULES", st.head)
+    codes_panel(s, mut v, st)
+    if table.rules.is_empty() { return }
+    v.text("listed", "PROJECT RULES", st.head)
     for i in 0..table.rules.len() {
         let r = table.rules[i]
         v.row_at("rule", i, ui.Box { h: .Fixed(PARAM_ROW), gap: SPACE_XS, align: .Center }) { mut v =>
@@ -995,7 +990,7 @@ priv fn param_panel(s: Studio, mut v: ui.View<Msg>, width: f32) {
     let box = ui.Box { style: panel, w: .Fixed { pt: width }, h: .Fill, gap: SPACE_S }
     v.col("parameters", box.with_pad_all(SPACE_M)) { mut v =>
         v.row("tabs", ui.Box { h: .Fixed(PARAM_ROW), gap: 2.0 }) { mut v =>
-            for (i, tab, title) in [(0u64, ParamTab.Parameters, "Parameters"), (1, .Relations, "Relations"), (2, .Rules, "Rules")] {
+            for (i, tab, title) in [(0u64, ParamTab.Parameters, "Parameters"), (1, .Relations, "Relations"), (2, .Rules, "Codes")] {
                 v.button_box("tab$i", title, .Fill, .Fixed(PARAM_ROW), if s.editors.params.tab == tab { st.on } else { st.button }, Msg.Params { event: .Tab { tab } })
             }
         }
@@ -1173,19 +1168,23 @@ priv fn param_prompt(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32) {
     }
 }
 
-priv struct ParamBadge { index: u64, x: f32, y: f32, required: bool }
+priv struct ParamBadge { index: u64, number: u64, x: f32, y: f32, required: bool }
 
 priv fn param_badges(s: Studio, pane: u64, w: f32, h: f32) -> Vec<ParamBadge> {
     let out: Vec<ParamBadge> = []
     if !s.editors.params.badges || s.editors.params.findings.is_empty() { return out }
+    let numbers: Vec<u64> = [0u64 for _ in 0..s.editors.params.findings.len()]
+    let groups = hemaform.finding_groups(s.editors.params.findings.view_of())
+    for g in 0..groups.len() { for i in groups[g] { numbers[i] = g + 1 } }
     let cam = pane_camera(s, pane)
     if cam.mode == .Plan {
         let .Some(f) = sheet_fit(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, w, h) else { return out }
         for i in 0..s.editors.params.findings.len() {
             let found = s.editors.params.findings[i]
-            if found.level != cam.level || (found.x == 0 && found.y == 0 && found.id == 0) { continue }
+            if found.waived != "" || found.level != cam.level || (found.x == 0 && found.y == 0 && found.id == 0) { continue }
+            if cam.level == s.cam.level && access_labelled(s, found.id, found.x, found.y) { continue }
             let at = f.screen(found.x, found.y)
-            out.push(ParamBadge { index: i, x: at.x, y: at.y, required: found.required })
+            out.push(ParamBadge { index: i, number: numbers[i], x: at.x, y: at.y, required: found.required })
         }
     } else if cam.mode == .Orbit && !s.photo.image.is_none() && s.photo.scene is .Some(scene) {
         let width = std.num.clamp(w, 1.0, 4096.0).to_u64()
@@ -1193,10 +1192,11 @@ priv fn param_badges(s: Studio, pane: u64, w: f32, h: f32) -> Vec<ParamBadge> {
         let scale = w / width.to_f32()
         for i in 0..s.editors.params.findings.len() {
             let found = s.editors.params.findings[i]
+            if found.waived != "" { continue }
             let .Some(level) = sheet_level(s.doc.building, found.level) else { continue }
             let point = handle_world([found.x, found.y, level.elevation + 1200])
             let .Some((x, y)) = hemaform.project_view(scene, width, height, point) else { continue }
-            out.push(ParamBadge { index: i, x: (x - width.to_f32() * 0.5) * scale + w * 0.5, y: (y - height.to_f32() * 0.5) * scale + h * 0.5, required: found.required })
+            out.push(ParamBadge { index: i, number: numbers[i], x: (x - width.to_f32() * 0.5) * scale + w * 0.5, y: (y - height.to_f32() * 0.5) * scale + h * 0.5, required: found.required })
         }
     }
     for i in 0..out.len() {
@@ -1228,7 +1228,7 @@ priv fn param_overlay(s: Studio, mut v: ui.View<Msg>, pane: u64, size: ui.Size) 
         for badge in badges {
             if badge.x < 0.0 || badge.y < 0.0 || badge.x > size.w || badge.y > size.h { continue }
             v.col_ix(badge.index, ui.Box { w: .Hug, h: .Hug }.with_pad(ui.Insets { left: std.num.max(0.0, badge.x - PARAM_BADGE * 0.5), top: std.num.max(0.0, badge.y - PARAM_BADGE * 2.0), right: 0.0, bottom: 0.0 })) { mut v =>
-                v.button_box("badge", "${badge.index + 1}", .Fixed(PARAM_BADGE), .Fixed(PARAM_BADGE), if badge.required { required } else { advice }, Msg.Params { event: .Show { index: badge.index } })
+                v.button_box("badge", "${badge.number}", .Fixed(PARAM_BADGE), .Fixed(PARAM_BADGE), if badge.required { required } else { advice }, Msg.Params { event: .Show { index: badge.index } })
             }
         }
     }
@@ -1236,18 +1236,17 @@ priv fn param_overlay(s: Studio, mut v: ui.View<Msg>, pane: u64, size: ui.Size) 
 
 priv fn param_export_warning(s: Studio, mut v: ui.View<Msg>) {
     let failing: u64 = 0
-    for f in s.editors.params.findings { if f.required { failing += 1 } }
+    for f in s.editors.params.findings { if f.binding() { failing += 1 } }
     if failing == 0 { return }
     let st = param_styles(mut v)
     v.col("rules", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
-        v.text("title", "$failing required ${if failing == 1 { "rule fails" } else { "rules fail" }}. You can export anyway", st.bad)
-        let shown: u64 = 0
-        for i in 0..s.editors.params.findings.len() {
-            if !s.editors.params.findings[i].required || shown == 4 { continue }
-            shown += 1
-            v.row_at("finding", i, ui.Box { h: .Hug }) { mut v => v.text("text", s.editors.params.findings[i].message, st.soft) }
+        v.text("title", "$failing required ${if failing == 1 { "finding" } else { "findings" }}. You can export anyway", st.bad)
+        let binding: Vec<hemaform.Finding> = [f.clone() for f in s.editors.params.findings if f.binding()]
+        let groups = hemaform.finding_groups(binding.view_of())
+        for g in 0..std.num.min(groups.len(), 4) {
+            v.row_at("finding", g, ui.Box { h: .Hug }) { mut v => v.text("text", hemaform.finding_summary(binding.view_of(), groups[g].view_of()), st.soft) }
         }
-        if failing > shown { v.text("more", "${failing - shown} more in the Rules panel", st.soft) }
+        if groups.len() > 4 { v.text("more", "${groups.len() - 4} more rules in the Codes panel", st.soft) }
     }
 }
 

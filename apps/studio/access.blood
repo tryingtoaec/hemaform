@@ -1,0 +1,156 @@
+namespace studio
+
+priv const ACCESS_PILL: f32 = 32.0
+
+priv fn access_stamp(s: Studio) -> u64 {
+    let h = stamp_mix(stamp_mix(s.doc.epoch, s.cam.level), if s.tool == .Door { 1 } else if s.tool == .Stair { 2 } else { 0 })
+    if s.tool == .Door || s.tool == .Stair {
+        if s.draw.placing.at is .Some(p) { h = stamp_mix(stamp_mix(h, stamp_signed(p.u)), stamp_signed(p.v)) }
+        for code in [s.draw.placing.host, if s.draw.placing.flip { 1u64 } else { 0 }, if s.draw.placing.mirrored { 1 } else { 0 }, stamp_signed(s.draw.placing.turns)] { h = stamp_mix(h, code) }
+        h = stamp_mix(h, match s.draw.placing.shape { .Straight => 0, .L => 1, .U => 2 })
+        h = stamp_mix(h, match s.draw.placing.door { .None => 0, .Some(kind) => match kind { .Swing => 1, .Sliding => 2, .Double => 3 } })
+    }
+    if s.library.ghost is .Some(item) { h = stamp_mix(stamp_mix(stamp_mix(stamp_mix(h, 1), stamp_signed(item.x)), stamp_signed(item.y)), stamp_signed(item.angle)) }
+    h
+}
+
+pub struct LevelAccess { stamp: u64, found: Vec<hemaform.Clearance> = [] }
+
+priv fn access_openings(b: hemaform.Building, levels: Set<u64>) -> Vec<hemaform.Aperture> {
+    let here: Set<u64> = Set.new()
+    for w in b.walls { if levels.contains(w.level) { here.insert(w.id) } }
+    if b.angled is .Some(walls) { for w in walls { if levels.contains(w.level) { here.insert(w.id) } } }
+    [a for a in b.openings if here.contains(a.host)]
+}
+
+priv fn access_flights(b: hemaform.Building, levels: Set<u64>) -> Vec<hemaform.Stair> {
+    let out: Vec<hemaform.Stair> = []
+    if b.stairs is .Some(flights) { for a in flights { if levels.contains(a.level) || levels.contains(a.upper) { out.push(a) } } }
+    out
+}
+
+priv fn access_check(s: Studio, doors: [hemaform.Aperture], stairs: [hemaform.Stair], extra: [hemaform.Item]) -> Vec<hemaform.Clearance> {
+    if doors.is_empty() && stairs.is_empty() { return [] }
+    s.doc.building.clearances(s.doc.blocks.view_of(), s.doc.solids.view_of(), doors, stairs, extra, hemaform.DOOR_OPENS, 0)
+}
+
+priv fn access_sync(mut s: Studio) {
+    let now = stamp_mix(stamp_mix(1, s.doc.shape), s.doc.epoch)
+    if s.draw.access_synced == now { return }
+    s.draw.access_synced = now
+    let stamps = s.doc.building.access_stamps()
+    let changed: Set<u64> = Set.new()
+    for level in stamps.keys_view() {
+        let stamp = stamps.lookup(level) ?? 0
+        if s.draw.access.get_view(level) is .Some(held) && held.stamp == stamp { continue }
+        changed.insert(level)
+    }
+    let gone: Vec<u64> = [level for level in s.draw.access.keys_view() if !stamps.contains(level)]
+    for level in gone { let _ = s.draw.access.remove(level) }
+    if changed.len() == 0 { return }
+    let found = access_check(s, access_openings(s.doc.building, changed).view_of(), access_flights(s.doc.building, changed).view_of(), [])
+    for level in changed.items_view() {
+        s.draw.access.insert(level, LevelAccess { stamp: stamps.lookup(level) ?? 0, found: [c.clone() for c in found if c.level == level] })
+    }
+}
+
+priv fn access_refresh(mut s: Studio) {
+    let stamp = access_stamp(s)
+    if stamp == s.draw.access_stamp { return }
+    s.draw.access_stamp = stamp
+    access_sync(mut s)
+    let level = s.cam.level
+    let here: Set<u64> = Set.new()
+    here.insert(level)
+    let found: Vec<hemaform.Clearance> = []
+    if s.library.ghost is .Some(item) {
+        found = access_check(s, access_openings(s.doc.building, here).view_of(), access_flights(s.doc.building, here).view_of(), [item.clone()])
+        found.retain { c => c.level == level }
+    } else if s.draw.access.get_view(level) is .Some(held) {
+        found = [c.clone() for c in held.found]
+    }
+    if s.draw.placing.at is .Some(point) && s.draw.placing.reason == "" {
+        if s.tool == .Door && s.draw.placing.host != 0 {
+            let ghost = try { Option<hemaform.Aperture>.Some(ghost_opening(s, point, s.draw.placing.host)?) } catch { _ => .None }
+            if ghost is .Some(door) { for c in access_check(s, [door], [], []) { found.push(c.clone()) } }
+        }
+        if s.tool == .Stair {
+            let ghost = try { Option<hemaform.Stair>.Some(stair_element(s, point)?) } catch { _ => .None }
+            if ghost is .Some(stair) { for c in access_check(s, [], [stair], []) { found.push(c.clone()) } }
+        }
+    }
+    s.draw.blocked = move found
+}
+
+priv fn access_findings(mut s: Studio, defaults: [hemaform.RuleSet]) -> Vec<hemaform.Finding> {
+    access_sync(mut s)
+    let known: Vec<hemaform.Clearance> = []
+    for level in s.doc.building.levels {
+        if s.draw.access.get_view(level.id) is .Some(held) { for c in held.found { known.push(c.clone()) } }
+    }
+    s.doc.building.findings_built(defaults, s.doc.blocks.view_of(), s.doc.solids.view_of(), move .Some(move known))
+}
+
+priv fn access_labelled(s: Studio, id: u64, x: i64, y: i64) -> bool {
+    for c in s.draw.blocked { if c.id == id && c.x == x && c.y == y { return true } }
+    false
+}
+
+priv fn access_clear(mut s: Studio, id: u64) -> () fails { hemaform.BuildingError } {
+    let writes: Vec<hemaform.FieldWrite> = []
+    for found in s.draw.blocked { if found.id == id && writes.is_empty() { writes = found.writes(s.doc.building) } }
+    if writes.is_empty() { return }
+    let changes: Vec<hemaform.Change> = [hemaform.Change { id: w.at.id, field: w.at.field.clone(), value: w.value } for w in writes]
+    let previous: Vec<i64> = []
+    if !apply_changes(mut s, changes.view_of(), mut previous)? { return }
+    commit(mut s, .Batch { changes: move changes, previous: move previous })
+    s.notices.text = "Door turned"
+}
+
+priv fn access_overlay(s: Studio, mut v: ui.View<Msg>, pane: u64, size: ui.Size) {
+    let cam = pane_camera(s, pane)
+    if cam.mode != .Plan || cam.level != s.cam.level || s.draw.blocked.is_empty() { return }
+    let .Some(f) = sheet_fit(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, size.w, size.h) else { return }
+    let marks: Vec<SheetMark> = []
+    let ink = ui.canvas.StrokeStyle { width: 1.5, ink: paint(STATE_WARN), caps: ui.CAP_DASH, dash_period: 8.0, dash_duty: 0.6 }
+    for found in s.draw.blocked {
+        if found.level != cam.level { continue }
+        for ring in found.area {
+            let shape: Vec<ui.canvas.Pt> = [f.at(p) for p in ring]
+            sheet_ring(mut marks, shape.view_of(), ink)
+        }
+    }
+    let all = marks.view_of()
+    let text = theme_text(mut v, TYPE_CAPTION, ui.FACE_SEMIBOLD, STATE_WARN)
+    let fix = theme_button(mut v, false)
+    v.stack("access", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        v.canvas_static("swept", size) { mut c => sheet_emit(mut c, all, 0, std.num.min(all.len(), ui.canvas.CTX_STROKES)) }
+        let lowest: f32 = 0.0
+        for i in 0..s.draw.blocked.len() {
+            let found = s.draw.blocked[i]
+            if found.level != cam.level { continue }
+            let at = f.screen(found.x, found.y)
+            if at.x < 0.0 || at.y < 0.0 || at.x > size.w || at.y > size.h { continue }
+            let placed = s.doc.building.element(found.id) is .Some(_)
+            let line = if !placed && found.turn is .Some(turn) && turn.flip && !turn.mirror { "${found.line()} · F flips it" } else { found.line() }
+            let offer = if placed && found.id == cam.selected && s.tool == .Navigate && found.turn is .Some(_) { found.hint() } else { "" }
+            let wide = theme_width(mut v, line, TYPE_CAPTION, ui.FACE_SEMIBOLD) + 2.0 * SPACE_M
+                + if offer == "" { 0.0 } else { theme_width(mut v, offer, TYPE_BODY, ui.FACE_MEDIUM) + 3.0 * SPACE_M }
+            let x = std.num.clamp(at.x - wide * 0.5, 4.0, std.num.max(4.0, size.w - wide - 4.0))
+            let y = std.num.max(at.y + 8.0, lowest)
+            lowest = y + ACCESS_PILL + 4.0
+            v.stack_at("note", i, coach_place(x, y)) { mut v =>
+                let card = v.style(ui.Style {
+                    overlay: true, blocks_input: offer != "", bg: .Some(paint(PAINT_PANEL)),
+                    border_w: 1.0, border: .Some(paint(STATE_WARN)), radius: RADIUS_M,
+                })
+                v.row("card", ui.Box { w: .Fixed(wide), h: .Fixed(ACCESS_PILL), align: .Center, gap: SPACE_S, style: card }.with_pad_xy(SPACE_M, 0.0)) { mut v =>
+                    v.text_box("line", line, .Fill, .Hug, text)
+                    if offer != "" {
+                        v.button_box("turn", offer, .Hug, .Fixed(ACCESS_PILL - 4.0), fix, .Access { id: found.id })
+                    }
+                }
+            }
+        }
+    }
+}

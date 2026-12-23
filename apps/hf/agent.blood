@@ -52,7 +52,13 @@ priv struct AgentRun {
     report: str,
     changed: bool,
     look: Option<hemaform.RenderAtmosphere> = .None,
+    refused: str = "",
 }
+
+@derive(Copy)
+priv enum AgentRules { Warn, Hold }
+
+priv const AGENT_SHOWN: u64 = 5
 
 priv struct AgentHost { core: hemaform.ScriptHost, look: Option<hemaform.RenderAtmosphere> = .None, selected: Vec<u64> = [] }
 
@@ -178,15 +184,23 @@ priv fn agent_inputs(text: str) -> Vec<hemaform.Setting> fails { Refusal } {
     out
 }
 
-priv fn agent_advice(line: str) -> str {
-    let text = std.text.strip_prefix(line, "- ") ?? line.clone()
-    text.replace("call set_roof.", "write: roof").replace("place it with add_stair in", "use stair in= with").replace("create a note {level, kind: \"room\", points: [{x, y}], text}.", "write: room \"Name\" x,y")
+priv fn agent_added(before: hemaform.Building, model: hemaform.Building, defaults: [hemaform.RuleSet]) -> Vec<hemaform.Finding> {
+    if model.walls.is_empty() && !model.has_solids() { return [] }
+    let held = before.with_rules_of(model).findings(defaults)
+    [f.clone() for f in model.findings(defaults) if f.waived == "" && !held.any({ h => h.same(f) })]
 }
 
-priv fn agent_problems(b: hemaform.Building) -> Vec<str> {
-    if b.walls.is_empty() { return [] }
-    let report = design_check(b)
-    [line.clone() for line in report.split("\n") if line.starts_with("- ")]
+priv struct AgentLine { required: bool, text: str }
+
+priv fn agent_grouped(found: [hemaform.Finding]) -> Vec<AgentLine> {
+    let out: Vec<AgentLine> = []
+    for group in hemaform.finding_groups(found) {
+        let first = found[group[0]]
+        let text = hemaform.finding_summary(found, group.view_of())
+        if first.required && first.hint != "" && !group.any({ i => found[i].hint != first.hint }) { text.push(". ${first.hint}") }
+        out.push(AgentLine { required: first.required, text: move text })
+    }
+    out
 }
 
 priv fn agent_shape(b: hemaform.Building) -> str {
@@ -196,7 +210,7 @@ priv fn agent_shape(b: hemaform.Building) -> str {
     std.json.encode(shape)
 }
 
-priv fn agent_run(b: hemaform.Building, code: str, keep: str, values: [hemaform.Setting], selected: [u64]) -> AgentRun fails { hemaform.ProgramError } {
+priv fn agent_run(b: hemaform.Building, code: str, keep: str, values: [hemaform.Setting], selected: [u64], defaults: [hemaform.RuleSet], mode: AgentRules, waive: str) -> AgentRun fails { hemaform.ProgramError } {
     let model: hemaform.Building = b.clone()
     let printed: Vec<str> = []
     let warnings: Vec<str> = []
@@ -224,21 +238,43 @@ priv fn agent_run(b: hemaform.Building, code: str, keep: str, values: [hemaform.
     }
     let diff = model.changes_since(b)
     let changed = !diff.is_empty() || std.json.encode(model) != std.json.encode(b)
+    let added: Vec<hemaform.Finding> = if changed && agent_shape(model) != agent_shape(b) { agent_added(b, model, defaults) } else { [] }
+    let broken: Vec<hemaform.Finding> = [f.clone() for f in added if f.required]
+    let refused = ""
+    let reason = std.text.trim(waive)
+    if mode is .Hold && !broken.is_empty() && reason == "" {
+        refused = "Refused, nothing changed: ${broken.len()} new required findings. Fix them, or resend with waive=\"why it stays\"."
+        for line in agent_grouped(broken.view_of()) { refused.push("\n- ${line.text}") }
+    }
     let out: Vec<str> = []
     if !diff.is_empty() { out.push(diff) } else if !changed && look.is_none() && printed.is_empty() { out.push("no changes") }
     for line in printed { out.push(line.clone()) }
     for line in warnings { out.push("warning: $line") }
-    if changed && agent_shape(model) != agent_shape(b) {
-        let before = agent_problems(b)
-        let shown: u64 = 0
-        for line in agent_problems(model) {
-            if before.contains(line) { continue }
-            shown += 1
-            if shown <= 5 { out.push("warning: ${agent_advice(line)}") }
-        }
-        if shown > 5 { out.push("warning: ${shown - 5} more; call check") }
+    let waiving = reason != "" && !broken.is_empty()
+    if waiving {
+        model.waive(broken.view_of(), reason)
+        for line in agent_grouped(broken.view_of()) { out.push("waived: ${line.text}") }
     }
-    AgentRun { model: move model, report: std.text.join(out, "\n"), changed, look: move look }
+    let rest: Vec<hemaform.Finding> = [f.clone() for f in added if !(waiving && f.required)]
+    let lines = agent_grouped(rest.view_of())
+    for i in 0..std.num.min(lines.len(), AGENT_SHOWN) { out.push("${if lines[i].required { "required" } else { "warning" }}: ${lines[i].text}") }
+    if lines.len() > AGENT_SHOWN { out.push("warning: ${lines.len() - AGENT_SHOWN} more; call check") }
+    AgentRun { model: move model, report: std.text.join(out, "\n"), changed, look: move look, refused: move refused }
+}
+
+priv fn agent_rules() -> Vec<hemaform.RuleSet> needs { std.sys.Fs, std.sys.Process } {
+    let paths: Vec<str> = []
+    try {
+        let exe = std.sys.Process.self_path()?
+        paths.push(std.path.join(std.path.parent(exe)?, "rules/general.json"))
+    } catch { std.sys.IoError { .. } | std.NotFound {} => {} }
+    paths.push("rules/general.json")
+    for path in paths {
+        let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed {} => continue }
+        let set = try { std.json.decode<hemaform.RuleSet>(text)? } catch { std.json.Bad { .. } => continue }
+        return [move set]
+    }
+    []
 }
 
 priv fn agent_read(b: hemaform.Building, query: str, selected: [u64]) -> str fails { hemaform.ProgramError } {

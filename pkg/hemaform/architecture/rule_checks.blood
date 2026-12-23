@@ -1,0 +1,591 @@
+namespace hemaform
+
+priv const RULE_HABITABLE: str = "living|bed|kitchen|dining|office|study"
+
+@derive(Copy)
+priv struct RuleLimits { low: Option<f64> = .None, high: Option<f64> = .None }
+
+priv struct RuleBound { unit: str, limits: RuleLimits, name: str, severity: str }
+
+priv struct RuleSpot { level: u64, id: u64, x: f64, y: f64, subject: str }
+
+priv fn rule_matches(filter: str, slug: str) -> bool {
+    if filter == "" { return true }
+    for part in filter.split("|") {
+        let wanted = param_slug(part)
+        if !wanted.is_empty() && slug.contains(wanted) { return true }
+    }
+    false
+}
+
+priv fn rule_number(b: Building, text: str, unit: str) -> Option<f64> fails { ParamError } {
+    let plain: view str = text.trim()
+    if plain == "" { return .None }
+    let direct = try { Option<f64>.Some(std.num.parse_f64(plain)?) } catch { std.Malformed {} => Option<f64>.None }
+    if direct is .Some(number) { return .Some(number) }
+    let d = Driver.build(b.table(), b)
+    let value = d.formula(b, param_canonical(b, text)?)?
+    let number: f64 = match value {
+        .Distance(v) => if unit == "mm" { v.um.to_f64() / 1000.0 } else { fail .Invalid { message: "expected ${unit}, got a length" } },
+        .Surface(v) => if unit == "m2" { v.um2.to_f64() / 1000000000000.0 } else { fail .Invalid { message: "expected ${unit}, got an area" } },
+        .Number(v) => v.to_f64() / 1000000.0,
+        .Angle(_) | .Flag(_) => fail .Invalid { message: "expected a number" },
+    }
+    .Some(number)
+}
+
+priv fn rule_outside(limits: RuleLimits, value: f64) -> Option<(f64, bool)> {
+    if limits.low is .Some(low) && value < low - 0.0005 { return .Some((low, true)) }
+    if limits.high is .Some(high) && value > high + 0.0005 { return .Some((high, false)) }
+    .None
+}
+
+priv fn rule_new(bound: RuleBound, measured: f64, limit: f64, message: str, move spot: RuleSpot) -> Finding {
+    let RuleSpot { level, id, x, y, subject } = move spot
+    Finding {
+        rule: "", check: "", name: bound.name.clone(), subject: move subject, required: bound.severity != "advice", level, id,
+        x: x.round().to_i64(), y: y.round().to_i64(), measured, limit, message: message.clone(),
+    }
+}
+
+priv fn rule_report(mut out: Vec<Finding>, rule: Rule, bound: RuleBound, value: f64, move spot: RuleSpot) -> bool {
+    let .Some((limit, short)) = rule_outside(bound.limits, value) else { return false }
+    let side = if short { "below" } else { "above" }
+    let message = "${spot.subject}: ${rule_value(bound.unit, value)}, $side ${rule_value(bound.unit, limit)}"
+    let found = rule_new(bound, value, limit, message, move spot)
+    found.check = rule.check.clone()
+    out.push(move found)
+    true
+}
+
+priv fn rule_tally(mut out: Vec<Finding>, rule: Rule, bound: RuleBound, count: u64, move spot: RuleSpot) {
+    let value = count.to_f64()
+    let .Some((limit, short)) = rule_outside(bound.limits, value) else { return }
+    let bounds = if short { "at least" } else { "at most" }
+    let message = if count == 0 && limit == 1.0 { "${spot.subject}: ${rule.name}" } else { "${spot.subject}: ${rule.name}, $count, $bounds ${rule_value("count", limit)}" }
+    let found = rule_new(bound, value, limit, message, move spot)
+    found.check = rule.check.clone()
+    out.push(move found)
+}
+
+priv fn rule_flag(mut out: Vec<Finding>, rule: Rule, bound: RuleBound, move spot: RuleSpot) {
+    let found = rule_new(bound, 1.0, 0.0, "${spot.subject}: ${rule.name}", move spot)
+    found.check = rule.check.clone()
+    out.push(move found)
+}
+
+priv fn rule_room_picked(rule: Rule, room: RuleRoom) -> bool {
+    if rule.room != "" && (room.name == "" || !rule_matches(rule.room, room.slug)) { return false }
+    if rule.use != "" && !rule_uses(room.uses.view_of(), rule.use) { return false }
+    if rule.where is .Some(w) {
+        if w.except != "" && rule_uses(room.uses.view_of(), w.except) { return false }
+        if (w.level == "ground" && room.upper) || (w.level == "upper" && !room.upper) { return false }
+    }
+    true
+}
+
+priv fn rule_room_spot(room: RuleRoom) -> RuleSpot {
+    RuleSpot { level: room.level, id: room.note, x: room.shape.label.x, y: room.shape.label.y, subject: if room.name == "" { "Unnamed room" } else { room.name.clone() } }
+}
+
+priv fn rule_door_spot(b: Building, door: RuleDoor) -> RuleSpot {
+    let a = b.openings[door.index]
+    let subject = if a.sill == 0 { "Door ${a.id}" } else { "Window ${a.id}" }
+    RuleSpot { level: door.at.level, id: a.id, x: door.at.x, y: door.at.y, subject }
+}
+
+priv fn rule_opening_picked(b: Building, scene: RuleScene, rule: Rule, door: RuleDoor, ground: Option<Level>) -> bool {
+    let a = b.openings[door.index]
+    let w = rule.where ?? Subject {}
+    let exterior = (door.one == RULE_OUTSIDE) != (door.two == RULE_OUTSIDE)
+    let base = if ground is .Some(level) { level.elevation } else { 0 }
+    let upper = door.elevation > base
+    match w.kind {
+        "entrance" => if !exterior || !(ground is .Some(level) && level.id == door.at.level) { return false },
+        "exterior" => if !exterior { return false },
+        "interior" => if door.one == RULE_OUTSIDE || door.two == RULE_OUTSIDE || door.one == door.two { return false },
+        "blind" => if door.one != door.two { return false },
+        "upper_exterior" => if !exterior || !upper { return false },
+        "glazed" => if a.sill == 0 && !a.sliding() { return false },
+        "hinged" => if !exterior || a.sliding() || !(ground is .Some(level) && level.id == door.at.level) { return false },
+        _ => {},
+    }
+    if w.level == "ground" && upper { return false }
+    if w.level == "upper" && !upper { return false }
+    if w.min_width is .Some(least) && a.width < least { return false }
+    if w.min_height is .Some(least) && a.height < least { return false }
+    if w.min_area is .Some(least) && a.width * a.height < least * 100 { return false }
+    if w.max_sill is .Some(most) && a.sill > most { return false }
+    if w.above is .Some(least) && door.elevation - base + a.sill <= least { return false }
+    if w.operable == .Some(true) && !b.window_opens(a) { return false }
+    if w.except != "" && (rule_side_uses(scene, door.one, w.except) || rule_side_uses(scene, door.two, w.except)) { return false }
+    if rule.use != "" {
+        let one = rule_side_uses(scene, door.one, rule.use)
+        let two = rule_side_uses(scene, door.two, rule.use)
+        if !one && !two { return false }
+        if w.to != "" && !((one && rule_side_uses(scene, door.two, w.to)) || (two && rule_side_uses(scene, door.one, w.to))) { return false }
+    }
+    true
+}
+
+priv fn rule_floor_levels(scene: RuleScene, rule: Rule) -> Vec<(u64, f64, f64)> {
+    let having = if rule.where is .Some(w) { w.having.clone() } else { "" }
+    let out: Vec<(u64, f64, f64)> = []
+    for room in scene.rooms {
+        if having != "" && !rule_uses(room.uses.view_of(), having) { continue }
+        let known = false
+        for (level, _, _) in out { if level == room.level { known = true } }
+        if !known { out.push((room.level, room.shape.label.x, room.shape.label.y)) }
+    }
+    out
+}
+
+priv fn rule_scopes(b: Building, mut scene: RuleScene, rule: Rule) -> Vec<RuleSpot> {
+    rule_prepare_rooms(b, mut scene)
+    let out: Vec<RuleSpot> = []
+    let floors = rule_floor_levels(scene, rule)
+    let levelled = rule.where is .Some(w) && w.scope == "level"
+    for (level, x, y) in floors {
+        out.push(RuleSpot { level, id: if levelled { level } else { 0 }, x, y, subject: if levelled { b.level_title(level) } else { "Building" } })
+        if !levelled { break }
+    }
+    if out.is_empty() && !levelled && (rule.where is .None || rule.where is .Some(w) && w.having == "") {
+        out.push(RuleSpot { level: 0, id: 0, x: 0.0, y: 0.0, subject: "Building" })
+    }
+    out
+}
+
+priv fn rule_counted(b: Building, mut scene: RuleScene, rule: Rule) -> Vec<bool> {
+    let w = rule.where ?? Subject {}
+    let private = if w.per == "" { "bedroom" } else { w.per.clone() }
+    let through: Vec<u64> = if w.max_through is .Some(_) { rule_crossings(b, mut scene, private) } else { [] }
+    let out: Vec<bool> = []
+    for i in 0..scene.rooms.len() {
+        let room = scene.rooms.view_of()[i]
+        let fits = rule_room_picked(rule, room)
+            && (w.min_turn is .None || (w.min_turn is .Some(least) && rule_turn(room) >= least.to_f64()))
+            && (w.max_through is .None || (w.max_through is .Some(most) && through[i] <= most))
+        out.push(fits)
+    }
+    out
+}
+
+priv fn rule_on_rooms(b: Building, mut scene: RuleScene, rule: Rule, bound: RuleBound, mut out: Vec<Finding>) {
+    rule_prepare_rooms(b, mut scene)
+    let through = if rule.where is .Some(w) && w.per != "" { w.per.clone() } else { "" }
+    let dist: Vec<u64> = if rule.check == "room_through" { rule_crossings(b, mut scene, through) } else if rule.check == "room_reach" { rule_crossings(b, mut scene, "") } else { [] }
+    for i in 0..scene.rooms.len() {
+        let room = scene.rooms.view_of()[i]
+        if !rule_room_picked(rule, room) { continue }
+        let r = room.extent
+        match rule.check {
+            "room_width" | "room_area" => {
+                let value = if rule.check == "room_area" { room.shape.area.to_f64() / 1000000.0 } else { (r[2] - r[0]).min(r[3] - r[1]) }
+                if rule_report(mut out, rule, bound, value, rule_room_spot(room)) {
+                    out[out.len() - 1].hint = "Move a wall or edit the parameter that sizes this room"
+                }
+            },
+            "room_length" => { let _ = rule_report(mut out, rule, bound, (r[2] - r[0]).max(r[3] - r[1]), rule_room_spot(room)) },
+            "room_height" => {
+                let space = b.room_space(room.level, room.shape.clone())
+                let _ = rule_report(mut out, rule, bound, space.volume.to_f64() / room.shape.area.to_f64(), rule_room_spot(room))
+            },
+            "room_turn" => { let _ = rule_report(mut out, rule, bound, rule_turn(room), rule_room_spot(room)) },
+            "room_named" => rule_tally(mut out, rule, bound, if room.name == "" { 0 } else { 1 }, rule_room_spot(room)),
+            "room_reach" => rule_tally(mut out, rule, bound, if dist[i] == RULE_OUTSIDE { 0 } else { 1 }, rule_room_spot(room)),
+            "room_through" => if dist[i] != RULE_OUTSIDE { let _ = rule_report(mut out, rule, bound, dist[i].to_f64(), rule_room_spot(room)) },
+            _ => {},
+        }
+    }
+}
+
+priv fn rule_on_room_openings(b: Building, mut scene: RuleScene, rule: Rule, bound: RuleBound, mut out: Vec<Finding>) {
+    rule_prepare_openings(b, mut scene)
+    let ground = rule_ground(b)
+    let w = rule.where ?? Subject {}
+    let filter = Rule { name: "", check: "", where: .Some(Subject { kind: if w.kind == "" { "exterior" } else { w.kind.clone() }, min_width: w.min_width, min_height: w.min_height, min_area: w.min_area, max_sill: w.max_sill, operable: w.operable }) }
+    for i in 0..scene.rooms.len() {
+        let room = scene.rooms.view_of()[i]
+        if !rule_room_picked(rule, room) { continue }
+        let count: u64 = 0
+        for door in scene.openings {
+            if door.one != i && door.two != i { continue }
+            if (door.one == RULE_OUTSIDE || door.two == RULE_OUTSIDE) && rule_opening_picked(b, scene, filter, door, ground) { count += 1 }
+        }
+        rule_tally(mut out, rule, bound, count, rule_room_spot(room))
+    }
+}
+
+priv fn rule_on_counts(b: Building, mut scene: RuleScene, rule: Rule, bound: RuleBound, mut out: Vec<Finding>) {
+    let scopes = rule_scopes(b, mut scene, rule)
+    let levelled = rule.where is .Some(w) && w.scope == "level"
+    let fits = rule_counted(b, mut scene, rule)
+    let per = if rule.where is .Some(w) { w.per.clone() } else { "" }
+    for scope in move scopes {
+        let count: u64 = 0
+        let divisor: u64 = 0
+        for i in 0..scene.rooms.len() {
+            let room = scene.rooms.view_of()[i]
+            if levelled && room.level != scope.level { continue }
+            if fits[i] { count += 1 }
+            if per != "" && rule_uses(room.uses.view_of(), per) { divisor += 1 }
+        }
+        if rule.check == "room_per" {
+            if count > 0 { let _ = rule_report(mut out, rule, bound, count.to_f64() / std.num.max(divisor, 1).to_f64(), move scope) }
+        } else if bound.limits.high is .Some(most) && most == 0.0 {
+            for i in 0..scene.rooms.len() {
+                let room = scene.rooms.view_of()[i]
+                if fits[i] && (!levelled || room.level == scope.level) { rule_flag(mut out, rule, bound, rule_room_spot(room)) }
+            }
+        } else {
+            rule_tally(mut out, rule, bound, count, move scope)
+        }
+    }
+}
+
+priv fn rule_on_share(b: Building, mut scene: RuleScene, rule: Rule, bound: RuleBound, mut out: Vec<Finding>) {
+    rule_prepare_rooms(b, mut scene)
+    for (level, x, y) in rule_floor_levels(scene, rule) {
+        let all: f64 = 0.0
+        let picked: f64 = 0.0
+        for room in scene.rooms {
+            if room.level != level { continue }
+            all += room.shape.area.to_f64()
+            if rule_room_picked(rule, room) { picked += room.shape.area.to_f64() }
+        }
+        if all > 0.0 {
+            let _ = rule_report(mut out, rule, bound, picked * 100.0 / all, RuleSpot { level, id: level, x, y, subject: b.level_title(level) })
+        }
+    }
+}
+
+priv fn rule_on_openings(b: Building, mut scene: RuleScene, rule: Rule, bound: RuleBound, mut out: Vec<Finding>) {
+    rule_prepare_openings(b, mut scene)
+    let ground = rule_ground(b)
+    let windows = rule.check.starts_with("window_")
+    let counting = rule.check == "door_count" || rule.check == "window_count"
+    let w = rule.where ?? Subject {}
+    let count: u64 = 0
+    let ring: Vec<P2> = if rule.check == "window_setback" && b.terrain is .Some(terrain) { [P2 { x: p.x.to_f64(), y: p.y.to_f64() } for p in terrain.boundary] } else { [] }
+    let sized = w.min_width is .Some(_) || w.min_height is .Some(_) || w.min_area is .Some(_)
+    let candidates = !sized
+    if sized && counting {
+        let unsized = Rule { name: "", check: "", use: rule.use.clone(), where: .Some(Subject { kind: w.kind.clone(), to: w.to.clone(), except: w.except.clone(), level: w.level.clone() }) }
+        for door in scene.openings {
+            if (b.openings[door.index].sill > 0) == windows && rule_opening_picked(b, scene, unsized, door, ground) { candidates = true }
+        }
+    }
+    for door in scene.openings {
+        let a = b.openings[door.index]
+        if rule.check == "window_setback" {
+            if ring.len() < 3 || (door.one == RULE_OUTSIDE) == (door.two == RULE_OUTSIDE) { continue }
+        } else if (a.sill > 0) != windows { continue }
+        if !rule_opening_picked(b, scene, rule, door, ground) { continue }
+        if w.guardable == .Some(true) && bound.limits.low is .Some(least) && b.window_guarded(a, least.round().to_i64() - a.sill) { continue }
+        match rule.check {
+            "door_width" => if rule_report(mut out, rule, bound, a.width.to_f64(), rule_door_spot(b, door)) {
+                let least = out[out.len() - 1].limit.round().to_i64()
+                out[out.len() - 1].hint = "Set the width to $least mm"
+                out[out.len() - 1].fix = [FieldWrite { at: FieldRef { id: a.id, field: "width" }, value: least, was: a.width }]
+            },
+            "door_height" => { let _ = rule_report(mut out, rule, bound, a.height.to_f64(), rule_door_spot(b, door)) },
+            "window_sill" => { let _ = rule_report(mut out, rule, bound, a.sill.to_f64(), rule_door_spot(b, door)) },
+            "window_setback" => {
+                let toward: f64 = if door.one == RULE_OUTSIDE { 1.0 } else { -1.0 }
+                let face = P2 { x: door.at.x + door.at.nx * door.at.half * toward, y: door.at.y + door.at.ny * door.at.half * toward }
+                let far = if !ring_contains(ring.view_of(), face) { 0.0 } else {
+                    if rule_ray(face, door.at.nx * toward, door.at.ny * toward, ring.view_of()) is .Some(found) { found } else { continue }
+                }
+                let _ = rule_report(mut out, rule, bound, far, rule_door_spot(b, door))
+            },
+            _ => if counting {
+                count += 1
+                if bound.limits.high is .Some(most) && most == 0.0 { rule_flag(mut out, rule, bound, rule_door_spot(b, door)) }
+            },
+        }
+    }
+    if counting && candidates && !(bound.limits.high is .Some(most) && most == 0.0) {
+        rule_prepare_rooms(b, mut scene)
+        let x: f64 = if scene.rooms.is_empty() { 0.0 } else { scene.rooms[0].shape.label.x }
+        let y: f64 = if scene.rooms.is_empty() { 0.0 } else { scene.rooms[0].shape.label.y }
+        let level: u64 = if ground is .Some(found) { found.id } else { 0 }
+        if !scene.rooms.is_empty() { rule_tally(mut out, rule, bound, count, RuleSpot { level, id: 0, x, y, subject: "Building" }) }
+    }
+}
+
+priv fn rule_on_glazing(b: Building, mut scene: RuleScene, rule: Rule, bound: RuleBound, mut out: Vec<Finding>) {
+    rule_prepare_openings(b, mut scene)
+    let kind = if rule.where is .Some(w) { w.kind.clone() } else { "" }
+    let every = kind == "opening"
+    let exterior = every || kind == "exterior"
+    for i in 0..scene.rooms.len() {
+        let room = scene.rooms.view_of()[i]
+        if room.name == "" { continue }
+        if rule.use == "" && rule.room == "" { if !rule_matches(RULE_HABITABLE, room.slug) { continue } }
+        else if !rule_room_picked(rule, room) { continue }
+        let glass: f64 = 0.0
+        let widest: Option<u64> = .None
+        for door in scene.openings {
+            let a = b.openings[door.index]
+            if (!every && a.sill == 0 && !a.sliding()) || (door.one != i && door.two != i) { continue }
+            if every && !b.window_opens(a) { continue }
+            if exterior && door.one != RULE_OUTSIDE && door.two != RULE_OUTSIDE { continue }
+            glass += a.width.to_f64() * a.height.to_f64()
+            if widest is .None || (widest is .Some(k) && b.openings[k].width < a.width) { widest = .Some(door.index) }
+        }
+        let spot = rule_room_spot(room)
+        if widest is .Some(k) { spot.id = b.openings[k].id }
+        if !rule_report(mut out, rule, bound, glass * 100.0 / room.shape.area.to_f64(), move spot) { continue }
+        let at = out.len() - 1
+        out[at].id = if widest is .Some(k) { b.openings[k].id } else { room.note }
+        let short = out[at].measured < out[at].limit
+        if short && widest is .Some(k) {
+            let a = b.openings[k]
+            let missing = out[at].limit / 100.0 * room.shape.area.to_f64() - glass
+            let width = a.width + (missing / a.height.to_f64() / 50.0).ceil().to_i64() * 50
+            out[at].hint = "Widen window ${a.id} to $width mm"
+            out[at].fix = [FieldWrite { at: FieldRef { id: a.id, field: "width" }, value: width, was: a.width }]
+        } else {
+            out[at].hint = if short { "Add a window to an outside wall of this room" } else { "Reduce the glazing" }
+        }
+    }
+}
+
+priv fn rule_on_stairs(b: Building, mut scene: RuleScene, rule: Rule, bound: RuleBound, mut out: Vec<Finding>) {
+    let .Some(stairs) = b.stairs else { return }
+    if rule.check == "stair_ends" { rule_prepare_rooms(b, mut scene) }
+    for s in stairs {
+        let low: i64 = 0
+        let high: i64 = 0
+        for level in b.levels {
+            if level.id == s.level { low = level.elevation }
+            if level.id == s.upper { high = level.elevation }
+        }
+        if s.risers <= 0 || high <= low { continue }
+        let riser = (high - low).to_f64() / s.risers.to_f64()
+        let treads: i64 = 0
+        if rule.check == "stair_flight" || rule.check == "stair_rise" {
+            for run in stair_layout(s).runs { treads = std.num.max(treads, run.count) }
+        }
+        let spot = RuleSpot { level: s.level, id: s.id, x: s.x.to_f64() + s.width.to_f64() * 0.5, y: s.y.to_f64(), subject: "Stair ${s.id}" }
+        if rule.check == "stair_ends" {
+            let (foot, head) = rule_stair_points(s)
+            let count: u64 = (if rule_room_at(scene, s.level, foot) != RULE_OUTSIDE { 1 } else { 0 })
+                + (if rule_room_at(scene, s.upper, head) != RULE_OUTSIDE { 1 } else { 0 })
+            rule_tally(mut out, rule, bound, count, move spot)
+            continue
+        }
+        let value: f64 = match rule.check {
+            "stair_width" => s.width.to_f64(),
+            "stair_riser" => riser,
+            "stair_going" => s.going.to_f64(),
+            "stair_flight" => treads.to_f64(),
+            "stair_rise" => (treads + 1).to_f64() * riser,
+            _ => 2.0 * riser + s.going.to_f64(),
+        }
+        if !rule_report(mut out, rule, bound, value, move spot) { continue }
+        let at = out.len() - 1
+        let limit = out[at].limit
+        let short = value < limit
+        if rule.check == "stair_riser" && !short && limit > 0.0 {
+            let risers = ((high - low).to_f64() / limit).ceil().to_i64()
+            out[at].hint = "Use $risers risers"
+            out[at].fix = [FieldWrite { at: FieldRef { id: s.id, field: "risers" }, value: risers, was: s.risers }]
+        } else if rule.check == "stair_going" || rule.check == "stair_comfort" {
+            let going = if rule.check == "stair_going" { limit } else { (limit - 2.0 * riser).ceil() }
+            let next = going.round().to_i64()
+            out[at].hint = "Set the going to $next mm"
+            out[at].fix = [FieldWrite { at: FieldRef { id: s.id, field: "going" }, value: next, was: s.going }]
+        } else if rule.check == "stair_width" && short {
+            let next = limit.round().to_i64()
+            out[at].hint = "Set the width to $next mm"
+            out[at].fix = [FieldWrite { at: FieldRef { id: s.id, field: "width" }, value: next, was: s.width }]
+        }
+    }
+}
+
+priv fn rule_ramp(rule: Rule, bound: RuleBound, id: u64, level: u64, shape: Option<SlabShape>, extent: [f64; 4], mut out: Vec<Finding>) {
+    let .Some(s) = shape else { return }
+    let rx = (s.rise_x ?? 0).to_f64()
+    let ry = (s.rise_y ?? 0).to_f64()
+    if rx == 0.0 && ry == 0.0 { return }
+    let slope = (rx * rx + ry * ry).sqrt() / 10.0
+    let wide = extent[2] - extent[0]
+    let deep = extent[3] - extent[1]
+    let value = match rule.check {
+        "ramp_slope" => slope,
+        "ramp_width" => if rx.abs() >= ry.abs() { deep } else { wide },
+        _ => (rx.abs() * wide + ry.abs() * deep) / 1000.0,
+    }
+    let _ = rule_report(mut out, rule, bound, value, RuleSpot { level, id, x: (extent[0] + extent[2]) * 0.5, y: (extent[1] + extent[3]) * 0.5, subject: "Ramp $id" })
+}
+
+priv fn rule_on_ramps(b: Building, rule: Rule, bound: RuleBound, mut out: Vec<Finding>) {
+    for p in b.plates {
+        if p.roof { continue }
+        rule_ramp(rule, bound, p.id, p.level, p.shape, [p.x.to_f64(), p.y.to_f64(), (p.x + p.width).to_f64(), (p.y + p.depth).to_f64()], mut out)
+    }
+    if b.outlines is .Some(plates) {
+        for p in plates {
+            if p.roof || p.points.is_empty() { continue }
+            let ring: Vec<P2> = [P2 { x: q.x.to_f64(), y: q.y.to_f64() } for q in p.points]
+            rule_ramp(rule, bound, p.id, p.level, p.shape, rule_extent(ring.view_of()), mut out)
+        }
+    }
+}
+
+priv fn rule_on_clearance(b: Building, mut scene: RuleScene, rule: Rule, bound: RuleBound, mut out: Vec<Finding>) {
+    rule_prepare_rooms(b, mut scene)
+    let beams = rule.check == "beam_height"
+    for level in b.levels {
+        let used = false
+        let cx: f64 = 0.0
+        let cy: f64 = 0.0
+        for room in scene.rooms {
+            if room.level != level.id || used { continue }
+            used = true
+            cx = room.shape.label.x
+            cy = room.shape.label.y
+        }
+        if used && !beams {
+            let (clear, under_slab) = rule_storey_clear(b, level)
+            let spot = RuleSpot { level: level.id, id: level.id, x: cx, y: cy, subject: "${b.level_title(level.id)} clear height" }
+            if rule_report(mut out, rule, bound, clear.to_f64(), move spot) {
+                let at = out.len() - 1
+                if out[at].measured < out[at].limit && !under_slab {
+                    let height = out[at].limit.round().to_i64()
+                    out[at].hint = "Raise the level height to $height mm"
+                    out[at].fix = [FieldWrite { at: FieldRef { id: level.id, field: "height" }, value: height, was: level.height }]
+                } else {
+                    out[at].hint = "Raise the level above"
+                }
+            }
+        }
+        if b.members is .Some(parts) {
+            for m in parts {
+                if m.level != level.id || m.kind != "beam" { continue }
+                let under = (m.z - level.elevation).to_f64()
+                if under <= 0.0 || !(bound.limits.low is .Some(least) && under < least - 0.0005) { continue }
+                let spot = RuleSpot { level: level.id, id: m.id, x: m.x.to_f64() + m.dx.to_f64() * 0.5, y: m.y.to_f64() + m.dy.to_f64() * 0.5, subject: "Beam ${m.id}" }
+                if rule_report(mut out, rule, bound, under, move spot) { out[out.len() - 1].hint = "Raise the beam or make it shallower" }
+            }
+        }
+    }
+}
+
+priv fn rule_on_setback(b: Building, rule: Rule, bound: RuleBound, mut out: Vec<Finding>) {
+    let .Some(terrain) = b.terrain else { return }
+    if terrain.boundary.len() < 3 { return }
+    let ring: Vec<P2> = [P2 { x: p.x.to_f64(), y: p.y.to_f64() } for p in terrain.boundary]
+    let floor = bound.limits.low ?? terrain.setback.to_f64()
+    if floor <= 0.0 { return }
+    let held = RuleBound { unit: bound.unit.clone(), limits: RuleLimits { low: .Some(floor) }, name: bound.name.clone(), severity: bound.severity.clone() }
+    let bounds: Vec<Vec<P2>> = [ring.clone()]
+    let cursor: u64 = 0
+    for p in b.placed() {
+        let outer = p.element is .Wall(_) || p.element is .Angled(_)
+        if !outer { continue }
+        let id = p.element.id()
+        let worst = f64.MAX
+        let at = P2 { x: 0.0, y: 0.0 }
+        for point in b.ring_of(p.element, mut cursor) {
+            let near = f64.MAX
+            for i in 0..ring.len() { near = near.min(rule_segment(point, ring[i], ring[(i + 1) % ring.len()])) }
+            if !rings_contain(bounds.view_of(), point) { near = -near }
+            if near < worst { worst = near; at = point }
+        }
+        if worst < floor - 0.5 {
+            let spot = RuleSpot { level: b.level_of(id) ?? 0, id, x: at.x, y: at.y, subject: "Wall $id setback" }
+            if rule_report(mut out, rule, held, worst, move spot) { out[out.len() - 1].hint = "Move the wall away from the boundary" }
+        }
+    }
+}
+
+priv fn rule_on_roof(b: Building, mut scene: RuleScene, rule: Rule, bound: RuleBound, mut out: Vec<Finding>) {
+    rule_prepare_rooms(b, mut scene)
+    let top: Option<Level> = .None
+    for level in b.levels {
+        if !scene.rooms.any({ room => room.level == level.id }) { continue }
+        if top is .Some(best) && best.elevation >= level.elevation { continue }
+        top = .Some(level)
+    }
+    let .Some(level) = top else { return }
+    let roofed = b.plates.any({ p => p.roof && p.level == level.id })
+    if b.pitched is .Some(roofs) { for r in roofs { if r.level == level.id { roofed = true } } }
+    if b.outlines is .Some(plates) { for p in plates { if p.roof && p.level == level.id { roofed = true } } }
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    for room in scene.rooms { if room.level == level.id { x = room.shape.label.x; y = room.shape.label.y; break } }
+    rule_tally(mut out, rule, bound, if roofed { 1 } else { 0 }, RuleSpot { level: level.id, id: level.id, x, y, subject: b.level_title(level.id) })
+}
+
+priv fn rule_on_objects(b: Building, rule: Rule, bound: RuleBound, blocks: [Block], solids: [Solid], mut out: Vec<Finding>) {
+    let .Some(items) = b.objects else { return }
+    let planted: Map<u64, bool> = Map.new()
+    for item in items { planted.insert(item.id, plant_item(item.kind)) }
+    for item in items {
+        let plant = plant_item(item.kind)
+        for found in item_overlaps(b, item, blocks, solids) {
+            if planted.lookup(found) is .Some(other) && ((plant && other) || found < item.id) { continue }
+            let spot = RuleSpot { level: item.level, id: item.id, x: item.x.to_f64(), y: item.y.to_f64(), subject: "${item.kind} ${item.id} overlaps $found" }
+            rule_flag(mut out, rule, bound, move spot)
+            break
+        }
+    }
+}
+
+priv fn rule_on_clearances(b: Building, mut scene: RuleScene, rule: Rule, bound: RuleBound, blocks: [Block], solids: [Solid], mut out: Vec<Finding>) {
+    let doors: Vec<Aperture> = []
+    let stairs: Vec<Stair> = []
+    let swinging = rule.check == "door_swing"
+    if swinging && rule.use == "" && rule.where is .None { for a in b.openings { doors.push(a) } }
+    else if swinging {
+        rule_prepare_openings(b, mut scene)
+        let ground = rule_ground(b)
+        for door in scene.openings { if rule_opening_picked(b, scene, rule, door, ground) { doors.push(b.openings[door.index]) } }
+    } else if b.stairs is .Some(held) {
+        for s in held { stairs.push(s) }
+    }
+    let need = if swinging { bound.limits.low ?? DOOR_OPENS } else { DOOR_OPENS }
+    let depth: i64 = if !swinging && bound.limits.low is .Some(low) { low.round().to_i64() } else { 0 }
+    let held = bound.limits.low is .None && rule.use == "" && rule.where is .None
+    let measured: Vec<Clearance> = if held && scene.cleared is .Some(known) { [c.clone() for c in known if c.stair != swinging] }
+        else { b.clearances(blocks, solids, doors.view_of(), stairs.view_of(), [], need, depth) }
+    for found in measured {
+        let subject = if found.stair { "Stair ${found.id}" } else { "Door ${found.id}" }
+        let spot = RuleSpot { level: found.level, id: found.id, x: found.x.to_f64(), y: found.y.to_f64(), subject: move subject }
+        let message = "${spot.subject}: ${found.line()}"
+        let made = rule_new(bound, found.measured, found.limit, message, move spot)
+        made.check = rule.check.clone()
+        made.hint = found.hint()
+        made.fix = found.writes(b)
+        out.push(move made)
+    }
+}
+
+priv fn rule_one(b: Building, mut scene: RuleScene, rule: Rule, blocks: [Block], solids: [Solid], mut out: Vec<Finding>) -> () fails { ParamError } {
+    let unit = rule_check_unit(rule.check)
+    if unit == "" { fail .Invalid { message: "unknown check ${rule.check}" } }
+    let limits = RuleLimits { low: rule_number(b, rule.min, unit)?, high: rule_number(b, rule.max, unit)? }
+    if limits.low is .None && limits.high is .None && rule.check != "setback" && rule.check != "door_swing" && rule.check != "stair_access" { return }
+    let bound = RuleBound { unit: move unit, limits, name: rule.name.clone(), severity: rule.severity.clone() }
+    match rule.check {
+        "room_width" | "room_length" | "room_area" | "room_height" | "room_turn" | "room_named" | "room_reach" | "room_through" =>
+            rule_on_rooms(b, mut scene, rule, bound, mut out),
+        "room_openings" => rule_on_room_openings(b, mut scene, rule, bound, mut out),
+        "room_count" | "room_per" => rule_on_counts(b, mut scene, rule, bound, mut out),
+        "area_share" => rule_on_share(b, mut scene, rule, bound, mut out),
+        "window_ratio" => rule_on_glazing(b, mut scene, rule, bound, mut out),
+        "window_sill" | "window_setback" | "window_count" | "door_width" | "door_height" | "door_count" =>
+            rule_on_openings(b, mut scene, rule, bound, mut out),
+        "stair_width" | "stair_riser" | "stair_going" | "stair_comfort" | "stair_flight" | "stair_rise" | "stair_ends" =>
+            rule_on_stairs(b, mut scene, rule, bound, mut out),
+        "ramp_slope" | "ramp_width" | "ramp_rise" => rule_on_ramps(b, rule, bound, mut out),
+        "headroom" | "beam_height" => rule_on_clearance(b, mut scene, rule, bound, mut out),
+        "setback" => rule_on_setback(b, rule, bound, mut out),
+        "level_roof" => rule_on_roof(b, mut scene, rule, bound, mut out),
+        "object_overlaps" => rule_on_objects(b, rule, bound, blocks, solids, mut out),
+        "door_swing" | "stair_access" => rule_on_clearances(b, mut scene, rule, bound, blocks, solids, mut out),
+        _ => {},
+    }
+}
