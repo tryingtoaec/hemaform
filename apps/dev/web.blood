@@ -1,0 +1,233 @@
+namespace dev
+
+priv const WEB_TARGET: str = "wasm32-unknown-unknown"
+priv const HOST_USES: [str; 9] = ["std.sys.", "std.r#test", "std.test.", "std.os.", "std.perf", "std.sync.", "std.tasks.PoolTasks", "ref_load", "ref_collect"]
+
+priv const RUNNER: str = r##"const fs = require('fs')
+const [wasm, list] = process.argv.slice(2)
+const engine = new WebAssembly.Module(fs.readFileSync(wasm))
+let picked = 0
+let passed = 0
+for (const line of fs.readFileSync(list, 'utf8').split('\n')) {
+  if (!line) continue
+  const [id, name] = line.split('\t')
+  picked++
+  const tests = new WebAssembly.Instance(engine, {}).exports
+  tests.__wasm_call_ctors()
+  try {
+    if (tests[id]() === 1) passed++
+    else console.log('FAILED under wasm: ' + name)
+  } catch (error) {
+    console.log('FAILED under wasm: ' + name + ': ' + error.message)
+  }
+}
+console.log('picked=' + picked + ' passed=' + passed + ' failed=' + (picked - passed))
+"##
+
+priv fn portable(p: Paths, source: str, name: str, roots: [str]) -> Lane needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = lane_dir(p, name)
+    let lock = lock_file("$dir.lock")?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    let keep: Set<str> = Set.new()
+    for rel in source_files(source)? {
+        let wanted = false
+        for root in roots { if rel.starts_with(root) { wanted = true } }
+        if !wanted { continue }
+        let from = if rel == "pkg/hemaform/compute/lanes.blood" { "pkg/hemaform/compute/lanes.serial" } else { rel.clone() }
+        let bytes = std.sys.Fs.read("$source/$from")?
+        let _ = put("$dir/$rel", bytes.view_of())?
+        let _ = keep.insert(rel.clone())
+    }
+    let workspace = std.bytes.of_str("Workspace { members: [\"pkg/*\", \"apps/*\"] }\n")
+    let _ = put("$dir/workspace.blood", workspace.view_of())?
+    for folder in ["pkg", "apps"] {
+        if !there("$dir/$folder") { continue }
+        let present: Vec<str> = []
+        walk("$dir/$folder", "", [], mut present)?
+        for rel in present { if !keep.contains("$folder/$rel") { std.sys.Fs.remove("$dir/$folder/$rel")? } }
+    }
+    Lane { dir, lock: move lock }
+}
+
+priv fn pack(from: [u8], to: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let packed = std.compress.deflate.deflate_level(from, 9)
+    write_file(to, packed.view_of())?
+    packed.len()
+}
+
+priv fn web_page(model: str, scene: bool) -> str {
+    let name = std.json.encode(model).replace("<", "\\u003c")
+    PAGE.replace("name: MODEL_NAME, scene: HAS_SCENE", "name: $name, scene: $scene")
+}
+
+priv fn kilobytes(bytes: u64) -> str { "${(bytes + 500) / 1000} KB" }
+
+priv fn build_web(p: Paths, rev: str, model: str, out: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let started = now_ms()
+    let source = if rev == "" { p.tree.clone() } else { export_revision(p, rev)? }
+    if !there("$source/apps/web/package.blood") { stop<()>("apps/web is not in ${if rev == "" { "the working folder" } else { rev.clone() }}; use --wip")? }
+    let chosen = if model == "" { "$source/examples/umbral.json" } else { std.path.resolve(model)? }
+    let folder = if out == "" { "${p.tree}/dist/web" } else if out.starts_with("/") { out.clone() } else { std.path.join(std.path.resolve(".")?, out) }
+    let building = std.sys.Fs.read(chosen)?
+    say("Building the web viewer for ${base_name(chosen)}")
+    let lane = portable(p, source, "web", ["pkg/hemaform/", "apps/web/"])?
+    defer lane_close(move lane)
+    let built = "${lane.dir}/out/hemaform.wasm"
+    std.sys.Fs.make_dir_all("${lane.dir}/out")?
+    let _ = must(["blood", "build", "web", "--release", "--opt", "z", "--target", WEB_TARGET, "--emit", "cdylib", "-o", built.clone()], lane.dir)?
+    let engine = std.sys.Fs.read(built)?
+    std.sys.Fs.make_dir_all(folder)?
+    let module_size = pack(engine.view_of(), "$folder/hemaform.wasm.deflate")?
+    let model_size = pack(building.view_of(), "$folder/model.deflate")?
+    let scene_path = if chosen.ends_with(".json") { "${chosen[0..chosen.len() - 5]}.scene.json" } else { "" }
+    let framed = scene_path != "" && there(scene_path)
+    if framed {
+        let scene = std.sys.Fs.read(scene_path)?
+        model_size += pack(scene.view_of(), "$folder/scene.deflate")?
+    } else if there("$folder/scene.deflate") { std.sys.Fs.remove("$folder/scene.deflate")? }
+    let page = web_page(base_name(chosen), framed)
+    write_string("$folder/index.html", page)?
+    say("  viewer ${kilobytes(module_size + page.len())}, model ${kilobytes(model_size)}")
+    say("  host the folder $folder on any static web server")
+    say("Done in ${seconds(now_ms() - started)}")
+}
+
+priv fn skip_text(text: str, at: u64) -> u64 {
+    let c = text.byte(at)
+    if c == 'r' {
+        let hashes = 0u64
+        while at + 1 + hashes < text.len() && text.byte(at + 1 + hashes) == '#' { hashes += 1 }
+        let open = at + 1 + hashes
+        if hashes == 0 || open >= text.len() || text.byte(open) != '"' { return at }
+        let i = open + 1
+        while i < text.len() {
+            if text.byte(i) == '"' {
+                let closing = 0u64
+                while closing < hashes && i + 1 + closing < text.len() && text.byte(i + 1 + closing) == '#' { closing += 1 }
+                if closing == hashes { return i + hashes }
+            }
+            i += 1
+        }
+        return text.len()
+    }
+    if c != '"' && c != 39u8 { return at }
+    let i = at + 1
+    while i < text.len() && text.byte(i) != c { i += if text.byte(i) == '\\' { 2u64 } else { 1u64 } }
+    i
+}
+
+priv fn block_end(text: str, open: u64) -> Option<u64> {
+    let depth = 0u64
+    let i = open
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '{' { depth += 1 }
+        else if c == '}' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+        else { i = skip_text(text, i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn host_helpers(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if !line.contains("std.sys") || !line.contains("fn ") { continue }
+        let from = std.text.find(line, "fn ") catch { std.NotFound {} => continue }
+        let to = std.text.find_from(line, "(", from) catch { std.NotFound {} => continue }
+        out.push("${line[from + 3..to]}(")
+    }
+    move out
+}
+
+priv fn needs_host(body: str, helpers: [str]) -> bool {
+    for use in HOST_USES { if body.contains(use) { return true } }
+    for helper in helpers { if body.contains(helper) { return true } }
+    false
+}
+
+priv fn exported_tests(path: str, text: str, filter: str, mut list: str, mut count: u64) -> str {
+    let helpers = host_helpers(text)
+    let out = ""
+    let copied = 0u64
+    let at = 0u64
+    loop {
+        let found: Option<u64> = try { .Some(std.text.find_from(text, "test \"", at)?) } catch { std.NotFound {} => .None }
+        let .Some(start) = found else { break }
+        at = start + 6
+        if start > 0 && text.byte(start - 1) != '\n' { continue }
+        let quoted = skip_text(text, start + 5)
+        if quoted >= text.len() { break }
+        let open = std.text.find_from(text, "{", quoted) catch { std.NotFound {} => break }
+        let .Some(end) = block_end(text, open) else { break }
+        let before = if start > 1 { text[0..start - 1].clone() } else { "" }
+        let lines = before.split("\n")
+        let marked = lines.len() > 0 && lines[lines.len() - 1].starts_with("@")
+        let name = "$path: ${text[start + 6..quoted]}"
+        let body = text[open + 1..end].clone().replace("return }", "return 1u32 }")
+        out.push(text[copied..start])
+        copied = end + 1
+        at = end + 1
+        if marked || needs_host(body, helpers.view_of()) || (filter != "" && !name.contains(filter)) { continue }
+        let id = "hft_$count"
+        count += 1
+        list.push("$id\t$name\n")
+        out.push("@export(\"$id\")\npub fn $id() -> u32 {\n    provide { std.tasks.Tasks.Deterministic } {\n        try {\n        hft_may()?$body} catch { _ => return 0u32 }\n    }\n    1u32\n}\n")
+    }
+    out.push(text[copied..text.len()])
+    move out
+}
+
+priv fn wasm_tests(p: Paths, filter: str) -> Verdict needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let started = now_ms()
+    let verdict = Verdict {}
+    let present = try { succeeded(run(["node", "--version"], "")?) } catch { std.sys.IoError { .. } => false }
+    if !present {
+        say("Engine tests under wasm skipped: node is not installed")
+        return move verdict
+    }
+    let lane = portable(p, p.tree, "wasm-test", ["pkg/hemaform/"])?
+    defer lane_close(move lane)
+    let root = "${lane.dir}/pkg/hemaform"
+    let files: Vec<str> = []
+    walk(root, "", [], mut files)?
+    let list = ""
+    let count = 0u64
+    for rel in files {
+        if !rel.ends_with(".blood") || !(rel.ends_with("_tests.blood") || rel.ends_with("_bench.blood")) { continue }
+        let text = read_string("$root/$rel")
+        std.sys.Fs.remove("$root/$rel")?
+        if rel.contains("_bench") { continue }
+        let exported = exported_tests(rel, text, filter, mut list, mut count)
+        write_string("$root/${rel[0..rel.len() - 12]}_wasm.blood", exported)?
+    }
+    if count == 0 { return move verdict }
+    write_string("$root/hft_wasm.blood", "namespace hemaform\n\npriv fn hft_may() fails { std.Malformed } {}\n")?
+    let manifest = read_string("$root/package.blood").replace("test_caps: [.Fs]", "ffi: Ffi { symbols: [\"hft_*\"] }")
+    write_string("$root/package.blood", manifest)?
+    std.sys.Fs.make_dir_all("${lane.dir}/out")?
+    let built = "${lane.dir}/out/tests.wasm"
+    let cmd = command(["blood", "build", "hemaform", "--release", "--target", WEB_TARGET, "--emit", "cdylib", "-o", built.clone()], lane.dir)
+    let compiled = std.sys.Process.run_status(cmd)?
+    verdict.ms = now_ms() - started
+    if !succeeded(compiled) {
+        verdict.ok = false
+        verdict.detail.push("WASM BUILD FAILED:\n${failure_lines(compiled.stdout)}${failure_lines(compiled.stderr)}")
+        return move verdict
+    }
+    write_string("${lane.dir}/out/tests.txt", list)?
+    write_string("${lane.dir}/out/run.js", RUNNER)?
+    let out = run(["node", "${lane.dir}/out/run.js", built, "${lane.dir}/out/tests.txt"], lane.dir)?
+    let summary = summary_line(out.stdout)
+    verdict.passed = number_after(summary, "passed=")
+    verdict.failed = number_after(summary, "failed=")
+    verdict.ms = now_ms() - started
+    if !succeeded(out) || verdict.failed > 0 || verdict.passed != count {
+        verdict.ok = false
+        verdict.detail.push("${tail(out.stdout, 40)}${failure_lines(out.stderr)}")
+    }
+    move verdict
+}

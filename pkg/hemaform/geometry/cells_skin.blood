@@ -1,0 +1,393 @@
+namespace hemaform
+
+priv const SKIN_ON: f64 = 0.0001
+priv const SKIN_LEAST: f64 = 0.000001
+
+pub struct Facet { face: u32, n: P3, ring: Vec<P3> }
+
+pub struct SkinFace { face: u32, n: P3, loops: Vec<Vec<u32>> }
+
+pub struct Skin { points: Vec<P3>, faces: Vec<SkinFace> }
+
+@derive(Copy)
+pub struct SkinEdge { a: u32, b: u32, first: u64, second: u64 }
+
+@derive(Copy)
+priv struct SkinPlane { d: f64, n: P3, flip: bool, cell: u64, side: u64 }
+
+@derive(Copy)
+priv struct SkinRaw { p: P3, at: u64 }
+
+priv struct SkinGroup { face: u32, n: P3, d: f64, pieces: Vec<u64> }
+
+priv fn skin_order(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+priv fn facet_subtract(move ring: Vec<P3>, cover: [P3], n: P3, mut out: Vec<Vec<P3>>) {
+    let rest = ring.clone()
+    let pieces: Vec<Vec<P3>> = []
+    for i in 0..cover.len() {
+        let a = cover[i]
+        let b = cover[(i + 1) % cover.len()]
+        let along = p3_sub(a, b)
+        if p3_length(along) < 0.000001 { continue }
+        let out_of = p3_unit(p3_cross(along, n))
+        let edge = HalfSpace { n: out_of, d: p3_dot(out_of, a) }
+        let outside = ring_clip(rest.view_of(), HalfSpace { n: p3_scale(out_of, -1.0), d: -edge.d })
+        if outside.len() >= 3 && p3_length(ring_area3(outside.view_of())) > SKIN_LEAST { pieces.push(move outside) }
+        rest = ring_clip(rest.view_of(), edge)
+        if rest.len() < 3 || p3_length(ring_area3(rest.view_of())) <= SKIN_LEAST {
+            out.push(move ring)
+            return
+        }
+    }
+    for piece in move pieces { out.push(move piece) }
+}
+
+pub fn Body.facets(b: Body, wanted: [bool]) -> Vec<Facet> {
+    let planes: Vec<SkinPlane> = []
+    for i in 0..b.cells.len() {
+        let c = b.cells[i]
+        for j in 0..c.sides.len() {
+            let n = c.sides[j].plane.n
+            let flip = if n.x.abs() > 0.000001 { n.x < 0.0 } else if n.y.abs() > 0.000001 { n.y < 0.0 } else { n.z < 0.0 }
+            let sign: f64 = if flip { -1.0 } else { 1.0 }
+            planes.push(SkinPlane { d: sign * c.sides[j].plane.d, n: p3_scale(n, sign), flip, cell: i, side: j })
+        }
+    }
+    planes.sort_by { p, q => skin_order(p.d, q.d) }
+    let out: Vec<Facet> = []
+    let from: u64 = 0
+    for i in 0..planes.len() {
+        let p = planes[i]
+        while planes[from].d < p.d - SKIN_ON { from += 1 }
+        let side = b.cells[p.cell].sides[p.side]
+        if side.face == NO_FACE || (!wanted.is_empty() && !wanted[side.face.to_u64()]) { continue }
+        let pieces: Vec<Vec<P3>> = [side.ring.clone()]
+        let k = from
+        while k < planes.len() && planes[k].d <= p.d + SKIN_ON && !pieces.is_empty() {
+            let q = planes[k]
+            k += 1
+            if q.flip == p.flip || q.cell == p.cell || p3_dot(p.n, q.n) < 0.999999999 { continue }
+            let cover = b.cells[q.cell].sides[q.side].ring.view_of()
+            let kept: Vec<Vec<P3>> = []
+            for piece in move pieces { facet_subtract(move piece, cover, side.plane.n, mut kept) }
+            pieces = move kept
+        }
+        for ring in move pieces { out.push(Facet { face: side.face, n: side.plane.n, ring: move ring }) }
+    }
+    out
+}
+
+priv fn skin_weld(facets: [Facet], mut points: Vec<P3>) -> Vec<Vec<u32>> {
+    let raw: Vec<SkinRaw> = []
+    let rings: Vec<Vec<u32>> = []
+    for f in facets {
+        for p in f.ring {
+            raw.push(SkinRaw { p, at: raw.len() })
+        }
+    }
+    raw.sort_by { a, b => skin_order(a.p.x, b.p.x) }
+    let ids: Vec<u32> = [0u32 for _ in 0..raw.len()]
+    let first: u64 = 0
+    for r in raw {
+        while first < points.len() && points[first].x < r.p.x - SKIN_ON { first += 1 }
+        let found = points.len()
+        for k in first..points.len() {
+            let q = points[k]
+            if (q.x - r.p.x).abs() < SKIN_ON && (q.y - r.p.y).abs() < SKIN_ON && (q.z - r.p.z).abs() < SKIN_ON {
+                found = k
+                break
+            }
+        }
+        if found == points.len() { points.push(r.p) }
+        ids[r.at] = found.to_u32()
+    }
+    let at: u64 = 0
+    for f in facets {
+        let ring: Vec<u32> = []
+        for _ in f.ring {
+            if ring.is_empty() || ring[ring.len() - 1] != ids[at] { ring.push(ids[at]) }
+            at += 1
+        }
+        while ring.len() > 1 && ring[0] == ring[ring.len() - 1] { let _ = ring.pop() ?? 0u32 }
+        rings.push(move ring)
+    }
+    rings
+}
+
+priv fn skin_split(points: [P3], ring: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..ring.len() {
+        let a = points[ring[i].to_u64()]
+        let b = points[ring[(i + 1) % ring.len()].to_u64()]
+        out.push(ring[i])
+        let along = p3_sub(b, a)
+        let size = p3_dot(along, along)
+        if size <= SKIN_ON * SKIN_ON { continue }
+        let low = a.x.min(b.x) - SKIN_ON
+        let high = a.x.max(b.x) + SKIN_ON
+        let from: u64 = 0
+        let to = points.len()
+        while from < to {
+            let middle = (from + to) / 2
+            if points[middle].x < low { from = middle + 1 } else { to = middle }
+        }
+        let between: Vec<(f64, u32)> = []
+        for k in from..points.len() {
+            let p = points[k]
+            if p.x > high { break }
+            if k.to_u32() == ring[i] || k.to_u32() == ring[(i + 1) % ring.len()] { continue }
+            let rel = p3_sub(p, a)
+            let t = p3_dot(rel, along) / size
+            if t <= 0.0 || t >= 1.0 { continue }
+            let off = p3_sub(rel, p3_scale(along, t))
+            if p3_dot(off, off) < SKIN_ON * SKIN_ON { between.push((t, k.to_u32())) }
+        }
+        between.sort_by { p, q => skin_order(p.0, q.0) }
+        for pair in between { out.push(pair.1) }
+    }
+    out
+}
+
+priv fn skin_key(a: u32, b: u32) -> u64 { a.to_u64() * 4294967296 + b.to_u64() }
+
+priv fn skin_loops(points: [P3], rings: [Vec<u32>], pieces: [u64], n: P3) -> Vec<Vec<u32>> {
+    let held: Map<u64, u64> = Map.new()
+    for at in pieces {
+        let ring = rings[at].view_of()
+        for i in 0..ring.len() {
+            let a = ring[i]
+            let b = ring[(i + 1) % ring.len()]
+            let back = held.lookup(skin_key(b, a)) ?? 0
+            if back > 0 { held.insert(skin_key(b, a), back - 1) } else { held.insert(skin_key(a, b), (held.lookup(skin_key(a, b)) ?? 0) + 1) }
+        }
+    }
+    let froms: Vec<u32> = []
+    let tos: Vec<u32> = []
+    let leaving: Map<u64, Vec<u64>> = Map.new()
+    for at in pieces {
+        let ring = rings[at].view_of()
+        for i in 0..ring.len() {
+            let a = ring[i]
+            let b = ring[(i + 1) % ring.len()]
+            if (held.lookup(skin_key(a, b)) ?? 0) == 0 { continue }
+            held.insert(skin_key(a, b), (held.lookup(skin_key(a, b)) ?? 1) - 1)
+            let list: Vec<u64> = leaving.remove(a.to_u64()) ?? []
+            list.push(froms.len())
+            leaving.insert(a.to_u64(), move list)
+            froms.push(a)
+            tos.push(b)
+        }
+    }
+    let used: Vec<bool> = [false for _ in 0..froms.len()]
+    let loops: Vec<Vec<u32>> = []
+    for start in 0..froms.len() {
+        if used[start] { continue }
+        let trace: Vec<u32> = []
+        let at = start
+        while !used[at] {
+            used[at] = true
+            trace.push(froms[at])
+            let v = points[tos[at].to_u64()]
+            let came = p3_sub(v, points[froms[at].to_u64()])
+            let best = froms.len()
+            let bent: f64 = -10.0
+            if leaving.get_view(tos[at].to_u64()) is .Some(list) {
+                for k in 0..list.len() {
+                    let next = list[k]
+                    if used[next] && next != start { continue }
+                    let goes = p3_sub(points[tos[next].to_u64()], v)
+                    let turn = p3_dot(p3_cross(came, goes), n).atan2(p3_dot(came, goes))
+                    if turn > bent {
+                        bent = turn
+                        best = next
+                    }
+                }
+            }
+            if best == froms.len() { break }
+            at = best
+        }
+        if trace.len() >= 3 { loops.push(move trace) }
+    }
+    loops
+}
+
+priv fn skin_area(points: [P3], trace: [u32], n: P3) -> f64 {
+    let ring: Vec<P3> = [points[i.to_u64()] for i in trace]
+    p3_dot(ring_area3(ring.view_of()), n)
+}
+
+priv fn skin_flat(p: P3, n: P3) -> P2 {
+    if n.z.abs() >= n.x.abs() && n.z.abs() >= n.y.abs() { return P2 { x: p.x, y: p.y } }
+    if n.y.abs() >= n.x.abs() { return P2 { x: p.x, y: p.z } }
+    P2 { x: p.y, y: p.z }
+}
+
+priv fn skin_nest(mut faces: Vec<SkinFace>, points: [P3], face: u32, n: P3, move loops: Vec<Vec<u32>>) {
+    let outers: Vec<Vec<u32>> = []
+    let areas: Vec<f64> = []
+    let holes: Vec<Vec<u32>> = []
+    for trace in move loops {
+        let area = skin_area(points, trace.view_of(), n)
+        if area > SKIN_LEAST {
+            outers.push(move trace)
+            areas.push(area)
+        } else if area < -SKIN_LEAST { holes.push(move trace) }
+    }
+    let first = faces.len()
+    for outer in move outers { faces.push(SkinFace { face, n, loops: [move outer] }) }
+    for hole in move holes {
+        let a = points[hole[0].to_u64()]
+        let b = points[hole[1].to_u64()]
+        let probe = skin_flat(p3_scale(p3_add(a, b), 0.5), n)
+        let best = faces.len()
+        for i in first..faces.len() {
+            let ring: Vec<P2> = [skin_flat(points[k.to_u64()], n) for k in faces[i].loops[0]]
+            if ring_contains(ring.view_of(), probe) && (best == faces.len() || areas[i - first] < areas[best - first]) { best = i }
+        }
+        if best < faces.len() { faces[best].loops.push(move hole) }
+    }
+}
+
+priv fn skin_straight(points: [P3], mut faces: Vec<SkinFace>) {
+    let corner: Vec<bool> = [false for _ in 0..points.len()]
+    for f in faces {
+        for trace in f.loops {
+            for i in 0..trace.len() {
+                let p = points[trace[i].to_u64()]
+                let a = p3_sub(p, points[trace[(i + trace.len() - 1) % trace.len()].to_u64()])
+                let b = p3_sub(points[trace[(i + 1) % trace.len()].to_u64()], p)
+                if p3_length(p3_cross(a, b)) > 0.000001 * p3_length(a) * p3_length(b) || p3_dot(a, b) <= 0.0 { corner[trace[i].to_u64()] = true }
+            }
+        }
+    }
+    for i in 0..faces.len() {
+        for j in 0..faces[i].loops.len() {
+            let kept: Vec<u32> = [k for k in faces[i].loops[j] if corner[k.to_u64()]]
+            faces[i].loops[j] = move kept
+        }
+    }
+}
+
+pub fn Body.skin(b: Body) -> Skin {
+    let facets = b.facets([])
+    let points: Vec<P3> = []
+    let rings = skin_weld(facets.view_of(), mut points)
+    let split: Vec<Vec<u32>> = [skin_split(points.view_of(), ring.view_of()) for ring in rings]
+    let groups: Vec<SkinGroup> = []
+    let owners: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..facets.len() {
+        let f = facets[i]
+        let d = p3_dot(f.n, f.ring[0])
+        let list: Vec<u64> = owners.remove(f.face.to_u64()) ?? []
+        let found = groups.len()
+        for at in list {
+            if p3_dot(groups[at].n, f.n) > 0.999999999 && (groups[at].d - d).abs() < SKIN_ON {
+                found = at
+                break
+            }
+        }
+        if found == groups.len() {
+            groups.push(SkinGroup { face: f.face, n: f.n, d, pieces: [] })
+            list.push(found)
+        }
+        groups[found].pieces.push(i)
+        owners.insert(f.face.to_u64(), move list)
+    }
+    let faces: Vec<SkinFace> = []
+    for g in groups {
+        let loops = skin_loops(points.view_of(), split.view_of(), g.pieces.view_of(), g.n)
+        skin_nest(mut faces, points.view_of(), g.face, g.n, move loops)
+    }
+    skin_straight(points.view_of(), mut faces)
+    Skin { points: move points, faces: move faces }
+}
+
+pub fn Skin.edges(s: Skin) -> Vec<SkinEdge> {
+    let out: Vec<SkinEdge> = []
+    let seen: Map<u64, u64> = Map.new()
+    for i in 0..s.faces.len() {
+        for trace in s.faces[i].loops {
+            for k in 0..trace.len() {
+                let a = trace[k]
+                let b = trace[(k + 1) % trace.len()]
+                if seen.lookup(skin_key(b, a)) is .Some(at) {
+                    if out[at].second == out[at].first {
+                        out[at].second = i
+                        continue
+                    }
+                }
+                seen.insert(skin_key(a, b), out.len())
+                out.push(SkinEdge { a, b, first: i, second: i })
+            }
+        }
+    }
+    out
+}
+
+pub fn Body.creased(b: Body, s: Skin, e: SkinEdge) -> bool {
+    let first = s.faces[e.first]
+    let second = s.faces[e.second]
+    if e.first != e.second && p3_dot(first.n, second.n) > 0.999999 { return false }
+    if first.face == NO_FACE || second.face == NO_FACE { return true }
+    let p = b.faces[first.face.to_u64()]
+    let q = b.faces[second.face.to_u64()]
+    if !p.smooth || !q.smooth { return true }
+    !(p.key == q.key || (p.radius > 0.0 && (p.radius - q.radius).abs() < 0.001 && p3_length(p3_sub(p.origin, q.origin)) < 0.001))
+}
+
+pub fn Body.outline(b: Body) -> Vec<[P2; 2]> {
+    let s = b.skin()
+    let out: Vec<[P2; 2]> = []
+    let seen: Set<str> = Set.new()
+    for e in s.edges() {
+        if s.faces[e.first].n.z < 0.000001 && s.faces[e.second].n.z < 0.000001 { continue }
+        if !b.creased(s, e) { continue }
+        let p = s.points[e.a.to_u64()]
+        let q = s.points[e.b.to_u64()]
+        if (p.x - q.x).abs() < 0.01 && (p.y - q.y).abs() < 0.01 { continue }
+        let turned = p.x > q.x || (p.x == q.x && p.y > q.y)
+        let from = if turned { q } else { p }
+        let to = if turned { p } else { q }
+        let mark = "${(from.x * 100.0).round().to_i64()} ${(from.y * 100.0).round().to_i64()} ${(to.x * 100.0).round().to_i64()} ${(to.y * 100.0).round().to_i64()}"
+        if seen.contains(mark) { continue }
+        seen.insert(move mark)
+        out.push([P2 { x: from.x, y: from.y }, P2 { x: to.x, y: to.y }])
+    }
+    out
+}
+
+pub fn Body.prisms(b: Body, host: u64) -> Vec<Solid> {
+    let out: Vec<Solid> = Vec.with_capacity(b.cells.len())
+    for c in b.cells {
+        for top in c.sides {
+            let up = top.plane.n
+            if up.z <= 0.000001 { continue }
+            let roof: Vec<P2> = [P2 { x: p.x, y: p.y } for p in top.ring]
+            for under in c.sides {
+                let down = under.plane.n
+                if down.z >= -0.000001 { continue }
+                let base = roof.clone()
+                let count = under.ring.len()
+                for i in 0..count {
+                    let p = under.ring[count - 1 - i]
+                    let q = under.ring[count - 1 - (i + 1) % count]
+                    let dx = q.x - p.x
+                    let dy = q.y - p.y
+                    let length = (dx * dx + dy * dy).sqrt()
+                    if length < 0.000001 { continue }
+                    base = clip_base(base.view_of(), -dy / length, dx / length, (dy * p.x - dx * p.y) / length + 0.000001)
+                    if base.len() < 3 { break }
+                }
+                if base.len() < 3 || base_area(base.view_of()) < 0.001 { continue }
+                out.push(Solid {
+                    host,
+                    base: move base,
+                    low: Slope { a: -down.x / down.z, b: -down.y / down.z, c: under.plane.d / down.z },
+                    high: Slope { a: -up.x / up.z, b: -up.y / up.z, c: top.plane.d / up.z },
+                })
+            }
+        }
+    }
+    out
+}

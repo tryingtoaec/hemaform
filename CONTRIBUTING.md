@@ -26,6 +26,7 @@ cp examples/courtyard.json house.json
 ./hemaform building house.json rooms > rooms.csv
 ./hemaform building house.json csv > quantities.csv
 ./hemaform building house.json obj > house.obj
+./hemaform building house.json step 40 > part.step
 ```
 
 `pdf Y` draws one plan per populated level and a section at Y. Print on A3 landscape at actual size. Each sheet lists its own scale.
@@ -79,7 +80,7 @@ Studio opens IFC files over 50 MB, or any IFC as `./studio model.ifc reference`,
 
 ## Connect an agent
 
-`./hemaform mcp house.json` serves the model over MCP on stdio. Agents can lay out and furnish rooms, add stairs and roofs, check a design, render a view, and inspect, preview, apply, create and delete. Writes require the current revision and are refused if the file has changed.
+`./hemaform mcp house.json` serves the model over MCP on stdio. Agents can lay out and furnish rooms, define parametric components, place them and set their values, add stairs and roofs, check a design, render a view, and inspect, preview, apply, create and delete. Writes require the current revision and are refused if the file has changed.
 
 ## Start from a layout
 
@@ -106,7 +107,7 @@ For a local preview without a key, use `./hemaform propose house.json '{"changes
 
 ## Model in Studio
 
-`./studio` opens recent projects, templates and examples. `./studio house.json` opens one file. Studio autosaves unsaved work and offers it back after a crash.
+`./studio` opens recent projects, templates and examples. `./studio house.json` opens one file. A file inside an `examples` folder opens as a copy, so Save asks where to put it. Studio autosaves unsaved work two seconds after the last edit and offers it back after a crash.
 
 | Key | View | Key | Tool |
 |---|---|---|---|
@@ -127,6 +128,7 @@ Settings has keyboard presets (Hemaform, Revit, Archicad, AutoCAD, SketchUp, Ble
 - "Wall, slab and roof types" (Build menu or Ctrl+K) edits layered types and materials, assigns them, and sets the selected wall's top (storey, level above, fixed or attached to a roof), base offset, location line, side and curve, or a slab's slope and edge beam.
 - Drag a wall's height arrow to change that wall, not the storey. Right-click a wall in plan to curve it through the clicked point or draw a room separator. Curved walls have a bulge handle; arcs are drawn with chords within 2 mm.
 - Double-click inside closed walls with Slab or Roof to cover the whole outline.
+- "Types and components" holds parametric components: furniture, parts and building elements. Each has typed parameters with limits and rules; placed instances follow the definition unless you give one its own value in Properties (or drag its edge), and Reset takes it back. Lengths are millimetres or carry a unit (`1.2 m`); expressions are unit checked and evaluate in micrometres, while stored sizes stay whole millimetres.
 - R turns a stair, F mirrors it and Tab changes its shape. Tab also changes the door type.
 - With Push and pull, drag a wall face to move the wall. Joined walls, slabs and roofs follow. Hold Ctrl to change its thickness. Digits set the distance while dragging.
 - Drag with the middle button to orbit in 3D and pan in 2D. Right-click for actions. Shift+click adds to the selection.
@@ -135,9 +137,28 @@ Settings has keyboard presets (Hemaform, Revit, Archicad, AutoCAD, SketchUp, Ble
 
 On Linux, right-click and middle drag need [blood#299](https://github.com/anomalyco/blood/pull/299). Until it is released, use the Edit menu and P to pan.
 
-Studio traces the 3D view on the GPU through wgpu. A short measurement at first launch picks Full, Balanced or Light quality, and machines without a usable GPU get a shaded CPU view with sun shadows and edges. Settings overrides the choice. Set `HEMAFORM_WATCHDOG=report.txt` to record every action that takes longer than 50 ms. `HEMAFORM_WALK=1 blood test apps/studio/walk_tests.blood --release` fails if a palette command does. It reads camera, finishes and weather from `NAME.scene.json` beside the model. It reloads the model when another program changes it, unless you have unsaved edits.
+Studio traces the 3D view on the GPU through wgpu. A short measurement at first launch picks Full, Balanced or Light quality, and machines without a usable GPU get a shaded CPU view with sun shadows and edges. Settings overrides the choice. Set `HEMAFORM_WATCHDOG=report.txt` to record every action that takes longer than 50 ms. `HEMAFORM_WALK=1 blood test apps/studio/walk_tests.blood --release --timeout=600` fails if a palette command does. It reads camera, finishes and weather from `NAME.scene.json` beside the model. It reloads the model when another program changes it, unless you have unsaved edits.
 
 AI chat runs `hemaform ask` from the same directory as Studio. Set `DEEPSEEK_API_KEY` before launch. Each message starts a separate request against the saved model. Preview a proposal to inspect it, then Save or Discard.
+
+## Studio code map
+
+`Studio` in `apps/studio/state.blood` is a set of owned modules. `main.blood` routes each message to one of them. A change to the building is recorded with `commit` and a live preview calls `touch`, both in `document.blood`.
+
+| Field | What it holds | Files |
+|---|---|---|
+| `doc` | Building, derived geometry, undo history, path, unsaved state | `document` |
+| `picks` | Selection, clipboard, array and offset settings | `selection`, `transform`, `clipboard`, `wall_edit` |
+| `tool`, `draw` | Active tool and what it has placed so far | `modeling`, `precise`, `ghosts`, `context`, `kit`, `terrain_tools` |
+| `gesture` | Handle, note and section drags | `handles`, `handles_view`, `gizmo`, `annotate` |
+| `sculpt` | Push and pull in 3D | `sculpt`, `sculpt_pick`, `sculpt_view` |
+| `cam`, `panes`, `views` | Cameras, panes, saved layouts, drawn views | `panes`, `panes_view`, `panes_store`, `tiles`, `facades`, `layout` |
+| `photo` | Traced and CPU pictures, quality | `preview`, `lens`, `tiers`, `pictures` |
+| `chrome` | Header, rail, dock, menus, shortcuts, theme | `shell`, `palette`, `controls`, `keymap`, `theme` |
+| `notices` | Status text, toasts, hints | `coach` |
+| `editors` | Families, assemblies, parameters | `family_editor`, `assembly_editor`, `parameters_panel` |
+| `files`, `exports` | Open, save, recovery, export dialog | `files`, `files_view`, `files_shots`, `exports`, `presentation` |
+| `chat`, `library`, `browser`, `weather`, `jobs`, `prefs` | One panel or service each | files of the same name, `inspector`, `preferences` |
 
 ## Build Studio on Linux x86-64
 
@@ -179,7 +200,8 @@ cp "$dir/studio" ./studio
 Build the tool once with `blood pkg fetch` and `blood build dev.main --release -o dev`, then:
 
 - `./dev build [studio|hemaform] [--wip|--from REV]` runs the whole Linux recipe and installs the binaries. It needs curl, unzip, tar and git.
-- `./dev test` runs the tests affected by your changes; `--all` runs every test in shards.
+- `./dev build web [MODEL]` writes `dist/web`, a read-only browser viewer of a Hemaform model or IFC file, ready for any static host. It needs git only for `--from` and HEAD builds.
+- `./dev test` runs the tests affected by your changes; `--all` runs every test in shards, then the engine tests under wasm when node is installed.
 - `./dev gate start DIR` copies the tree. Edit there, then `./dev gate submit PATHS... --message TEXT` checks the change and writes it back, or reports a conflict. See also `gate rebase`, `gate log` and `gate undo ID`.
 - `./dev drive [SCRIPT...]` runs Studio headless from `apps/dev/scripts`. `--update` records new golden images.
 - `./dev watch` rebuilds on save and restarts a Studio started with `--control`.

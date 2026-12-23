@@ -1,0 +1,150 @@
+namespace studio
+
+priv fn component_studio() -> Studio fails { std.json.Bad, hemaform.BuildingError } {
+    let s = load_model("parts.json", std.json.encode(hemaform.Building {
+        version: 2,
+        revision: 0,
+        levels: [hemaform.Level { id: 1, elevation: 0, height: 3000 }],
+        walls: [hemaform.Partition { id: 10, level: 1, x: 0, y: 0, vertical: false, span: 9000, thickness: 200 }],
+        openings: [],
+        plates: [],
+    }))?
+    s.cam.mode = .Plan
+    s.prefs.snap = 1
+    s
+}
+
+priv fn component_send(mut s: Studio, move event: FamilyEvent) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let job = ChatJob {}
+    defer chat_close(move job)
+    let cmds = ui.Cmds.new<Msg>()
+    handle(mut s, mut cmds, mut job, .FamilyEvent { event: move event })
+}
+
+priv fn component_placed(mut s: Studio) -> Vec<u64> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { hemaform.BuildingError } {
+    component_send(mut s, .Open { id: 0 })
+    component_send(mut s, .Tab { components: true })
+    component_send(mut s, .Pick { source: .Catalogue, index: 5 })
+    component_send(mut s, .Place)
+    assert s.library.pick.starts_with("component:")
+    let ids: Vec<u64> = []
+    for i in 0..3u64 {
+        let .Some(item) = library_proto(s, hemaform.P2 { x: (2000 + i * 2400).to_f64(), y: 3000.0 }) else { assert false; return ids }
+        library_add(mut s, item)?
+        ids.push(s.cam.selected)
+    }
+    s.library.pick = ""
+    ids
+}
+
+priv fn component_type(mut s: Studio, id: u64, name: str, text: str) -> () fails { hemaform.BuildingError } {
+    s.browser.target = .Some(Target.Setting { id, name: name.clone() })
+    s.chrome.editing = "browser"
+    s.chrome.draft = text.clone()
+    browser_apply(mut s)?
+}
+
+priv fn component_amounts(s: Studio) -> f64 {
+    let sum: f64 = 0.0
+    for row in s.doc.building.component_takeoff() { for v in row.volumes { sum += v.volume } }
+    sum
+}
+
+priv fn component_reach(s: Studio, id: u64) -> (f64, f64) {
+    let low = f64.MAX
+    let high = -f64.MAX
+    for part in hemaform.building_item_parts(s.doc.building) {
+        if part.solid.host != id { continue }
+        for p in part.solid.base {
+            low = low.min(p.x)
+            high = high.max(p.x)
+        }
+    }
+    (low, high)
+}
+
+test "a table is designed, placed three times, edited as a type and as one, and undone" {
+    provide { std.sys.Host } {
+        let s = component_studio()?
+        let original = std.json.encode(s.doc.building)
+        let ids = component_placed(mut s)?
+        assert ids.len() == 3 && s.doc.building.component_takeoff()[0].count == 3
+        let before = component_amounts(s)
+        assert (before - 3.0 * 52512000.0).abs() < 3.0
+
+        pick_only(mut s, ids[1])
+        component_send(mut s, .Open { id: 0 })
+        assert s.editors.families.components
+        component_send(mut s, .Type { field: "pv3", text: "90" })
+        component_send(mut s, .Save)
+        s.editors.families.open = false
+        assert (component_amounts(s) - 3.0 * (38400000.0 + 4.0 * 90.0 * 90.0 * 720.0)).abs() < 3.0
+
+        component_type(mut s, ids[1], "width", "1.2 m")?
+        let (low, high) = component_reach(s, ids[1])
+        assert (high - low - 1200.0).abs() < 0.001
+        let (other, far) = component_reach(s, ids[0])
+        assert (far - other - 1600.0).abs() < 0.001
+        let plan = s.doc.building.item_lines(library_items(s)[1])
+        assert plan.len() == 4 + 16
+
+        component_type(mut s, ids[1], "width", "4000")?
+        assert s.notices.text.contains("Cannot set width") && library_items(s)[1].width == 1200
+        s.browser.target = .None
+        s.chrome.editing = ""
+
+        component_send(mut s, .Reset { id: ids[1], name: "width" })
+        assert library_items(s)[1].width == 1600
+
+        while s.doc.cursor > 0 { travel(mut s, false)? }
+        assert std.json.encode(s.doc.building) == original
+        while can_redo(s) { travel(mut s, true)? }
+        assert s.doc.building.component_takeoff()[0].count == 3 && library_items(s)[1].width == 1600
+    }
+}
+
+test "dragging the edge of a table writes its width and keeps it from following the type" {
+    provide { std.sys.Host } {
+        let s = component_studio()?
+        let ids = component_placed(mut s)?
+        choose(mut s, [ids[0]])
+        let grips = selection_grips(s)
+        let at = for i in 0..grips.len() { if grips[i].role is .Face { axis, far } && axis == 0 && far { break i } } else { grips.len() }
+        assert at < grips.len()
+        let g = grips[at].clone()
+        assert g.low == 600 && g.high == 3000
+        let .Some(lens) = pane_lens(s, s.panes.focus, 640.0, 480.0) else { assert false; return }
+        let drag = grip_open(mut s, s.panes.focus, lens, g.clone(), 0.0, 0.0)
+        drag.typed = "1800"
+        grip_typed(mut s, mut drag)
+        assert drag.bad == ""
+        grip_finish(mut s, mut drag)
+        assert library_items(s)[0].width == 1800
+        assert s.doc.building.value_rows(library_items(s)[0])[0].own
+
+        component_send(mut s, .Open { id: 0 })
+        component_send(mut s, .Tab { components: true })
+        component_send(mut s, .Pick { source: .Project, index: 0 })
+        component_send(mut s, .Type { field: "cw", text: "1400" })
+        component_send(mut s, .Save)
+        assert library_items(s)[0].width == 1800 && library_items(s)[1].width == 1400 && library_items(s)[2].width == 1400
+        travel(mut s, false)?
+        travel(mut s, false)?
+        assert library_items(s)[0].width == 1600 && library_items(s)[1].width == 1600
+    }
+}
+
+test "the values panel and the editor draw for a selected component" {
+    provide { std.sys.Host } {
+        let s = component_studio()?
+        let ids = component_placed(mut s)?
+        pick_only(mut s, ids[0])
+        let w = ui.Scene.open<Msg>(4096u64, 1280.0, 800.0)
+        w.prefer(.Instant)
+        let shell = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut shell, text, draw)
+        component_send(mut s, .Open { id: 0 })
+        let _ = w.step_with(s, mut shell, text, draw)
+    }
+}

@@ -1,0 +1,1051 @@
+namespace hemaform
+
+priv const NONE: u64 = std.u64.MAX
+priv const SKETCH_ITERATIONS: u64 = 80
+priv const SKETCH_SETTLED: f64 = 1.0e-8
+priv const SKETCH_MET: f64 = 1.0e-5
+priv const SKETCH_RANK: f64 = 1.0e-6
+priv const SKETCH_DRAG_WEIGHT: f64 = 10000.0
+priv const SKETCH_DRAG_STEPS: u64 = 64
+
+@derive(Copy)
+pub struct SketchFreedom { id: u64, freedom: u64 }
+
+pub struct SketchReport {
+    freedom: u64,
+    entities: Vec<SketchFreedom>,
+    redundant: Vec<u64>,
+    conflicting: Vec<u64>,
+}
+
+@derive(Copy)
+priv struct SketchPt { x: u64, y: u64 }
+
+@derive(Copy)
+priv enum SketchSize {
+    Fixed { value: f64 },
+    Slot { at: u64 },
+    Span { c: SketchPt, p: SketchPt },
+}
+
+@derive(Copy)
+priv enum SketchEquation {
+    Linear { at: [u64; 3], by: [f64; 3], rhs: f64 },
+    Reach { p: SketchPt, c: SketchPt, size: SketchSize },
+    Even { a: SketchSize, b: SketchSize },
+    Offset { p: SketchPt, a: SketchPt, b: SketchPt, size: SketchSize, side: f64 },
+    Across { p: SketchPt, q: SketchPt, a: SketchPt, b: SketchPt },
+    Along { p: SketchPt, q: SketchPt, a: SketchPt, b: SketchPt },
+    Turn { a: SketchPt, b: SketchPt, c: SketchPt, d: SketchPt, angle: f64, scale: f64 },
+    Touch { a: SketchPt, b: SketchPt, c: SketchPt, p: SketchPt, scale: f64 },
+    Kiss { first: SketchPt, second: SketchPt, p: SketchPt, scale: f64 },
+    Rim { first: SketchPt, second: SketchPt, r: SketchSize, q: SketchSize, s: f64, t: f64 },
+}
+
+@derive(Copy)
+priv struct SketchGrad { at: [u64; 10] = [0; 10], by: [f64; 10] = [0.0; 10], count: u64 = 0 }
+
+priv struct SketchCluster { equations: Vec<u64> = [], slots: Vec<u64> = [], first: Vec<u64> = [] }
+
+priv struct SketchWork {
+    rows: Vec<SketchGrad> = [],
+    trial: Vec<SketchGrad> = [],
+    res: Vec<f64> = [],
+    next: Vec<f64> = [],
+    a: Vec<f64> = [],
+    low: Vec<f64> = [],
+    g: Vec<f64> = [],
+    step: Vec<f64> = [],
+    held: Vec<f64> = [],
+    kept: Vec<f64> = [],
+}
+
+@derive(Copy)
+priv struct SketchEntity { id: u64, slots: [u64; 6], count: u64 }
+
+pub struct SketchSystem {
+    v: Vec<f64> = [],
+    root: Vec<u64> = [],
+    fixed: Vec<bool> = [],
+    column: Vec<u64> = [],
+    weight: Vec<f64> = [],
+    cluster_of: Vec<u64> = [],
+    equations: Vec<SketchEquation> = [],
+    owners: Vec<u64> = [],
+    clusters: Vec<SketchCluster> = [],
+    constant: Vec<u64> = [],
+    entities: Vec<SketchEntity> = [],
+    sides: Vec<(u64, i64)> = [],
+    redundant: Vec<u64> = [],
+    conflicting: Vec<u64> = [],
+    joins: Vec<(u64, u64)> = [],
+    points: Map<u64, u64>,
+    curves: Map<u64, u64>,
+    point_count: u64 = 0,
+    stride: f64 = 1.0e9,
+    work: SketchWork = SketchWork {},
+}
+
+pub fn sketch_snap(value: f64) -> f64 { (value * 1000.0).round() / 1000.0 }
+
+priv fn sketch_find(mut parent: Vec<u64>, at: u64) -> u64 {
+    let i = at
+    while parent[i] != i {
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    }
+    i
+}
+
+priv fn sketch_norm(x: f64, y: f64) -> f64 { (x * x + y * y).sqrt() }
+
+priv fn sketch_unit(x: f64, y: f64) -> (f64, f64, f64) {
+    let length = sketch_norm(x, y)
+    if length < 1.0e-9 { return (1.0, 0.0, 1.0e-9) }
+    (x / length, y / length, length)
+}
+
+priv fn SketchGrad.add(mut g: SketchGrad, at: u64, by: f64) {
+    for i in 0..g.count {
+        if g.at[i] == at {
+            g.by[i] += by
+            return
+        }
+    }
+    g.at[g.count] = at
+    g.by[g.count] = by
+    g.count += 1
+}
+
+priv fn SketchGrad.push(mut g: SketchGrad, p: SketchPt, x: f64, y: f64) {
+    g.add(p.x, x)
+    g.add(p.y, y)
+}
+
+priv fn sketch_sized(size: SketchSize, v: [f64], factor: f64, mut g: SketchGrad) -> f64 {
+    match size {
+        .Fixed { value } => value,
+        .Slot { at } => {
+            g.add(at, factor)
+            v[at]
+        },
+        .Span { c, p } => {
+            let (ux, uy, length) = sketch_unit(v[p.x] - v[c.x], v[p.y] - v[c.y])
+            g.push(p, factor * ux, factor * uy)
+            g.push(c, -factor * ux, -factor * uy)
+            length
+        },
+    }
+}
+
+priv fn sketch_evaluate_equation(equation: SketchEquation, v: [f64], mut g: SketchGrad) -> f64 {
+    g.count = 0
+    match equation {
+        .Linear { at, by, rhs } => {
+            let sum = -rhs
+            for i in 0..3u64 {
+                if by[i] != 0.0 {
+                    g.add(at[i], by[i])
+                    sum += by[i] * v[at[i]]
+                }
+            }
+            sum
+        },
+        .Reach { p, c, size } => {
+            let (ux, uy, length) = sketch_unit(v[p.x] - v[c.x], v[p.y] - v[c.y])
+            g.push(p, ux, uy)
+            g.push(c, -ux, -uy)
+            length - sketch_sized(size, v, -1.0, mut g)
+        },
+        .Even { a, b } => sketch_sized(a, v, 1.0, mut g) - sketch_sized(b, v, -1.0, mut g),
+        .Offset { p, a, b, size, side } => {
+            let (ux, uy, length) = sketch_unit(v[b.x] - v[a.x], v[b.y] - v[a.y])
+            let wx = v[p.x] - v[a.x]
+            let wy = v[p.y] - v[a.y]
+            let height = ux * wy - uy * wx
+            let ex = (wy - height * ux) / length
+            let ey = (-wx - height * uy) / length
+            g.push(p, -uy, ux)
+            g.push(b, ex, ey)
+            g.push(a, uy - ex, -ux - ey)
+            height - side * sketch_sized(size, v, -side, mut g)
+        },
+        .Across { p, q, a, b } => {
+            let (ux, uy, length) = sketch_unit(v[b.x] - v[a.x], v[b.y] - v[a.y])
+            let wx = (v[p.x] + v[q.x]) * 0.5 - v[a.x]
+            let wy = (v[p.y] + v[q.y]) * 0.5 - v[a.y]
+            let height = ux * wy - uy * wx
+            let ex = (wy - height * ux) / length
+            let ey = (-wx - height * uy) / length
+            g.push(p, -uy * 0.5, ux * 0.5)
+            g.push(q, -uy * 0.5, ux * 0.5)
+            g.push(b, ex, ey)
+            g.push(a, uy - ex, -ux - ey)
+            height
+        },
+        .Along { p, q, a, b } => {
+            let (ux, uy, length) = sketch_unit(v[b.x] - v[a.x], v[b.y] - v[a.y])
+            let dx = v[q.x] - v[p.x]
+            let dy = v[q.y] - v[p.y]
+            let along = ux * dx + uy * dy
+            let ex = (dx - along * ux) / length
+            let ey = (dy - along * uy) / length
+            g.push(q, ux, uy)
+            g.push(p, -ux, -uy)
+            g.push(b, ex, ey)
+            g.push(a, -ex, -ey)
+            along
+        },
+        .Turn { a, b, c, d, angle, scale } => {
+            let ex = v[b.x] - v[a.x]
+            let ey = v[b.y] - v[a.y]
+            let fx = v[d.x] - v[c.x]
+            let fy = v[d.y] - v[c.y]
+            let e2 = std.num.max(ex * ex + ey * ey, 1.0e-18)
+            let f2 = std.num.max(fx * fx + fy * fy, 1.0e-18)
+            g.push(d, -fy / f2 * scale, fx / f2 * scale)
+            g.push(c, fy / f2 * scale, -fx / f2 * scale)
+            g.push(b, ey / e2 * scale, -ex / e2 * scale)
+            g.push(a, -ey / e2 * scale, ex / e2 * scale)
+            let off = (ex * fy - ey * fx).atan2(ex * fx + ey * fy) - angle
+            while off > std.f64.PI { off -= 2.0 * std.f64.PI }
+            while off < -std.f64.PI { off += 2.0 * std.f64.PI }
+            off * scale
+        },
+        .Touch { a, b, c, p, scale } => {
+            let (ux, uy, length) = sketch_unit(v[b.x] - v[a.x], v[b.y] - v[a.y])
+            let (wx, wy, reach) = sketch_unit(v[p.x] - v[c.x], v[p.y] - v[c.y])
+            let cosine = ux * wx + uy * wy
+            let ex = (wx - cosine * ux) / length * scale
+            let ey = (wy - cosine * uy) / length * scale
+            let dx = (ux - cosine * wx) / reach * scale
+            let dy = (uy - cosine * wy) / reach * scale
+            g.push(b, ex, ey)
+            g.push(a, -ex, -ey)
+            g.push(p, dx, dy)
+            g.push(c, -dx, -dy)
+            cosine * scale
+        },
+        .Kiss { first, second, p, scale } => {
+            let (ux, uy, near) = sketch_unit(v[p.x] - v[first.x], v[p.y] - v[first.y])
+            let (wx, wy, far) = sketch_unit(v[p.x] - v[second.x], v[p.y] - v[second.y])
+            let sine = ux * wy - uy * wx
+            let ax = (wy - (wy * ux - wx * uy) * ux) / near * scale
+            let ay = (-wx - (wy * ux - wx * uy) * uy) / near * scale
+            let bx = (-uy - (-uy * wx + ux * wy) * wx) / far * scale
+            let by = (ux - (-uy * wx + ux * wy) * wy) / far * scale
+            g.push(p, ax + bx, ay + by)
+            g.push(first, -ax, -ay)
+            g.push(second, -bx, -by)
+            sine * scale
+        },
+        .Rim { first, second, r, q, s, t } => {
+            let (ux, uy, length) = sketch_unit(v[second.x] - v[first.x], v[second.y] - v[first.y])
+            g.push(second, ux, uy)
+            g.push(first, -ux, -uy)
+            length - s * sketch_sized(r, v, -s, mut g) - t * sketch_sized(q, v, -t, mut g)
+        },
+    }
+}
+
+priv fn sketch_evaluate_cluster(equations: [SketchEquation], cluster: SketchCluster, v: [f64], mut rows: Vec<SketchGrad>, mut res: Vec<f64>) -> (f64, f64) {
+    let sum: f64 = 0.0
+    let worst: f64 = 0.0
+    for i in 0..cluster.equations.len() {
+        let value = sketch_evaluate_equation(equations[cluster.equations[i]], v, mut rows[i])
+        res[i] = value
+        sum += value * value
+        worst = worst.max(value.abs())
+    }
+    (sum, worst)
+}
+
+priv fn sketch_factor(a: [f64], n: u64, first: [u64], lambda: f64, weights: [f64], slots: [u64], mut low: Vec<f64>) -> bool {
+    for i in 0..n {
+        for j in first[i]..=i {
+            let sum = a[i * n + j]
+            if i == j { sum += lambda * weights[slots[i]] }
+            for k in std.num.max(first[i], first[j])..j { sum -= low[i * n + k] * low[j * n + k] }
+            if i == j {
+                if !(sum > 0.0) { return false }
+                low[i * n + i] = sum.sqrt()
+            } else {
+                low[i * n + j] = sum / low[j * n + j]
+            }
+        }
+    }
+    true
+}
+
+priv fn sketch_substitute(low: [f64], n: u64, first: [u64], g: [f64], mut x: Vec<f64>) {
+    for i in 0..n {
+        let sum = g[i]
+        for k in first[i]..i { sum -= low[i * n + k] * x[k] }
+        x[i] = sum / low[i * n + i]
+    }
+    for back in 0..n {
+        let i = n - 1 - back
+        x[i] = x[i] / low[i * n + i]
+        for k in first[i]..i { x[k] -= low[i * n + k] * x[i] }
+    }
+}
+
+priv fn sketch_resize<T: Copy>(mut list: Vec<T>, count: u64, value: T) {
+    if list.len() > count { list.truncate(count) }
+    while list.len() < count { list.push(value.clone()) }
+}
+
+priv fn sketch_newton(equations: [SketchEquation], cluster: SketchCluster, column: [u64], weight: [f64], radii: u64, mut v: Vec<f64>, mut work: SketchWork) -> f64 {
+    let n = cluster.slots.len()
+    let m = cluster.equations.len()
+    sketch_resize(mut work.rows, m, SketchGrad {})
+    sketch_resize(mut work.trial, m, SketchGrad {})
+    sketch_resize(mut work.res, m, 0.0)
+    sketch_resize(mut work.next, m, 0.0)
+    sketch_resize(mut work.a, n * n, 0.0)
+    sketch_resize(mut work.low, n * n, 0.0)
+    sketch_resize(mut work.g, n, 0.0)
+    sketch_resize(mut work.step, n, 0.0)
+    sketch_resize(mut work.held, n, 0.0)
+    let (cost, worst) = sketch_evaluate_cluster(equations, cluster, v.view_of(), mut work.rows, mut work.res)
+    let lambda: f64 = 1.0e-7
+    for _ in 0..SKETCH_ITERATIONS {
+        if worst <= SKETCH_SETTLED { break }
+        for i in 0..n {
+            work.g[i] = 0.0
+            for j in cluster.first[i]..=i { work.a[i * n + j] = 0.0 }
+        }
+        for k in 0..m {
+            let row = work.rows[k]
+            let value = work.res[k]
+            for p in 0..row.count {
+                let i = column[row.at[p]]
+                if i == NONE { continue }
+                work.g[i] -= row.by[p] * value
+                for q in 0..row.count {
+                    let j = column[row.at[q]]
+                    if j == NONE || j > i { continue }
+                    work.a[i * n + j] += row.by[p] * row.by[q]
+                }
+            }
+        }
+        let moved: f64 = 0.0
+        let improved = false
+        while lambda < 1.0e9 {
+            if !sketch_factor(work.a.view_of(), n, cluster.first.view_of(), lambda, weight, cluster.slots.view_of(), mut work.low) {
+                lambda *= 10.0
+                continue
+            }
+            sketch_substitute(work.low.view_of(), n, cluster.first.view_of(), work.g.view_of(), mut work.step)
+            for i in 0..n {
+                let at = cluster.slots[i]
+                work.held[i] = v[at]
+                v[at] += work.step[i]
+                moved = moved.max(work.step[i].abs())
+            }
+            let sound = for at in cluster.slots { if at >= radii && !(v[at] > 0.0) { break false } } else { true }
+            let (next_cost, next_worst) = sketch_evaluate_cluster(equations, cluster, v.view_of(), mut work.trial, mut work.next)
+            if sound && next_cost < cost {
+                cost = next_cost
+                worst = next_worst
+                for k in 0..m {
+                    work.rows[k] = work.trial[k]
+                    work.res[k] = work.next[k]
+                }
+                lambda = std.num.max(lambda * 0.1, 1.0e-9)
+                improved = true
+                break
+            }
+            for i in 0..n { v[cluster.slots[i]] = work.held[i] }
+            lambda *= 10.0
+            moved = 0.0
+        }
+        if !improved || moved < 1.0e-10 { break }
+    }
+    worst
+}
+
+priv fn sketch_measured(c: SketchConstraint, names: [str], values: [Quantity], measure: Measure) -> f64 fails { SketchError } {
+    let done = try { param_parse(c.value)?.value(names, values)? }
+    let found = match move done {
+        .Ok(q) => q,
+        .Err(e) => fail .Value { id: c.id, message: param_message(e) },
+    }
+    match found.as_measure(measure) {
+        .Some(.Distance(v)) => v.um.to_f64() / 1000.0,
+        .Some(.Angle(v)) => v.to_f64() / 100.0 * std.f64.PI / 180.0,
+        _ => fail .Value { id: c.id, message: "expected ${if measure == .Angle { "an angle" } else { "a length" }}, got ${param_quantity_text(found)}" },
+    }
+}
+
+priv fn SketchSystem.pt(sys: SketchSystem, at: u64) -> SketchPt { SketchPt { x: sys.root[2 * at], y: sys.root[2 * at + 1] } }
+
+priv fn SketchSystem.radius_slot(sys: SketchSystem, curve: u64) -> u64 { 2 * sys.point_count + curve }
+
+priv fn SketchSystem.point_of(sys: SketchSystem, id: u64) -> Option<u64> { sys.points.lookup(id) }
+
+priv fn SketchSystem.line_of(sys: SketchSystem, s: Sketch, id: u64) -> Option<(SketchPt, SketchPt)> {
+    let .Some(at) = sys.curves.lookup(id) else { return .None }
+    let c = s.curves[at]
+    if c.shape != .Line { return .None }
+    .Some((sys.pt(sys.points.lookup(c.points[0]) ?? 0), sys.pt(sys.points.lookup(c.points[1]) ?? 0)))
+}
+
+priv fn SketchSystem.round_of(sys: SketchSystem, s: Sketch, id: u64) -> Option<(SketchPt, SketchSize)> {
+    let .Some(at) = sys.curves.lookup(id) else { return .None }
+    let c = s.curves[at]
+    if c.shape == .Line { return .None }
+    let centre = sys.pt(sys.points.lookup(c.points[0]) ?? 0)
+    if c.shape == .Circle { return .Some((centre, .Slot { at: sys.root[sys.radius_slot(at)] })) }
+    .Some((centre, .Span { c: centre, p: sys.pt(sys.points.lookup(c.points[1]) ?? 0) }))
+}
+
+priv fn SketchSystem.measure_size(sys: SketchSystem, size: SketchSize) -> f64 {
+    let g = SketchGrad {}
+    sketch_sized(size, sys.v.view_of(), 1.0, mut g)
+}
+
+priv fn SketchSystem.height(sys: SketchSystem, p: SketchPt, a: SketchPt, b: SketchPt) -> f64 {
+    let (ux, uy, _) = sketch_unit(sys.v[b.x] - sys.v[a.x], sys.v[b.y] - sys.v[a.y])
+    ux * (sys.v[p.y] - sys.v[a.y]) - uy * (sys.v[p.x] - sys.v[a.x])
+}
+
+priv fn SketchSystem.reflect(mut sys: SketchSystem, p: SketchPt, a: SketchPt, b: SketchPt) {
+    let (ux, uy, _) = sketch_unit(sys.v[b.x] - sys.v[a.x], sys.v[b.y] - sys.v[a.y])
+    let height = sys.height(p, a, b)
+    if !sys.fixed[p.x] { sys.v[p.x] += 2.0 * height * uy }
+    if !sys.fixed[p.y] { sys.v[p.y] -= 2.0 * height * ux }
+}
+
+priv fn SketchSystem.branch(mut sys: SketchSystem, at: u64, stored: i64, current: f64) -> f64 {
+    let side: i64 = if stored != 0 { stored } else if current < -1.0e-9 { -1 } else { 1 }
+    sys.sides.push((at, side))
+    if side < 0 { -1.0 } else { 1.0 }
+}
+
+priv fn SketchSystem.add(mut sys: SketchSystem, owner: u64, equation: SketchEquation) {
+    sys.equations.push(equation)
+    sys.owners.push(owner)
+}
+
+priv fn SketchSystem.join(mut sys: SketchSystem, mut parent: Vec<u64>, mut weight: Vec<f64>, a: u64, b: u64) -> (bool, bool) {
+    let ra = sketch_find(mut parent, a)
+    let rb = sketch_find(mut parent, b)
+    if ra == rb { return (false, false) }
+    if sys.fixed[ra] && sys.fixed[rb] && (sys.v[ra] - sys.v[rb]).abs() > SKETCH_MET { return (false, true) }
+    let keep = std.num.min(ra, rb)
+    let drop = std.num.max(ra, rb)
+    let added = !(sys.fixed[ra] && sys.fixed[rb])
+    sys.v[keep] = if sys.fixed[keep] { sys.v[keep] } else if sys.fixed[drop] { sys.v[drop] } else {
+        (sys.v[keep] * weight[keep] + sys.v[drop] * weight[drop]) / (weight[keep] + weight[drop])
+    }
+    sys.fixed[keep] = sys.fixed[keep] || sys.fixed[drop]
+    weight[keep] += weight[drop]
+    parent[drop] = keep
+    (added, false)
+}
+
+priv fn SketchSystem.merge(mut sys: SketchSystem, s: Sketch, mut parent: Vec<u64>, mut weight: Vec<f64>, c: SketchConstraint) -> bool fails { SketchError } {
+    let pairs: Vec<(u64, u64)> = []
+    let items = c.items.view_of()
+    match c.kind {
+        .Coincident => {
+            if items.len() != 2 { fail .Items { id: c.id } }
+            let a = sys.point_of(items[0]) ?? { fail .Items { id: c.id } }
+            let b = sys.point_of(items[1]) ?? { fail .Items { id: c.id } }
+            pairs.push((2 * a, 2 * b))
+            pairs.push((2 * a + 1, 2 * b + 1))
+        },
+        .Horizontal | .Vertical => {
+            let axis: u64 = if c.kind == .Horizontal { 1 } else { 0 }
+            let ids: Vec<u64> = if items.len() == 1 {
+                let .Some(at) = sys.curves.lookup(items[0]) else { fail .Items { id: c.id } }
+                if s.curves[at].shape != .Line { fail .Items { id: c.id } }
+                s.curves[at].points.clone()
+            } else { items.to_vec() }
+            if ids.len() != 2 { fail .Items { id: c.id } }
+            let a = sys.point_of(ids[0]) ?? { fail .Items { id: c.id } }
+            let b = sys.point_of(ids[1]) ?? { fail .Items { id: c.id } }
+            pairs.push((2 * a + axis, 2 * b + axis))
+        },
+        .Concentric => {
+            if items.len() != 2 { fail .Items { id: c.id } }
+            let centres: Vec<u64> = []
+            for id in items {
+                let .Some(at) = sys.curves.lookup(id) else { fail .Items { id: c.id } }
+                if s.curves[at].shape == .Line { fail .Items { id: c.id } }
+                centres.push(sys.points.lookup(s.curves[at].points[0]) ?? 0)
+            }
+            pairs.push((2 * centres[0], 2 * centres[1]))
+            pairs.push((2 * centres[0] + 1, 2 * centres[1] + 1))
+        },
+        .Equal => {
+            if items.len() != 2 { fail .Items { id: c.id } }
+            let .Some(a) = sys.curves.lookup(items[0]) else { fail .Items { id: c.id } }
+            let .Some(b) = sys.curves.lookup(items[1]) else { fail .Items { id: c.id } }
+            if s.curves[a].shape != .Circle || s.curves[b].shape != .Circle { return false }
+            pairs.push((sys.radius_slot(a), sys.radius_slot(b)))
+        },
+        _ => return false,
+    }
+    let added = false
+    let clashed = false
+    for (a, b) in pairs {
+        let (new, clash) = sys.join(mut parent, mut weight, a, b)
+        added = added || new
+        clashed = clashed || clash
+    }
+    if clashed { sys.conflicting.push(c.id) } else if !added { sys.redundant.push(c.id) }
+    for (a, _) in pairs { sys.joins.push((a, c.id)) }
+    true
+}
+
+priv fn SketchSystem.distance(mut sys: SketchSystem, c: SketchConstraint, at: u64, p: SketchPt, q: SketchPt, length: f64) {
+    if p.x == q.x && p.y != q.y {
+        let side = sys.branch(at, c.side, sys.v[q.y] - sys.v[p.y])
+        sys.add(c.id, .Linear { at: [q.y, p.y, 0], by: [1.0, -1.0, 0.0], rhs: side * length })
+    } else if p.y == q.y && p.x != q.x {
+        let side = sys.branch(at, c.side, sys.v[q.x] - sys.v[p.x])
+        sys.add(c.id, .Linear { at: [q.x, p.x, 0], by: [1.0, -1.0, 0.0], rhs: side * length })
+    } else {
+        sys.add(c.id, .Reach { p: q, c: p, size: .Fixed { value: length } })
+    }
+}
+
+priv fn SketchSystem.shared(sys: SketchSystem, incident: [(u64, u64)], first: u64, second: u64) -> Option<SketchPt> {
+    for (curve, a) in incident {
+        if curve != first { continue }
+        for (other, b) in incident {
+            if other != second { continue }
+            let p = sys.pt(a)
+            let q = sys.pt(b)
+            if p.x == q.x && p.y == q.y { return .Some(p) }
+        }
+    }
+    .None
+}
+
+priv fn SketchSystem.tangent(mut sys: SketchSystem, s: Sketch, c: SketchConstraint, at: u64, incident: [(u64, u64)], scale: f64) -> () fails { SketchError } {
+    if c.items.len() != 2 { fail .Items { id: c.id } }
+    let first = c.items[0]
+    let second = c.items[1]
+    if sys.line_of(s, first) is .None && sys.line_of(s, second) is .Some(_) {
+        first = c.items[1]
+        second = c.items[0]
+    }
+    let (centre, radius) = sys.round_of(s, second) ?? { fail .Items { id: c.id } }
+    let shared = sys.shared(incident, first, second)
+    if sys.line_of(s, first) is .Some((a, b)) {
+        let height = sys.height(centre, a, b)
+        let side = sys.branch(at, c.side, height)
+        if side * height < 0.0 { sys.reflect(centre, a, b) }
+        if shared is .Some(p) {
+            sys.add(c.id, .Touch { a, b, c: centre, p, scale })
+        } else {
+            sys.add(c.id, .Offset { p: centre, a, b, size: radius, side })
+        }
+        return
+    }
+    let (other, width) = sys.round_of(s, first) ?? { fail .Items { id: c.id } }
+    let r = sys.measure_size(width)
+    let q = sys.measure_size(radius)
+    let apart = sketch_norm(sys.v[centre.x] - sys.v[other.x], sys.v[centre.y] - sys.v[other.y])
+    let inner: i64 = if r >= q { 2 } else { -2 }
+    let guess: i64 = if shared is .Some(p) {
+        let dot = (sys.v[p.x] - sys.v[other.x]) * (sys.v[p.x] - sys.v[centre.x]) + (sys.v[p.y] - sys.v[other.y]) * (sys.v[p.y] - sys.v[centre.y])
+        if dot <= 0.0 { 1 } else { inner }
+    } else if apart >= std.num.max(r, q) { 1 } else { inner }
+    let side: i64 = if c.side != 0 { c.side } else { guess }
+    sys.sides.push((at, side))
+    if shared is .Some(p) {
+        sys.add(c.id, .Kiss { first: other, second: centre, p, scale })
+    } else {
+        sys.add(c.id, .Rim { first: other, second: centre, r: width, q: radius, s: if side == -2 { -1.0 } else { 1.0 }, t: if side == 2 { -1.0 } else { 1.0 } })
+    }
+}
+
+priv fn SketchSystem.relate(mut sys: SketchSystem, s: Sketch, at: u64, value: f64, incident: [(u64, u64)], scale: f64) -> () fails { SketchError } {
+    let c = s.constraints[at]
+    let items = c.items.view_of()
+    let count = items.len()
+    match c.kind {
+        .Coincident | .Horizontal | .Vertical | .Concentric => {},
+        .Equal => {
+            if count != 2 { fail .Items { id: c.id } }
+            if sys.line_of(s, items[0]) is .Some((a, b)) {
+                let (d, e) = sys.line_of(s, items[1]) ?? { fail .Items { id: c.id } }
+                sys.add(c.id, .Even { a: .Span { c: a, p: b }, b: .Span { c: d, p: e } })
+            } else {
+                let (_, r) = sys.round_of(s, items[0]) ?? { fail .Items { id: c.id } }
+                let (_, q) = sys.round_of(s, items[1]) ?? { fail .Items { id: c.id } }
+                sys.add(c.id, .Even { a: r, b: q })
+            }
+        },
+        .Parallel | .Perpendicular | .Angle => {
+            if count != 2 { fail .Items { id: c.id } }
+            let (a, b) = sys.line_of(s, items[0]) ?? { fail .Items { id: c.id } }
+            let (d, e) = sys.line_of(s, items[1]) ?? { fail .Items { id: c.id } }
+            let angle = value
+            let ux = sys.v[b.x] - sys.v[a.x]
+            let uy = sys.v[b.y] - sys.v[a.y]
+            let wx = sys.v[e.x] - sys.v[d.x]
+            let wy = sys.v[e.y] - sys.v[d.y]
+            if c.kind == .Parallel {
+                angle = if sys.branch(at, c.side, ux * wx + uy * wy) > 0.0 { 0.0 } else { std.f64.PI }
+            } else if c.kind == .Perpendicular {
+                angle = sys.branch(at, c.side, ux * wy - uy * wx) * std.f64.PI * 0.5
+            }
+            sys.add(c.id, .Turn { a, b, c: d, d: e, angle, scale })
+        },
+        .Midpoint => {
+            if count != 2 { fail .Items { id: c.id } }
+            let p = sys.pt(sys.point_of(items[0]) ?? { fail .Items { id: c.id } })
+            let (a, b) = sys.line_of(s, items[1]) ?? { fail .Items { id: c.id } }
+            sys.add(c.id, .Linear { at: [p.x, a.x, b.x], by: [1.0, -0.5, -0.5], rhs: 0.0 })
+            sys.add(c.id, .Linear { at: [p.y, a.y, b.y], by: [1.0, -0.5, -0.5], rhs: 0.0 })
+        },
+        .Symmetric => {
+            if count != 3 { fail .Items { id: c.id } }
+            let p = sys.pt(sys.point_of(items[0]) ?? { fail .Items { id: c.id } })
+            let q = sys.pt(sys.point_of(items[1]) ?? { fail .Items { id: c.id } })
+            let (a, b) = sys.line_of(s, items[2]) ?? { fail .Items { id: c.id } }
+            sys.add(c.id, .Across { p, q, a, b })
+            sys.add(c.id, .Along { p, q, a, b })
+        },
+        .OnCurve => {
+            if count != 2 { fail .Items { id: c.id } }
+            let p = sys.pt(sys.point_of(items[0]) ?? { fail .Items { id: c.id } })
+            if sys.line_of(s, items[1]) is .Some((a, b)) {
+                sys.add(c.id, .Offset { p, a, b, size: .Fixed { value: 0.0 }, side: 1.0 })
+            } else {
+                let (centre, size) = sys.round_of(s, items[1]) ?? { fail .Items { id: c.id } }
+                sys.add(c.id, .Reach { p, c: centre, size })
+            }
+        },
+        .Tangent => sys.tangent(s, c, at, incident, scale)?,
+        .Distance => {
+            if value <= 0.0 { fail .Value { id: c.id, message: "a distance must be positive" } }
+            if count == 1 {
+                let (a, b) = sys.line_of(s, items[0]) ?? { fail .Items { id: c.id } }
+                sys.distance(c, at, a, b, value)
+                return
+            }
+            if count != 2 { fail .Items { id: c.id } }
+            let p = sys.pt(sys.point_of(items[0]) ?? { fail .Items { id: c.id } })
+            if sys.point_of(items[1]) is .Some(other) {
+                sys.distance(c, at, p, sys.pt(other), value)
+                return
+            }
+            let (a, b) = sys.line_of(s, items[1]) ?? { fail .Items { id: c.id } }
+            let height = sys.height(p, a, b)
+            let side = sys.branch(at, c.side, height)
+            if side * height < 0.0 { sys.reflect(p, a, b) }
+            sys.add(c.id, .Offset { p, a, b, size: .Fixed { value }, side })
+        },
+        .Radius | .Diameter => {
+            if count != 1 { fail .Items { id: c.id } }
+            if value <= 0.0 { fail .Value { id: c.id, message: "a radius must be positive" } }
+            let radius = if c.kind == .Diameter { value * 0.5 } else { value }
+            let (centre, size) = sys.round_of(s, items[0]) ?? { fail .Items { id: c.id } }
+            match size {
+                .Slot { at: slot } => sys.add(c.id, .Linear { at: [slot, 0, 0], by: [1.0, 0.0, 0.0], rhs: radius }),
+                .Span { p, .. } => sys.add(c.id, .Reach { p, c: centre, size: .Fixed { value: radius } }),
+                .Fixed { .. } => {},
+            }
+        },
+    }
+}
+
+priv fn SketchSystem.partition(mut sys: SketchSystem) {
+    let slots = sys.v.len()
+    let parent: Vec<u64> = [i for i in 0..slots]
+    let grad = SketchGrad {}
+    let anchor: Vec<u64> = [NONE for _ in 0..sys.equations.len()]
+    for k in 0..sys.equations.len() {
+        let _ = sketch_evaluate_equation(sys.equations[k], sys.v.view_of(), mut grad)
+        for i in 0..grad.count {
+            let at = grad.at[i]
+            if sys.fixed[at] { continue }
+            if anchor[k] == NONE { anchor[k] = at; continue }
+            let a = sketch_find(mut parent, at)
+            let b = sketch_find(mut parent, anchor[k])
+            if a != b { parent[std.num.max(a, b)] = std.num.min(a, b) }
+        }
+    }
+    let place: Vec<u64> = [NONE for _ in 0..slots]
+    let touched: Vec<bool> = [false for _ in 0..slots]
+    for k in 0..sys.equations.len() {
+        if anchor[k] == NONE {
+            sys.constant.push(k)
+            continue
+        }
+        let group = sketch_find(mut parent, anchor[k])
+        if place[group] == NONE {
+            place[group] = sys.clusters.len()
+            sys.clusters.push(SketchCluster {})
+        }
+        sys.clusters[place[group]].equations.push(k)
+        let _ = sketch_evaluate_equation(sys.equations[k], sys.v.view_of(), mut grad)
+        for i in 0..grad.count { if !sys.fixed[grad.at[i]] { touched[grad.at[i]] = true } }
+    }
+    for at in 0..slots {
+        if !touched[at] { continue }
+        let group = place[sketch_find(mut parent, at)]
+        sys.cluster_of[at] = group
+        sys.column[at] = sys.clusters[group].slots.len()
+        sys.clusters[group].slots.push(at)
+    }
+    for i in 0..sys.clusters.len() {
+        let first: Vec<u64> = [k for k in 0..sys.clusters[i].slots.len()]
+        for k in sys.clusters[i].equations {
+            let _ = sketch_evaluate_equation(sys.equations[k], sys.v.view_of(), mut grad)
+            let lowest = NONE
+            for p in 0..grad.count { lowest = std.num.min(lowest, sys.column[grad.at[p]]) }
+            for p in 0..grad.count {
+                let col = sys.column[grad.at[p]]
+                if col != NONE { first[col] = std.num.min(first[col], lowest) }
+            }
+        }
+        sys.clusters[i].first = move first
+    }
+}
+
+pub fn Sketch.system(s: Sketch, names: [str], values: [Quantity]) -> SketchSystem fails { SketchError } {
+    let sys = SketchSystem { points: Map.new(), curves: Map.new(), point_count: s.points.len() }
+    let ids: Set<u64> = Set.new()
+    for i in 0..s.points.len() {
+        let p = s.points[i]
+        if !ids.insert(p.id) { fail .Duplicate { id: p.id } }
+        sys.points.insert(p.id, i)
+        sys.v.push(p.x)
+        sys.v.push(p.y)
+        sys.fixed.push(p.fixed)
+        sys.fixed.push(p.fixed)
+    }
+    let incident: Vec<(u64, u64)> = []
+    let scale: f64 = 0.0
+    let lines: u64 = 0
+    for i in 0..s.curves.len() {
+        let c = s.curves[i]
+        if !ids.insert(c.id) { fail .Duplicate { id: c.id } }
+        sys.curves.insert(c.id, i)
+        let wanted: u64 = match c.shape { .Line => 2, .Arc => 3, .Circle => 1 }
+        if c.points.len() != wanted { fail .Items { id: c.id } }
+        let at: [u64; 3] = [0, 0, 0]
+        for k in 0..wanted { at[k] = sys.points.lookup(c.points[k]) ?? { fail .Missing { id: c.id } } }
+        if c.shape == .Circle && !(c.radius > 0.0) { fail .Value { id: c.id, message: "a radius must be positive" } }
+        sys.v.push(c.radius)
+        sys.fixed.push(c.shape != .Circle)
+        if c.shape == .Line {
+            incident.push((c.id, at[0]))
+            incident.push((c.id, at[1]))
+            let a = s.points[at[0]]
+            let b = s.points[at[1]]
+            let length = sketch_norm(b.x - a.x, b.y - a.y)
+            scale += length
+            lines += 1
+            sys.stride = sys.stride.min(length)
+        } else if c.shape == .Arc {
+            incident.push((c.id, at[1]))
+            incident.push((c.id, at[2]))
+            let a = s.points[at[0]]
+            let b = s.points[at[1]]
+            sys.stride = sys.stride.min(sketch_norm(b.x - a.x, b.y - a.y))
+        } else {
+            sys.stride = sys.stride.min(c.radius)
+        }
+    }
+    scale = if lines == 0 { 1.0 } else { std.num.max(scale / lines.to_f64(), 1.0) }
+    let measures: Vec<f64> = [0.0 for _ in 0..s.constraints.len()]
+    for i in 0..s.constraints.len() {
+        let c = s.constraints[i]
+        if !ids.insert(c.id) { fail .Duplicate { id: c.id } }
+        for item in c.items { if !sys.points.contains(item) && !sys.curves.contains(item) { fail .Missing { id: c.id } } }
+        match c.kind {
+            .Distance | .Radius | .Diameter => {
+                measures[i] = sketch_measured(c, names, values, .Length)?
+                sys.stride = sys.stride.min(measures[i].abs())
+            },
+            .Angle => measures[i] = sketch_measured(c, names, values, .Angle)?,
+            .OnCurve => if c.items.len() == 2 && sys.points.lookup(c.items[0]) is .Some(p) { incident.push((c.items[1], p)) },
+            _ => {},
+        }
+    }
+    sys.stride = std.num.max(sys.stride * 0.25, 1.0)
+    let slots = sys.v.len()
+    let parent: Vec<u64> = [i for i in 0..slots]
+    let size: Vec<f64> = [1.0 for _ in 0..slots]
+    let merged: Vec<bool> = [false for _ in 0..s.constraints.len()]
+    for i in 0..s.constraints.len() { merged[i] = sys.merge(s, mut parent, mut size, s.constraints[i])? }
+    for i in 0..slots {
+        let r = sketch_find(mut parent, i)
+        sys.root.push(r)
+    }
+    for i in 0..slots {
+        sys.v[i] = sys.v[sys.root[i]]
+        sys.fixed[i] = sys.fixed[sys.root[i]]
+    }
+    sys.column = [NONE for _ in 0..slots]
+    sys.cluster_of = [NONE for _ in 0..slots]
+    sys.weight = [1.0 for _ in 0..slots]
+    for i in 0..s.curves.len() {
+        let c = s.curves[i]
+        if c.shape != .Arc { continue }
+        let (centre, size) = sys.round_of(s, c.id) ?? { fail .Items { id: c.id } }
+        sys.add(c.id, .Reach { p: sys.pt(sys.points.lookup(c.points[2]) ?? 0), c: centre, size })
+    }
+    for i in 0..s.constraints.len() {
+        if !merged[i] { sys.relate(s, i, measures[i], incident.view_of(), scale)? }
+    }
+    sys.partition()
+    for i in 0..s.points.len() {
+        let slots: [u64; 6] = [sys.root[2 * i], sys.root[2 * i + 1], 0, 0, 0, 0]
+        sys.entities.push(SketchEntity { id: s.points[i].id, slots, count: 2 })
+    }
+    for i in 0..s.curves.len() {
+        let c = s.curves[i]
+        let slots: [u64; 6] = [0, 0, 0, 0, 0, 0]
+        let count: u64 = 0
+        for id in c.points {
+            let p = sys.pt(sys.points.lookup(id) ?? 0)
+            slots[count] = p.x
+            slots[count + 1] = p.y
+            count += 2
+        }
+        if c.shape == .Circle {
+            slots[count] = sys.root[sys.radius_slot(i)]
+            count += 1
+        }
+        sys.entities.push(SketchEntity { id: c.id, slots, count })
+    }
+    sys
+}
+
+priv struct SketchBasis { q: Vec<f64> = [], rank: u64 = 0 }
+
+priv fn SketchSystem.witness(mut sys: SketchSystem, k: u64) {
+    let grad = SketchGrad {}
+    let _ = sketch_evaluate_equation(sys.equations[k], sys.v.view_of(), mut grad)
+    for (slot, id) in sys.joins {
+        for i in 0..grad.count { if sys.root[slot] == grad.at[i] { sys.conflicting.push(id) } }
+    }
+}
+
+priv fn SketchSystem.analyse(mut sys: SketchSystem, at: u64) -> SketchBasis {
+    let cluster = SketchCluster { equations: sys.clusters[at].equations.clone(), slots: sys.clusters[at].slots.clone() }
+    let n = cluster.slots.len()
+    let m = cluster.equations.len()
+    let rows: Vec<SketchGrad> = [SketchGrad {} for _ in 0..m]
+    let res: Vec<f64> = [0.0 for _ in 0..m]
+    let _ = sketch_evaluate_cluster(sys.equations.view_of(), cluster, sys.v.view_of(), mut rows, mut res)
+    let basis = SketchBasis {}
+    let mix: Vec<f64> = []
+    let independent: Set<u64> = Set.new()
+    let dependent: Vec<u64> = []
+    let w: Vec<f64> = [0.0 for _ in 0..n]
+    let c: Vec<f64> = [0.0 for _ in 0..m]
+    for i in 0..m {
+        for j in 0..n { w[j] = 0.0 }
+        for j in 0..m { c[j] = 0.0 }
+        c[i] = 1.0
+        let size: f64 = 0.0
+        for p in 0..rows[i].count {
+            let col = sys.column[rows[i].at[p]]
+            if col == NONE { continue }
+            w[col] = rows[i].by[p]
+            size += rows[i].by[p] * rows[i].by[p]
+        }
+        for k in 0..basis.rank {
+            let along: f64 = 0.0
+            for j in 0..n { along += w[j] * basis.q[k * n + j] }
+            if along == 0.0 { continue }
+            for j in 0..n { w[j] -= along * basis.q[k * n + j] }
+            for j in 0..m { c[j] -= along * mix[k * m + j] }
+        }
+        let left: f64 = 0.0
+        for j in 0..n { left += w[j] * w[j] }
+        let length = left.sqrt()
+        if length > SKETCH_RANK * std.num.max(size.sqrt(), 1.0) {
+            for j in 0..n { basis.q.push(w[j] / length) }
+            for j in 0..m { mix.push(c[j] / length) }
+            basis.rank += 1
+            independent.insert(sys.owners[cluster.equations[i]])
+            if res[i].abs() > SKETCH_MET { sys.conflicting.push(sys.owners[cluster.equations[i]]) }
+            continue
+        }
+        let broken = for j in 0..m { if c[j].abs() > SKETCH_RANK && res[j].abs() > SKETCH_MET { break true } } else { false }
+        if broken {
+            for j in 0..m { if c[j].abs() > SKETCH_RANK { sys.conflicting.push(sys.owners[cluster.equations[j]]) } }
+            if size == 0.0 { sys.witness(cluster.equations[i]) }
+        } else {
+            dependent.push(sys.owners[cluster.equations[i]])
+        }
+    }
+    for id in dependent { if !independent.contains(id) { sys.redundant.push(id) } }
+    basis
+}
+
+priv fn sketch_projected_rank(mut block: Vec<f64>, n: u64) -> u64 {
+    let rank: u64 = 0
+    for _ in 0..n {
+        let best: u64 = 0
+        for i in 1..n { if block[i * n + i] > block[best * n + best] { best = i } }
+        let pivot = block[best * n + best]
+        if pivot <= SKETCH_RANK { break }
+        rank += 1
+        let column: Vec<f64> = [block[i * n + best] for i in 0..n]
+        for i in 0..n {
+            for j in 0..n { block[i * n + j] -= column[i] * column[j] / pivot }
+        }
+    }
+    rank
+}
+
+priv fn SketchSystem.freedom_of(sys: SketchSystem, bases: [SketchBasis], entity: SketchEntity) -> u64 {
+    let slots: Vec<u64> = []
+    for i in 0..entity.count {
+        let at = entity.slots[i]
+        if !sys.fixed[at] && !slots.contains(at) { slots.push(at) }
+    }
+    let n = slots.len()
+    if n == 0 { return 0 }
+    let block: Vec<f64> = [0.0 for _ in 0..n * n]
+    for i in 0..n {
+        for j in 0..n {
+            let value: f64 = if i == j { 1.0 } else { 0.0 }
+            let group = sys.cluster_of[slots[i]]
+            if group != NONE && sys.cluster_of[slots[j]] == group {
+                let width = sys.clusters[group].slots.len()
+                let a = sys.column[slots[i]]
+                let b = sys.column[slots[j]]
+                for k in 0..bases[group].rank { value -= bases[group].q[k * width + a] * bases[group].q[k * width + b] }
+            }
+            block[i * n + j] = value
+        }
+    }
+    sketch_projected_rank(mut block, n)
+}
+
+priv fn sketch_sorted_unique(list: [u64]) -> Vec<u64> {
+    let out = list.to_vec()
+    out.sort()
+    let kept: Vec<u64> = []
+    for id in out { if kept.is_empty() || kept[kept.len() - 1] != id { kept.push(id) } }
+    kept
+}
+
+priv fn SketchSystem.settle(mut sys: SketchSystem, at: u64) -> f64 {
+    sketch_newton(sys.equations.view_of(), sys.clusters[at], sys.column.view_of(), sys.weight.view_of(), 2 * sys.point_count, mut sys.v, mut sys.work)
+}
+
+pub fn SketchSystem.solve(mut sys: SketchSystem) -> SketchReport {
+    let merged_redundant = sys.redundant.len()
+    let merged_conflicting = sys.conflicting.len()
+    let bases: Vec<SketchBasis> = []
+    for at in 0..sys.clusters.len() {
+        let before: Vec<f64> = [sys.v[slot] for slot in sys.clusters[at].slots]
+        let worst = sys.settle(at)
+        if worst > SKETCH_MET {
+            let first: Vec<f64> = [sys.v[slot] for slot in sys.clusters[at].slots]
+            for i in 0..before.len() {
+                let nudge = ((i * 7 + 3) % 11).to_f64() - 5.0
+                sys.v[sys.clusters[at].slots[i]] = before[i] + nudge * sys.stride * 0.1
+            }
+            let again = sys.settle(at)
+            if again > SKETCH_MET {
+                for i in 0..first.len() { sys.v[sys.clusters[at].slots[i]] = first[i] }
+                worst = again.min(worst)
+            } else {
+                worst = again
+            }
+        }
+        bases.push(sys.analyse(at))
+        if worst > SKETCH_MET {
+            for i in 0..before.len() { sys.v[sys.clusters[at].slots[i]] = before[i] }
+        }
+    }
+    let grad = SketchGrad {}
+    for k in sys.constant {
+        if sketch_evaluate_equation(sys.equations[k], sys.v.view_of(), mut grad).abs() > SKETCH_MET {
+            sys.conflicting.push(sys.owners[k])
+            sys.witness(k)
+        } else {
+            sys.redundant.push(sys.owners[k])
+        }
+    }
+    let freedom: u64 = 0
+    for at in 0..sys.clusters.len() { freedom += sys.clusters[at].slots.len() - bases[at].rank }
+    for i in 0..sys.v.len() {
+        if sys.root[i] == i && !sys.fixed[i] && sys.cluster_of[i] == NONE { freedom += 1 }
+    }
+    let entities: Vec<SketchFreedom> = []
+    for i in 0..sys.entities.len() {
+        entities.push(SketchFreedom { id: sys.entities[i].id, freedom: sys.freedom_of(bases.view_of(), sys.entities[i]) })
+    }
+    let report = SketchReport {
+        freedom,
+        entities,
+        redundant: sketch_sorted_unique(sys.redundant.view_of()),
+        conflicting: sketch_sorted_unique(sys.conflicting.view_of()),
+    }
+    sys.redundant.truncate(merged_redundant)
+    sys.conflicting.truncate(merged_conflicting)
+    report
+}
+
+pub fn SketchSystem.drag(mut sys: SketchSystem, point: u64, x: f64, y: f64) -> bool {
+    let .Some(at) = sys.points.lookup(point) else { return false }
+    let p = sys.pt(at)
+    if sys.fixed[p.x] && sys.fixed[p.y] { return false }
+    let tx: f64 = if sys.fixed[p.x] { sys.v[p.x] } else { x }
+    let ty: f64 = if sys.fixed[p.y] { sys.v[p.y] } else { y }
+    let left = sketch_norm(tx - sys.v[p.x], ty - sys.v[p.y])
+    let stride = std.num.max(sys.stride, left / SKETCH_DRAG_STEPS.to_f64())
+    let first = sys.cluster_of[p.x]
+    let second = if sys.cluster_of[p.y] == first { NONE } else { sys.cluster_of[p.y] }
+    if !sys.fixed[p.x] { sys.weight[p.x] = SKETCH_DRAG_WEIGHT }
+    if !sys.fixed[p.y] { sys.weight[p.y] = SKETCH_DRAG_WEIGHT }
+    let met = true
+    for _ in 0..SKETCH_DRAG_STEPS {
+        if left <= SKETCH_SETTLED { break }
+        sketch_resize(mut sys.work.kept, sys.v.len(), 0.0)
+        for i in 0..sys.v.len() { sys.work.kept[i] = sys.v[i] }
+        let part = std.num.min(stride / left, 1.0)
+        sys.v[p.x] += (tx - sys.v[p.x]) * part
+        sys.v[p.y] += (ty - sys.v[p.y]) * part
+        for group in [first, second] {
+            if group == NONE { continue }
+            if sys.settle(group) > SKETCH_MET { met = false }
+        }
+        if !met {
+            for i in 0..sys.v.len() { sys.v[i] = sys.work.kept[i] }
+            break
+        }
+        let now = sketch_norm(tx - sys.v[p.x], ty - sys.v[p.y])
+        let gained = left - now
+        left = now
+        if gained < SKETCH_MET { break }
+    }
+    sys.weight[p.x] = 1.0
+    sys.weight[p.y] = 1.0
+    met
+}
+
+pub fn SketchSystem.apply(sys: SketchSystem, mut s: Sketch) {
+    for i in 0..s.points.len() {
+        if s.points[i].fixed { continue }
+        s.points[i].x = sketch_snap(sys.v[sys.root[2 * i]])
+        s.points[i].y = sketch_snap(sys.v[sys.root[2 * i + 1]])
+    }
+    for i in 0..s.curves.len() {
+        if s.curves[i].shape == .Circle { s.curves[i].radius = sketch_snap(sys.v[sys.root[sys.radius_slot(i)]]) }
+    }
+    for (at, side) in sys.sides { s.constraints[at].side = side }
+}
+
+pub fn Sketch.solve(mut s: Sketch, names: [str], values: [Quantity]) -> SketchReport fails { SketchError } {
+    let sys = s.system(names, values)?
+    let report = sys.solve()
+    sys.apply(mut s)
+    report
+}

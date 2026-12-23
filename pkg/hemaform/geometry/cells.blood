@@ -1,0 +1,370 @@
+namespace hemaform
+
+pub const FACET_SAG: f64 = 0.1
+pub const FACET_MOST: u64 = 96
+
+priv const CELL_ON: f64 = 0.000001
+priv const CELL_LEAST: f64 = 0.000001
+pub const NO_FACE: u32 = 4294967295
+
+@derive(Copy)
+pub struct P3 { x: f64, y: f64, z: f64 }
+
+@derive(Copy)
+pub struct Affine { x: P3, y: P3, z: P3, o: P3 }
+
+@derive(std.Json, Copy, Eq)
+pub enum FaceRole { Start, End, Side, Blend }
+
+@derive(std.Json, Copy, Eq)
+pub struct FaceKey {
+    feature: u64 = 0,
+    source: u64 = 0,
+    role: FaceRole,
+    copy: u64 = 0,
+}
+
+@derive(Copy)
+pub struct BodyFace {
+    key: FaceKey,
+    smooth: bool = false,
+    radius: f64 = 0.0,
+    origin: P3 = P3 { x: 0.0, y: 0.0, z: 0.0 },
+    axis: P3 = P3 { x: 0.0, y: 0.0, z: 1.0 },
+    gap: f64 = 0.0,
+}
+
+@derive(Copy)
+pub struct HalfSpace { n: P3, d: f64 }
+
+pub struct CellSide { face: u32, plane: HalfSpace, ring: Vec<P3> }
+
+pub struct BodyCell { sides: Vec<CellSide>, scale: f64 = 1.0 }
+
+pub struct Body { faces: Vec<BodyFace> = [], cells: Vec<BodyCell> = [] }
+
+@derive(Copy)
+priv struct CellBox { low: P3, high: P3 }
+
+pub fn p3(x: f64, y: f64, z: f64) -> P3 { P3 { x, y, z } }
+
+pub fn p3_add(a: P3, b: P3) -> P3 { P3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+pub fn p3_sub(a: P3, b: P3) -> P3 { P3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+pub fn p3_scale(a: P3, s: f64) -> P3 { P3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+
+pub fn p3_dot(a: P3, b: P3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+pub fn p3_cross(a: P3, b: P3) -> P3 { P3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+
+pub fn p3_length(a: P3) -> f64 { p3_dot(a, a).sqrt() }
+
+pub fn p3_unit(a: P3) -> P3 {
+    let size = p3_length(a)
+    if size < 0.000000000001 { return a }
+    p3_scale(a, 1.0 / size)
+}
+
+pub fn affine_identity() -> Affine { Affine { x: p3(1.0, 0.0, 0.0), y: p3(0.0, 1.0, 0.0), z: p3(0.0, 0.0, 1.0), o: p3(0.0, 0.0, 0.0) } }
+
+pub fn affine_shift(by: P3) -> Affine { Affine { o: by, ..affine_identity() } }
+
+pub fn affine_turn(origin: P3, axis: P3, angle: f64) -> Affine {
+    let a = p3_unit(axis)
+    let c = angle.cos()
+    let s = angle.sin()
+    let turned: [P3; 3] = [p3(1.0, 0.0, 0.0), p3(0.0, 1.0, 0.0), p3(0.0, 0.0, 1.0)]
+    for i in 0..3 {
+        let v = turned[i]
+        turned[i] = p3_add(p3_add(p3_scale(v, c), p3_scale(p3_cross(a, v), s)), p3_scale(a, p3_dot(a, v) * (1.0 - c)))
+    }
+    let out = Affine { x: turned[0], y: turned[1], z: turned[2], o: p3(0.0, 0.0, 0.0) }
+    Affine { o: p3_sub(origin, out.direction(origin)), ..out }
+}
+
+pub fn Affine.direction(m: Affine, v: P3) -> P3 { p3_add(p3_add(p3_scale(m.x, v.x), p3_scale(m.y, v.y)), p3_scale(m.z, v.z)) }
+
+pub fn Affine.point(m: Affine, v: P3) -> P3 { p3_add(m.direction(v), m.o) }
+
+pub fn Affine.mirrors(m: Affine) -> bool { p3_dot(m.x, p3_cross(m.y, m.z)) < 0.0 }
+
+pub fn ring_area3(ring: [P3]) -> P3 {
+    let sum = p3(0.0, 0.0, 0.0)
+    for i in 1..std.num.max(ring.len(), 2u64) - 1 {
+        sum = p3_add(sum, p3_cross(p3_sub(ring[i], ring[0]), p3_sub(ring[i + 1], ring[0])))
+    }
+    p3_scale(sum, 0.5)
+}
+
+pub fn ring_middle(ring: [P3]) -> P3 {
+    let sum = p3(0.0, 0.0, 0.0)
+    for p in ring { sum = p3_add(sum, p) }
+    p3_scale(sum, 1.0 / std.num.max(ring.len(), 1u64).to_f64())
+}
+
+pub fn ring_clip(ring: [P3], plane: HalfSpace) -> Vec<P3> {
+    let out: Vec<P3> = []
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        let da = p3_dot(plane.n, a) - plane.d
+        let db = p3_dot(plane.n, b) - plane.d
+        if da <= CELL_ON { cell_point(mut out, a) }
+        if (da < -CELL_ON && db > CELL_ON) || (da > CELL_ON && db < -CELL_ON) {
+            cell_point(mut out, p3_add(a, p3_scale(p3_sub(b, a), da / (da - db))))
+        }
+    }
+    while out.len() > 1 && cell_near(out[0], out[out.len() - 1]) { let _ = out.pop() ?? out[0] }
+    out
+}
+
+priv fn cell_near(a: P3, b: P3) -> bool {
+    (a.x - b.x).abs() < 0.00001 && (a.y - b.y).abs() < 0.00001 && (a.z - b.z).abs() < 0.00001
+}
+
+priv fn cell_point(mut out: Vec<P3>, p: P3) {
+    if out.is_empty() || !cell_near(out[out.len() - 1], p) { out.push(p) }
+}
+
+priv fn cell_cap(move points: Vec<P3>, n: P3) -> Vec<P3> {
+    if points.len() < 3 { return [] }
+    let middle = ring_middle(points.view_of())
+    let side = if n.z.abs() < 0.9 { p3(0.0, 0.0, 1.0) } else { p3(1.0, 0.0, 0.0) }
+    let u = p3_unit(p3_cross(side, n))
+    let v = p3_cross(n, u)
+    let order: Vec<(f64, P3)> = [(p3_dot(p3_sub(p, middle), v).atan2(p3_dot(p3_sub(p, middle), u)), p) for p in points]
+    order.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } }
+    let out: Vec<P3> = [pair.1 for pair in order]
+    out
+}
+
+pub fn BodyCell.clip(c: BodyCell, plane: HalfSpace, face: u32) -> Option<BodyCell> {
+    let low = f64.MAX
+    let high = -f64.MAX
+    for side in c.sides {
+        for p in side.ring {
+            let d = p3_dot(plane.n, p) - plane.d
+            low = low.min(d)
+            high = high.max(d)
+        }
+    }
+    if high <= CELL_ON { return .Some(c.clone()) }
+    if low >= -CELL_ON { return .None }
+    let sides: Vec<CellSide> = Vec.with_capacity(c.sides.len() + 1)
+    let cut: Vec<P3> = []
+    for side in c.sides {
+        let ring = ring_clip(side.ring.view_of(), plane)
+        for p in ring {
+            if (p3_dot(plane.n, p) - plane.d).abs() > 0.00001 { continue }
+            let seen = for q in cut { if cell_near(p, q) { break true } } else { false }
+            if !seen { cut.push(p) }
+        }
+        if ring.len() >= 3 { sides.push(CellSide { face: side.face, plane: side.plane, ring: move ring }) }
+    }
+    let cap = cell_cap(move cut, plane.n)
+    if cap.len() >= 3 { sides.push(CellSide { face, plane, ring: move cap }) }
+    if sides.len() < 4 { return .None }
+    .Some(BodyCell { sides: move sides, scale: c.scale })
+}
+
+pub fn BodyCell.chords(c: BodyCell) -> f64 {
+    let sum: f64 = 0.0
+    let origin = c.sides[0].ring[0]
+    for side in c.sides {
+        let ring = side.ring.view_of()
+        for i in 1..ring.len() - 1 {
+            sum += p3_dot(p3_sub(ring[0], origin), p3_cross(p3_sub(ring[i], origin), p3_sub(ring[i + 1], origin)))
+        }
+    }
+    sum / 6.0
+}
+
+priv fn cell_box(c: BodyCell) -> CellBox {
+    let out = CellBox { low: c.sides[0].ring[0], high: c.sides[0].ring[0] }
+    for side in c.sides {
+        for p in side.ring {
+            out.low = p3(out.low.x.min(p.x), out.low.y.min(p.y), out.low.z.min(p.z))
+            out.high = p3(out.high.x.max(p.x), out.high.y.max(p.y), out.high.z.max(p.z))
+        }
+    }
+    out
+}
+
+priv fn cell_apart(a: CellBox, b: CellBox) -> bool {
+    a.high.x <= b.low.x + CELL_ON || b.high.x <= a.low.x + CELL_ON || a.high.y <= b.low.y + CELL_ON || b.high.y <= a.low.y + CELL_ON
+        || a.high.z <= b.low.z + CELL_ON || b.high.z <= a.low.z + CELL_ON
+}
+
+priv fn cell_shifted(face: u32, shift: u32) -> u32 { if face == NO_FACE { NO_FACE } else { face + shift } }
+
+priv fn cell_span(c: BodyCell, plane: HalfSpace) -> (f64, f64) {
+    let low = f64.MAX
+    let high = -f64.MAX
+    for side in c.sides {
+        for p in side.ring {
+            let d = p3_dot(plane.n, p) - plane.d
+            low = low.min(d)
+            high = high.max(d)
+        }
+    }
+    (low, high)
+}
+
+priv fn cell_carve(move c: BodyCell, tool: BodyCell, shift: u32, keep: [CellSide], mut out: Vec<BodyCell>) {
+    for side in tool.sides {
+        if cell_span(c, side.plane).0 >= -CELL_ON {
+            out.push(move c)
+            return
+        }
+    }
+    let rest: Option<BodyCell> = .None
+    let pieces: Vec<BodyCell> = []
+    for side in tool.sides {
+        let held = if rest is .Some(found) { cell_span(found, side.plane) } else { cell_span(c, side.plane) }
+        if held.1 <= CELL_ON { continue }
+        if held.0 >= -CELL_ON {
+            out.push(move c)
+            return
+        }
+        let face = cell_shifted(side.face, shift)
+        let beyond = HalfSpace { n: p3_scale(side.plane.n, -1.0), d: -side.plane.d }
+        let outside = if rest is .Some(found) { found.clip(beyond, face) } else { c.clip(beyond, face) }
+        if outside is .Some(piece) { pieces.push(piece.clone()) }
+        let inside = if rest is .Some(found) { found.clip(side.plane, face) } else { c.clip(side.plane, face) }
+        if inside is .None {
+            out.push(move c)
+            return
+        }
+        rest = move inside
+    }
+    for piece in move pieces { if piece.chords() > CELL_LEAST { out.push(move piece) } }
+    if keep.is_empty() { return }
+    let inner = if rest is .Some(found) { found.clone() } else { move c }
+    for side in keep {
+        if inner.clip(side.plane, side.face) is .Some(next) { inner = next.clone() } else { return }
+    }
+    if inner.chords() > CELL_LEAST { out.push(move inner) }
+}
+
+priv fn Body.adopt(mut b: Body, tool: Body) -> u32 {
+    let shift = b.faces.len().to_u32()
+    for face in tool.faces { b.faces.push(face) }
+    shift
+}
+
+priv fn body_remainder(move cells: Vec<BodyCell>, tool: [BodyCell], shift: u32, keep: [CellSide]) -> Vec<BodyCell> {
+    let held = move cells
+    for t in tool {
+        let reach = cell_box(t)
+        let out: Vec<BodyCell> = Vec.with_capacity(held.len() + 8)
+        for c in move held {
+            if cell_apart(cell_box(c), reach) { out.push(move c) } else { cell_carve(move c, t, shift, keep, mut out) }
+        }
+        held = move out
+    }
+    held
+}
+
+pub fn Body.cut(mut b: Body, tool: Body) {
+    let shift = b.adopt(tool)
+    let cells: Vec<BodyCell> = []
+    std.mem.swap(mut cells, mut b.cells)
+    b.cells = body_remainder(move cells, tool.cells.view_of(), shift, [])
+}
+
+pub fn Body.round_off(mut b: Body, tool: BodyCell, keep: [CellSide]) {
+    let cells: Vec<BodyCell> = []
+    std.mem.swap(mut cells, mut b.cells)
+    b.cells = body_remainder(move cells, [tool.clone()], 0, keep)
+}
+
+pub fn Body.add(mut b: Body, tool: Body) {
+    let shift = b.adopt(tool)
+    let fresh: Vec<BodyCell> = []
+    for c in tool.cells {
+        let own = c.clone()
+        for side in mut own.sides { side.face = cell_shifted(side.face, shift) }
+        fresh.push(move own)
+    }
+    let beside = body_remainder(move fresh, b.cells.view_of(), 0, [])
+    for c in move beside { b.cells.push(move c) }
+}
+
+pub fn Body.common(mut b: Body, tool: Body) {
+    let shift = b.adopt(tool)
+    let out: Vec<BodyCell> = []
+    for c in b.cells {
+        let own = cell_box(c)
+        for t in tool.cells {
+            if cell_apart(own, cell_box(t)) { continue }
+            let rest = c.clone()
+            let inside = for side in t.sides {
+                let next = rest.clip(side.plane, cell_shifted(side.face, shift))
+                match move next {
+                    .Some(found) => rest = move found,
+                    .None => break false,
+                }
+            } else { true }
+            if inside && rest.chords() > CELL_LEAST { out.push(move rest) }
+        }
+    }
+    b.cells = move out
+}
+
+pub fn Body.clip(mut b: Body, plane: HalfSpace, face: BodyFace) {
+    let at = b.faces.len().to_u32()
+    b.faces.push(face)
+    let out: Vec<BodyCell> = Vec.with_capacity(b.cells.len())
+    for c in b.cells {
+        if c.clip(plane, at) is .Some(kept) { out.push(move kept) }
+    }
+    b.cells = move out
+}
+
+pub fn Body.moved(b: Body, to: Affine, copy: u64 = 0) -> Body {
+    let mirrored = to.mirrors()
+    let faces: Vec<BodyFace> = []
+    for face in b.faces {
+        faces.push(BodyFace { key: FaceKey { copy: face.key.copy + copy, ..face.key }, origin: to.point(face.origin), axis: to.direction(face.axis), ..face })
+    }
+    let cells: Vec<BodyCell> = Vec.with_capacity(b.cells.len())
+    for c in b.cells {
+        let sides: Vec<CellSide> = Vec.with_capacity(c.sides.len())
+        for side in c.sides {
+            let n = to.direction(side.plane.n)
+            let count = side.ring.len()
+            let ring: Vec<P3> = [to.point(side.ring[if mirrored { count - 1 - i } else { i }]) for i in 0..count]
+            sides.push(CellSide { face: side.face, plane: HalfSpace { n, d: side.plane.d + p3_dot(n, to.o) }, ring: move ring })
+        }
+        cells.push(BodyCell { sides: move sides, scale: c.scale })
+    }
+    Body { faces: move faces, cells: move cells }
+}
+
+pub fn Body.span(b: Body) -> [f64; 6] {
+    let out: [f64; 6] = [f64.MAX, f64.MAX, f64.MAX, -f64.MAX, -f64.MAX, -f64.MAX]
+    for c in b.cells {
+        let own = cell_box(c)
+        out = [out[0].min(own.low.x), out[1].min(own.low.y), out[2].min(own.low.z), out[3].max(own.high.x), out[4].max(own.high.y), out[5].max(own.high.z)]
+    }
+    out
+}
+
+pub fn Body.volume(b: Body) -> f64 {
+    let sum: f64 = 0.0
+    for c in b.cells {
+        let own = c.chords()
+        for side in c.sides {
+            if side.face == NO_FACE { continue }
+            let face = b.faces[side.face.to_u64()]
+            if face.gap == 0.0 { continue }
+            let from = p3_sub(ring_middle(side.ring.view_of()), face.origin)
+            let radial = p3_sub(from, p3_scale(face.axis, p3_dot(from, face.axis)))
+            let area = p3_length(ring_area3(side.ring.view_of()))
+            own += if p3_dot(radial, side.plane.n) > 0.0 { face.gap * area } else { -face.gap * area }
+        }
+        sum += own * c.scale
+    }
+    sum
+}

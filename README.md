@@ -14,6 +14,8 @@ written in blood btw
 
 ![Pulling a wall in 3D while the plan, dimensions and room areas follow](assets/studio.png)
 
+![Umbral House under the Bloodbath weather preset](assets/bloodbath.jpg)
+
 ![Umbral House: a perspective section with the cut in red over three furnished plans](assets/plate-house.png)
 
 ![The Barcelona Pavilion: plan with cast shadows above a section aligned to it](assets/plate-pavilion.png)

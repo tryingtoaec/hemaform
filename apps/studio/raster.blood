@@ -1,0 +1,219 @@
+namespace studio
+
+priv const RASTER_BAND: u64 = 48
+
+@derive(Copy)
+priv struct RasterLine { ax: f32, ay: f32, bx: f32, by: f32, half: f32, red: u32, green: u32, blue: u32, alpha: f32, period: f32, duty: f32 }
+
+@derive(Copy)
+priv struct RasterTri { a: ui.canvas.Pt, b: ui.canvas.Pt, c: ui.canvas.Pt, red: u32, green: u32, blue: u32, alpha: f32 }
+
+@derive(Copy)
+priv enum RasterShape { Stroke { line: RasterLine }, Fill { tri: RasterTri } }
+
+@derive(Copy)
+priv struct Band { across: i64, top: i64, bottom: i64 }
+
+priv fn raster_line(a: ui.canvas.Pt, b: ui.canvas.Pt, scale: f32, width: f32, ink: ui.Color, period: f32, duty: f32) -> RasterShape {
+    .Stroke { line: RasterLine {
+        ax: a.x * scale, ay: a.y * scale, bx: b.x * scale, by: b.y * scale, half: (width * scale).max(0.6) * 0.5,
+        red: ui.linear_to_srgb_u8(ink.r).to_u32(), green: ui.linear_to_srgb_u8(ink.g).to_u32(), blue: ui.linear_to_srgb_u8(ink.b).to_u32(),
+        alpha: ink.a, period: period * scale, duty,
+    } }
+}
+
+priv fn raster_shapes(marks: [SheetMark], scale: f32) -> Vec<RasterShape> {
+    let out: Vec<RasterShape> = Vec.with_capacity(marks.len())
+    for mark in marks {
+        match mark {
+            .Line { from, to, st } => out.push(raster_line(from, to, scale, st.width, st.ink, if st.caps == ui.CAP_DASH { st.dash_period } else { 0.0 }, st.dash_duty)),
+            .Arc { center, radius, start, end, st } => {
+                let last = ui.canvas.Pt.new(center.x + radius * start.cos(), center.y + radius * start.sin())
+                for i in 1..33u64 {
+                    let angle = start + (end - start) * i.to_f32() / 32.0
+                    let next = ui.canvas.Pt.new(center.x + radius * angle.cos(), center.y + radius * angle.sin())
+                    out.push(raster_line(last, next, scale, st.width, st.ink, 0.0, 1.0))
+                    last = next
+                }
+            },
+            .Tri { a, b, c, ink } => out.push(.Fill { tri: RasterTri {
+                a: ui.canvas.Pt.new(a.x * scale, a.y * scale), b: ui.canvas.Pt.new(b.x * scale, b.y * scale), c: ui.canvas.Pt.new(c.x * scale, c.y * scale),
+                red: ui.linear_to_srgb_u8(ink.r).to_u32(), green: ui.linear_to_srgb_u8(ink.g).to_u32(), blue: ui.linear_to_srgb_u8(ink.b).to_u32(), alpha: ink.a,
+            } }),
+        }
+    }
+    move out
+}
+
+priv fn raster_reach(shape: RasterShape) -> (f32, f32) {
+    match shape {
+        .Stroke { line } => (line.ay.min(line.by) - line.half - 1.0, line.ay.max(line.by) + line.half + 1.0),
+        .Fill { tri } => (tri.a.y.min(tri.b.y).min(tri.c.y), tri.a.y.max(tri.b.y).max(tri.c.y)),
+    }
+}
+
+priv fn raster_cover(cover: f32) -> u32 { if cover >= 1.0 { 256u32 } else if cover > 0.0 { (cover * 256.0 + 0.5).to_u64().to_u32() } else { 0u32 } }
+
+priv fn band_blend(mut out: [u8], at: u64, red: u32, green: u32, blue: u32, a: u32) {
+    if a == 0u32 { return }
+    if a >= 256u32 {
+        out[at] = red.to_u8()
+        out[at + 1] = green.to_u8()
+        out[at + 2] = blue.to_u8()
+        out[at + 3] = 255u8
+        return
+    }
+    let held = out[at + 3].to_u32()
+    if held == 255u32 {
+        let keep = 256u32 - a
+        out[at] = ((red * a + out[at].to_u32() * keep + 128u32) >> 8u32).to_u8()
+        out[at + 1] = ((green * a + out[at + 1].to_u32() * keep + 128u32) >> 8u32).to_u8()
+        out[at + 2] = ((blue * a + out[at + 2].to_u32() * keep + 128u32) >> 8u32).to_u8()
+        return
+    }
+    let under = held * (256u32 - a) / 255u32
+    let total = a + under
+    out[at] = ((red * a + out[at].to_u32() * under) / total).to_u8()
+    out[at + 1] = ((green * a + out[at + 1].to_u32() * under) / total).to_u8()
+    out[at + 2] = ((blue * a + out[at + 2].to_u32() * under) / total).to_u8()
+    out[at + 3] = std.num.min(total * 255u32 / 256u32, 255u32).to_u8()
+}
+
+priv fn band_put(mut out: [u8], b: Band, x: i64, y: i64, line: RasterLine, a: u32) {
+    if x < 0 || y < b.top || x >= b.across || y >= b.bottom { return }
+    band_blend(mut out, ((y - b.top) * b.across + x).to_u64() * 4, line.red, line.green, line.blue, a)
+}
+
+priv fn band_level(mut out: [u8], b: Band, line: RasterLine, upright: bool) {
+    let across = if upright { line.ax } else { line.ay }
+    let p = if upright { line.ay } else { line.ax }
+    let q = if upright { line.by } else { line.bx }
+    let low = p.min(q)
+    let high = p.max(q)
+    let reach = line.half + 0.5
+    let first = (across - reach - 0.5).floor().to_i64()
+    let last = (across + reach - 0.5).ceil().to_i64()
+    let inner_from = (low - 0.5).ceil().to_i64()
+    let inner_to = (high - 0.5).floor().to_i64()
+    let from = std.num.max((low - reach - 0.5).floor().to_i64(), if upright { b.top } else { 0 })
+    let to = std.num.min((high + reach - 0.5).ceil().to_i64(), if upright { b.bottom - 1 } else { b.across - 1 })
+    for side in first..last + 1 {
+        if upright && (side < 0 || side >= b.across) { continue }
+        if !upright && (side < b.top || side >= b.bottom) { continue }
+        let off = side.to_f32() + 0.5 - across
+        let solid = raster_cover((reach - off.abs()).min(1.0) * line.alpha)
+        if solid == 0u32 { continue }
+        for along in from..to + 1 {
+            let a = solid
+            if along < inner_from || along > inner_to {
+                let centre = along.to_f32() + 0.5
+                let past = (low - centre).max(centre - high).max(0.0)
+                a = raster_cover((reach - (off * off + past * past).sqrt()).min(1.0) * line.alpha)
+                if a == 0u32 { continue }
+            }
+            let at = if upright { (along - b.top) * b.across + side } else { (side - b.top) * b.across + along }
+            band_blend(mut out, at.to_u64() * 4, line.red, line.green, line.blue, a)
+        }
+    }
+}
+
+priv fn band_line(mut out: [u8], b: Band, line: RasterLine) {
+    let dx = line.bx - line.ax
+    let dy = line.by - line.ay
+    let span = dx * dx + dy * dy
+    if !(span >= 0.0) || span > 1.0e12 { return }
+    if line.period <= 0.0 && dx.abs() < 0.01 { band_level(mut out, b, line, true); return }
+    if line.period <= 0.0 && dy.abs() < 0.01 { band_level(mut out, b, line, false); return }
+    let length = span.sqrt()
+    let steep = dy.abs() > dx.abs()
+    let major = if steep { dy } else { dx }
+    let lean = if major.abs() > 0.0001 { length / major.abs() } else { 1.0f32 }
+    let reach = (line.half + 0.5) * lean
+    let inverse = if span > 0.0 { 1.0 / span } else { 0.0f32 }
+    let unit = if length > 0.0 { 1.0 / length } else { 0.0f32 }
+    let start = if steep { line.ay.min(line.by) } else { line.ax.min(line.bx) }
+    let stop = if steep { line.ay.max(line.by) } else { line.ax.max(line.bx) }
+    let from = std.num.max((start - line.half - 1.0).floor().to_i64(), if steep { b.top } else { 0 })
+    let to = std.num.min((stop + line.half + 1.0).ceil().to_i64(), if steep { b.bottom - 1 } else { b.across - 1 })
+    for along in from..to + 1 {
+        let centre = along.to_f32() + 0.5
+        let t: f32 = if major.abs() > 0.0001 { std.num.clamp((centre - if steep { line.ay } else { line.ax }) / major, 0.0, 1.0) } else { 0.0 }
+        let middle = if steep { line.ax + dx * t } else { line.ay + dy * t }
+        let low = (middle - reach).floor().to_i64()
+        let high = (middle + reach).ceil().to_i64()
+        if !steep && (high < b.top || low >= b.bottom) { continue }
+        for side in low..high {
+            let px = if steep { side.to_f32() + 0.5 } else { centre }
+            let py = if steep { centre } else { side.to_f32() + 0.5 }
+            let rx = px - line.ax
+            let ry = py - line.ay
+            let u = (rx * dx + ry * dy) * inverse
+            let away = if u <= 0.0 { (rx * rx + ry * ry).sqrt() }
+                else if u >= 1.0 { ((rx - dx) * (rx - dx) + (ry - dy) * (ry - dy)).sqrt() }
+                else { (rx * dy - ry * dx).abs() * unit }
+            let cover = line.half + 0.5 - away
+            if !(cover > 0.0) { continue }
+            if line.period > 0.0 {
+                let turn = std.num.clamp(u, 0.0, 1.0) * length / line.period
+                if turn - turn.floor() > line.duty { continue }
+            }
+            band_put(mut out, b, if steep { side } else { along }, if steep { along } else { side }, line, raster_cover(cover.min(1.0) * line.alpha))
+        }
+    }
+}
+
+priv fn band_triangle(mut out: [u8], clip: Band, tri: RasterTri) {
+    let turn = (tri.b.x - tri.a.x) * (tri.c.y - tri.a.y) - (tri.b.y - tri.a.y) * (tri.c.x - tri.a.x)
+    if !(turn.abs() > 0.0001) { return }
+    let low = std.num.max(tri.a.y.min(tri.b.y).min(tri.c.y).floor().to_i64(), clip.top)
+    let high = std.num.min(tri.a.y.max(tri.b.y).max(tri.c.y).ceil().to_i64(), clip.bottom - 1)
+    let a = raster_cover(tri.alpha)
+    for y in low..high + 1 {
+        let py = y.to_f32() + 0.5
+        let left = f32.MAX
+        let right = -f32.MAX
+        for (p, q) in [(tri.a, tri.b), (tri.b, tri.c), (tri.c, tri.a)] {
+            if (p.y <= py) == (q.y <= py) { continue }
+            let x = p.x + (q.x - p.x) * (py - p.y) / (q.y - p.y)
+            left = left.min(x)
+            right = right.max(x)
+        }
+        if !(right >= left) { continue }
+        let from = std.num.max((left - 0.5).ceil().to_i64(), 0)
+        let to = std.num.min((right - 0.5).floor().to_i64(), clip.across - 1)
+        let at = ((y - clip.top) * clip.across + from).to_u64() * 4
+        for _ in from..to + 1 {
+            band_blend(mut out, at, tri.red, tri.green, tri.blue, a)
+            at += 4
+        }
+    }
+}
+
+priv fn picture_raster(pane: u64, view: u64, stamp: u64, size: ui.Size, scale: f32, marks: [SheetMark], move words: Vec<SheetWord>) -> PanePicture needs { std.tasks.Tasks } {
+    let across = std.num.clamp((size.w * scale).ceil().to_i64(), 1, 8192)
+    let down = std.num.clamp((size.h * scale).ceil().to_i64(), 1, 8192)
+    let shapes = raster_shapes(marks, scale)
+    let rows = down.to_u64()
+    let bins: Vec<Vec<u32>> = []
+    for _ in 0..(rows + RASTER_BAND - 1) / RASTER_BAND { bins.push([]) }
+    for i in 0..shapes.len() {
+        let (low, high) = raster_reach(shapes[i])
+        if !(high >= 0.0 && low < down.to_f32()) { continue }
+        for band in std.f32.max(low, 0.0).to_u64() / RASTER_BAND..std.f32.min(high, down.to_f32() - 1.0).to_u64() / RASTER_BAND + 1 {
+            bins[band].push(i.to_u32())
+        }
+    }
+    let total = (across * down * 4).to_u64()
+    let pixels: Vec<u8> = Vec.filled(total, 0u8)
+    hemaform.lanes_chunks(mut pixels.items.slice_mut(0, total), (across * 4).to_u64() * RASTER_BAND, |index, mut out| {
+        let top = (index * RASTER_BAND).to_i64()
+        let band = Band { across, top, bottom: std.num.min(top + RASTER_BAND.to_i64(), down) }
+        for at in bins[index] {
+            match shapes[at.to_u64()] {
+                .Stroke { line } => band_line(mut out, band, line),
+                .Fill { tri } => band_triangle(mut out, band, tri),
+            }
+        }
+    })
+    PanePicture { pane, view, stamp, wide: size.w, tall: size.h, words: move words, rgba: move pixels, across: across.to_u32(), down: down.to_u32() }
+}

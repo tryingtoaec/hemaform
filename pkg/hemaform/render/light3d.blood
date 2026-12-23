@@ -3,6 +3,7 @@ namespace hemaform
 priv const LIT_SHADOW_SIDE: u64 = 1536
 priv const LIT_FAR: f32 = 10000000.0
 priv const LIT_GROUP: u64 = 64
+priv const LIT_LAWN: u64 = 0xffffffff
 
 @derive(Copy, Eq)
 pub enum LightStyle { Shaded, Hidden, Wire, Xray }
@@ -13,6 +14,7 @@ pub struct LightModel {
     lines: Vec<[R3; 2]> = [],
     map: Vec<RefPixel> = [],
     sun: R3 = R3 { x: 0.0, y: 0.0, z: 0.0 },
+    grid: Option<f32> = .None,
 }
 
 priv struct LightGroup { points: Vec<R3> = [], indices: Vec<u32> = [] }
@@ -134,7 +136,7 @@ pub fn LightModel.build(tree: RayIndex) -> LightModel {
         if k + 1 == keys.len() || keys[k + 1].0 != keys[k].0 || held == LIT_GROUP {
             let color = lit_color(part.surface, r_scale(r_add(part.lo, part.hi), 0.5))
             if part.surface == .Glass { lit_place(mut out.glass, mut group, color, part.host) }
-            else { lit_place(mut out.solid, mut group, color, part.host) }
+            else { lit_place(mut out.solid, mut group, color, if part.host == 0u64 && part.surface == .Grass { LIT_LAWN } else { part.host }) }
             held = 0
         }
     }
@@ -157,6 +159,7 @@ priv fn lit_camera(scene: RenderScene, width: u64) -> RefCamera fails { std.Malf
         let up = rgb3(lens.right.y * d.z - lens.right.z * d.y, lens.right.z * d.x - lens.right.x * d.z, lens.right.x * d.y - lens.right.y * d.x)
         return RefCamera { eye: r_add(lens.eye, r_scale(d, -PARALLEL_BACK)), right: lens.right, up, forward: d, focal: 1.0 / lens.span, ortho: true, near: 0.0, sun: lens.sun }
     }
+    if lens.tilted { return RefCamera { eye: lens.eye, right: lens.right, up: lens.up, forward: f, focal: 1.0 / lens.scale, sun: lens.sun } }
     let ahead = rgb3(f.x, f.y, 0.0)
     RefCamera { eye: lens.eye, right: lens.right, up: rgb3(-f.z * f.x, -f.z * f.y, 1.0), forward: ahead, focal: 1.0 / lens.scale, sun: lens.sun }
 }
@@ -177,7 +180,7 @@ priv fn lit_sun_camera(model: LightModel, sun: R3) -> RefCamera {
 priv struct LitMood { zenith: u32, horizon: u32, ground: u32, tint: u32, wet: u32, soak: u32, shadow: u32 }
 
 @derive(Copy)
-priv struct LitShot { camera: RefCamera, sunward: RefCamera, width: u64, height: u64, chosen: u32, style: LightStyle, mood: LitMood, soft: bool }
+priv struct LitShot { camera: RefCamera, sunward: RefCamera, width: u64, height: u64, chosen: u32, style: LightStyle, mood: LitMood, soft: bool, lift: f32, grid: Option<f32> }
 
 priv fn lit_mood(weather: str, height: f32) -> LitMood {
     if weather == "bloodbath" { return LitMood { zenith: 0x2a0306u32, horizon: 0x8e1a12u32, ground: 0x2c0b0bu32, tint: 0xff8478u32, wet: 0x6a0504u32, soak: 180u32, shadow: 150u32 } }
@@ -205,11 +208,9 @@ priv fn lit_point(shot: LitShot, depth: f32, col: u64, row: u64) -> R3 {
     let spread = if c.ortho { 1.0 / c.focal } else { along / c.focal }
     let x = sx * spread
     let y = sy * spread
-    if c.ortho {
-        rgb3(c.eye.x + c.right.x * x + c.up.x * y + c.forward.x * along, c.eye.y + c.right.y * x + c.up.y * y + c.forward.y * along, c.eye.z + c.right.z * x + c.up.z * y + c.forward.z * along)
-    } else {
-        rgb3(c.eye.x + c.right.x * x + c.forward.x * along, c.eye.y + c.right.y * x + c.forward.y * along, c.eye.z + c.forward.z * along + y - c.up.x * c.forward.x * along - c.up.y * c.forward.y * along)
-    }
+    let up = if c.ortho || c.forward.z != 0.0 { c.up } else { rgb3(0.0, 0.0, 1.0) }
+    let sheared = if c.ortho { 0.0 } else { -r_dot(c.up, c.forward) * along }
+    rgb3(c.eye.x + c.right.x * x + up.x * y + c.forward.x * along, c.eye.y + c.right.y * x + up.y * y + c.forward.y * along, c.eye.z + c.right.z * x + up.z * y + c.forward.z * along + sheared)
 }
 
 priv fn lit_occlusion(shot: LitShot, solid: [RefPixel], pixel: RefPixel, col: u64, row: u64) -> u32 {
@@ -275,8 +276,32 @@ priv fn lit_crease(a: RefPixel, b: RefPixel, host: u32, other: u32) -> bool {
     d > 9 || d < -9
 }
 
+priv const LIT_GRID: f32 = 5000.0
+
+priv fn lit_grid(shot: LitShot, level: f32, col: u64, row: u64, color: u32) -> u32 {
+    let c = shot.camera
+    let sx = col.to_f32() + 0.5 - shot.width.to_f32() * 0.5
+    let sy = shot.height.to_f32() * 0.5 - row.to_f32() - 0.5
+    let ray = r_add(c.forward, r_add(r_scale(c.right, sx / c.focal), r_scale(c.up, sy / c.focal)))
+    if !((level - c.eye.z) * ray.z > 0.0 && ray.z.abs() > 0.001) { return color }
+    let far = (level - c.eye.z) / ray.z
+    let p = r_add(c.eye, r_scale(ray, far))
+    let across = r_add(c.right, r_scale(ray, -c.right.z / ray.z))
+    let along = r_add(c.up, r_scale(ray, -c.up.z / ray.z))
+    let wide_x = far / c.focal * (across.x.abs() + along.x.abs())
+    let wide_y = far / c.focal * (across.y.abs() + along.y.abs())
+    let x = (p.x / LIT_GRID - (p.x / LIT_GRID + 0.5).floor()).abs() * LIT_GRID
+    let y = (p.y / LIT_GRID - (p.y / LIT_GRID + 0.5).floor()).abs() * LIT_GRID
+    let strength = std.f32.max(
+        if x < wide_x * 0.6 { 1.0 - wide_x / (LIT_GRID * 0.35) } else { 0.0 },
+        if y < wide_y * 0.6 { 1.0 - wide_y / (LIT_GRID * 0.35) } else { 0.0 },
+    )
+    if !(strength > 0.0) { return color }
+    lit_blend(color, 0xaaa8a4u32, (std.num.min(strength * 1.5, 1.0f32) * 256.0).to_u64().to_u32())
+}
+
 priv fn lit_row(model: LightModel, shot: LitShot, solid: [RefPixel], glass: [RefPixel], row: u64, mut out: [u8]) {
-    let t = row.to_f32() / shot.height.to_f32()
+    let t = std.num.clamp(row.to_f32() / shot.height.to_f32() + shot.lift, 0.0f32, 1.0f32)
     let sky = if t < 0.55 { lit_blend(shot.mood.zenith, shot.mood.horizon, (t / 0.55 * 256.0).to_u64().to_u32()) } else { shot.mood.ground }
     let flat = shot.style == .Hidden || shot.style == .Wire
     for col in 0..shot.width {
@@ -305,6 +330,7 @@ priv fn lit_row(model: LightModel, shot: LitShot, solid: [RefPixel], glass: [Ref
         }
         if shot.chosen != 0u32 && host == shot.chosen { color = lit_blend(color, 0xc8142au32, 130u32) }
         if edge { color = lit_dim(color, if flat { 40u32 } else { 135u32 }) }
+        if flat && !edge && (pixel.hit == 0u32 || host == LIT_LAWN.to_u32()) && shot.grid is .Some(level) { color = lit_grid(shot, level, col, row, color) }
         let k = col * 4
         out[k] = ((color >> 16u32) & 255u32).to_u8()
         out[k + 1] = ((color >> 8u32) & 255u32).to_u8()
@@ -369,16 +395,18 @@ pub fn LightModel.draw(mut m: LightModel, scene: RenderScene, width: u64, height
     ref_draw(m.solid, camera, w, h, mut solid, 0.5, .None)
     let glass: Vec<RefPixel> = []
     if !m.glass.places.is_empty() { ref_draw(m.glass, camera, w, h, mut glass, 0.5, .None) }
-    let shot = LitShot { camera, sunward, width: w, height: h, chosen: chosen.to_u32(), style, mood, soft: smooth && style == .Shaded }
+    let flat = (camera.forward.x * camera.forward.x + camera.forward.y * camera.forward.y).sqrt()
+    let lift = if scene.tilt is .Some(true) && !camera.ortho { 0.05 - camera.forward.z / flat * camera.focal / h.to_f32() } else { 0.0 }
+    let shot = LitShot { camera, sunward, width: w, height: h, chosen: chosen.to_u32(), style, mood, soft: smooth && style == .Shaded, lift, grid: if scene.tilt is .Some(true) && !camera.ortho { m.grid } else { .None } }
     let pixels: Vec<u8> = Vec.filled(w * h * 4, 255u8)
     let stride = w * 4
-    std.tasks.par_for_chunks_mut(mut pixels.items.slice_mut(0, stride * h), stride, |row, mut out| lit_row(m, shot, solid.view_of(), glass.view_of(), row, mut out))
+    lanes_chunks(mut pixels.items.slice_mut(0, stride * h), stride, |row, mut out| lit_row(m, shot, solid.view_of(), glass.view_of(), row, mut out))
     if style == .Wire || style == .Xray {
         for line in m.lines { lit_stroke(camera, w, h, line[0], line[1], mut pixels) }
     }
     if grain == 1 { return move pixels }
     let out: Vec<u8> = Vec.filled(width * height * 4, 255u8)
-    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, width * height * 4), width * 4, |row, mut line| {
+    lanes_chunks(mut out.items.slice_mut(0, width * height * 4), width * 4, |row, mut line| {
         for col in 0..width {
             let a = (row * 2 * w + col * 2) * 4
             let b = a + w * 4

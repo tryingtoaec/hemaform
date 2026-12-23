@@ -1,0 +1,247 @@
+namespace hemaform
+
+priv const SWEEP_LEAN: f64 = 0.0137
+
+@derive(Copy)
+priv struct FlatEdge { a: P2, b: P2, face: u32 }
+
+priv struct FlatPiece { ring: Vec<P2>, faces: Vec<u32> }
+
+@derive(Copy)
+priv struct FlatRun { low: u64, high: u64, from: f64, to: f64 }
+
+pub fn facet_count(radius: f64) -> u64 {
+    let step = (1.0 - (FACET_SAG / radius.max(FACET_SAG)).min(1.0)).acos()
+    let count = std.num.clamp((std.f64.PI / step.max(0.001)).ceil().to_u64(), 12u64, FACET_MOST)
+    (count + 3) / 4 * 4
+}
+
+priv fn facet_gap(radius: f64, step: f64) -> f64 {
+    radius * radius * (step - step.sin()) * 0.5 / (2.0 * radius * (step * 0.5).sin())
+}
+
+priv fn flat_area(edges: [FlatEdge]) -> f64 {
+    let sum: f64 = 0.0
+    for e in edges { sum += e.a.x * e.b.y - e.b.x * e.a.y }
+    sum * 0.5
+}
+
+priv fn flat_ring(ring: ProfileRing, hole: bool, feature: u64, mut faces: Vec<BodyFace>) -> Vec<FlatEdge> {
+    let out: Vec<FlatEdge> = []
+    for i in 0..ring.edges.len() {
+        let e = ring.edges[i]
+        let to = ring.edges[(i + 1) % ring.edges.len()].from
+        let key = FaceKey { feature, source: e.key, role: .Side }
+        let face = faces.len().to_u32()
+        if !e.arc {
+            faces.push(BodyFace { key })
+            out.push(FlatEdge { a: e.from, b: to, face })
+            continue
+        }
+        let dx = e.from.x - e.centre.x
+        let dy = e.from.y - e.centre.y
+        let radius = (dx * dx + dy * dy).sqrt()
+        let start = dy.atan2(dx)
+        let sweep = (to.y - e.centre.y).atan2(to.x - e.centre.x) - start
+        if e.ccw { while sweep <= 0.0000001 { sweep += 2.0 * std.f64.PI } }
+        else { while sweep >= -0.0000001 { sweep -= 2.0 * std.f64.PI } }
+        let parts = std.num.max((facet_count(radius).to_f64() * sweep.abs() / (2.0 * std.f64.PI) - 0.000001).ceil().to_u64(), 1u64)
+        let step = sweep / parts.to_f64()
+        faces.push(BodyFace { key, smooth: true, radius, origin: p3(e.centre.x, e.centre.y, 0.0), gap: facet_gap(radius, step.abs()) })
+        let at = e.from
+        for k in 1..=parts {
+            let turn = start + step * k.to_f64()
+            let next = if k == parts { to } else { P2 { x: e.centre.x + radius * turn.cos(), y: e.centre.y + radius * turn.sin() } }
+            out.push(FlatEdge { a: at, b: next, face })
+            at = next
+        }
+    }
+    if (flat_area(out.view_of()) < 0.0) != hole {
+        let back: Vec<FlatEdge> = [FlatEdge { a: out[out.len() - 1 - i].b, b: out[out.len() - 1 - i].a, face: out[out.len() - 1 - i].face } for i in 0..out.len()]
+        return back
+    }
+    out
+}
+
+priv fn flat_convex(edges: [FlatEdge]) -> bool {
+    let turned: f64 = 0.0
+    for i in 0..edges.len() {
+        let a = edges[i]
+        let b = edges[(i + 1) % edges.len()]
+        let cross = (a.b.x - a.a.x) * (b.b.y - b.a.y) - (a.b.y - a.a.y) * (b.b.x - b.a.x)
+        if cross < -0.000001 { return false }
+        turned += cross.atan2((a.b.x - a.a.x) * (b.b.x - b.a.x) + (a.b.y - a.a.y) * (b.b.y - b.a.y))
+    }
+    turned < 3.0 * std.f64.PI
+}
+
+priv fn flat_turn(p: P2, c: f64, s: f64) -> P2 { P2 { x: p.x * c - p.y * s, y: p.x * s + p.y * c } }
+
+priv fn flat_at(e: FlatEdge, x: f64) -> f64 { e.a.y + (e.b.y - e.a.y) * (x - e.a.x) / (e.b.x - e.a.x) }
+
+priv fn flat_pieces(profile: Profile, feature: u64, mut faces: Vec<BodyFace>) -> Vec<FlatPiece> {
+    let edges: Vec<FlatEdge> = []
+    for i in 0..profile.rings.len() {
+        for e in flat_ring(profile.rings[i], i != 0, feature, mut faces) { edges.push(e) }
+    }
+    if edges.len() < 3 { return [] }
+    if profile.rings.len() == 1 && flat_convex(edges.view_of()) {
+        return [FlatPiece { ring: [e.a for e in edges], faces: [e.face for e in edges] }]
+    }
+    let c = SWEEP_LEAN.cos()
+    let s = SWEEP_LEAN.sin()
+    let turned: Vec<FlatEdge> = [FlatEdge { a: flat_turn(e.a, c, s), b: flat_turn(e.b, c, s), face: e.face } for e in edges]
+    let stops: Vec<f64> = [e.a.x for e in turned]
+    stops.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    let runs: Vec<FlatRun> = []
+    let open: Map<u64, u64> = Map.new()
+    let crossing: Vec<(f64, u64)> = []
+    let from = stops[0]
+    for to in stops {
+        if to - from < 0.0000001 { continue }
+        let middle = (from + to) * 0.5
+        crossing.clear()
+        for i in 0..turned.len() {
+            let e = turned[i]
+            if e.a.x.min(e.b.x) < middle && e.a.x.max(e.b.x) > middle { crossing.push((flat_at(e, middle), i)) }
+        }
+        crossing.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } }
+        let i: u64 = 0
+        while i + 1 < crossing.len() {
+            let low = crossing[i].1
+            let high = crossing[i + 1].1
+            let pair = low * turned.len() + high
+            let joined = false
+            if open.lookup(pair) is .Some(at) {
+                if (runs[at].to - from).abs() < 0.000001 {
+                    runs[at].to = to
+                    joined = true
+                }
+            }
+            if !joined {
+                open.insert(pair, runs.len())
+                runs.push(FlatRun { low, high, from, to })
+            }
+            i += 2
+        }
+        from = to
+    }
+    let out: Vec<FlatPiece> = []
+    for run in runs {
+        let low = turned[run.low]
+        let high = turned[run.high]
+        let corners: [P2; 4] = [
+            P2 { x: run.from, y: flat_at(low, run.from) }, P2 { x: run.to, y: flat_at(low, run.to) },
+            P2 { x: run.to, y: flat_at(high, run.to) }, P2 { x: run.from, y: flat_at(high, run.from) },
+        ]
+        let along: [u32; 4] = [low.face, NO_FACE, high.face, NO_FACE]
+        let piece = FlatPiece { ring: [], faces: [] }
+        for i in 0..4u64 {
+            let p = corners[i]
+            let q = corners[(i + 1) % 4]
+            if (p.x - q.x).abs() < 0.000001 && (p.y - q.y).abs() < 0.000001 { continue }
+            piece.ring.push(flat_turn(p, c, -s))
+            piece.faces.push(along[i])
+        }
+        if piece.ring.len() >= 3 { out.push(move piece) }
+    }
+    out
+}
+
+priv fn sweep_side(mut sides: Vec<CellSide>, face: u32, move ring: Vec<P3>) {
+    let kept: Vec<P3> = []
+    for p in ring {
+        if kept.is_empty() || p3_length(p3_sub(p, kept[kept.len() - 1])) > 0.000001 { kept.push(p) }
+    }
+    while kept.len() > 1 && p3_length(p3_sub(kept[0], kept[kept.len() - 1])) <= 0.000001 { let _ = kept.pop() ?? kept[0] }
+    if kept.len() < 3 { return }
+    let area = ring_area3(kept.view_of())
+    if p3_length(area) < 0.000000001 { return }
+    let n = p3_unit(area)
+    sides.push(CellSide { face, plane: HalfSpace { n, d: p3_dot(n, ring_middle(kept.view_of())) }, ring: move kept })
+}
+
+pub fn body_extrude(profile: Profile, from: f64, to: f64, feature: u64) -> Body {
+    let faces: Vec<BodyFace> = [
+        BodyFace { key: FaceKey { feature, role: .Start } },
+        BodyFace { key: FaceKey { feature, role: .End } },
+    ]
+    let low = from.min(to)
+    let high = from.max(to)
+    let pieces = flat_pieces(profile, feature, mut faces)
+    let cells: Vec<BodyCell> = Vec.with_capacity(pieces.len())
+    for piece in pieces {
+        let base: Vec<P3> = [p3(p.x, p.y, low) for p in piece.ring]
+        cells.push(prism_cell(base.view_of(), p3(0.0, 0.0, high - low), piece.faces.view_of(), 0, 1))
+    }
+    Body { faces: move faces, cells: move cells }
+}
+
+pub fn prism_cell(base: [P3], along: P3, edges: [u32], start: u32, end: u32) -> BodyCell {
+    let count = base.len()
+    let sides: Vec<CellSide> = Vec.with_capacity(count + 2)
+    let under: Vec<P3> = [base[count - 1 - i] for i in 0..count]
+    let over: Vec<P3> = [p3_add(p, along) for p in base]
+    sweep_side(mut sides, start, move under)
+    sweep_side(mut sides, end, over.clone())
+    for i in 0..count {
+        let j = (i + 1) % count
+        sweep_side(mut sides, edges[i], [base[i], base[j], over[j], over[i]])
+    }
+    BodyCell { sides: move sides }
+}
+
+priv fn turn_point(p: P2, angle: f64) -> P3 { p3(p.x * angle.cos(), p.x * angle.sin(), p.y) }
+
+pub fn body_revolve(profile: Profile, angle: f64, feature: u64) -> Body {
+    let whole = angle >= 2.0 * std.f64.PI - 0.000001
+    let turn = if whole { 2.0 * std.f64.PI } else { angle.max(0.0) }
+    let faces: Vec<BodyFace> = [
+        BodyFace { key: FaceKey { feature, role: .Start } },
+        BodyFace { key: FaceKey { feature, role: .End } },
+    ]
+    let pieces = flat_pieces(profile, feature, mut faces)
+    let reach: f64 = 0.0
+    for piece in pieces {
+        for p in piece.ring {
+            if p.x < -0.001 { return Body {} }
+            reach = reach.max(p.x)
+        }
+    }
+    if turn <= 0.000001 { return Body {} }
+    for i in 2..faces.len() {
+        faces[i].smooth = true
+        faces[i].origin = p3(0.0, 0.0, 0.0)
+        faces[i].radius = 0.0
+    }
+    for piece in pieces {
+        for i in 0..piece.ring.len() {
+            let a = piece.ring[i]
+            let b = piece.ring[(i + 1) % piece.ring.len()]
+            let face = piece.faces[i]
+            if face != NO_FACE && (a.x - b.x).abs() < 0.000001 && faces[face.to_u64()].gap == 0.0 { faces[face.to_u64()].radius = a.x }
+        }
+    }
+    let count = std.num.max((facet_count(reach).to_f64() * turn / (2.0 * std.f64.PI) - 0.000001).ceil().to_u64(), 1u64)
+    let step = turn / count.to_f64()
+    let cells: Vec<BodyCell> = []
+    for piece in pieces {
+        let ring = piece.ring.view_of()
+        for k in 0..count {
+            let from = step * k.to_f64()
+            let to = step * (k + 1).to_f64()
+            let sides: Vec<CellSide> = []
+            for i in 0..ring.len() {
+                let a = ring[i]
+                let b = ring[(i + 1) % ring.len()]
+                sweep_side(mut sides, piece.faces[i], [turn_point(a, from), turn_point(a, to), turn_point(b, to), turn_point(b, from)])
+            }
+            let first: Vec<P3> = [turn_point(p, from) for p in ring]
+            let last: Vec<P3> = [turn_point(ring[ring.len() - 1 - i], to) for i in 0..ring.len()]
+            sweep_side(mut sides, if !whole && k == 0 { 0u32 } else { NO_FACE }, move first)
+            sweep_side(mut sides, if !whole && k + 1 == count { 1u32 } else { NO_FACE }, move last)
+            if sides.len() >= 4 { cells.push(BodyCell { sides: move sides, scale: step / step.sin() }) }
+        }
+    }
+    Body { faces: move faces, cells: move cells }
+}

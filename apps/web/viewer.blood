@@ -1,0 +1,296 @@
+namespace web
+
+priv const CLEARANCE: f64 = 350.0
+priv const PITCH_LOW: f64 = -0.15
+priv const PITCH_HIGH: f64 = 1.25
+priv const CLIMB_HIGH: f64 = 1.45
+
+@derive(Copy)
+struct Spot { x: f64, y: f64, z: f64 }
+
+struct Viewer {
+    building: hemaform.Building,
+    scene: hemaform.RenderScene,
+    title: str,
+    tree: hemaform.RayIndex,
+    light: hemaform.LightModel,
+    low: Spot,
+    high: Spot,
+    points: Vec<Spot>,
+    target: Spot,
+    yaw: f64,
+    pitch: f64,
+    distance: f64,
+    level: u64 = 0,
+    section: Option<i64> = .None,
+    style: hemaform.LightStyle = .Shaded,
+    dark: bool = false,
+    selected: u64 = 0,
+    home_yaw: f64 = 0.0,
+    home_pitch: f64 = 0.0,
+}
+
+pub struct Refused { why: str }
+
+priv fn spot(p: hemaform.RenderPoint) -> Spot { Spot { x: p.x.to_f64(), y: p.y.to_f64(), z: p.z.to_f64() } }
+
+fn Spot.whole(s: Spot) -> hemaform.RenderPoint {
+    hemaform.RenderPoint { x: s.x.round().to_i64(), y: s.y.round().to_i64(), z: s.z.round().to_i64() }
+}
+
+fn Spot.r3(s: Spot) -> hemaform.R3 { hemaform.R3 { x: s.x.to_f32(), y: s.y.to_f32(), z: s.z.to_f32() } }
+
+priv fn plain_scene() -> hemaform.RenderScene {
+    hemaform.RenderScene {
+        eye: hemaform.RenderPoint { x: -1000, y: -1000, z: 1000 }, target: hemaform.RenderPoint { x: 0, y: 0, z: 0 },
+        sun: hemaform.RenderPoint { x: -450, y: -700, z: 560 }, lens: 32, finishes: [], site: [], rails: [],
+    }
+}
+
+priv fn refuse<T>(why: str) -> T fails { Refused } { fail Refused { why: why.clone() } }
+
+priv fn read_building(model: str) -> hemaform.Building fails { Refused } {
+    if model.starts_with("ISO-10303-21") {
+        let imported = try hemaform.building_from_ifc(model, true)
+        return match move imported {
+            .Ok(result) => {
+                let hemaform.IfcImport { building, .. } = move result
+                building
+            },
+            .Err(error) => refuse("This IFC file cannot be read: ${error.message()}")?,
+        }
+    }
+    try { std.json.decode<hemaform.Building>(model)? } catch {
+        std.json.Bad { .. } => refuse("Not a Hemaform model or an IFC file")?,
+    }
+}
+
+priv fn read_scene(text: str) -> hemaform.RenderScene fails { Refused } {
+    try { std.json.decode<hemaform.RenderScene>(text)? } catch { std.json.Bad { .. } => refuse("Not a Hemaform scene file")? }
+}
+
+priv fn corners(boxes: [(hemaform.R3, hemaform.R3)]) -> Vec<Spot> {
+    let out: Vec<Spot> = Vec.with_capacity(boxes.len() * 8)
+    for (lo, hi) in boxes {
+        for x in [lo.x, hi.x] {
+            for y in [lo.y, hi.y] {
+                for z in [lo.z, hi.z] { out.push(Spot { x: x.to_f64(), y: y.to_f64(), z: z.to_f64() }) }
+            }
+        }
+    }
+    out
+}
+
+priv fn bounds(points: [Spot]) -> Option<(Spot, Spot)> {
+    let found: Option<(Spot, Spot)> = .None
+    for p in points {
+        let (low, high) = found ?? (p, p)
+        found = .Some((
+            Spot { x: std.num.min(low.x, p.x), y: std.num.min(low.y, p.y), z: std.num.min(low.z, p.z) },
+            Spot { x: std.num.max(high.x, p.x), y: std.num.max(high.y, p.y), z: std.num.max(high.z, p.z) },
+        ))
+    }
+    found
+}
+
+priv fn lit_model(tree: hemaform.RayIndex, b: hemaform.Building) -> hemaform.LightModel {
+    let light = hemaform.LightModel.build(tree)
+    let ground: Option<i64> = .None
+    for level in b.levels { ground = .Some(std.num.min(ground ?? level.elevation, level.elevation)) }
+    if ground is .Some(at) { light.grid = .Some(at.to_f32()) }
+    light
+}
+
+priv fn viewer_title(name: str) -> str {
+    let stem = if name.ends_with(".ifc") { name[0..name.len() - 4].clone() } else { name.clone() }
+    hemaform.presentation_title(stem)
+}
+
+priv fn viewer_open(model: str, scene: str, name: str) -> Viewer fails { Refused } {
+    let building = read_building(model)?
+    let framed = !scene.is_empty()
+    let look = if framed { read_scene(scene)? } else { plain_scene() }
+    look.tilt = .Some(true)
+    look.parallel = .None
+    let tree = try { hemaform.prepare_cutaway(building, look, .None, .None)? } catch { _ => refuse("The model cannot be drawn")? }
+    let points = corners(tree.built(building).view_of())
+    let .Some((low, high)) = bounds(points.view_of()) else { return refuse("The model is empty")? }
+    let target = spot(look.target)
+    let eye = spot(look.eye)
+    if !framed {
+        target = Spot { x: (low.x + high.x) * 0.5, y: (low.y + high.y) * 0.5, z: (low.z + high.z) * 0.5 }
+        let wide = high.x - low.x
+        let deep = high.y - low.y
+        let tall = high.z - low.z
+        let away = (wide * wide + deep * deep + tall * tall).sqrt() * 1.25
+        eye = Spot { x: target.x - away * 0.55, y: target.y - away * 0.75, z: target.z + away * 0.38 }
+    }
+    let dx = eye.x - target.x
+    let dy = eye.y - target.y
+    let dz = eye.z - target.z
+    let v = Viewer {
+        building: move building, scene: move look, title: viewer_title(name),
+        light: lit_model(tree, building), tree: move tree, points: move points, low, high, target,
+        yaw: dy.atan2(dx), pitch: dz.atan2((dx * dx + dy * dy).sqrt()), distance: (dx * dx + dy * dy + dz * dz).sqrt(),
+    }
+    v.home_yaw = v.yaw
+    v.home_pitch = std.num.clamp(v.pitch, 0.14, 0.6)
+    v.settle()
+    v
+}
+
+priv struct Sight { away: Spot, right: Spot, up: Spot }
+
+priv fn sight(yaw: f64, pitch: f64) -> Sight {
+    Sight {
+        away: Spot { x: pitch.cos() * yaw.cos(), y: pitch.cos() * yaw.sin(), z: pitch.sin() },
+        right: Spot { x: -yaw.sin(), y: yaw.cos(), z: 0.0 },
+        up: Spot { x: -pitch.sin() * yaw.cos(), y: -pitch.sin() * yaw.sin(), z: pitch.cos() },
+    }
+}
+
+priv fn Spot.along(s: Spot, from: Spot, axis: Spot) -> f64 { (s.x - from.x) * axis.x + (s.y - from.y) * axis.y + (s.z - from.z) * axis.z }
+
+fn Viewer.reach(v: Viewer, view: Sight, center: Spot, half_wide: f64, half_tall: f64) -> f64 {
+    let far: f64 = 1500.0
+    for p in v.points {
+        let across = p.along(center, view.right).abs() / half_wide
+        let over = p.along(center, view.up).abs() / half_tall
+        far = std.num.max(far, std.num.max(across, over) + p.along(center, view.away))
+    }
+    far
+}
+
+fn Viewer.centred(v: Viewer, view: Sight, half_wide: f64, half_tall: f64) -> (Spot, f64) {
+    let center = Spot { x: (v.low.x + v.high.x) * 0.5, y: (v.low.y + v.high.y) * 0.5, z: (v.low.z + v.high.z) * 0.5 }
+    for _ in 0..4u64 {
+        let far = v.reach(view, center, half_wide, half_tall)
+        let left: f64 = 0.0
+        let right: f64 = 0.0
+        let bottom: f64 = 0.0
+        let top: f64 = 0.0
+        for p in v.points {
+            let depth = far - p.along(center, view.away)
+            let x = p.along(center, view.right) / depth
+            let y = p.along(center, view.up) / depth
+            left = std.num.min(left, x)
+            right = std.num.max(right, x)
+            bottom = std.num.min(bottom, y)
+            top = std.num.max(top, y)
+        }
+        let x = (left + right) * 0.5 * far
+        let y = (bottom + top) * 0.5 * far
+        center = Spot { x: center.x + view.right.x * x + view.up.x * y, y: center.y + view.right.y * x + view.up.y * y, z: center.z + view.right.z * x + view.up.z * y }
+    }
+    (center, v.reach(view, center, half_wide, half_tall))
+}
+
+fn Viewer.home(mut v: Viewer, width: u64, height: u64) {
+    if width == 0 || height == 0 { return }
+    let portrait = height > width
+    let lens = v.scene.lens.to_f64()
+    let half_wide = 18.0 / lens * 0.92
+    let half_tall = 18.0 / lens * height.to_f64() / width.to_f64() * if portrait { 0.64 } else { 0.74 }
+    let pitch = if portrait { std.num.max(v.home_pitch, 0.62) } else { std.num.max(v.home_pitch, 0.22) }
+    let turns: [f64; 5] = [0.0, 1.0, -1.0, 2.0, -2.0]
+    let best: Option<(f64, f64, Spot, f64)> = .None
+    for turn in turns {
+        if !portrait && turn != 0.0 { continue }
+        let yaw = v.home_yaw + turn * 0.7853981633974483
+        let (center, far) = v.centred(sight(yaw, pitch), half_wide, half_tall)
+        let score = far * (1.0 + 0.08 * turn.abs())
+        if best is .Some(found) && found.0 <= score { continue }
+        best = .Some((score, yaw, center, far))
+    }
+    let .Some((_, yaw, center, far)) = best else { return }
+    v.target = center
+    v.yaw = yaw
+    v.pitch = pitch
+    v.distance = far
+    v.settle()
+}
+
+fn Viewer.orbit_spot(v: Viewer, pitch: f64, distance: f64) -> Spot {
+    let flat = distance * pitch.cos()
+    Spot { x: v.target.x + flat * v.yaw.cos(), y: v.target.y + flat * v.yaw.sin(), z: v.target.z + distance * pitch.sin() }
+}
+
+fn Viewer.blocked(v: Viewer, at: Spot) -> bool { v.tree.occupied(at.r3(), CLEARANCE.to_f32()) }
+
+fn Viewer.settle(mut v: Viewer) {
+    let pitch = v.pitch
+    let distance = v.distance
+    let eye = v.orbit_spot(pitch, distance)
+    for _ in 0..80u64 {
+        if !v.blocked(eye) { break }
+        if pitch < CLIMB_HIGH { pitch = std.num.min(CLIMB_HIGH, pitch + 0.04) } else { distance *= 1.08 }
+        eye = v.orbit_spot(pitch, distance)
+    }
+    v.scene.eye = eye.whole()
+    v.scene.target = v.target.whole()
+}
+
+fn Viewer.orbit(mut v: Viewer, yaw: f64, pitch: f64) {
+    v.yaw += yaw
+    v.pitch = std.num.clamp(v.pitch + pitch, PITCH_LOW, PITCH_HIGH)
+    v.settle()
+}
+
+fn Viewer.zoom(mut v: Viewer, factor: f64) {
+    let next = std.num.clamp(v.distance * factor, 1500.0, 4000000.0)
+    if next < v.distance {
+        let eye = spot(v.scene.eye)
+        let dx = eye.x - v.target.x
+        let dy = eye.y - v.target.y
+        v.pitch = (eye.z - v.target.z).atan2((dx * dx + dy * dy).sqrt())
+        let reach = v.distance - next + CLEARANCE
+        let inward = Spot { x: (v.target.x - eye.x) / v.distance, y: (v.target.y - eye.y) / v.distance, z: (v.target.z - eye.z) / v.distance }
+        if hemaform.ray_hit(v.tree, eye.r3(), inward.r3(), reach.to_f32(), false) is .Some(hit) {
+            next = std.num.max(next, v.distance - std.num.max(0.0, hit.distance.to_f64() - CLEARANCE))
+        }
+        while next < v.distance && v.blocked(v.orbit_spot(v.pitch, next)) { next = std.num.min(v.distance, next * 1.02) }
+    }
+    v.distance = next
+    v.settle()
+}
+
+fn Viewer.pan(mut v: Viewer, right: f64, up: f64) {
+    let span = v.distance * 36.0 / v.scene.lens.to_f64()
+    let ahead_x = -v.yaw.cos()
+    let ahead_y = -v.yaw.sin()
+    let lift = v.pitch.sin()
+    let next = Spot {
+        x: v.target.x - (ahead_y * right + ahead_x * lift * up) * span,
+        y: v.target.y - (-ahead_x * right + ahead_y * lift * up) * span,
+        z: v.target.z - v.pitch.cos() * up * span,
+    }
+    v.target = Spot {
+        x: std.num.clamp(next.x, v.low.x - 20000.0, v.high.x + 20000.0),
+        y: std.num.clamp(next.y, v.low.y - 20000.0, v.high.y + 20000.0),
+        z: std.num.clamp(next.z, v.low.z - 2000.0, v.high.z + 2000.0),
+    }
+    v.settle()
+}
+
+fn Viewer.show(mut v: Viewer, style: hemaform.LightStyle, level: u64, section: Option<i64>, dark: bool) fails { Refused } {
+    v.style = style
+    v.dark = dark
+    if level == v.level && section == v.section { return }
+    let shown = if level == 0 { Option<u64>.None } else { Option.Some(level) }
+    let tree = try { hemaform.prepare_cutaway(v.building, v.scene, shown, section)? } catch { _ => refuse("This cut cannot be drawn")? }
+    v.light = lit_model(tree, v.building)
+    v.tree = move tree
+    v.level = level
+    v.section = section
+    v.settle()
+}
+
+fn Viewer.frame(mut v: Viewer, width: u64, height: u64, moving: bool) -> Vec<u8> needs { std.tasks.Tasks } fails { std.Malformed } {
+    let pixels = v.light.draw(v.scene, width, height, v.selected, v.style, !moving)?
+    if v.dark && v.style == .Hidden {
+        for i in 0..pixels.len() / 4 {
+            for c in 0..3u64 { pixels[i * 4 + c] = 255u8 - pixels[i * 4 + c] }
+        }
+    }
+    pixels
+}

@@ -1,0 +1,212 @@
+namespace hemaform
+
+priv const BLEND_PAST: f64 = 0.001
+
+@derive(std.Json, Copy, Eq)
+pub struct EdgeKey { a: FaceKey, b: FaceKey }
+
+pub enum FeatureOp {
+    Add { tool: Body },
+    Cut { tool: Body },
+    Common { tool: Body },
+    Chamfer { edges: Vec<EdgeKey>, size: f64 },
+    Fillet { edges: Vec<EdgeKey>, radius: f64 },
+    Repeat { of: u64, copies: Vec<Affine> },
+}
+
+pub struct Feature { key: u64, op: FeatureOp, off: bool = false }
+
+@derive(Copy)
+pub enum FeatureFault { MissingEdge { index: u64 }, MissingFeature { of: u64 }, Size { index: u64 } }
+
+pub struct FeatureIssue { feature: u64, fault: FeatureFault }
+
+@derive(Copy)
+priv struct BlendEdge { from: P3, to: P3, u: P3, v: P3, na: P3, nb: P3 }
+
+pub fn FeatureIssue.message(issue: FeatureIssue) -> str {
+    match issue.fault {
+        .MissingEdge { index } => "feature ${issue.feature}: edge ${index + 1} no longer exists",
+        .MissingFeature { of } => "feature ${issue.feature}: feature $of is missing, suppressed or later in the list",
+        .Size { index } => "feature ${issue.feature}: size does not fit edge ${index + 1}",
+    }
+}
+
+priv fn blend_edges(b: Body, key: EdgeKey) -> Vec<BlendEdge> {
+    let wanted: Vec<bool> = [f.key == key.a || f.key == key.b for f in b.faces]
+    let facets = b.facets(wanted.view_of())
+    let out: Vec<BlendEdge> = []
+    for f in facets {
+        if b.faces[f.face.to_u64()].key != key.a { continue }
+        for g in facets {
+            if b.faces[g.face.to_u64()].key != key.b || p3_dot(f.n, g.n) > 0.999999 { continue }
+            for i in 0..f.ring.len() {
+                let p = f.ring[i]
+                let along = p3_sub(f.ring[(i + 1) % f.ring.len()], p)
+                let length = p3_length(along)
+                if length < 0.001 { continue }
+                let e = p3_scale(along, 1.0 / length)
+                for j in 0..g.ring.len() {
+                    let q = g.ring[j]
+                    let r = g.ring[(j + 1) % g.ring.len()]
+                    if p3_length(p3_cross(p3_sub(q, p), e)) > 0.001 || p3_length(p3_cross(p3_sub(r, p), e)) > 0.001 { continue }
+                    let low = p3_dot(p3_sub(r, p), e).max(0.0)
+                    let high = p3_dot(p3_sub(q, p), e).min(length)
+                    if high - low < 0.001 { continue }
+                    blend_join(mut out, BlendEdge {
+                        from: p3_add(p, p3_scale(e, low)), to: p3_add(p, p3_scale(e, high)),
+                        u: p3_unit(p3_cross(f.n, e)), v: p3_unit(p3_cross(g.n, p3_scale(e, -1.0))), na: f.n, nb: g.n,
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn blend_join(mut held: Vec<BlendEdge>, next: BlendEdge) {
+    let joined = next
+    let i: u64 = 0
+    while i < held.len() {
+        let h = held[i]
+        let e = p3_unit(p3_sub(joined.to, joined.from))
+        let same = p3_length(p3_cross(p3_sub(h.from, joined.from), e)) < 0.001 && p3_length(p3_cross(p3_sub(h.to, joined.from), e)) < 0.001
+            && p3_length(p3_sub(h.u, joined.u)) < 0.000001 && p3_length(p3_sub(h.v, joined.v)) < 0.000001
+        let length = p3_dot(p3_sub(joined.to, joined.from), e)
+        let low = p3_dot(p3_sub(h.from, joined.from), e)
+        let high = p3_dot(p3_sub(h.to, joined.from), e)
+        if same && low.min(high) <= length + 0.001 && low.max(high) >= -0.001 {
+            let origin = joined.from
+            joined.from = p3_add(origin, p3_scale(e, low.min(high).min(0.0)))
+            joined.to = p3_add(origin, p3_scale(e, low.max(high).max(length)))
+            let last = held[held.len() - 1]
+            held[i] = last
+            held.truncate(held.len() - 1)
+            i = 0
+        } else {
+            i += 1
+        }
+    }
+    held.push(joined)
+}
+
+priv fn blend_wedge(from: P3, along: P3, flat: [P3], faces: [u32], cap: u32) -> BodyCell {
+    let e = p3_unit(along)
+    let count = flat.len()
+    if p3_dot(ring_area3(flat), e) > 0.0 {
+        let ahead: Vec<P3> = [p3_add(from, flat[i]) for i in 0..count]
+        return prism_cell(ahead.view_of(), along, faces, cap, cap)
+    }
+    let back: Vec<P3> = [p3_add(from, flat[count - 1 - i]) for i in 0..count]
+    let turned: Vec<u32> = [faces[(2 * count - 2 - i) % count] for i in 0..count]
+    prism_cell(back.view_of(), along, turned.view_of(), cap, cap)
+}
+
+priv fn Body.round_edge(mut b: Body, edge: BlendEdge, size: f64, round: bool, key: FaceKey) -> bool {
+    let angle = std.num.clamp(p3_dot(edge.u, edge.v), -1.0, 1.0).acos()
+    if angle < 0.01 || angle > std.f64.PI - 0.01 { return false }
+    let convex = p3_dot(edge.nb, edge.u) < 0.0
+    let reach = if round { size / (angle * 0.5).tan() } else { size }
+    let along = p3_sub(edge.to, edge.from)
+    let e = p3_unit(along)
+    let p = p3_scale(edge.u, reach)
+    let q = p3_scale(edge.v, reach)
+    let centre = p3_add(p, p3_scale(edge.na, if convex { -size } else { size }))
+    let points: Vec<P3> = [p]
+    let face = b.faces.len().to_u32()
+    if round {
+        let from = p3_sub(p, centre)
+        let to = p3_sub(q, centre)
+        let sweep = p3_dot(p3_cross(from, to), e).atan2(p3_dot(from, to))
+        let parts = std.num.max((facet_count(size).to_f64() * sweep.abs() / (2.0 * std.f64.PI) - 0.000001).ceil().to_u64(), 1u64)
+        let step = sweep / parts.to_f64()
+        for k in 1..parts {
+            points.push(p3_add(centre, affine_turn(p3(0.0, 0.0, 0.0), e, step * k.to_f64()).direction(from)))
+        }
+        let half = step.abs() * 0.5
+        b.faces.push(BodyFace {
+            key, smooth: true, radius: size, origin: p3_add(edge.from, centre), axis: e,
+            gap: size * size * (step.abs() - step.abs().sin()) * 0.5 / (2.0 * size * half.sin()),
+        })
+    } else {
+        b.faces.push(BodyFace { key })
+    }
+    points.push(q)
+    if !convex {
+        let chord = b.faces[face.to_u64()]
+        let fill = Body { faces: [chord, BodyFace { key }] }
+        for i in 0..points.len() - 1 {
+            fill.cells.push(blend_wedge(edge.from, along, [p3(0.0, 0.0, 0.0), points[i], points[i + 1]], [NO_FACE, 0, NO_FACE], 1))
+        }
+        b.add(fill)
+        return true
+    }
+    let past = BLEND_PAST
+    let corner = p3_scale(p3_add(edge.na, edge.nb), past)
+    let near = p3_add(p, p3_scale(edge.na, past))
+    let far = p3_add(q, p3_scale(edge.nb, past))
+    if !round {
+        let box = blend_wedge(edge.from, along, [corner, near, p, q, far], [NO_FACE, NO_FACE, face, NO_FACE, NO_FACE], NO_FACE)
+        b.round_off(box, [])
+        return true
+    }
+    let box = blend_wedge(edge.from, along, [corner, near, centre, far], [NO_FACE, NO_FACE, NO_FACE, NO_FACE], NO_FACE)
+    let keep: Vec<CellSide> = []
+    for i in 0..points.len() - 1 {
+        let n = p3_unit(p3_cross(p3_sub(points[i + 1], points[i]), e))
+        let out = if p3_dot(n, p3_sub(points[i], centre)) > 0.0 { n } else { p3_scale(n, -1.0) }
+        keep.push(CellSide { face, plane: HalfSpace { n: out, d: p3_dot(out, p3_add(edge.from, points[i])) }, ring: [] })
+    }
+    b.round_off(box, keep.view_of())
+    true
+}
+
+priv fn Body.blend(mut b: Body, feature: u64, edges: [EdgeKey], size: f64, round: bool, mut issues: Vec<FeatureIssue>) {
+    let found: Vec<(BlendEdge, u64)> = []
+    for index in 0..edges.len() {
+        let held = blend_edges(b, edges[index])
+        if held.is_empty() { issues.push(FeatureIssue { feature, fault: .MissingEdge { index } }) }
+        for edge in held { found.push((edge, index)) }
+    }
+    for pair in found {
+        if size <= 0.0 || !b.round_edge(pair.0, size, round, FaceKey { feature, source: pair.1, role: .Blend }) {
+            issues.push(FeatureIssue { feature, fault: .Size { index: pair.1 } })
+        }
+    }
+}
+
+priv fn Body.combine(mut b: Body, features: [Feature], of: u64, before: u64, copies: [Affine]) -> bool {
+    for i in 0..before {
+        let source = features[i]
+        if source.key != of || source.off { continue }
+        for k in 0..copies.len() {
+            match source.op {
+                .Add { tool } => b.add(tool.moved(copies[k], k + 1)),
+                .Cut { tool } => b.cut(tool.moved(copies[k], k + 1)),
+                .Common { tool } => b.common(tool.moved(copies[k], k + 1)),
+                .Chamfer { .. } | .Fillet { .. } | .Repeat { .. } => return false,
+            }
+        }
+        return true
+    }
+    false
+}
+
+pub fn Body.apply(mut b: Body, features: [Feature]) -> Vec<FeatureIssue> {
+    let issues: Vec<FeatureIssue> = []
+    for i in 0..features.len() {
+        if features[i].off { continue }
+        let feature = features[i].key
+        match features[i].op {
+            .Add { tool } => b.add(tool),
+            .Cut { tool } => b.cut(tool),
+            .Common { tool } => b.common(tool),
+            .Chamfer { edges, size } => b.blend(feature, edges.view_of(), size, false, mut issues),
+            .Fillet { edges, radius } => b.blend(feature, edges.view_of(), radius, true, mut issues),
+            .Repeat { of, copies } => {
+                if !b.combine(features, of, i, copies.view_of()) { issues.push(FeatureIssue { feature, fault: .MissingFeature { of } }) }
+            },
+        }
+    }
+    issues
+}
