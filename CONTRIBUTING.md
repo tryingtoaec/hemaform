@@ -150,7 +150,7 @@ In Studio, press Ctrl+K and search for **Construction**. The records belong to t
 2. **Measure model.** Check the quantities under Estimate. Repeat after adding new types: existing items follow geometry and keep their rates. Use `m`, `m2`, `m3` or `ea` with a model kind, or leave Kind blank for a manual quantity.
 3. **Price each item.** Enter a fixed unit rate or leave it blank and add Resources and Unit prices. A blank price is not zero. Freeze a priced estimate under Changes to compare it with later edits.
 4. **Schedule.** Enter calendar days and predecessor codes. Assign items to tasks. A Daily log records the cumulative percentage complete. Planned and earned amounts use direct costs, not sales prices.
-5. **Orders and Expenses.** Record purchased quantities and cumulative receipts. Receipts count as spent; do not enter them again as expenses. These records never send a purchase order.
+5. **Orders and Expenses.** Set the resource pack size to 1 for whole pieces, 42.5 for 42.5 kg bags, or leave it blank. Only the remaining order quantity rounds up. Rates and quantities use the resource unit, not packs. Record cumulative receipts: they count as spent, so do not enter them again as expenses. These records never send a purchase order.
 6. **Coordination.** Inspect a finding with Show, or create an Issue with an owner and due date. Closing it requires a resolution. These geometric checks do not certify the design.
 
 Under Export, select the construction PDF or CSV tables explicitly. **All** excludes both: they can contain prices, supplier names and personnel details.
