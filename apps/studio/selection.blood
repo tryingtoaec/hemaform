@@ -4,6 +4,7 @@ pub struct Picks {
     ids: Vec<u64> = [],
     additive: bool = false,
     marquee: Option<[f32; 4]> = .None,
+    how: PickHow = .Click,
     clip: Vec<hemaform.Element> = [],
     clip_coats: Vec<Coat> = [],
     clip_holes: Vec<StairHole> = [],
@@ -16,7 +17,20 @@ pub struct Picks {
 }
 
 @derive(Copy)
+pub enum PickHow { Click, Toggle, Add, Keep }
+
+@derive(Copy)
 priv struct Seg { id: u64, ax: f64, ay: f64, bx: f64, by: f64, t: i64, straight: bool }
+
+priv struct Prism { id: u64, ring: Vec<hemaform.P2>, low: hemaform.Slope, high: hemaform.Slope }
+
+@derive(Copy)
+priv enum ModelEye {
+    Rig { rig: SculptRig },
+    Flat { view: OrbitView },
+}
+
+priv const PICK_EDGES: u64 = 4096
 
 priv fn has_id(ids: [u64], id: u64) -> bool {
     for other in ids { if other == id { return true } }
@@ -60,6 +74,27 @@ priv fn toggle_pick(mut s: Studio, id: u64) {
         for other in together { if !ids.contains(other) { ids.push(other) } }
         choose(mut s, move ids)
         s.cam.selected = id
+    }
+}
+
+priv fn apply_pick(mut s: Studio, id: u64, how: PickHow) {
+    match how {
+        .Click => click_pick(mut s, id),
+        .Keep => if id != 0 && !has_id(selection(s).view_of(), id) { group_pick(mut s, id) },
+        .Toggle | .Add => {
+            if id == 0 || id >= hemaform.TERRAIN_HOST { return }
+            if how is .Toggle || !has_id(selection(s).view_of(), id) { toggle_pick(mut s, id) }
+            s.notices.text = "Selected ${selection(s).len()}"
+        },
+    }
+}
+
+priv fn pick_at(mut s: Studio, cam: Camera, w: f32, h: f32, x: f32, y: f32, how: PickHow) {
+    if cam.mode == .Orbit && !s.photo.image.is_none() {
+        s.picks.how = how
+        s.photo.pick = .Some(ui.canvas.Pt.new(x / w, y / h))
+    } else {
+        apply_pick(mut s, browser_pick(s, cam, w, h, x, y), how)
     }
 }
 
@@ -230,7 +265,7 @@ priv fn select_all(mut s: Studio) {
     let ids: Vec<u64> = []
     let cursor: u64 = 0
     for p in s.doc.building.placed() {
-        if shown_with(s, s.cam, p.element, mut cursor) { ids.push(p.element.id()) }
+        if !browser_hides(s, p.element.id()) && shown_with(s, s.cam, p.element, mut cursor) { ids.push(p.element.id()) }
     }
     s.notices.text = "Selected ${ids.len()}"
     choose(mut s, move ids)
@@ -270,14 +305,142 @@ priv fn edge_touches(p: ui.canvas.Pt, q: ui.canvas.Pt, box: [f32; 4]) -> bool {
     from <= to
 }
 
+priv fn model_prisms(b: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], keep: Set<u64>) -> Vec<Prism> {
+    let at: Map<u64, u64> = Map.new()
+    let hosts: Vec<u64> = []
+    let spans: Vec<Bounds> = []
+    for k in blocks {
+        if !keep.contains(k.host) { continue }
+        let i = at.lookup(k.host) ?? hosts.len()
+        if i == hosts.len() {
+            at.insert(k.host, i)
+            hosts.push(k.host)
+            spans.push(bounds_none())
+        }
+        bounds_add(mut spans[i], k.x.to_f64(), k.y.to_f64(), k.z.to_f64(), (k.x + k.dx).to_f64(), (k.y + k.dy).to_f64(), (k.z + k.dz).to_f64())
+    }
+    let out: Vec<Prism> = []
+    for i in 0..hosts.len() {
+        let r = spans[i]
+        let ring: Vec<hemaform.P2> = [hemaform.P2 { x: r.lx, y: r.ly }, hemaform.P2 { x: r.hx, y: r.ly }, hemaform.P2 { x: r.hx, y: r.hy }, hemaform.P2 { x: r.lx, y: r.hy }]
+        out.push(Prism { id: hosts[i], ring: move ring, low: hemaform.flat_slope(r.lz), high: hemaform.flat_slope(r.hz) })
+    }
+    for solid in solids {
+        if keep.contains(solid.host) { out.push(Prism { id: solid.host, ring: solid.base.clone(), low: solid.low, high: solid.high }) }
+    }
+    for a in b.openings {
+        if !keep.contains(a.id) { continue }
+        let .Some(frame) = sculpt_frame(b, a.host) else { continue }
+        let .Some(level) = sheet_level(b, frame.level) else { continue }
+        let leaf = opening_box(frame, level.elevation, a)
+        out.push(Prism { id: a.id, ring: [p for p in leaf.ring], low: hemaform.flat_slope(leaf.low), high: hemaform.flat_slope(leaf.high) })
+    }
+    if b.objects is .Some(items) {
+        for item in items {
+            if !keep.contains(item.id) { continue }
+            let .Some(level) = sheet_level(b, item.level) else { continue }
+            let low = (level.elevation + item.z).to_f64()
+            out.push(Prism { id: item.id, ring: hemaform.item_footprint(item), low: hemaform.flat_slope(low), high: hemaform.flat_slope(low + item.height.to_f64()) })
+        }
+    }
+    out
+}
+
+priv fn model_eye(s: Studio, cam: Camera, pane: u64, blocks: [hemaform.Block], solids: [hemaform.Solid], w: f32, h: f32) -> Option<ModelEye> {
+    if pane_image(s, pane).is_none() { return .Some(.Flat { view: orbit_view(blocks, solids, cam, w, h) }) }
+    let .Some(scene) = pane_scene(s, pane) else { return .None }
+    let .Some(rig) = sculpt_rig(scene, w, h) else { return .None }
+    .Some(.Rig { rig })
+}
+
+priv fn eye_at(eye: ModelEye, p: SculptPoint) -> Option<ui.canvas.Pt> {
+    match eye {
+        .Rig { rig } => sculpt_screen(rig, p),
+        .Flat { view } => .Some(orbit_project(view, p.x.to_f32(), p.y.to_f32(), p.z.to_f32())),
+    }
+}
+
+priv fn prism_corner(p: hemaform.P2, slope: hemaform.Slope) -> SculptPoint { spot(p.x, p.y, slope.at(p)) }
+
+priv fn model_marquee(s: Studio, cam: Camera, w: f32, h: f32, box: [f32; 4], window: bool) -> Vec<u64> {
+    let cut = s.browser.cut
+    let model = if cut is .Some(c) { c.building } else { s.doc.building }
+    let blocks = if cut is .Some(c) { c.blocks.view_of() } else { s.doc.blocks.view_of() }
+    let solids = if cut is .Some(c) { c.solids.view_of() } else { s.doc.solids.view_of() }
+    let .Some(eye) = model_eye(s, cam, s.panes.focus, blocks, solids, w, h) else { return [] }
+    let order: Vec<u64> = []
+    let keep: Set<u64> = Set.new()
+    for p in model.placed() {
+        let id = p.element.id()
+        if p.element is .Level(_) || browser_hides(s, id) || orbit_hidden(model, cam, id) { continue }
+        order.push(id)
+        keep.insert(id)
+    }
+    let seen: Set<u64> = Set.new()
+    let outside: Set<u64> = Set.new()
+    let touched: Set<u64> = Set.new()
+    for prism in model_prisms(model, blocks, solids, keep) {
+        seen.insert(prism.id)
+        let count = prism.ring.len()
+        for i in 0..count {
+            let p = prism.ring[i]
+            let q = prism.ring[(i + 1) % count]
+            let low = eye_at(eye, prism_corner(p, prism.low))
+            let high = eye_at(eye, prism_corner(p, prism.high))
+            for at in [low, high] {
+                let within = at is .Some(c) && c.x >= box[0] && c.x <= box[2] && c.y >= box[1] && c.y <= box[3]
+                if !within { outside.insert(prism.id) }
+            }
+            let ends = [(low, high), (low, eye_at(eye, prism_corner(q, prism.low))), (high, eye_at(eye, prism_corner(q, prism.high)))]
+            for (from, to) in ends {
+                if from is .Some(a) && to is .Some(b) && edge_touches(a, b, box) { touched.insert(prism.id) }
+            }
+        }
+    }
+    order.retain(|id| if window { seen.contains(id) && !outside.contains(id) } else { touched.contains(id) })
+    order
+}
+
+priv fn model_outlines(s: Studio, mut mesh: Vec<ui.engine.TriInst>, cam: Camera, pane: u64, w: f32, h: f32) {
+    let cut = if pane == s.panes.focus { s.browser.cut } else { s.panes.views[pane_index(s, pane)].cut }
+    let model = if cut is .Some(c) { c.building } else { s.doc.building }
+    let blocks = if cut is .Some(c) { c.blocks.view_of() } else { s.doc.blocks.view_of() }
+    let solids = if cut is .Some(c) { c.solids.view_of() } else { s.doc.solids.view_of() }
+    let .Some(eye) = model_eye(s, cam, pane, blocks, solids, w, h) else { return }
+    let keep: Set<u64> = Set.new()
+    for id in s.picks.ids {
+        if !browser_hides(s, id) && !orbit_hidden(model, cam, id) { keep.insert(id) }
+    }
+    let ink = sculpt_ink(0xff4354, 1.0)
+    let drawn: u64 = 0
+    for prism in model_prisms(model, blocks, solids, keep) {
+        let count = prism.ring.len()
+        for i in 0..count {
+            if drawn >= PICK_EDGES { return }
+            let p = prism.ring[i]
+            let q = prism.ring[(i + 1) % count]
+            let low = prism_corner(p, prism.low)
+            let high = prism_corner(p, prism.high)
+            for (a, b) in [(low, high), (low, prism_corner(q, prism.low)), (high, prism_corner(q, prism.high))] {
+                drawn += 1
+                match eye {
+                    .Rig { rig } => sculpt_line(mut mesh, rig, a, b, 0.9, ink),
+                    .Flat { view } => orbit_stroke(mut mesh, orbit_project(view, a.x.to_f32(), a.y.to_f32(), a.z.to_f32()), orbit_project(view, b.x.to_f32(), b.y.to_f32(), b.z.to_f32()), 0.9, ink),
+                }
+            }
+        }
+    }
+}
+
 priv fn marquee_ids(s: Studio, cam: Camera, w: f32, h: f32, drag: [f32; 4]) -> Vec<u64> {
-    let .Some(f) = sheet_fit(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, w, h) else { return [] }
     let window = drag[2] >= drag[0]
     let box: [f32; 4] = [drag[0].min(drag[2]), drag[1].min(drag[3]), drag[0].max(drag[2]), drag[1].max(drag[3])]
+    if cam.mode == .Orbit { return model_marquee(s, cam, w, h, box, window) }
+    let .Some(f) = sheet_fit(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, w, h) else { return [] }
     let ids: Vec<u64> = []
     let cursor: u64 = 0
     for p in s.doc.building.placed() {
-        if !shown_with(s, cam, p.element, mut cursor) { continue }
+        if browser_hides(s, p.element.id()) || !shown_with(s, cam, p.element, mut cursor) { continue }
         let ring = sheet_poly(f, s.doc.building.ring_of(p.element, mut cursor).view_of())
         if ring.is_empty() { continue }
         let within = true
@@ -312,8 +475,49 @@ priv fn pull_start(mut s: Studio, pane: u64, event: ui.DragEvent) -> bool {
     grip_drag(mut s, pane, event)
 }
 
+priv fn window_pick(mut s: Studio, cam: Camera, w: f32, h: f32, box: [f32; 4], add: bool) {
+    let found = marquee_ids(s, cam, w, h, box)
+    let whole: Vec<u64> = if add || s.picks.additive { selection(s) } else { [] }
+    let seen: Set<u64> = Set.new()
+    for id in whole { seen.insert(id) }
+    for id in found {
+        for other in group_expand(s, id) {
+            if seen.contains(other) { continue }
+            seen.insert(other)
+            whole.push(other)
+        }
+    }
+    s.notices.text = "Selected ${whole.len()}"
+    choose(mut s, move whole)
+}
+
+priv fn window_sweep(mut s: Studio, pane: u64, phase: u64, x: f32, y: f32, w: f32, h: f32) {
+    if phase == 0 {
+        focus(mut s, pane)
+        s.picks.marquee = .Some([x, y, x, y])
+        s.gesture.sweep = .Some(Sweep { pane, x, y, intent: .Select, start_x: x, start_y: y })
+        return
+    }
+    let .Some(held) = s.gesture.sweep else { return }
+    let cam = pane_camera(s, pane)
+    let dx = x - held.start_x
+    let dy = y - held.start_y
+    let moved = held.moved || dx * dx + dy * dy >= 16.0
+    let boxes = cam.mode == .Plan || cam.mode == .Orbit
+    if phase == 1 {
+        s.gesture.sweep = .Some(Sweep { x, y, moved, ..held })
+        if moved && boxes { s.picks.marquee = .Some([held.start_x, held.start_y, x, y]) }
+        return
+    }
+    s.gesture.sweep = .None
+    if s.picks.marquee.take() is .None { return }
+    if !moved { pick_at(mut s, cam, w, h, x, y, .Add) }
+    else if boxes { window_pick(mut s, cam, w, h, [held.start_x, held.start_y, x, y], true) }
+}
+
 priv fn selection_drag(mut s: Studio, pane: u64, event: ui.DragEvent) -> bool {
     let cam = pane_camera(s, pane)
+    if event.kind is .End { s.picks.how = .Click }
     if event.kind is .Start {
         s.picks.marquee = .None
         s.picks.pull = 0
@@ -341,19 +545,7 @@ priv fn selection_drag(mut s: Studio, pane: u64, event: ui.DragEvent) -> bool {
             if !moved { return false }
             box[2] = event.x - event.rect.x
             box[3] = event.y - event.rect.y
-            let ids = marquee_ids(s, cam, event.rect.w, event.rect.h, box)
-            if s.picks.additive {
-                let both = selection(s)
-                for id in ids { if !has_id(both.view_of(), id) { both.push(id) } }
-                ids = move both
-            }
-            let whole: Vec<u64> = []
-            for id in ids {
-                for other in group_expand(s, id) { if !has_id(whole.view_of(), other) { whole.push(other) } }
-            }
-            ids = move whole
-            s.notices.text = "Selected ${ids.len()}"
-            choose(mut s, move ids)
+            window_pick(mut s, cam, event.rect.w, event.rect.h, box, false)
             true
         },
         .Cancel => { s.picks.marquee = .None; false },
@@ -368,10 +560,10 @@ priv fn selection_drag(mut s: Studio, pane: u64, event: ui.DragEvent) -> bool {
 }
 
 priv fn shift_press(mut s: Studio, pane: u64, w: f32, h: f32, x: f32, y: f32) -> () fails { hemaform.BuildingError } {
+    s.picks.marquee = .None
     let cam = pane_camera(s, pane)
     if s.tool == .Navigate {
-        let id = browser_pick(s, cam, w, h, x, y)
-        toggle_pick(mut s, id)
+        pick_at(mut s, cam, w, h, x, y, .Toggle)
     } else if transforms(s.tool) && cam.mode == .Plan {
         let .Some(point) = sheet_point(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, w, h, x, y, s.prefs.snap) else { return }
         transform_click(mut s, point, true)?
@@ -397,26 +589,31 @@ priv fn transform_hint(s: Studio) -> str {
 
 priv fn draw_selection(s: Studio, mut v: ui.View<Msg>, pane: u64, size: ui.Size) {
     let cam = pane_camera(s, pane)
-    if cam.mode != .Plan { return }
+    if cam.mode != .Plan && cam.mode != .Orbit { return }
     let marquee: Option<[f32; 4]> = if pane == s.panes.focus { s.picks.marquee } else { Option.None }
     let many = s.picks.ids.len() > 1 && s.picks.ids.contains(s.cam.selected)
-    if !many && marquee is .None && s.draw.ghost.is_empty() { return }
-    let .Some(f) = sheet_fit(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, size.w, size.h) else { return }
+    let ghost = cam.mode == .Plan && !s.draw.ghost.is_empty()
+    if !many && !ghost && marquee is .None { return }
     let marks: Vec<SheetMark> = []
-    if many {
-        let cursor: u64 = 0
-        let picked: Map<u64, bool> = Map.new()
-        for id in s.picks.ids { picked.insert(id, true) }
-        for p in s.doc.building.placed() {
-            if !picked.contains(p.element.id()) || !shown_with(s, cam, p.element, mut cursor) { continue }
-            let ring = sheet_poly(f, s.doc.building.ring_of(p.element, mut cursor).view_of())
-            if ring.len() <= 4 { sheet_fan(mut marks, ring.view_of(), sheet_tint()) }
-            sheet_ring(mut marks, ring.view_of(), ui.canvas.StrokeStyle { width: 1.5, ink: sheet_red() })
+    let mesh: Vec<ui.engine.TriInst> = []
+    if cam.mode == .Orbit {
+        if many { model_outlines(s, mut mesh, cam, pane, size.w, size.h) }
+    } else if (many || ghost) && sheet_fit(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, size.w, size.h) is .Some(f) {
+        if many {
+            let cursor: u64 = 0
+            let picked: Map<u64, bool> = Map.new()
+            for id in s.picks.ids { picked.insert(id, true) }
+            for p in s.doc.building.placed() {
+                if !picked.contains(p.element.id()) || !shown_with(s, cam, p.element, mut cursor) { continue }
+                let ring = sheet_poly(f, s.doc.building.ring_of(p.element, mut cursor).view_of())
+                if ring.len() <= 4 { sheet_fan(mut marks, ring.view_of(), sheet_tint()) }
+                sheet_ring(mut marks, ring.view_of(), ui.canvas.StrokeStyle { width: 1.5, ink: sheet_red() })
+            }
         }
-    }
-    for solid in s.draw.ghost {
-        let ring = sheet_poly(f, solid.base.view_of())
-        sheet_ring(mut marks, ring.view_of(), ui.canvas.StrokeStyle { width: 1.0, ink: if s.cam.sheet_paper { sheet_papered(ui.Color.from_rgb(0xececef, 0.55)) } else { ui.Color.from_rgb(0xececef, 0.55) } })
+        for solid in s.draw.ghost {
+            let ring = sheet_poly(f, solid.base.view_of())
+            sheet_ring(mut marks, ring.view_of(), ui.canvas.StrokeStyle { width: 1.0, ink: if s.cam.sheet_paper { sheet_papered(ui.Color.from_rgb(0xececef, 0.55)) } else { ui.Color.from_rgb(0xececef, 0.55) } })
+        }
     }
     if marquee is .Some(box) {
         let corners: [ui.canvas.Pt; 4] = [ui.canvas.Pt.new(box[0], box[1]), ui.canvas.Pt.new(box[2], box[1]), ui.canvas.Pt.new(box[2], box[3]), ui.canvas.Pt.new(box[0], box[3])]
@@ -428,8 +625,10 @@ priv fn draw_selection(s: Studio, mut v: ui.View<Msg>, pane: u64, size: ui.Size)
         sheet_fan(mut marks, corners, sheet_tint())
         sheet_ring(mut marks, corners, line)
     }
+    if marks.is_empty() && mesh.is_empty() { return }
     let all = marks.view_of()
     v.stack("selection", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        if !mesh.is_empty() { v.tris(mesh.view_of()) }
         let from: u64 = 0
         while from < all.len() {
             let to = std.num.min(from + ui.canvas.CTX_STROKES, all.len())
