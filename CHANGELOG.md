@@ -15,6 +15,8 @@ The first release, for Linux on x86-64.
 - Moving an exterior wall takes the slabs and roofs that end on it, on the same storey, keeping the roof's pitch and overhang. When a wall above or below lines up with it, one click moves that one too.
 - Stretch (Shift+M): box one side of the building in plan, then drag it or type a distance, on this level or all levels. Walls, slabs and roofs that cross the box stretch; openings, stairs and furniture keep their size. `stretch` does the same in programs.
 - A new level over closed walls, from Add level or the stair tool, gets its floor slab between the storeys, with the stairwell open.
+- A pitched roof picked on wall centrelines or room faces starts at the outer faces, and walls that reach into the roof are cut under it. Changing the eaves moves the roof edge and keeps it on the walls.
+- The facade finish runs past upper floor edges in 3D, elevation and section; only open slab edges keep their trim. Skirting stays inside rooms. Downpipes follow the walls down to the ground.
 - Edit in plan, section, elevation or 3D: drag handles, push and pull faces, type exact lengths, or type commands in English or Spanish.
 - Ctrl-click or Ctrl-drag to add to a selection in plan or 3D. Shift-click toggles membership. Press U in 3D, click a face, type a signed distance and press Enter.
 - Drag right to left across part of a 3D face to select it, even if the box touches no edges. Drag left to right to select only fully enclosed elements.
@@ -30,6 +32,7 @@ The first release, for Linux on x86-64.
 - Check balcony landings and edge protection before flagging upper doors. Interior glazing no longer counts as daylight by default.
 - Balanced 3D sharpens when the camera stops. You can keep navigating while the view changes.
 - Light the rendered view from a physically based sky with real sun, sky and lamp units. Exposure and white balance follow the hour, the weather and whether you stand indoors, never what is in the frame, so the picture holds while you orbit and each view keeps its own.
+- Leaves let the sky through and shadows keep their detail, so backlit trees and lawns stay readable without brightening the sunny side.
 
 ### Construction
 
@@ -54,10 +57,10 @@ The first release, for Linux on x86-64.
 - Accepting a proposal reuses its preview. Saving after Undo or Redo keeps the file revision moving forward.
 
 - Save, replace or remove your DeepSeek key in AI chat. Studio, `ask` and `design` share the key. Exporting settings leaves it out.
-- See changes on the canvas while the assistant works. Stop discards the preview. If a request stalls after making changes, review the partial proposal.
+- See changes on the canvas while the assistant works, and keep editing: your edits are merged with its proposal, and only a change to the same element asks you to try again. Stop keeps the finished steps as a proposal. If a request stalls after making changes, review the partial proposal.
 - Ask for edits at the bottom of the canvas. Expand the latest reply to see the project conversation, program, API response count and wait time.
 - Turn on Team in the expanded chat or use `--team` to let two agents work on separate elements in parallel. Review and undo their combined proposal as one edit.
-- Chat sits just above the bottom toolbar. Turn on Auto to apply complete proposals without a confirmation. Choose Off, Low, High or Max reasoning in the expanded chat.
+- Chat sits just above the bottom toolbar. Turn on Auto to apply proposals without a confirmation, complete or not, as one undo step. Choose Off, Low, High or Max reasoning in the expanded chat.
 - Connect up to eight MCP clients to an open project. Review or automatically accept proposals per connection. Escape hides a proposal without discarding it.
 - Copy a storey with its actual floor thickness. The assistant checks the declared floor count and connecting stairs before reporting success.
 - Grow either axis across floors, extend the stairs to a target floor count, add windows to available spans or place rows of furnished homes.
