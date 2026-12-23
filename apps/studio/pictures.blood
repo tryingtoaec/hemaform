@@ -1,0 +1,237 @@
+namespace studio
+
+priv const FRAME_STROKES: u64 = 4096
+priv const FRAME_TRIS: u64 = 4096
+
+pub struct PanePicture {
+    pane: u64,
+    stamp: u64,
+    wide: f32,
+    tall: f32,
+    words: Vec<SheetWord>,
+    rgba: Vec<u8> = [],
+    across: u32 = 0,
+    down: u32 = 0,
+    image: ui.ImageId = ui.ImageId.none(),
+}
+
+priv fn picture_mode(s: Studio, pane: u64) -> bool {
+    if pane_page(s, pane) != .Canvas { return false }
+    let mode = pane_camera(s, pane).mode
+    mode == .Plan || mode == .Section || mode == .Elevation || mode == .Layout
+}
+
+priv fn picture_size(s: Studio, pane: u64) -> Option<ui.Size> {
+    if pane_area(s, pane, s.panes.board) is .Some(area) && area.w >= 1.0 && area.h >= 1.0 {
+        return .Some(ui.Size { w: area.w, h: area.h })
+    }
+    .None
+}
+
+priv fn picture_marks(s: Studio, pane: u64, size: ui.Size) -> (Vec<SheetMark>, Vec<SheetWord>) {
+    let cam = pane_camera(s, pane)
+    let marked = marks_on(s, pane)
+    let end = if precise_tip(s) is .Some(typed) { Option.Some(typed) } else if s.tip is .None { s.hover } else { s.tip }
+    if cam.mode == .Layout {
+        let (marks, words, _) = layout_marks(s, cam, size)
+        return (move marks, move words)
+    }
+    let anchor: Option<MeasurePoint> = if marked { s.anchor } else { .None }
+    let tip: Option<MeasurePoint> = if marked { end } else { .None }
+    if cam.mode == .Section || cam.mode == .Elevation {
+        let (marks, words) = upright_marks(s, cam, size, anchor, tip)
+        if cam.sheet_paper {
+            for i in 0..marks.len() { marks[i] = sheet_paper_mark(marks[i]) }
+            for word in mut words { word.ink = sheet_papered(word.ink) }
+        }
+        return (move marks, move words)
+    }
+    let at = pane_index(s, pane)
+    let cut = if pane == s.panes.focus { s.browser.cut } else { s.panes.views[at].cut }
+    let model = if cut is .Some(c) { c.building } else { s.building }
+    let blocks = if cut is .Some(c) { c.blocks.view_of() } else { s.blocks.view_of() }
+    let solids = if cut is .Some(c) { c.solids.view_of() } else { s.solids.view_of() }
+    let none: Vec<hemaform.DrawItem> = []
+    let planned: Option<u64> = if cut is .None { plan_cached(s, cam) } else { .None }
+    let drawn = if planned is .Some(found) { s.views.cache[found].drawing.items.view_of() } else { none.view_of() }
+    if marked {
+        sheet_scene(size, model, blocks, solids, cam, anchor, tip, (s.tool == .Slab && !s.polygon) || s.tool == .Roof, s.tool == .Wall && !s.ortho, s.trail.view_of(), drawn)
+    } else {
+        sheet_scene(size, model, blocks, solids, cam, .None, .None, false, false, [], drawn)
+    }
+}
+
+priv fn picture_find(views: Views, pane: u64) -> Option<u64> {
+    for i in 0..views.pictures.len() { if views.pictures[i].pane == pane { return .Some(i) } }
+    .None
+}
+
+priv fn picture_stamp(s: Studio, pane: u64, size: ui.Size) -> u64 {
+    let laid = stamp_mix(pane_stamp(s, pane, size, false), s.views.sheet)
+    let h = stamp_mix(laid, if s.views.draft is .None { 0 } else { 1 })
+    stamp_mix(h, s.look.scale)
+}
+
+priv fn pictures_request(mut s: Studio) {
+    for pane in panes_visible(s) {
+        if !picture_mode(s, pane) { continue }
+        let .Some(size) = picture_size(s, pane) else { continue }
+        let stamp = picture_stamp(s, pane, size)
+        let job = "picture-$pane"
+        if picture_find(s.views, pane) is .Some(at) && s.views.pictures[at].stamp == stamp { continue }
+        if jobs_pending(s.jobs, job, stamp) { continue }
+        let (marks, words) = picture_marks(s, pane, size)
+        let scale = std.num.clamp(s.look.scale.to_f32() / 1000.0, 1.0, 2.0)
+        jobs_submit(mut s.jobs, job, stamp, .Raster { pane, size, scale, marks: move marks, words: move words })
+    }
+}
+
+priv fn picture_arrived(mut s: Studio, move fresh: PanePicture) {
+    if picture_find(s.views, fresh.pane) is .Some(at) {
+        fresh.image = s.views.pictures[at].image
+        s.views.pictures[at] = move fresh
+    } else {
+        s.views.pictures.push(move fresh)
+    }
+}
+
+priv fn pictures_upload(mut s: Studio, mut window: ui.Window) needs { ui.WindowHost } {
+    for i in 0..s.views.pictures.len() {
+        if s.views.pictures[i].rgba.is_empty() { continue }
+        let rgba = std.mem.replace(mut s.views.pictures[i].rgba, [])
+        let held = s.views.pictures[i].image
+        s.views.pictures[i].image = window.replace_image(held, rgba.view_of(), s.views.pictures[i].across.to_u64(), s.views.pictures[i].down.to_u64())
+    }
+}
+
+priv fn pane_picture(s: Studio, mut v: ui.View<Msg>, pane: u64, size: ui.Size) {
+    v.stack("picture", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        if picture_find(s.views, pane) is .Some(at) && !s.views.pictures[at].image.is_none() {
+            let shown = ui.Size { w: s.views.pictures[at].wide, h: s.views.pictures[at].tall }
+            v.image("lines", shown, s.views.pictures[at].image)
+            sheet_words(mut v, shown, s.views.pictures[at].words.view_of())
+        } else {
+            v.text("waiting", "Drawing the view…", inspector_text(mut v, 12.0, ui.FACE_REGULAR, 0x6b7280))
+        }
+        if pane_camera(s, pane).mode == .Layout { layout_render(s, mut v, size, pane_camera(s, pane)) }
+    }
+}
+
+priv fn frame_fits(mut s: Studio, v: ui.View<Msg>) {
+    let strokes = v.decl.strokes.len()
+    let tris = v.decl.tris.len()
+    if strokes <= FRAME_STROKES && tris <= FRAME_TRIS { return }
+    s.notice = "Too much to draw at once: ${strokes} lines and ${tris} triangles, the limit is ${FRAME_STROKES}"
+    s.failed = true
+}
+
+priv fn raster_byte(v: f32) -> u8 { std.num.clamp(v * 255.0 + 0.5, 0.0, 255.0).to_u8() }
+
+priv struct Raster { pixels: Vec<u8>, across: i64, down: i64 }
+
+priv fn Raster.put(mut r: Raster, x: i64, y: i64, red: u8, green: u8, blue: u8, alpha: f32) {
+    if x < 0 || y < 0 || x >= r.across || y >= r.down || !(alpha > 0.0) { return }
+    let at = (y * r.across + x).to_u64() * 4
+    let under = r.pixels[at + 3].to_f32() / 255.0
+    let over = alpha.min(1.0)
+    let total = over + under * (1.0 - over)
+    let keep = under * (1.0 - over) / total
+    let take = over / total
+    r.pixels[at] = (red.to_f32() * take + r.pixels[at].to_f32() * keep + 0.5).to_u8()
+    r.pixels[at + 1] = (green.to_f32() * take + r.pixels[at + 1].to_f32() * keep + 0.5).to_u8()
+    r.pixels[at + 2] = (blue.to_f32() * take + r.pixels[at + 2].to_f32() * keep + 0.5).to_u8()
+    r.pixels[at + 3] = raster_byte(total)
+}
+
+priv fn Raster.line(mut r: Raster, ax: f32, ay: f32, bx: f32, by: f32, width: f32, ink: ui.Color, period: f32, duty: f32) {
+    let dx = bx - ax
+    let dy = by - ay
+    let span = dx * dx + dy * dy
+    if !(span >= 0.0) || span > 1.0e12 { return }
+    let length = span.sqrt()
+    let half = width.max(0.6) * 0.5
+    let steep = dy.abs() > dx.abs()
+    let major = if steep { dy } else { dx }
+    let lean = if major.abs() > 0.0001 { length / major.abs() } else { 1.0f32 }
+    let limit = if steep { r.down } else { r.across }
+    let start = if steep { ay.min(by) } else { ax.min(bx) }
+    let stop = if steep { ay.max(by) } else { ax.max(bx) }
+    let from = std.num.max((start - half - 1.0).floor().to_i64(), 0)
+    let to = std.num.min((stop + half + 1.0).ceil().to_i64(), limit - 1)
+    let red = ui.linear_to_srgb_u8(ink.r)
+    let green = ui.linear_to_srgb_u8(ink.g)
+    let blue = ui.linear_to_srgb_u8(ink.b)
+    for along in from..to + 1 {
+        let centre = along.to_f32() + 0.5
+        let t: f32 = if major.abs() > 0.0001 { std.num.clamp((centre - if steep { ay } else { ax }) / major, 0.0, 1.0) } else { 0.0 }
+        let middle = if steep { ax + dx * t } else { ay + dy * t }
+        let reach = half * lean + 1.0
+        for across in (middle - reach).floor().to_i64()..(middle + reach).ceil().to_i64() + 1 {
+            let px = if steep { across.to_f32() + 0.5 } else { centre }
+            let py = if steep { centre } else { across.to_f32() + 0.5 }
+            let u: f32 = if span > 0.0 { std.num.clamp(((px - ax) * dx + (py - ay) * dy) / span, 0.0, 1.0) } else { 0.0 }
+            let ex = px - ax - dx * u
+            let ey = py - ay - dy * u
+            let cover = half + 0.5 - (ex * ex + ey * ey).sqrt()
+            if !(cover > 0.0) { continue }
+            if period > 0.0 {
+                let turn = u * length / period
+                if turn - turn.floor() > duty { continue }
+            }
+            r.put(if steep { across } else { along }, if steep { along } else { across }, red, green, blue, cover.min(1.0) * ink.a)
+        }
+    }
+}
+
+priv fn Raster.triangle(mut r: Raster, a: ui.canvas.Pt, b: ui.canvas.Pt, c: ui.canvas.Pt, ink: ui.Color) {
+    let turn = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if !(turn.abs() > 0.0001) { return }
+    let way: f32 = if turn > 0.0 { 1.0 } else { -1.0 }
+    let red = ui.linear_to_srgb_u8(ink.r)
+    let green = ui.linear_to_srgb_u8(ink.g)
+    let blue = ui.linear_to_srgb_u8(ink.b)
+    let low = std.num.max(a.y.min(b.y).min(c.y).floor().to_i64(), 0)
+    let high = std.num.min(a.y.max(b.y).max(c.y).ceil().to_i64(), r.down - 1)
+    for y in low..high + 1 {
+        let py = y.to_f32() + 0.5
+        let left = f32.MAX
+        let right = -f32.MAX
+        for (p, q) in [(a, b), (b, c), (c, a)] {
+            if (p.y <= py) == (q.y <= py) { continue }
+            let x = p.x + (q.x - p.x) * (py - p.y) / (q.y - p.y)
+            left = left.min(x)
+            right = right.max(x)
+        }
+        if !(right >= left) || way == 0.0 { continue }
+        let from = std.num.max((left - 0.5).ceil().to_i64(), 0)
+        let to = std.num.min((right - 0.5).floor().to_i64(), r.across - 1)
+        for x in from..to + 1 { r.put(x, y, red, green, blue, ink.a) }
+    }
+}
+
+priv fn picture_raster(pane: u64, stamp: u64, size: ui.Size, scale: f32, marks: [SheetMark], move words: Vec<SheetWord>) -> PanePicture {
+    let across = std.num.clamp((size.w * scale).ceil().to_i64(), 1, 8192)
+    let down = std.num.clamp((size.h * scale).ceil().to_i64(), 1, 8192)
+    let r = Raster { pixels: [0u8 for _ in 0..(across * down * 4).to_u64()], across, down }
+    for mark in marks {
+        match mark {
+            .Line { from, to, st } => {
+                let dashed = st.caps == ui.CAP_DASH
+                r.line(from.x * scale, from.y * scale, to.x * scale, to.y * scale, st.width * scale, st.ink,
+                    if dashed { st.dash_period * scale } else { 0.0 }, st.dash_duty)
+            },
+            .Arc { center, radius, start, end, st } => {
+                let last = ui.canvas.Pt.new(center.x + radius * start.cos(), center.y + radius * start.sin())
+                for i in 1..33u64 {
+                    let angle = start + (end - start) * i.to_f32() / 32.0
+                    let next = ui.canvas.Pt.new(center.x + radius * angle.cos(), center.y + radius * angle.sin())
+                    r.line(last.x * scale, last.y * scale, next.x * scale, next.y * scale, st.width * scale, st.ink, 0.0, 1.0)
+                    last = next
+                }
+            },
+            .Tri { a, b, c, ink } => r.triangle(ui.canvas.Pt.new(a.x * scale, a.y * scale), ui.canvas.Pt.new(b.x * scale, b.y * scale), ui.canvas.Pt.new(c.x * scale, c.y * scale), ink),
+        }
+    }
+    let Raster { pixels, .. } = move r
+    PanePicture { pane, stamp, wide: size.w, tall: size.h, words: move words, rgba: move pixels, across: across.to_u32(), down: down.to_u32() }
+}

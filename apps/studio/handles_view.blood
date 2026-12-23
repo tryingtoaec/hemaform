@@ -1,0 +1,326 @@
+namespace studio
+
+priv const VIEW_EDGE: f32 = 30.0
+priv const VIEW_TAG: f32 = 92.0
+
+pub enum Held {
+    Element,
+    Cut { cut: i64 },
+    Note { index: u64, before: hemaform.Note },
+    Ground { before: hemaform.Terrain },
+    Line { points: Vec<hemaform.P2> },
+}
+
+@derive(Copy)
+pub struct DimEdit { note: u64, run: u64, far_fixed: bool, start: SculptPoint, end: SculptPoint }
+
+priv fn view_role(role: Role) -> bool {
+    role is .Section || role is .SectionFlip || role is .LevelTag || role is .NoteOffset || role is .NoteMove
+        || role is .NoteValue { .. } || role is .FixEnd { .. } || role is .PlotCorner { .. } || role is .PlotInsert { .. }
+        || role is .Setback || role is .PathPoint { .. } || role is .PathWidth
+}
+
+priv fn held_for(s: Studio, g: Grip) -> Held {
+    match g.role {
+        .Section => .Cut { cut: s.cam.cut },
+        .NoteOffset | .NoteMove => {
+            let .Some(index) = note_index(s.building, g.id) else { return .Element }
+            let .Some(before) = note_copy(s.building, index) else { return .Element }
+            .Note { index, before: move before }
+        },
+        .PlotCorner { .. } | .Setback => {
+            let .Some(t) = s.building.terrain else { return .Element }
+            .Ground { before: t.clone() }
+        },
+        .PathPoint { .. } => .Line { points: [p for p in s.ground.line] },
+        _ => .Element,
+    }
+}
+
+priv fn declare_section(s: Studio, cam: Camera, fit: SheetFit, w: f32, h: f32, mut out: Vec<Grip>) {
+    let (from, to) = cut_span(cam, fit, w, h)
+    if to - from < 80.0 { return }
+    let cut = cam.cut.to_f64()
+    let place = [from + VIEW_EDGE, to - VIEW_EDGE]
+    let points: Vec<SculptPoint> = []
+    for along in place {
+        points.push(if cam.cut_x { spot(cut, (fit.mid_v - (along - fit.y) / fit.scale).to_f64(), 0.0) }
+            else { spot((fit.mid_u + (along - fit.x) / fit.scale).to_f64(), cut, 0.0) })
+    }
+    let across = if cam.cut_x { spot(1.0, 0.0, 0.0) } else { spot(0.0, 1.0, 0.0) }
+    let line = grip_sized(grip(0, .Section, .Double, "Section at", points[0], across), cam.cut, -100000, 200000)
+    line.rank = 5
+    out.push(move line)
+    let flip = grip(0, .SectionFlip, .Flip, "Flip section view", points[1], across)
+    flip.rank = 5
+    out.push(move flip)
+}
+
+priv fn declare_level_tags(s: Studio, fit: SheetFit, across: u64, sign: f64, w: f32, mut out: Vec<Grip>) {
+    let along = ((fit.mid_u + (w - VIEW_TAG - fit.x) / fit.scale).to_f64()) / sign
+    for i in 0..s.building.levels.len() {
+        let level = s.building.levels[i]
+        let z = level.elevation.to_f64()
+        let at = if across == 0 { spot(along, 0.0, z) } else { spot(0.0, along, z) }
+        let tag = grip_sized(grip(level.id, .LevelTag, .Tag, "Level ${i + 1}", at, spot(0.0, 0.0, 1.0)), level.elevation, -100000, 100000)
+        tag.rank = 4
+        out.push(move tag)
+    }
+}
+
+priv fn selected_note(s: Studio) -> Option<hemaform.Note> {
+    if s.cam.selected == 0 { return .None }
+    let index = note_index(s.building, s.cam.selected)?
+    note_copy(s.building, index)
+}
+
+priv fn declare_note(s: Studio, cam: Camera, mut out: Vec<Grip>) {
+    if cam.mode != .Plan { return }
+    let .Some(n) = selected_note(s) else { return }
+    if n.level != cam.level || n.points.is_empty() { return }
+    if n.kind != "dimension" {
+        let p = hemaform.note_point(s.building, n.points[0])
+        let body = grip_floor(grip(n.id, .NoteMove, .Cross, "Move note", spot(p.x, p.y, 0.0), spot(1.0, 0.0, 0.0)))
+        out.push(move body)
+        return
+    }
+    let runs = hemaform.dimension_runs(s.building, n)
+    for i in 0..runs.len() {
+        let r = runs[i]
+        let from = spot(r.from.x, r.from.y, 0.0)
+        let to = spot(r.to.x, r.to.y, 0.0)
+        let along = unit3(r.to.x - r.from.x, r.to.y - r.from.y, 0.0)
+        if i == 0 {
+            let u = hemaform.dimension_direction(n.angle ?? 0)
+            let offset = grip_sized(grip(n.id, .NoteOffset, .Double, "Dimension line", lerp3(from, to, 0.22), spot(-u.y, u.x, 0.0)), n.offset ?? 0, -1000000, 1000000)
+            offset.rank = 1
+            out.push(move offset)
+        }
+        let number = grip_sized(grip(n.id, .NoteValue { run: i }, .Number, "Dimension", mid3(from, to), along), r.value, 1, 1000000)
+        number.rank = 0
+        number.span = .Some((from, to))
+        out.push(move number)
+    }
+}
+
+priv fn declare_fixed(edit: DimEdit, mut out: Vec<Grip>) {
+    for far in [false, true] {
+        let at = if far { edit.end } else { edit.start }
+        let g = grip(edit.note, .FixEnd { far }, .Lock, if far == edit.far_fixed { "This side stays" } else { "Keep this side instead" }, at, spot(1.0, 0.0, 0.0))
+        g.rank = 0
+        out.push(move g)
+    }
+}
+
+priv fn ground_height(t: hemaform.Terrain, x: f64, y: f64) -> f64 { t.height_at(x, y) }
+
+priv fn declare_ground(s: Studio, mut out: Vec<Grip>) {
+    let .Some(t) = s.building.terrain else { return }
+    if s.ground.tool != .Plot && s.ground.tool != .Path { return }
+    let line = s.ground.line.view_of()
+    if !line.is_empty() {
+        for i in 0..line.len() {
+            let dot = grip_floor(grip(0, .PathPoint { at: i }, .Dot, "Point", spot(line[i].x, line[i].y, ground_height(t, line[i].x, line[i].y)), spot(1.0, 0.0, 0.0)))
+            dot.rank = 0
+            out.push(move dot)
+        }
+        if s.ground.tool == .Path && line.len() > 1 {
+            let along = unit3(line[1].x - line[0].x, line[1].y - line[0].y, 0.0)
+            let side = spot(-along.y, along.x, 0.0)
+            let half = s.ground.width.to_f64() * 0.5
+            let mid = spot((line[0].x + line[1].x) * 0.5, (line[0].y + line[1].y) * 0.5, ground_height(t, line[0].x, line[0].y))
+            let wide = grip_sized(grip(0, .PathWidth, .Double, "Path width", spot_add(mid, spot_scale(side, half)), side), s.ground.width, 300, 30000)
+            wide.gain = 2.0
+            wide.rank = 1
+            wide.span = .Some((spot_sub(mid, spot_scale(side, half)), spot_add(mid, spot_scale(side, half))))
+            out.push(move wide)
+        }
+        return
+    }
+    if s.ground.tool != .Plot || t.boundary.len() < 3 { return }
+    let ring: Vec<SculptPoint> = [spot(p.x.to_f64(), p.y.to_f64(), ground_height(t, p.x.to_f64(), p.y.to_f64())) for p in t.boundary]
+    for i in 0..ring.len() {
+        let dot = grip_floor(grip(0, .PlotCorner { at: i }, .Dot, "Plot corner", ring[i], spot(1.0, 0.0, 0.0)))
+        dot.rank = 0
+        dot.lit = ring.clone()
+        out.push(move dot)
+        let next = ring[(i + 1) % ring.len()]
+        let plus = grip(0, .PlotInsert { at: i }, .Plus, "Insert plot corner", mid3(ring[i], next), spot(1.0, 0.0, 0.0))
+        plus.rank = 4
+        plus.lit = [ring[i], next]
+        out.push(move plus)
+    }
+    let turn = ring_turn(t.boundary.view_of())
+    let edge = unit3(ring[1].x - ring[0].x, ring[1].y - ring[0].y, 0.0)
+    let inward = spot(-edge.y * turn, edge.x * turn, 0.0)
+    let at = spot_add(lerp3(ring[0], ring[1], 0.25), spot_scale(inward, t.setback.to_f64()))
+    let setback = grip_sized(grip(0, .Setback, .Double, "Setback", at, inward), t.setback, 0, 100000)
+    setback.rank = 2
+    out.push(move setback)
+}
+
+priv fn declare_extra(s: Studio, lens: Lens, cam: Camera, w: f32, h: f32, mut out: Vec<Grip>) {
+    if s.ground.open {
+        out.clear()
+        declare_ground(s, mut out)
+        return
+    }
+    declare_note(s, cam, mut out)
+    if lens is .Sheet { fit, across, sign, .. } {
+        if cam.mode == .Plan { declare_section(s, cam, fit, w, h, mut out) }
+        else { declare_level_tags(s, fit, across, sign, w, mut out) }
+    }
+}
+
+priv fn extra_apply(mut s: Studio, mut drag: Grab, du: f64, dv: f64) -> bool {
+    if !view_role(drag.grip.role) { return false }
+    let g = drag.grip.clone()
+    let delta = handle_mm(du * g.gain)
+    let shift = spot_add(spot_scale(g.u, du), spot_scale(g.v, dv))
+    drag.du = du
+    drag.dv = dv
+    drag.moved = true
+    match g.role {
+        .Section => if drag.held is .Cut { cut } {
+            s.cam.cut = std.num.clamp(cut + delta, -100000, 200000)
+            s.notice = "Section at ${s.cam.cut} mm"
+        },
+        .NoteOffset | .NoteMove => if drag.held is .Note { index, before } {
+            let after = note_moved(before, shift.x, shift.y, 1)
+            if after.valid() { note_put(mut s.building, index, true, .Some(move after)) }
+        },
+        .PlotCorner { at } => if drag.held is .Ground { before } {
+            let t = before.clone()
+            t.boundary[at] = hemaform.OutlinePoint { x: t.boundary[at].x + handle_mm(shift.x), y: t.boundary[at].y + handle_mm(shift.y) }
+            let done = try { t.check()? }
+            if done is .Err(e) { drag.bad = building_notice(e) } else {
+                drag.bad = ""
+                s.building.terrain = .Some(move t)
+                s.epoch += 1
+            }
+        },
+        .Setback => if drag.held is .Ground { before } {
+            let t = before.clone()
+            t.setback = std.num.clamp(before.setback + delta, 0, 100000)
+            s.building.terrain = .Some(move t)
+            s.epoch += 1
+        },
+        .PathPoint { at } => if drag.held is .Line { points } {
+            s.ground.line[at] = hemaform.P2 { x: points[at].x + shift.x.round(), y: points[at].y + shift.y.round() }
+        },
+        .PathWidth => s.ground.width = std.num.clamp(g.value + delta, 300, 30000),
+        .LevelTag => {},
+        _ => {},
+    }
+    true
+}
+
+priv fn extra_finish(mut s: Studio, mut drag: Grab) -> bool {
+    if !view_role(drag.grip.role) || drag.grip.role is .LevelTag { return false }
+    let held = std.mem.replace(mut drag.held, .Element)
+    match move held {
+        .Note { index, before } => {
+            let .Some(after) = note_copy(s.building, index) else { return true }
+            record(mut s, .Note { index, before: .Some(move before), after: .Some(move after) })
+            s.notice = "Note moved"
+        },
+        .Ground { before } => {
+            if drag.bad != "" { s.building.terrain = .Some(move before) }
+            else { ground_commit(mut s, .Some(move before), "Site edited") }
+        },
+        _ => {},
+    }
+    true
+}
+
+priv fn extra_revert(mut s: Studio, mut drag: Grab) {
+    let held = std.mem.replace(mut drag.held, .Element)
+    match move held {
+        .Cut { cut } => s.cam.cut = cut,
+        .Note { index, before } => note_put(mut s.building, index, true, .Some(move before)),
+        .Ground { before } => {
+            s.building.terrain = .Some(move before)
+            s.epoch += 1
+        },
+        .Line { points } => s.ground.line = move points,
+        .Element => {},
+    }
+}
+
+priv fn insert_plot_corner(mut s: Studio, at: u64) -> () fails { hemaform.BuildingError } {
+    let .Some(held) = s.building.terrain else { return }
+    let next = held.clone()
+    let a = next.boundary[at]
+    let b = next.boundary[(at + 1) % next.boundary.len()]
+    try { next.boundary.insert(at + 1, hemaform.OutlinePoint { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 })? } catch { std.NotFound {} => { assert false } }
+    ground_replace(mut s, move next, "Plot corner added, drag it")?
+}
+
+priv fn dimension_end(b: hemaform.Building, n: hemaform.Note, at: hemaform.P2) -> Option<u64> {
+    for p in n.points {
+        let q = hemaform.note_point(b, p)
+        if (q.x - at.x).abs() < 1.0 && (q.y - at.y).abs() < 1.0 { return p.host }
+    }
+    .None
+}
+
+priv fn dimension_target(b: hemaform.Building, note: u64, run: u64, far_fixed: bool) -> Option<(Grip, DimEdit)> {
+    let index = note_index(b, note)?
+    let n = note_copy(b, index)?
+    let runs = hemaform.dimension_runs(b, n)
+    if run >= runs.len() { return .None }
+    let r = runs[run]
+    let moving = if far_fixed { r.start } else { r.end }
+    let fixed = if far_fixed { r.end } else { r.start }
+    let along = unit3(r.to.x - r.from.x, r.to.y - r.from.y, 0.0)
+    let out = if far_fixed { spot_scale(along, -1.0) } else { along }
+    let edit = DimEdit { note, run, far_fixed, start: spot(r.from.x, r.from.y, 0.0), end: spot(r.to.x, r.to.y, 0.0) }
+    let host = dimension_end(b, n, moving)?
+    let element = b.element(host)?
+    let same = dimension_end(b, n, fixed) == .Some(host)
+    let found: Option<Grip> = .None
+    let grips: Vec<Grip> = []
+    declare(mut grips, b, element)
+    for g in grips {
+        if !g.valued || g.glyph == .Number { continue }
+        let facing = spot_dot(g.u, out)
+        if same {
+            if facing > 0.99 && found is .None && !(g.role is .Lift) && !(g.role is .Height) { found = .Some(g.clone()) }
+        } else if g.role is .Slide && facing.abs() > 0.99 {
+            found = .Some(g.clone())
+            found = .Some(grip_scaled(g.clone(), if facing > 0.0 { 1.0 } else { -1.0 }))
+        }
+    }
+    if found is .None && !same && !(b.element(host) is .Some(.Opening(_))) {
+        found = .Some(grip(host, .Body, .Number, "Dimension", spot(moving.x, moving.y, 0.0), out))
+    }
+    let .Some(g) = move found else { return .None }
+    g.value = r.value
+    g.low = 1
+    g.high = 1000000
+    g.valued = true
+    g.name = "New size (lock = fixed end)"
+    g.span = .Some((edit.start, edit.end))
+    g.at = mid3(edit.start, edit.end)
+    .Some((move g, edit))
+}
+
+priv fn grip_scaled(move source: Grip, gain: f64) -> Grip {
+    let g = move source
+    g.gain = gain
+    g
+}
+
+priv fn dimension_type(mut s: Studio, pane: u64, lens: Lens, note: u64, run: u64, far_fixed: bool) {
+    let .Some((g, edit)) = dimension_target(s.building, note, run, far_fixed) else {
+        s.notice = "That end is not attached to an element that can move"
+        return
+    }
+    let ids: Vec<u64> = [g.id]
+    let drag = grip_open(mut s, pane, lens, move g, 0.0, 0.0)
+    drag.ids = move ids
+    drag.typing = true
+    drag.dim = .Some(edit)
+    s.grab = .Some(move drag)
+    s.notice = "Type the new size. The locked end stays; click the other lock to keep that side"
+}

@@ -1,0 +1,545 @@
+namespace hemaform
+
+pub struct PlateFace { data: Vec<u8>, units: f64, long: bool, metrics: u64, cmap: u64, hmtx: u64, loca: u64, glyf: u64 }
+
+pub struct PlateFaces { regular: PlateFace, bold: PlateFace }
+
+priv const PLATE_SUB: u64 = 5
+priv const BAYER: [f64; 16] = [0.03, 0.53, 0.16, 0.66, 0.78, 0.28, 0.91, 0.41, 0.22, 0.72, 0.09, 0.59, 0.97, 0.47, 0.84, 0.34]
+priv const PLATE_LIMIT: u64 = 600000
+
+priv fn face_u16(data: [u8], at: u64) -> u64 {
+    if at + 2 > data.len() { return 0 }
+    data[at].to_u64() * 256 + data[at + 1].to_u64()
+}
+
+priv fn face_u32(data: [u8], at: u64) -> u64 { face_u16(data, at) * 65536 + face_u16(data, at + 2) }
+
+priv fn face_i16(data: [u8], at: u64) -> i64 {
+    let v = face_u16(data, at).to_i64()
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+pub fn PlateFace.parse(move data: Vec<u8>) -> PlateFace fails { std.Malformed } {
+    let count = face_u16(data.view_of(), 4)
+    let head: u64 = 0
+    let hhea: u64 = 0
+    let cmap: u64 = 0
+    let hmtx: u64 = 0
+    let loca: u64 = 0
+    let glyf: u64 = 0
+    for i in 0..count {
+        let entry = 12 + i * 16
+        let tag = face_u32(data.view_of(), entry)
+        let at = face_u32(data.view_of(), entry + 8)
+        if tag == 0x68656164 { head = at }
+        if tag == 0x68686561 { hhea = at }
+        if tag == 0x636d6170 { cmap = at }
+        if tag == 0x686d7478 { hmtx = at }
+        if tag == 0x6c6f6361 { loca = at }
+        if tag == 0x676c7966 { glyf = at }
+    }
+    if head == 0 || hhea == 0 || cmap == 0 || hmtx == 0 || loca == 0 || glyf == 0 { fail std.Malformed { at: 0 } }
+    let table: u64 = 0
+    for i in 0..face_u16(data.view_of(), cmap + 2) {
+        let entry = cmap + 4 + i * 8
+        let sub = cmap + face_u32(data.view_of(), entry + 4)
+        if face_u16(data.view_of(), entry) == 3 && face_u16(data.view_of(), entry + 2) == 1 && face_u16(data.view_of(), sub) == 4 { table = sub }
+    }
+    if table == 0 { fail std.Malformed { at: cmap } }
+    let units = face_u16(data.view_of(), head + 18).to_f64()
+    let long = face_u16(data.view_of(), head + 50) == 1
+    let metrics = face_u16(data.view_of(), hhea + 34)
+    PlateFace { data: move data, units, long, metrics, cmap: table, hmtx, loca, glyf }
+}
+
+priv fn PlateFace.glyph(f: PlateFace, c: u64) -> u64 {
+    let d = f.data.view_of()
+    let segments = face_u16(d, f.cmap + 6) / 2
+    let ends = f.cmap + 14
+    let starts = ends + segments * 2 + 2
+    let deltas = starts + segments * 2
+    let offsets = deltas + segments * 2
+    for i in 0..segments {
+        if c > face_u16(d, ends + i * 2) { continue }
+        let start = face_u16(d, starts + i * 2)
+        if c < start { return 0 }
+        let delta = face_u16(d, deltas + i * 2)
+        let offset = face_u16(d, offsets + i * 2)
+        if offset == 0 { return (c + delta) % 65536 }
+        let found = face_u16(d, offsets + i * 2 + offset + (c - start) * 2)
+        return if found == 0 { 0 } else { (found + delta) % 65536 }
+    }
+    0
+}
+
+priv fn PlateFace.advance(f: PlateFace, glyph: u64) -> f64 {
+    let at = std.num.min(glyph, std.num.max(f.metrics, 1) - 1)
+    face_u16(f.data.view_of(), f.hmtx + at * 4).to_f64()
+}
+
+priv fn face_curve(mut ring: Vec<P2>, a: P2, control: P2, b: P2) {
+    for i in 1..7u64 {
+        let t = i.to_f64() / 6.0
+        let u = 1.0 - t
+        ring.push(P2 { x: a.x * u * u + control.x * 2.0 * u * t + b.x * t * t, y: a.y * u * u + control.y * 2.0 * u * t + b.y * t * t })
+    }
+}
+
+priv fn face_contour(mut out: Vec<Vec<P2>>, points: [P2], on: [bool]) {
+    let n = points.len()
+    if n < 2 { return }
+    let first: u64 = 0
+    while first < n && !on[first] { first += 1 }
+    let start = if first < n { points[first] } else { P2 { x: (points[0].x + points[n - 1].x) * 0.5, y: (points[0].y + points[n - 1].y) * 0.5 } }
+    let base = if first < n { first + 1 } else { 0 }
+    let ring: Vec<P2> = [start]
+    let held: Option<P2> = .None
+    for k in 0..n {
+        let i = (base + k) % n
+        let p = points[i]
+        if on[i] {
+            if held is .Some(c) { face_curve(mut ring, ring[ring.len() - 1], c, p) } else { ring.push(p) }
+            held = .None
+        } else {
+            if held is .Some(c) {
+                face_curve(mut ring, ring[ring.len() - 1], c, P2 { x: (c.x + p.x) * 0.5, y: (c.y + p.y) * 0.5 })
+            }
+            held = .Some(p)
+        }
+    }
+    if held is .Some(c) { face_curve(mut ring, ring[ring.len() - 1], c, start) }
+    out.push(move ring)
+}
+
+priv fn PlateFace.outline(f: PlateFace, mut out: Vec<Vec<P2>>, glyph: u64, at: P2, scale: f64, depth: u64) {
+    let d = f.data.view_of()
+    let (from, to): (u64, u64) = if f.long {
+        (face_u32(d, f.loca + glyph * 4), face_u32(d, f.loca + glyph * 4 + 4))
+    } else {
+        (face_u16(d, f.loca + glyph * 2) * 2, face_u16(d, f.loca + glyph * 2 + 2) * 2)
+    }
+    if to <= from || depth > 4 { return }
+    let g = f.glyf + from
+    let contours = face_i16(d, g)
+    if contours < 0 {
+        let p = g + 10
+        while p + 4 <= d.len() {
+            let flags = face_u16(d, p)
+            let part = face_u16(d, p + 2)
+            p += 4
+            let dx: i64 = 0
+            let dy: i64 = 0
+            if flags & 1 != 0 {
+                dx = face_i16(d, p)
+                dy = face_i16(d, p + 2)
+                p += 4
+            } else {
+                dx = d[p].to_i64() - if d[p] >= 128 { 256 } else { 0 }
+                dy = d[p + 1].to_i64() - if d[p + 1] >= 128 { 256 } else { 0 }
+                p += 2
+            }
+            if flags & 8 != 0 { p += 2 } else if flags & 64 != 0 { p += 4 } else if flags & 128 != 0 { p += 8 }
+            f.outline(mut out, part, P2 { x: at.x + dx.to_f64() * scale, y: at.y + dy.to_f64() * scale }, scale, depth + 1)
+            if flags & 32 == 0 { break }
+        }
+        return
+    }
+    let ends: Vec<u64> = [face_u16(d, g + 10 + i * 2) for i in 0..contours.to_u64()]
+    if ends.is_empty() { return }
+    let total = ends[ends.len() - 1] + 1
+    let p = g + 10 + contours.to_u64() * 2
+    p += 2 + face_u16(d, p)
+    let flags: Vec<u8> = []
+    while flags.len() < total && p < d.len() {
+        let flag = d[p]
+        p += 1
+        flags.push(flag)
+        if flag & 8u8 != 0u8 {
+            for _ in 0..d[p].to_u64() { flags.push(flag) }
+            p += 1
+        }
+    }
+    if flags.len() < total { return }
+    let xs: Vec<i64> = []
+    let ys: Vec<i64> = []
+    for (short, same, vertical) in [(2u8, 16u8, false), (4u8, 32u8, true)] {
+        let value: i64 = 0
+        for i in 0..total {
+            if flags[i] & short != 0u8 {
+                value += if flags[i] & same != 0u8 { d[p].to_i64() } else { -d[p].to_i64() }
+                p += 1
+            } else if flags[i] & same == 0u8 {
+                value += face_i16(d, p)
+                p += 2
+            }
+            if vertical { ys.push(value) } else { xs.push(value) }
+        }
+    }
+    let start: u64 = 0
+    for end in ends {
+        let points: Vec<P2> = [P2 { x: at.x + xs[i].to_f64() * scale, y: at.y + ys[i].to_f64() * scale } for i in start..end + 1]
+        let on: Vec<bool> = [flags[i] & 1u8 != 0u8 for i in start..end + 1]
+        face_contour(mut out, points.view_of(), on.view_of())
+        start = end + 1
+    }
+}
+
+@derive(Copy)
+priv struct PlateEdge { top: f64, bottom: f64, x: f64, slope: f64, way: i64 }
+
+@derive(Copy)
+priv struct PlateHit { x: f64, way: i64 }
+
+@derive(Copy)
+priv struct PlateInk { from: f64, to: f64, top: u32, bottom: u32, alpha: f64 }
+
+priv struct PlateRaster { across: u64, down: u64, scale: f64, rgb: Vec<u8>, edges: Vec<PlateEdge> = [], cover: Vec<f32> }
+
+priv fn PlateRaster.point(r: PlateRaster, p: P2) -> P2 { P2 { x: p.x * r.scale, y: r.down.to_f64() - p.y * r.scale } }
+
+priv fn PlateRaster.edge(mut r: PlateRaster, a: P2, b: P2) {
+    if a.y == b.y { return }
+    let (p, q, way): (P2, P2, i64) = if a.y < b.y { (a, b, 1) } else { (b, a, -1) }
+    r.edges.push(PlateEdge { top: p.y, bottom: q.y, x: p.x, slope: (q.x - p.x) / (q.y - p.y), way })
+}
+
+priv fn PlateRaster.ring(mut r: PlateRaster, ring: [P2]) {
+    for i in 0..ring.len() { r.edge(ring[i], ring[(i + 1) % ring.len()]) }
+}
+
+priv fn PlateRaster.paint(mut r: PlateRaster, ink: PlateInk) {
+    if r.edges.is_empty() { return }
+    r.edges.sort_by { a, b => level_order(a.top, b.top) }
+    let left = f64.MAX
+    let right = -f64.MAX
+    let low = -f64.MAX
+    for e in r.edges {
+        let other = e.x + e.slope * (e.bottom - e.top)
+        left = left.min(e.x).min(other)
+        right = right.max(e.x).max(other)
+        low = low.max(e.bottom)
+    }
+    let x0 = std.num.clamp(left.floor().to_i64(), 0, r.across.to_i64()).to_u64()
+    let x1 = std.num.clamp(right.ceil().to_i64() + 1, 0, r.across.to_i64()).to_u64()
+    let y0 = std.num.clamp(r.edges[0].top.floor().to_i64(), 0, r.down.to_i64()).to_u64()
+    let y1 = std.num.clamp(low.ceil().to_i64() + 1, 0, r.down.to_i64()).to_u64()
+    let active: Vec<PlateEdge> = []
+    let hits: Vec<PlateHit> = []
+    let next: u64 = 0
+    let weight: f32 = 1.0f32 / PLATE_SUB.to_f32()
+    for row in y0..y1 {
+        let touched = false
+        for sub in 0..PLATE_SUB {
+            let y = row.to_f64() + (sub.to_f64() + 0.5) / PLATE_SUB.to_f64()
+            while next < r.edges.len() && r.edges[next].top <= y {
+                active.push(r.edges[next])
+                next += 1
+            }
+            hits.clear()
+            let kept: u64 = 0
+            for i in 0..active.len() {
+                let e = active[i]
+                if e.bottom <= y { continue }
+                active[kept] = e
+                kept += 1
+                let x = e.x + e.slope * (y - e.top)
+                let at = hits.len()
+                hits.push(PlateHit { x, way: e.way })
+                while at > 0 && hits[at - 1].x > x {
+                    hits[at] = hits[at - 1]
+                    at -= 1
+                }
+                hits[at] = PlateHit { x, way: e.way }
+            }
+            active.truncate(kept)
+            let winding: i64 = 0
+            let from: f64 = 0.0
+            for hit in hits {
+                if winding == 0 { from = hit.x }
+                winding += hit.way
+                if winding != 0 { continue }
+                let a = from.max(x0.to_f64())
+                let b = hit.x.min(x1.to_f64())
+                if b <= a { continue }
+                touched = true
+                let first = a.floor().to_u64()
+                let last = b.floor().to_u64()
+                if first == last {
+                    r.cover[first] += (b - a).to_f32() * weight
+                    continue
+                }
+                r.cover[first] += ((first + 1).to_f64() - a).to_f32() * weight
+                for x in first + 1..last { r.cover[x] += weight }
+                if last < x1 { r.cover[last] += (b - last.to_f64()).to_f32() * weight }
+            }
+        }
+        if !touched { continue }
+        let t = std.num.clamp(((row.to_f64() + 0.5 - ink.from) / (ink.to - ink.from).max(1.0)), 0.0, 1.0)
+        let color: [f64; 3] = [
+            ((ink.top >> 16) & 255).to_f64() * (1.0 - t) + ((ink.bottom >> 16) & 255).to_f64() * t,
+            ((ink.top >> 8) & 255).to_f64() * (1.0 - t) + ((ink.bottom >> 8) & 255).to_f64() * t,
+            (ink.top & 255).to_f64() * (1.0 - t) + (ink.bottom & 255).to_f64() * t,
+        ]
+        for x in x0..x1 {
+            let c = r.cover[x]
+            if c <= 0.0f32 { continue }
+            r.cover[x] = 0.0f32
+            let a = c.to_f64().min(1.0) * ink.alpha
+            let at = (row * r.across + x) * 3
+            let bias = if ink.top == ink.bottom { 0.5 } else { BAYER[(row % 4) * 4 + x % 4] }
+            for k in 0..3u64 {
+                let held = r.rgb[at + k].to_f64()
+                r.rgb[at + k] = (held + (color[k] - held) * a + bias).to_u8()
+            }
+        }
+    }
+    r.edges.clear()
+}
+
+priv fn PlateRaster.flat(mut r: PlateRaster, color: u32, alpha: f64) {
+    r.paint(PlateInk { from: 0.0, to: 1.0, top: color, bottom: color, alpha })
+}
+
+priv fn PlateRaster.stroke(mut r: PlateRaster, from: P2, to: P2, half: f64) {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let length = (dx * dx + dy * dy).sqrt()
+    if length < 0.000001 { return }
+    let ux = dx / length
+    let uy = dy / length
+    let cap = if half > 0.7 { 0.0 } else { half * 0.6 }
+    let a = P2 { x: from.x - ux * cap, y: from.y - uy * cap }
+    let b = P2 { x: to.x + ux * cap, y: to.y + uy * cap }
+    let nx = -uy * half
+    let ny = ux * half
+    r.ring([P2 { x: a.x + nx, y: a.y + ny }, P2 { x: a.x - nx, y: a.y - ny }, P2 { x: b.x - nx, y: b.y - ny }, P2 { x: b.x + nx, y: b.y + ny }])
+    if half > 0.7 {
+        for at in [from, to] {
+            let dot: Vec<P2> = [P2 { x: at.x + half * (i.to_f64() * std.f64.PI / 6.0).cos(), y: at.y + half * (i.to_f64() * std.f64.PI / 6.0).sin() } for i in 0..12u64]
+            r.ring(dot.view_of())
+        }
+    }
+}
+
+priv fn PlateRaster.path(mut r: PlateRaster, points: [P2], half: f64, closed: bool, dash: f64) {
+    let count = if closed { points.len() } else { points.len() - 1 }
+    let along: f64 = 0.0
+    for i in 0..count {
+        let a = r.point(points[i])
+        let b = r.point(points[(i + 1) % points.len()])
+        if dash <= 0.0 {
+            r.stroke(a, b, half)
+            continue
+        }
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let length = (dx * dx + dy * dy).sqrt()
+        let step = dash * r.scale
+        let at: f64 = 0.0
+        while at < length {
+            let phase = (along + at) % (step * 2.0)
+            let run = if phase < step { step - phase } else { step * 2.0 - phase }
+            let end = (at + run.max(0.01)).min(length)
+            if phase < step { r.stroke(P2 { x: a.x + dx * at / length, y: a.y + dy * at / length }, P2 { x: a.x + dx * end / length, y: a.y + dy * end / length }, half) }
+            at = end
+        }
+        along += length
+    }
+}
+
+priv fn PlateRaster.photo(mut r: PlateRaster, low: P2, high: P2, across: u64, down: u64, rgb: [u8]) {
+    let a = r.point(P2 { x: low.x, y: high.y })
+    let b = r.point(P2 { x: high.x, y: low.y })
+    let x0 = std.num.clamp(a.x.round().to_i64(), 0, r.across.to_i64()).to_u64()
+    let x1 = std.num.clamp(b.x.round().to_i64(), 0, r.across.to_i64()).to_u64()
+    let y0 = std.num.clamp(a.y.round().to_i64(), 0, r.down.to_i64()).to_u64()
+    let y1 = std.num.clamp(b.y.round().to_i64(), 0, r.down.to_i64()).to_u64()
+    for y in y0..y1 {
+        let v = ((y.to_f64() + 0.5 - a.y) / (b.y - a.y) * down.to_f64() - 0.5).max(0.0)
+        let j = std.num.min(v.floor().to_u64(), down - 1)
+        let j1 = std.num.min(j + 1, down - 1)
+        let fy = v - v.floor()
+        for x in x0..x1 {
+            let u = ((x.to_f64() + 0.5 - a.x) / (b.x - a.x) * across.to_f64() - 0.5).max(0.0)
+            let i = std.num.min(u.floor().to_u64(), across - 1)
+            let i1 = std.num.min(i + 1, across - 1)
+            let fx = u - u.floor()
+            for k in 0..3u64 {
+                let top = rgb[(j * across + i) * 3 + k].to_f64() * (1.0 - fx) + rgb[(j * across + i1) * 3 + k].to_f64() * fx
+                let bottom = rgb[(j1 * across + i) * 3 + k].to_f64() * (1.0 - fx) + rgb[(j1 * across + i1) * 3 + k].to_f64() * fx
+                r.rgb[(y * r.across + x) * 3 + k] = (top * (1.0 - fy) + bottom * fy + 0.5).to_u8()
+            }
+        }
+    }
+}
+
+pub fn plate_pixels(f: Folio, faces: PlateFaces, across: u64) -> (u64, u64, Vec<u8>) {
+    let scale = across.to_f64() / f.wide
+    let down = (f.tall * scale).round().to_u64()
+    let rgb: Vec<u8> = Vec.filled(across * down * 3, 0u8)
+    for i in 0..across * down {
+        rgb[i * 3] = ((f.paper >> 16) & 255).to_u8()
+        rgb[i * 3 + 1] = ((f.paper >> 8) & 255).to_u8()
+        rgb[i * 3 + 2] = (f.paper & 255).to_u8()
+    }
+    let r = PlateRaster { across, down, scale, rgb: move rgb, cover: Vec.filled(across + 2, 0.0f32) }
+    for shape in f.shapes {
+        match shape {
+            .Area { rings, color, alpha } => {
+                for ring in rings {
+                    let moved: Vec<P2> = [r.point(p) for p in ring]
+                    r.ring(moved.view_of())
+                }
+                r.flat(color, alpha)
+            },
+            .Wash { ring, top, bottom } => {
+                let moved: Vec<P2> = [r.point(p) for p in ring]
+                let from = f64.MAX
+                let to = -f64.MAX
+                for p in moved {
+                    from = from.min(p.y)
+                    to = to.max(p.y)
+                }
+                r.ring(moved.view_of())
+                r.paint(PlateInk { from, to, top, bottom, alpha: 1.0 })
+            },
+            .Path { points, width, color, alpha, closed, dash } => {
+                let pixels = width * scale
+                r.path(points.view_of(), pixels.max(0.8) * 0.5, closed, dash)
+                r.flat(color, alpha * (pixels / 0.8).min(1.0).max(0.5))
+            },
+            .Label { at, size, text, color, bold, track, halo } => {
+                let outlines: Vec<Vec<P2>> = []
+                let pen = at.x
+                for c in text.chars() {
+                    let glyph = if bold { faces.bold.glyph(c.to_u64()) } else { faces.regular.glyph(c.to_u64()) }
+                    let units = if bold { faces.bold.units } else { faces.regular.units }
+                    let contours: Vec<Vec<P2>> = []
+                    let origin = P2 { x: pen, y: at.y }
+                    if bold { faces.bold.outline(mut contours, glyph, origin, size / units, 0) } else { faces.regular.outline(mut contours, glyph, origin, size / units, 0) }
+                    for ring in contours { outlines.push([r.point(p) for p in ring]) }
+                    pen += plate_advance(c, bold) * size + track
+                }
+                if halo > 0.0 {
+                    for ring in outlines {
+                        for i in 0..ring.len() { r.stroke(ring[i], ring[(i + 1) % ring.len()], halo * scale) }
+                    }
+                    r.flat(f.paper, 1.0)
+                }
+                for ring in outlines { r.ring(ring.view_of()) }
+                r.flat(color, 1.0)
+            },
+            .Photo { low, high, across: w, down: h, rgb: source } => r.photo(low, high, w, h, source.view_of()),
+        }
+    }
+    let PlateRaster { rgb, .. } = move r
+    (across, down, move rgb)
+}
+
+priv fn plate_header(across: u64, down: u64, kind: u8) -> Vec<u8> {
+    let header: Vec<u8> = Vec.with_capacity(13)
+    header.push_u32_be(across.to_u32())
+    header.push_u32_be(down.to_u32())
+    for value in [8u8, kind, 0u8, 0u8, 0u8] { header.push(value) }
+    header
+}
+
+priv fn plate_cell(r: u8, g: u8, b: u8) -> u64 { (r.to_u64() / 4) * 4096 + (g.to_u64() / 4) * 64 + b.to_u64() / 4 }
+
+priv fn plate_nearest(colors: [[i64; 3]], c: [i64; 3]) -> u16 {
+    let best: i64 = 1000000000
+    let found: u16 = 0u16
+    for i in 0..colors.len() {
+        let dr = colors[i][0] - c[0]
+        let dg = colors[i][1] - c[1]
+        let db = colors[i][2] - c[2]
+        let distance = 2 * dr * dr + 4 * dg * dg + db * db
+        if distance < best {
+            best = distance
+            found = i.to_u16()
+        }
+    }
+    found
+}
+
+priv fn plate_indexed(across: u64, down: u64, rgb: [u8]) -> Vec<u8> {
+    let counts: Vec<u32> = Vec.filled(262144, 0u32)
+    let sums: Vec<u64> = Vec.filled(262144 * 3, 0u64)
+    for i in 0..across * down {
+        let cell = plate_cell(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2])
+        counts[cell] += 1
+        for k in 0..3u64 { sums[cell * 3 + k] += rgb[i * 3 + k].to_u64() }
+    }
+    let order: Vec<u64> = [i for i in 0..262144u64 if counts[i] > 0]
+    order.sort_by { a, b => counts[b].cmp(counts[a]) }
+    let colors: Vec<[i64; 3]> = []
+    for reach in [144i64, 64, 36, 16, 9, 4, 1, 0] {
+        for cell in order {
+            if colors.len() >= 256 { break }
+            let n = counts[cell].to_u64()
+            let c: [i64; 3] = [((sums[cell * 3] + n / 2) / n).to_i64(), ((sums[cell * 3 + 1] + n / 2) / n).to_i64(), ((sums[cell * 3 + 2] + n / 2) / n).to_i64()]
+            let near = false
+            for held in colors {
+                let dr = held[0] - c[0]
+                let dg = held[1] - c[1]
+                let db = held[2] - c[2]
+                if dr * dr + dg * dg + db * db <= reach { near = true; break }
+            }
+            if !near { colors.push(c) }
+        }
+    }
+    let nearest: Vec<u16> = Vec.filled(262144, 65535u16)
+    let carry: Vec<i64> = Vec.filled((across + 2) * 3, 0i64)
+    let below: Vec<i64> = Vec.filled((across + 2) * 3, 0i64)
+    let lines: Vec<u8> = Vec.with_capacity(down * (across + 1))
+    for y in 0..down {
+        lines.push(0u8)
+        for i in 0..carry.len() {
+            carry[i] = below[i]
+            below[i] = 0
+        }
+        for x in 0..across {
+            let at = (y * across + x) * 3
+            let want: [i64; 3] = [
+                std.num.clamp(rgb[at].to_i64() + carry[(x + 1) * 3] / 16, 0, 255),
+                std.num.clamp(rgb[at + 1].to_i64() + carry[(x + 1) * 3 + 1] / 16, 0, 255),
+                std.num.clamp(rgb[at + 2].to_i64() + carry[(x + 1) * 3 + 2] / 16, 0, 255),
+            ]
+            let cell = plate_cell(want[0].to_u8(), want[1].to_u8(), want[2].to_u8())
+            if nearest[cell] == 65535u16 { nearest[cell] = plate_nearest(colors.view_of(), want) }
+            let pick = nearest[cell].to_u64()
+            lines.push(pick.to_u8())
+            for k in 0..3u64 {
+                let miss = want[k] - colors[pick][k]
+                if miss >= -2 && miss <= 2 { continue }
+                carry[(x + 2) * 3 + k] += miss * 7
+                below[x * 3 + k] += miss * 3
+                below[(x + 1) * 3 + k] += miss * 5
+                below[(x + 2) * 3 + k] += miss
+            }
+        }
+    }
+    let palette: Vec<u8> = []
+    for c in colors { for v in c { palette.push(v.to_u8()) } }
+    let png: Vec<u8> = []
+    for value in [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8] { png.push(value) }
+    png_chunk(mut png, "IHDR", plate_header(across, down, 3u8).view_of())
+    png_chunk(mut png, "PLTE", palette.view_of())
+    png_chunk(mut png, "IDAT", std.compress.deflate.deflate_zlib(lines).view_of())
+    png_chunk(mut png, "IEND", b"")
+    png
+}
+
+pub fn plate_png(f: Folio, faces: PlateFaces, width: u64) -> Vec<u8> {
+    let across = width
+    while true {
+        let (wide, down, rgb) = plate_pixels(f, faces, across)
+        let png = render_png(wide, down, rgb.view_of())
+        if png.len() <= PLATE_LIMIT { return png }
+        let indexed = plate_indexed(wide, down, rgb.view_of())
+        if indexed.len() <= PLATE_LIMIT || across <= width * 2 / 3 { return indexed }
+        across = across * 9 / 10
+    }
+    []
+}

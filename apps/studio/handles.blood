@@ -6,7 +6,7 @@ priv const GRIP_PI: f64 = 3.141592653589793
 priv const GRIP_FAR: f64 = 2000000.0
 
 @derive(Copy, Eq)
-pub enum Glyph { Arrow, Double, Dot, Ring, Flip, Plus, Cone, Cross, Copies, Array, Number, Axis, Plane, Space }
+pub enum Glyph { Arrow, Double, Dot, Ring, Flip, Plus, Cone, Cross, Copies, Array, Number, Axis, Plane, Space, Tag, Lock }
 
 @derive(Copy, Eq)
 pub enum Role {
@@ -45,6 +45,20 @@ pub enum Role {
     Split,
     Space,
     Bulge,
+    Section,
+    SectionFlip,
+    LevelTag,
+    NoteOffset,
+    NoteMove,
+    NoteValue { run: u64 },
+    FixEnd { far: bool },
+    PlotCorner { at: u64 },
+    PlotInsert { at: u64 },
+    Setback,
+    PathPoint { at: u64 },
+    PathWidth,
+    ItemEnd { far: bool },
+    ItemCorner { at: u64 },
 }
 
 pub struct Grip {
@@ -92,6 +106,9 @@ pub struct Grab {
     bad: str = "",
     reason: str = "",
     guide: Option<(SculptPoint, SculptPoint)> = .None,
+    held: Held = .Element,
+    dim: Option<DimEdit> = .None,
+    free: Option<Grip> = .None,
 }
 
 @derive(Copy)
@@ -114,6 +131,7 @@ pub enum GripEvent {
     Commit,
     Cancel,
     Next,
+    Mods { shift: bool, alt: bool },
     Lock { axis: u64 },
     Nudge { dx: i64, dy: i64 },
 }
@@ -473,7 +491,8 @@ priv fn declare_outline(mut out: Vec<Grip>, b: hemaform.Building, plate: hemafor
         cy += p.y.to_f64()
     }
     let n = plate.points.len().to_f64()
-    let body = grip_body(plate.id, spot(cx / n, cy / n, z))
+    let middle = spot(cx / n, cy / n, z)
+    let body = grip_body(plate.id, if plate.holes.is_empty() { middle } else { lerp3(middle, spot(first.x.to_f64(), first.y.to_f64(), z), 0.65) })
     body.lit = [spot(p.x.to_f64(), p.y.to_f64(), z) for p in plate.points]
     out.push(move body)
 }
@@ -600,7 +619,7 @@ priv fn declare_item(mut out: Vec<Grip>, b: hemaform.Building, item: hemaform.It
         [k.min_width < k.max_width, k.min_depth < k.max_depth, k.min_height < k.max_height]
     } else { [false, false, false] }
     let z = box.low + (box.high - box.low) * 0.5
-    declare_sides(mut out, box, item.id, z, [free[0], free[1]], ["Width", "Depth"], 50)
+    declare_sides(mut out, box, item.id, z, [free[0] && item.kind != "railing", free[1] && item.kind != "ramp"], ["Width", "Depth"], 50)
     if spec is .Some(k) {
         for i in 0..out.len() {
             if out[i].id != item.id { continue }
@@ -630,6 +649,24 @@ priv fn declare_item(mut out: Vec<Grip>, b: hemaform.Building, item: hemaform.It
             line.rank = 2
             line.lit = [box.at(0.0, box.deep * 0.5, v), box.at(box.wide, box.deep * 0.5, v)]
             out.push(move line)
+        }
+    }
+    if item.kind == "railing" || item.kind == "ramp" {
+        let ramp = item.kind == "ramp"
+        for far in [false, true] {
+            let at = if ramp { box.at(box.wide * 0.5, if far { box.deep } else { 0.0 }, box.low) } else { box.at(if far { box.wide } else { 0.0 }, box.deep * 0.5, box.high) }
+            let end = grip_floor(grip(item.id, .ItemEnd { far }, .Dot, if ramp { if far { "High end" } else { "Low end" } } else { "Railing end" }, at, spot(1.0, 0.0, 0.0)))
+            end.rank = 0
+            out.push(move end)
+        }
+    }
+    if item.kind == "pool" || item.kind == "terrace" {
+        let ring = box.ring(box.high)
+        for i in 0..4u64 {
+            let dot = grip_floor(grip(item.id, .ItemCorner { at: i }, .Dot, "Corner", ring[i], spot(1.0, 0.0, 0.0)))
+            dot.rank = 1
+            dot.lit = ring.clone()
+            out.push(move dot)
         }
     }
     let lift = grip_sized(grip(item.id, .Lift, .Arrow, "Elevation", box.at(box.wide * 0.18, box.deep * 0.5, box.high), spot(0.0, 0.0, 1.0)), item.z, -10000, 100000)
@@ -912,6 +949,11 @@ priv fn grip_change(b: hemaform.Building, g: Grip, ids: [u64], du: f64, dv: f64,
             put_joints(b, w.id, [Joint2 { ax: w.x, ay: w.y, x: w.x + dx, y: w.y + dy }, Joint2 { ax: w.x2, ay: w.y2, x: w.x2 + dx, y: w.y2 + dy }], mut before, mut after)
             return
         }
+        if ids.len() == 1 && g.glyph != .Number && b.element(ids[0]) is .Some(.Item(item)) {
+            let target = hemaform.P2 { x: (item.x + dx).to_f64(), y: (item.y + dy).to_f64() }
+            put_one(b, .Item(hemaform.snap_item(b, item, target, LIBRARY_REACH)), mut before, mut after)
+            return
+        }
         plan_spin(b, ids, shift_by(dx, dy), mut before, mut after)?
         return
     }
@@ -924,6 +966,13 @@ priv fn grip_change(b: hemaform.Building, g: Grip, ids: [u64], du: f64, dv: f64,
             return
         }
         plan_spin(b, ids, turn_about(handle_mm(g.v.x), handle_mm(g.v.y), angle), mut before, mut after)?
+        return
+    }
+    if g.role is .Lift && ids.len() > 1 {
+        for id in ids {
+            let .Some(element) = b.element(id) else { continue }
+            put_lifted(b, element, delta, mut before, mut after)?
+        }
         return
     }
     let .Some(element) = b.element(g.id) else { return }
@@ -1098,6 +1147,8 @@ priv fn grip_change(b: hemaform.Building, g: Grip, ids: [u64], du: f64, dv: f64,
             let v = item.clone()
             match g.role {
                 .Lift => v.z += delta,
+                .ItemEnd { far } => item_end(mut v, far, dx, dy),
+                .ItemCorner { at } => item_corner(mut v, at, shift),
                 .Face { axis, far } => {
                     if axis == 2 { v.height += delta }
                     else {
@@ -1129,6 +1180,62 @@ priv fn change_level(b: hemaform.Building, id: u64, delta: i64, mut before: Vec<
     let v = level
     v.height += delta
     put_one(b, .Level(v), mut before, mut after)
+}
+
+priv fn put_lifted(b: hemaform.Building, move element: hemaform.Element, delta: i64, mut before: Vec<hemaform.Placed>, mut after: Vec<hemaform.Placed>) -> () fails { hemaform.BuildingError } {
+    match move element {
+        .Item(item) => {
+            let v = item.clone()
+            v.z += delta
+            if !hemaform.item_valid(v) { fail .Dimensions }
+            put_one(b, .Item(move v), mut before, mut after)
+        },
+        .Member(m) => {
+            let v = m.clone()
+            v.z += delta
+            put_one(b, .Member(move v), mut before, mut after)
+        },
+        .Opening(a) => {
+            let v = a
+            v.sill += delta
+            put_one(b, .Opening(v), mut before, mut after)
+        },
+        _ => {},
+    }
+}
+
+priv fn item_end(mut v: hemaform.Item, far: bool, dx: i64, dy: i64) {
+    let turn = v.angle.to_f64() * GRIP_PI / 18000.0
+    let ramp = v.kind == "ramp"
+    let long = (if ramp { v.depth } else { v.width }).to_f64()
+    let ex = if ramp { -turn.sin() } else { turn.cos() }
+    let ey = if ramp { turn.cos() } else { turn.sin() }
+    let side: f64 = if far { 0.5 } else { -0.5 }
+    let moved_x = v.x.to_f64() + ex * long * side + dx.to_f64()
+    let moved_y = v.y.to_f64() + ey * long * side + dy.to_f64()
+    let kept_x = v.x.to_f64() - ex * long * side
+    let kept_y = v.y.to_f64() - ey * long * side
+    let ax = if far { moved_x - kept_x } else { kept_x - moved_x }
+    let ay = if far { moved_y - kept_y } else { kept_y - moved_y }
+    let length = (ax * ax + ay * ay).sqrt()
+    if length < 1.0 { return }
+    let heading = ay.atan2(ax) * 18000.0 / GRIP_PI - if ramp { 9000.0 } else { 0.0 }
+    v.angle = (heading.round().to_i64() + 72000) % 36000
+    v.x = handle_mm((kept_x + moved_x) * 0.5)
+    v.y = handle_mm((kept_y + moved_y) * 0.5)
+    if ramp { v.depth = handle_mm(length) } else { v.width = handle_mm(length) }
+}
+
+priv fn item_corner(mut v: hemaform.Item, at: u64, shift: SculptPoint) {
+    let turn = v.angle.to_f64() * GRIP_PI / 18000.0
+    let c = turn.cos()
+    let s = turn.sin()
+    let along = shift.x * c + shift.y * s
+    let across = shift.y * c - shift.x * s
+    v.width += handle_mm(if at == 1 || at == 2 { along } else { -along })
+    v.depth += handle_mm(if at >= 2 { across } else { -across })
+    v.x += handle_mm(shift.x * 0.5)
+    v.y += handle_mm(shift.y * 0.5)
 }
 
 priv fn grip_amount(g: Grip, step: i64, du: f64) -> f64 {
