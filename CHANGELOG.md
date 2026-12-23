@@ -19,6 +19,10 @@ The first release, for Linux on x86-64.
 
 ### Agents and scripts
 
+- Build groups of editable tower shells on shared levels. Each tower has its own stairs and roof.
+- Follow-up requests include recent answers and outcomes. The assistant can check its work against the model and retry unfinished steps without repeating earlier edits.
+- Accepting a proposal reuses its preview. Saving after Undo or Redo keeps the file revision moving forward.
+
 - Save, replace or remove your DeepSeek key in AI chat. Studio, `ask` and `design` share the key. Exporting settings leaves it out.
 - See changes on the canvas while the assistant works. Stop discards the preview. If a request stalls after making changes, review the partial proposal.
 - Ask for edits at the bottom of the canvas. Expand the latest reply to see the project conversation, program, API response count and wait time.

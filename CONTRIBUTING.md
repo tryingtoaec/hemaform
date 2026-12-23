@@ -224,6 +224,10 @@ In **AI chat → DeepSeek key**, paste your key and choose **Save key**. Replace
 
 `ask` sends your prompt and an outline of the building to DeepSeek Flash. The model can `read` and `run` programs. It can send several changes and its answer in one call. A request stops after at most 12 calls, sooner if it repeats itself without making progress. `ask` never saves your file: it prints the proposed model and the programs that made it. Review any partial proposal before accepting it.
 
+For a group of buildings use `towers count=8 storeys=12 columns=4 gap=6000`. This adds editable shells beside the existing buildings, with walls, openings, slabs, stairs and flat roofs. It does not lay out apartments, structure or services. The buildings share levels. `upper` extends a single building instead.
+
+An assistant can declare a final `verify` condition such as `len(windows()) == 8`. Studio checks the proposed model, not the reply. For tower groups, declare the total `buildings` and `storeys` in `run`, even on smaller batches. A failed batch leaves the accepted steps in the proposal. An unmet target goes back to the assistant; it cannot mark the proposal complete by answering in prose.
+
 ```sh
 ./hemaform ask house.json "Make door 302 one metre wide" > offer.json
 ./hemaform ask house.json "Have two agents work on the north windows and the south doors separately" --team > offer.json
@@ -290,7 +294,7 @@ Studio traces the 3D view on the GPU through wgpu and draws Shaded, Hidden line,
 
 Full and Balanced can render still views at display resolution up to 2,560 pixels wide. Balanced takes half as many samples. During navigation the image can be softer; let the camera settle to judge sharpness.
 
-AI chat runs `hemaform ask` from the same directory as Studio. Each message reads the key again. Studio sends a model summary, the active level, selection details and up to three previous requests from this project with their acceptance status. Opening a different project resets this context. Chat shows the number of API responses, combined wait time including transport, and input and output tokens when reported by the provider. Choose **Show program** to inspect the changes, even after accepting them.
+AI chat runs `hemaform ask` from the same directory as Studio. Each message reads the key again. Studio sends a model summary, the active level, selection details and short excerpts of up to three recent exchanges in this project, including replies, accepted programs and the last rejected attempt. Opening a different project resets this context. Chat shows the number of API responses, combined wait time including transport, and input and output tokens when reported by the provider. Choose **Show program** to inspect the changes, even after accepting them.
 
 Studio can show intermediate changes while DeepSeek continues working. Stop removes the temporary preview. When the assistant declares a target floor count, Hemaform checks for walls, slabs and stairs between storeys. Review the final proposal on the canvas, then accept or dismiss it.
 
