@@ -7,6 +7,9 @@ The first release, for Linux on x86-64.
 ### Draw and edit
 
 - Walls, doors, windows, slabs, roofs, stairs, columns, beams, structural grids, rooms, dimensions and parametric components.
+- Click a selected room name, double-click it or use its card to rename it. Drag room names and dimension lines and watch them move; Reset position puts them back. Names and dimensions are picked over the walls and floor under them.
+- A second name in an open room offers a separation line, so each zone gets its own area. Drag the line to adjust the zones.
+- A dimension shows its line, witness lines and value at the cursor before you place it.
 - Edit in plan, section, elevation or 3D: drag handles, push and pull faces, type exact lengths, or type commands in English or Spanish.
 - Ctrl-click or Ctrl-drag to add to a selection in plan or 3D. Shift-click toggles membership. Press U in 3D, click a face, type a signed distance and press Enter.
 - Drag right to left across part of a 3D face to select it, even if the box touches no edges. Drag left to right to select only fully enclosed elements.
