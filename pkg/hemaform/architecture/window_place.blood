@@ -1,0 +1,297 @@
+namespace hemaform
+
+priv const WINDOW_GAP: i64 = 300
+priv const WINDOW_REACH: f64 = 100.0
+priv const WINDOW_CELL: i64 = 100
+priv const WINDOW_NARROWEST: i64 = 400
+priv const WINDOW_LOW_ITEM: f64 = 300.0
+priv const WINDOW_OPEN_AIR: [str; 3] = ["balcony", "terrace", "courtyard"]
+priv const WINDOW_LAST: [str; 13] = [
+    "bathroom", "toilet", "wardrobe", "storage", "pantry", "garage", "utility", "stair", "landing", "corridor", "entrance", "hall", "lobby",
+]
+
+@derive(Copy)
+struct WindowAsk { width: i64, height: i64, sill: i64, count: i64, outside: bool }
+
+struct WindowSpot { host: u64, offset: i64, room: str }
+
+@derive(Copy)
+priv struct WindowRun { host: u64, from: i64, to: i64, room: Option<u64>, count: i64 = 0 }
+
+@derive(Copy)
+priv struct WindowReach { from: f64, to: f64 }
+
+priv struct WindowSolid { solid: Solid, bounds: SolidBounds, item: bool }
+
+priv struct WindowScene { solids: Vec<WindowSolid> = [], runs: Vec<WindowRun> = [], items: Vec<u64> = [], tallest: i64 = 0 }
+
+fn window_advice(heap: ProgramHeap, verb: str, word: str, next: Option<ProgramValue>) -> ProgramError {
+    if word == "selected" { return heap.fault("write selected() with parentheses: $verb selected()${if verb == "window" { " n=2" } else { "" }}") }
+    let place = "south"
+    if next is .Some(.Element(id)) { place = "$id" }
+    if next is .Some(value) && heap.string(value) is .Some(text) && program_has(SCRIPT_COMPASS, std.text.ascii_lower_str(text)) { place = std.text.ascii_lower_str(text) }
+    if verb == "door" { return heap.fault("leave out 'on': door $place at=2000, or door \"Kitchen\" \"Hall\" between two rooms") }
+    heap.fault("leave out 'on': window $place n=2, window selected() n=2 for the selected walls, or window auto n=2 for the outside walls of the current floor; for another floor: on 2; window auto n=2")
+}
+
+fn ScriptHost.window_ask(s: ScriptHost, heap: ProgramHeap, a: ScriptArgs, ask: WindowAsk) -> WindowAsk fails { ProgramError } {
+    let .Some(value) = a.get("type") else { return ask }
+    let wanted = if heap.string(value) is .Some(text) { text.clone() } else { "${heap.whole(value)?}" }
+    let .Some(types) = s.model.types else { return ask }
+    for i in 0..types.len() {
+        if types[i].name != wanted && "${types[i].id}" != wanted && s.model.family_mark(i) != wanted { continue }
+        return WindowAsk { width: types[i].width, height: types[i].height, sill: types[i].sill, ..ask }
+    }
+    ask
+}
+
+fn ScriptHost.window_hosts(mut s: ScriptHost, mut heap: ProgramHeap, list: ProgramValue, level: u64) -> Vec<u64> fails { ProgramError } {
+    let out: Vec<u64> = []
+    for value in heap.items(list) {
+        let id = s.target(mut heap, value, level)?
+        let .Some(element) = s.model.element(id) else { fail heap.fault("there is no element #$id") }
+        match element {
+            .Wall(_) => {},
+            .Angled(w) => if w.bulge is .Some(_) { fail heap.fault("wall #$id is curved; give the position: window $id at=2000") },
+            _ => fail heap.fault("#$id is a ${element_word(element)}, not a wall; select only walls, or write: window auto n=2"),
+        }
+        if !out.contains(id) { out.push(id) }
+    }
+    if out.is_empty() { fail heap.fault("no wall is selected; select one or more walls, or write: window auto n=2") }
+    out
+}
+
+priv fn Building.window_outer(b: Building, level: u64) -> Vec<u64> {
+    let out: Vec<u64> = [w.id for w in b.walls if w.level == level && (w.external ?? true)]
+    if b.angled is .Some(list) {
+        for w in list { if w.level == level && (w.external ?? true) && w.bulge is .None { out.push(w.id) } }
+    }
+    out
+}
+
+priv fn ScriptHost.window_solids(s: ScriptHost, heap: ProgramHeap) -> Vec<WindowSolid> fails { ProgramError } {
+    let built = try s.model.geometry()
+    let (blocks, solids) = match move built {
+        .Ok(found) => move found,
+        .Err(e) => fail heap.fault("windows can only be placed in a valid building: ${building_refusal(e)}"),
+    }
+    let out: Vec<WindowSolid> = []
+    for b in blocks {
+        let solid = block_solid(b)
+        out.push(WindowSolid { bounds: solid.bounds(), solid: move solid, item: false })
+    }
+    for solid in move solids { out.push(WindowSolid { bounds: solid.bounds(), solid: move solid, item: false }) }
+    let elevations: Map<u64, i64> = Map.new()
+    for l in s.model.levels { elevations.insert(l.id, l.elevation) }
+    if s.model.objects is .Some(items) {
+        for it in items {
+            let (x0, y0, x1, y1) = script_rect(it)
+            let z = (elevations.lookup(it.level) ?? 0) + it.z
+            let solid = block_solid(Block { host: it.id, x: x0, y: y0, z, dx: x1 - x0, dy: y1 - y0, dz: it.height })
+            out.push(WindowSolid { bounds: solid.bounds(), solid: move solid, item: true })
+        }
+    }
+    out
+}
+
+priv fn window_reach(axis: ScriptAxis, solid: Solid, low: f64, top: f64) -> Option<WindowReach> {
+    let limit = axis.thickness / 2.0 + WINDOW_REACH
+    let shift = axis.uy * axis.x0 - axis.ux * axis.y0
+    let part = clip_base(solid.base.view_of(), -axis.uy, axis.ux, shift + limit)
+    part = clip_base(part.view_of(), axis.uy, -axis.ux, limit - shift)
+    part = clip_base(part.view_of(), -solid.low.a, -solid.low.b, top - solid.low.c)
+    part = clip_base(part.view_of(), solid.high.a, solid.high.b, solid.high.c - low)
+    if part.len() < 3 || base_area(part.view_of()).abs() < 1.0 { return .None }
+    let out = WindowReach { from: f64.MAX, to: -f64.MAX }
+    for p in part {
+        let along = (p.x - axis.x0) * axis.ux + (p.y - axis.y0) * axis.uy
+        out.from = out.from.min(along)
+        out.to = out.to.max(along)
+    }
+    .Some(out)
+}
+
+priv fn window_point(axis: ScriptAxis, along: f64, across: f64) -> P2 {
+    P2 { x: axis.x0 + axis.ux * along - axis.uy * across, y: axis.y0 + axis.uy * along + axis.ux * across }
+}
+
+priv fn window_room(rooms: [ScriptRoom], p: P2) -> Option<u64> {
+    for i in 0..rooms.len() {
+        if !program_has(WINDOW_OPEN_AIR, rooms[i].usage) && rings_contain(rooms[i].outline.view_of(), p) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn window_covered(roofed: [Solid], axis: ScriptAxis, along: f64, top: f64) -> bool {
+    let across = axis.thickness / 2.0 - 1.0
+    for side in [across, -across] {
+        let p = window_point(axis, along, side)
+        let highest = -f64.MAX
+        for part in roofed { if ring_contains(part.base.view_of(), p) { highest = highest.max(part.high.at(p)) } }
+        if highest < top { return false }
+    }
+    true
+}
+
+priv fn ScriptHost.window_runs(mut s: ScriptHost, mut heap: ProgramHeap, id: u64, ask: WindowAsk, mut scene: WindowScene) -> () fails { ProgramError } {
+    let axis = s.axis(heap, id)?
+    let .Some(band) = s.model.host_band(id) else { return }
+    scene.tallest = std.num.max(scene.tallest, band.height)
+    if ask.sill + ask.height > band.height { return }
+    s.room_list(axis.level)
+    let low = (band.elevation + ask.sill).to_f64()
+    let top = low + ask.height.to_f64()
+    let length = axis.length.floor().to_i64()
+    let blocked: Vec<(i64, i64)> = [(o.offset, o.offset + o.width) for o in s.model.openings if o.host == id]
+    let sloped = s.model.element(id) is .Some(element) && match element { .Wall(w) => w.attached(), .Angled(w) => w.attached(), _ => false }
+    let roofed: Vec<Solid> = []
+    heap.spend(scene.solids.len() / 16 + 1)?
+    for one in scene.solids {
+        if one.solid.host == id {
+            if sloped { roofed.push(one.solid.clone()) }
+            continue
+        }
+        let base = low + if one.item { WINDOW_LOW_ITEM } else { 0.0 }
+        if one.bounds.lz >= top || one.bounds.hz <= base { continue }
+        let .Some(reach) = window_reach(axis, one.solid, base, top) else { continue }
+        if reach.to <= 0.0 || reach.from >= axis.length { continue }
+        blocked.push((reach.from.floor().to_i64(), reach.to.ceil().to_i64()))
+        if one.item && !scene.items.contains(one.solid.host) { scene.items.push(one.solid.host) }
+    }
+    blocked.sort_by { x, y => x.0.cmp(y.0) }
+    blocked.push((length, length))
+    let start: i64 = 0
+    let aside = axis.thickness / 2.0 + 60.0
+    for (from, to) in blocked {
+        let free = std.num.min(from, length) - start
+        if free > 0 {
+            let cells = (free + WINDOW_CELL - 1) / WINDOW_CELL
+            heap.spend(cells.to_u64() * (s.rooms.len() * 2 + 1))?
+            let open: Option<WindowRun> = .None
+            for k in 0..cells {
+                let left = start + free * k / cells
+                let right = start + free * (k + 1) / cells
+                let middle = (left + right).to_f64() / 2.0
+                let one = window_room(s.rooms.view_of(), window_point(axis, middle, aside))
+                let two = window_room(s.rooms.view_of(), window_point(axis, middle, -aside))
+                let fits = (!ask.outside || one.is_some() != two.is_some())
+                    && (!sloped || (window_covered(roofed.view_of(), axis, left.to_f64() + 1.0, top) && window_covered(roofed.view_of(), axis, right.to_f64() - 1.0, top)))
+                let room = if one is .Some(_) { one } else { two }
+                if open is .Some(run) {
+                    if fits && run.room == room {
+                        open = .Some(WindowRun { to: right, ..run })
+                        continue
+                    }
+                    scene.runs.push(run)
+                }
+                open = if fits { .Some(WindowRun { host: id, from: left, to: right, room }) } else { .None }
+            }
+            if open is .Some(run) { scene.runs.push(run) }
+        }
+        start = std.num.max(start, to)
+    }
+}
+
+priv fn ScriptHost.window_light(s: ScriptHost, heap: ProgramHeap, level: u64) -> Vec<f64> fails { ProgramError } {
+    let out: Vec<f64> = [0.0 for _ in s.rooms]
+    for id in s.model.ids_on("openings", level) {
+        let .Some(.Opening(o)) = s.model.element(id) else { continue }
+        if o.sill <= 0 && !o.sliding() { continue }
+        let axis = s.axis(heap, o.host)?
+        let aside = axis.thickness / 2.0 + 60.0
+        let middle = (o.offset + o.width / 2).to_f64()
+        let one = window_room(s.rooms.view_of(), window_point(axis, middle, aside))
+        let two = window_room(s.rooms.view_of(), window_point(axis, middle, -aside))
+        if one.is_some() && two.is_some() { continue }
+        if (if one is .Some(_) { one } else { two }) is .Some(room) { out[room] += (o.width * o.height).to_f64() }
+    }
+    out
+}
+
+priv fn window_capacity(runs: [WindowRun], width: i64) -> i64 {
+    let total: i64 = 0
+    for run in runs { total += (run.to - run.from) / (width + WINDOW_GAP) }
+    total
+}
+
+priv fn window_shortage(b: Building, heap: ProgramHeap, scene: WindowScene, ask: WindowAsk, place: str) -> ProgramError {
+    if ask.sill + ask.height > scene.tallest && scene.tallest > 0 {
+        let height = scene.tallest - ask.sill
+        return heap.fault("window top ${ask.sill + ask.height} is above $place (height ${scene.tallest}); nothing was added${if height > 0 { "; fits h=$height" } else { "" }}")
+    }
+    if scene.runs.is_empty() && scene.items.is_empty() {
+        return heap.fault("there is no free stretch on $place${if ask.outside { "; an outside wall needs an enclosed room behind it" } else { "" }}; nothing was added")
+    }
+    let fit = window_capacity(scene.runs.view_of(), ask.width)
+    let text = if fit == 0 { "no window ${ask.width} wide fits" } else { "only $fit of ${ask.count} windows ${ask.width} wide fit" }
+    text.push(" on $place clear of openings, walls, stairs and furniture; nothing was added")
+    let choices: Vec<str> = []
+    if fit > 0 { choices.push("n=$fit") }
+    let width = (ask.width - 1) / WINDOW_CELL * WINDOW_CELL
+    while width >= WINDOW_NARROWEST && window_capacity(scene.runs.view_of(), width) < ask.count { width -= WINDOW_CELL }
+    if width >= WINDOW_NARROWEST { choices.push("w=$width") }
+    if !choices.is_empty() { text.push("; try ${std.text.join(choices, " or ")}") }
+    if !scene.items.is_empty() {
+        let names: Vec<str> = []
+        for i in 0..std.num.min(scene.items.len(), 4) {
+            if b.element(scene.items[i]) is .Some(element) { names.push("${element_word(element)} #${scene.items[i]}") }
+        }
+        text.push("; in the way: ${std.text.join(names, ", ")}")
+    }
+    heap.fault(text)
+}
+
+fn ScriptHost.window_spots(mut s: ScriptHost, mut heap: ProgramHeap, chosen: [u64], level: u64, ask: WindowAsk) -> Vec<WindowSpot> fails { ProgramError } {
+    if ask.width <= 0 || ask.height <= 0 || ask.sill < 0 { fail heap.fault("a window needs a positive width and height and a sill of 0 or more") }
+    let hosts: Vec<u64> = if ask.outside { s.model.window_outer(level) } else { [id for id in chosen] }
+    let levels: Vec<u64> = []
+    for id in hosts { if s.model.level_of(id) is .Some(on) && !levels.contains(on) { levels.push(on) } }
+    s.note_read("levels:0")
+    for on in levels {
+        for kind in ["walls", "openings", "items", "stairs", "boxes"] { s.note_read("$kind:$on") }
+    }
+    let scene = WindowScene { solids: s.window_solids(heap)? }
+    let names: Vec<str> = []
+    for id in hosts {
+        let first = scene.runs.len()
+        s.window_runs(mut heap, id, ask, mut scene)?
+        for i in first..scene.runs.len() { names.push(if scene.runs[i].room is .Some(room) { s.rooms[room].name.clone() } else { "" }) }
+    }
+    if window_capacity(scene.runs.view_of(), ask.width) < ask.count {
+        let place = if ask.outside { "the outside walls of ${s.model.level_title(level)}" }
+            else if hosts.len() == 1 { "wall #${hosts[0]}" } else { "the ${hosts.len()} walls given" }
+        fail window_shortage(s.model, heap, scene, ask, place)
+    }
+    let light: Vec<f64> = if ask.outside { s.window_light(heap, level)? } else { [] }
+    let placed: Map<u64, i64> = Map.new()
+    for _ in 0..ask.count {
+        let best: Option<(u64, i64, f64, i64)> = .None
+        for i in 0..scene.runs.len() {
+            let run = scene.runs[i]
+            let pitch = (run.to - run.from) / (run.count + 1)
+            if pitch < ask.width + WINDOW_GAP { continue }
+            let rank = placed.lookup(run.host) ?? 0
+            let glass: f64 = 0.0
+            if ask.outside && run.room is .Some(room) {
+                rank = if program_has(WINDOW_LAST, s.rooms[room].usage) { 1 } else { 0 }
+                glass = light[room] / s.rooms[room].area.to_f64()
+            }
+            if best is .Some((_, r, g, p)) && (rank > r || (rank == r && (glass > g || (glass == g && pitch <= p)))) { continue }
+            best = .Some((i, rank, glass, pitch))
+        }
+        let .Some((at, _, _, _)) = best else { break }
+        let run = scene.runs[at]
+        scene.runs[at].count += 1
+        placed.insert(run.host, (placed.lookup(run.host) ?? 0) + 1)
+        if ask.outside && run.room is .Some(room) { light[room] += (ask.width * ask.height).to_f64() }
+    }
+    let out: Vec<WindowSpot> = []
+    for i in 0..scene.runs.len() {
+        let run = scene.runs[i]
+        for k in 0..run.count {
+            let middle = run.from + (2 * k + 1) * (run.to - run.from) / (2 * run.count)
+            out.push(WindowSpot { host: run.host, offset: (middle - ask.width / 2) / 10 * 10, room: names[i].clone() })
+        }
+    }
+    out
+}
