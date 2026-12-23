@@ -9,6 +9,8 @@ The first release, for Linux on x86-64.
 - Walls, doors, windows, slabs, roofs, stairs, columns, beams, structural grids, rooms, dimensions and parametric components.
 - Edit in plan, section, elevation or 3D: drag handles, push and pull faces, type exact lengths, or type commands in English or Spanish.
 - Views, sheets and quantities follow the same model as you edit it.
+- Inspect door landings, narrow ledges and unguarded drops on the plan.
+- Balanced 3D sharpens when the camera stops. You can keep navigating while the view changes.
 
 ### Exchange
 
