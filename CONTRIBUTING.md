@@ -160,6 +160,7 @@ done
     sed -i 's/name: "verify"/name: "verify", source: .Blood/; s/"linux\/third_party", "mac"\]/"linux\/third_party", "mac", "include"]\n            lib_dirs: ["lib"]/' pkg/ui/package.blood
     sed -i -e "s/if (memchr(str, '.0', (size_t)size) != NULL) {/{/" -e 's/xkb_keymap_new_from_string(s->xkb_ctx, str, /xkb_keymap_new_from_buffer(s->xkb_ctx, str, strnlen(str, (size_t)size), /' pkg/ui/linux/wayland_linux.c
     sed -i 's/\.kind = kind, \.a = clamp_fp16(x_pt)/.kind = kind, .mods = s->xkb_st ? xkb_mods(s->xkb_st) : 0u, .a = clamp_fp16(x_pt)/' pkg/ui/linux/shell_linux.c
+    sed -i -E 's/^(#define MAX_QUADS +)4096u/\116384u/; s/^(#define MAX_TRIS +)4096u/\165536u/; s/^(#define MAX_STROKES +)4096u/\1131072u/' pkg/ui/linux/wgpu_linux.c
     curl -fsSL https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip -o wgpu.zip
     echo '95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  wgpu.zip' | sha256sum -c -
     unzip -q wgpu.zip 'include/*' lib/libwgpu_native.a -d pkg/ui
