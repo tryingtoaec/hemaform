@@ -1,0 +1,296 @@
+namespace hemaform
+
+@derive(Copy)
+priv struct HouseSize { least: u64, most: u64, slope: i64, wing: i64, narrowest: i64 }
+
+@derive(Copy)
+priv struct HouseRoom { west: i64, south: i64, east: i64, north: i64 }
+
+@derive(Copy)
+priv struct HouseShell { south: u64, north: u64, west: u64, east: u64, spine: u64 }
+
+priv struct HouseDraft { b: Building, level: u64, next: u64, note: u64 }
+
+pub struct HouseError { message: str }
+
+priv const HOUSE_SIZES: [HouseSize; 3] = [
+    HouseSize { least: 48, most: 70, slope: 740, wing: 460, narrowest: 3600 },
+    HouseSize { least: 70, most: 110, slope: 820, wing: 430, narrowest: 3750 },
+    HouseSize { least: 100, most: 150, slope: 660, wing: 510, narrowest: 6000 },
+]
+
+priv const HOUSE_BATH: i64 = 1600
+priv const HOUSE_LOBBY: i64 = 1200
+priv const HOUSE_CORRIDOR: i64 = 1100
+priv const HOUSE_HEAD: i64 = 2100
+priv const HOUSE_SILL: i64 = 1000
+
+pub fn starter_range(bedrooms: u64) -> Option<(u64, u64)> {
+    if bedrooms == 0 || bedrooms > HOUSE_SIZES.len() { return .None }
+    let size = HOUSE_SIZES[bedrooms - 1]
+    .Some((size.least, size.most))
+}
+
+pub fn starter_house(b: Building, bedrooms: u64, area_m2: u64) -> Building fails { HouseError } {
+    let .Some((least, most)) = starter_range(bedrooms) else { fail HouseError { message: "a starter house has 1 to 3 bedrooms, not $bedrooms" } }
+    if area_m2 < least || area_m2 > most {
+        fail HouseError { message: "$bedrooms ${if bedrooms == 1 { "bedroom needs" } else { "bedrooms need" }} $least to $most m2, not $area_m2" }
+    }
+    if !house_vacant(b) { fail HouseError { message: "a starter house needs an empty model; this one already has work in it" } }
+    let next = b.next_id() catch { _ => fail HouseError { message: "the model has no free ids" } }
+    let draft = HouseDraft { b: b.clone(), level: next, next, note: b.next_note_id() }
+    if b.levels.is_empty() {
+        draft.b.levels.push(Level { id: draft.claim(), elevation: 0, height: 2800 })
+    } else {
+        let .Some(ground) = rule_ground(b) else { fail HouseError { message: "add a storey at ground level first; every storey is a basement" } }
+        if ground.height < 2400 || ground.height > 4000 {
+            fail HouseError { message: "the ground storey is ${ground.height} mm high; a starter house needs 2400 to 4000" }
+        }
+        draft.level = ground.id
+    }
+    draft.build(HOUSE_SIZES[bedrooms - 1], bedrooms, area_m2.to_i64() * 1000000)
+    let made = move draft.b
+    let _ = made.geometry() catch { _ => fail HouseError { message: "the house cannot be built in this model" } }
+    for found in made.check_rules() {
+        if found.binding() { fail HouseError { message: "the house would break a project rule: ${found.message}" } }
+    }
+    move made
+}
+
+priv fn house_vacant(b: Building) -> bool {
+    let noted = b.notes is .Some(notes) && !notes.is_empty()
+    !noted && b.placed().is_empty() && b.terrain is .None && b.groups.is_empty() && b.procedures.is_empty()
+}
+
+priv fn house_round(value: i64, step: i64) -> i64 { (value + step / 2) / step * step }
+
+priv fn HouseDraft.claim(mut h: HouseDraft) -> u64 {
+    h.next += 1
+    h.next - 1
+}
+
+priv fn HouseDraft.wall(mut h: HouseDraft, x: i64, y: i64, span: i64, thickness: i64, vertical: bool) -> u64 {
+    let id = h.claim()
+    h.b.walls.push(Partition { id, level: h.level, x, y, vertical, span, thickness })
+    id
+}
+
+priv fn HouseDraft.opening(mut h: HouseDraft, host: u64, at: i64, width: i64, sill: i64) -> u64 {
+    let id = h.claim()
+    let offset = at
+    for wall in h.b.walls { if wall.id == host { offset = at - if wall.vertical { wall.y } else { wall.x } } }
+    h.b.openings.push(Aperture { id, host, offset, width, sill, height: HOUSE_HEAD - sill })
+    id
+}
+
+priv fn HouseDraft.window(mut h: HouseDraft, host: u64, centre: i64, width: i64, sill: i64) {
+    let _ = h.opening(host, centre - width / 2, width, sill)
+}
+
+priv fn HouseDraft.door(mut h: HouseDraft, host: u64, at: i64, width: i64, swing: bool, flip: bool) {
+    let _ = h.opening(host, at, width, 0)
+    let last = h.b.openings.len() - 1
+    h.b.openings[last].swing = .Some(swing)
+    if flip { h.b.openings[last].flip = .Some(true) }
+}
+
+priv fn HouseDraft.slider(mut h: HouseDraft, host: u64, at: i64, width: i64) {
+    let _ = h.opening(host, at, width, 0)
+    let last = h.b.openings.len() - 1
+    h.b.openings[last].kind = .Some(.Sliding)
+}
+
+priv fn HouseDraft.item(mut h: HouseDraft, kind: str, x: i64, y: i64, width: i64, depth: i64 = 0, angle: i64 = 0) {
+    let .Some(spec) = item_spec(kind) else { return }
+    let made = item_new(spec, h.claim(), h.level, x, y, angle)
+    made.width = width
+    if depth > 0 { made.depth = depth }
+    let placed = snap_item(h.b, made, P2 { x: x.to_f64(), y: y.to_f64() }, 10.0)
+    let items = h.b.objects.take().unwrap_or([])
+    items.push(move placed)
+    h.b.objects = .Some(move items)
+}
+
+priv fn HouseDraft.mark(mut h: HouseDraft, kind: str, move points: Vec<NotePoint>, move text: Option<str>) {
+    let notes = h.b.notes.take().unwrap_or([])
+    notes.push(Note { id: h.note, level: h.level, kind: kind.clone(), points: move points, text: move text })
+    h.b.notes = .Some(move notes)
+    h.note += 1
+}
+
+priv fn HouseDraft.name(mut h: HouseDraft, name: str, r: HouseRoom) {
+    h.mark("room", [NotePoint { x: (r.west + r.east) / 2, y: (r.south + r.north) / 2 }], .Some(name.clone()))
+}
+
+priv fn HouseDraft.build(mut h: HouseDraft, size: HouseSize, bedrooms: u64, area: i64) {
+    let e = EXTERIOR_WALL
+    let i = INTERIOR_WALL
+    let depth = house_round((area.to_f64() * size.slope.to_f64() / 1000.0).sqrt().to_i64(), 100)
+    let width = house_round(area / depth, 10)
+    let inside = HouseRoom { west: e, south: e, east: width - e, north: depth - e }
+    let wing = std.num.max(size.narrowest, house_round((width - 2 * e) * size.wing / 1000, 10))
+    let spine = inside.east - wing - i
+    let shell = HouseShell {
+        south: h.wall(0, 0, width, e, false),
+        north: h.wall(0, depth - e, width, e, false),
+        west: h.wall(0, e, depth - 2 * e, e, true),
+        east: h.wall(width - e, e, depth - 2 * e, e, true),
+        spine: h.wall(spine, e, depth - 2 * e, i, true),
+    }
+    let private = HouseRoom { west: spine + i, ..inside }
+    match bedrooms {
+        1 => h.one(shell, private),
+        2 => h.two(shell, private),
+        _ => h.three(shell, private),
+    }
+    h.social(shell, HouseRoom { east: spine, ..inside }, bedrooms == 1)
+    let slab = h.claim()
+    h.b.plates.push(Plate { id: slab, level: h.level, roof: false, x: 0, y: 0, width, depth, thickness: 200 })
+    let roof = h.claim()
+    let eaves: i64 = 500
+    let roofs = h.b.pitched.take().unwrap_or([])
+    roofs.push(PitchedRoof {
+        id: roof, level: h.level, kind: "gable", x: -eaves, y: -eaves, width: width + 2 * eaves, depth: depth + 2 * eaves, angle: 0,
+        thickness: 180, rise: house_round((depth + 2 * eaves) * 22 / 100, 50), overhang: eaves, gable: 200, along_y: false,
+    })
+    h.b.pitched = .Some(move roofs)
+}
+
+priv fn HouseDraft.one(mut h: HouseDraft, shell: HouseShell, r: HouseRoom) {
+    let north = r.south + HOUSE_BATH
+    let divider = h.wall(r.west, north, r.east - r.west, INTERIOR_WALL, false)
+    h.bath_lobby(shell, HouseRoom { north, ..r })
+    h.bedroom("Bedroom", HouseRoom { south: north + INTERIOR_WALL, ..r }, divider, shell.north, true)
+}
+
+priv fn HouseDraft.two(mut h: HouseDraft, shell: HouseShell, r: HouseRoom) {
+    let i = INTERIOR_WALL
+    let deep = (r.north - r.south - HOUSE_BATH - 2 * i) / 2
+    let south = r.south + deep + i
+    let north = south + HOUSE_BATH
+    let lower = h.wall(r.west, south - i, r.east - r.west, i, false)
+    let upper = h.wall(r.west, north, r.east - r.west, i, false)
+    h.bath_lobby(shell, HouseRoom { south, north, ..r })
+    h.bedroom("Bedroom 1", HouseRoom { south: north + i, ..r }, upper, shell.north, true)
+    h.bedroom("Bedroom 2", HouseRoom { north: south - i, ..r }, lower, shell.south, false)
+}
+
+priv fn HouseDraft.bath_lobby(mut h: HouseDraft, shell: HouseShell, r: HouseRoom) {
+    let edge = r.west + HOUSE_LOBBY
+    let divider = h.wall(edge, r.south, HOUSE_BATH, INTERIOR_WALL, true)
+    let bath = HouseRoom { west: edge + INTERIOR_WALL, ..r }
+    h.slider(shell.spine, r.south + 350, 900)
+    h.door(divider, r.south + 100, 800, true, false)
+    h.window(shell.east, (r.south + r.north) / 2, 600, 1500)
+    h.item("washbasin", bath.west + 300, bath.north, 600)
+    h.item("toilet", bath.west + 1000, bath.north, 400)
+    h.item("shower", bath.east, (bath.south + bath.north) / 2, HOUSE_BATH)
+    h.name("Hall", HouseRoom { east: edge, ..r })
+    h.name("Bathroom", bath)
+}
+
+priv fn HouseDraft.three(mut h: HouseDraft, shell: HouseShell, r: HouseRoom) {
+    let i = INTERIOR_WALL
+    let deep = (r.north - r.south - HOUSE_CORRIDOR - 2 * i) / 2
+    let hall = HouseRoom { south: r.south + deep + i, north: r.south + deep + i + HOUSE_CORRIDOR, ..r }
+    let lower = h.wall(r.west, hall.south - i, r.east - r.west, i, false)
+    let upper = h.wall(r.west, hall.north, r.east - r.west, i, false)
+    let bath = HouseRoom { east: r.west + HOUSE_BATH + 100, north: hall.south - i, ..r }
+    let middle = r.west + (r.east - r.west - i) / 2
+    let _ = h.wall(bath.east, r.south, deep, i, true)
+    let _ = h.wall(middle, hall.north + i, r.north - hall.north - i, i, true)
+    h.slider(shell.spine, hall.south + 100, 900)
+    h.window(shell.east, (hall.south + hall.north) / 2, 700, HOUSE_SILL)
+    h.name("Hall", hall)
+    h.door(lower, bath.west + 100, 800, false, false)
+    h.window(shell.south, (bath.west + bath.east) / 2, 600, 1500)
+    h.item("washbasin", bath.east, bath.north - 350, 700)
+    h.item("toilet", bath.east, bath.north - 1150, 400)
+    h.item("shower", (bath.west + bath.east) / 2, bath.south, HOUSE_BATH)
+    h.name("Bathroom", bath)
+    h.bedroom("Bedroom 1", HouseRoom { west: bath.east + i, north: hall.south - i, ..r }, lower, shell.south, false)
+    h.bedroom("Bedroom 2", HouseRoom { east: middle, south: hall.north + i, ..r }, upper, shell.north, true)
+    h.bedroom("Bedroom 3", HouseRoom { west: middle + i, south: hall.north + i, ..r }, upper, shell.north, true)
+}
+
+priv fn HouseDraft.bedroom(mut h: HouseDraft, name: str, r: HouseRoom, inner: u64, outer: u64, north: bool) {
+    let wide = r.east - r.west
+    let deep = r.north - r.south
+    let near = if north { r.south } else { r.north }
+    let away: i64 = if north { 1 } else { -1 }
+    h.name(name, r)
+    h.door(inner, r.west + 200, 800, north, false)
+    h.window(outer, (r.west + r.east) / 2, std.num.min(2400i64, house_round(wide / 2, 100)), HOUSE_SILL)
+    let taken: i64 = 0
+    if wide >= 3600 {
+        let closet = std.num.min(1800i64, deep - 950)
+        h.item("wardrobe", r.west, near + away * (deep - closet / 2), closet)
+        if deep >= 3900 {
+            taken = 750
+            h.item("desk", r.east - 750, near, 1500)
+        }
+    } else {
+        let closet = std.num.min(1800i64, wide - 1150)
+        taken = 620
+        h.item("wardrobe", r.east - closet / 2, near, closet)
+    }
+    let roomy = wide >= 4000 && deep - taken >= 3300
+    h.item(if roomy { "bed_queen" } else { "bed_double" }, r.east, near + away * (taken + deep) / 2, if roomy { 1700 } else { 1500 })
+}
+
+priv fn HouseDraft.social(mut h: HouseDraft, shell: HouseShell, r: HouseRoom, compact: bool) {
+    let i = INTERIOR_WALL
+    let wide = r.east - r.west
+    let cooking = std.num.clamp(house_round((r.north - r.south) * 32 / 100, 10), 2000, 2800)
+    let edge = r.north - cooking - i
+    let kitchen = HouseRoom { south: edge + i, ..r }
+    let utility = wide >= 4750
+    if utility {
+        let laundry = HouseRoom { east: r.west + std.num.clamp(house_round(wide * 30 / 100, 10), 1600, 2000), ..kitchen }
+        let _ = h.wall(r.west, edge, laundry.east - r.west + i, i, false)
+        let side = h.wall(laundry.east, laundry.south, cooking, i, true)
+        kitchen.west = laundry.east + i
+        h.door(side, laundry.south + 150, 800, false, false)
+        h.door(shell.west, laundry.north - 1050, 900, true, true)
+        h.window(shell.north, (laundry.west + laundry.east) / 2, 600, 1500)
+        h.item("washing_machine", laundry.east - 300, laundry.north, 600)
+        h.name("Laundry", laundry)
+    }
+    h.mark("separator", [NotePoint { x: kitchen.west, y: edge + i / 2 }, NotePoint { x: r.east, y: edge + i / 2 }], .None)
+    h.name("Kitchen", kitchen)
+    h.cook(shell, kitchen, !utility)
+    let living = HouseRoom { north: edge, ..r }
+    h.name("Living and dining", living)
+    h.live(shell, living, compact)
+}
+
+priv fn HouseDraft.cook(mut h: HouseDraft, shell: HouseShell, r: HouseRoom, washer: bool) {
+    let counter = r.east - r.west - 2200 - if washer { 600 } else { 0 }
+    let x = r.west
+    let units: Vec<(str, i64)> = [("hob_oven", 600), ("kitchen_run", counter), ("sink", 900)]
+    if washer { units.push(("washing_machine", 600)) }
+    units.push(("fridge", 700))
+    for (kind, width) in units {
+        h.item(kind, x + width / 2, r.north, width)
+        x += width
+    }
+    h.window(shell.north, r.west + 600 + (counter + 900) / 2, std.num.min(1500i64, house_round(counter + 600, 100)), 1100)
+}
+
+priv fn HouseDraft.live(mut h: HouseDraft, shell: HouseShell, r: HouseRoom, compact: bool) {
+    let deep = r.north - r.south
+    let entry = r.east - 1200
+    h.door(shell.south, entry, 1000, true, !compact)
+    h.window(shell.south, (r.west + entry) / 2, std.num.min(2400i64, house_round(entry - r.west - 600, 100)), HOUSE_SILL)
+    let table: i64 = if compact { 1500 } else { 1800 }
+    let couch = std.num.clamp(deep - table - 350, 1500, 2200)
+    let seat = if compact { r.north - couch / 2 } else { r.south + std.num.min(2100i64, deep - table - 200 - couch / 2) }
+    let meal = if compact { r.south + 100 + table / 2 } else { r.north - 100 - table / 2 }
+    let garden: i64 = if compact { 1500 } else { 1800 }
+    h.slider(shell.west, meal - garden / 2, garden)
+    if compact { h.window(shell.west, seat, 1200, HOUSE_SILL) }
+    h.item("sofa", r.west, seat, couch)
+    h.item("coffee_table", r.west + 1630, seat, 1200, 620, 9000)
+    h.item("tv_unit", r.east, if compact { seat } else { std.num.max(seat, r.south + 2050) }, if compact { 1400 } else { 1800 })
+    h.item("dining_table", r.west + std.num.max(1250i64, (r.east - r.west - 1200) / 2), meal, if compact { 1500 } else { 1900 }, table)
+}
