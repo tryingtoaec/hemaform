@@ -10,7 +10,7 @@ Write in English. Use sentence case and plain verbs.
 
 ## Run the two-storey example
 
-Use Blood 0.0.19. Dimensions are whole millimetres. Preview and edit take a base revision followed by one or more `ID FIELD VALUE` triples.
+Use Blood 0.0.20. Run `blood toolchain install 0.0.20` if needed. The workspace selects it without changing the default for other projects. Dimensions are whole millimetres. Preview and edit take a base revision followed by one or more `ID FIELD VALUE` triples.
 
 ```sh
 blood pkg fetch
@@ -355,7 +355,7 @@ Studio can show intermediate changes while DeepSeek continues working. Stop remo
 
 ## Build Studio on Linux x86-64
 
-Blood 0.0.19 rejects the Linux UI host's inline assembly in external packages. Build the pinned SDK as local workspace members in a temporary directory. The recipe also fixes the keyboard on niri ([blood#745](https://github.com/anomalyco/blood/issues/745)) and Shift+click ([blood#561](https://github.com/anomalyco/blood/issues/561)). `./dev build` also makes the Linux host send key releases, which Blood 0.0.19 omits; without them holding Shift+X never lets go. The recipe below does not include that change. Install Clang, Vulkan, Wayland, XKB, XCB, FreeType, HarfBuzz and Fontconfig development files first.
+Build the pinned SDK as local workspace members in a temporary directory so the Linux UI host can use inline assembly. The recipe also fixes the keyboard on niri ([blood#745](https://github.com/anomalyco/blood/issues/745)) and Shift+click ([blood#561](https://github.com/anomalyco/blood/issues/561)). `./dev build` also makes the Linux host send key releases; without them holding Shift+X never lets go. The recipe below does not include that change. Install Clang, Vulkan, Wayland, XKB, XCB, FreeType, HarfBuzz and Fontconfig development files first.
 
 ```sh
 set -e
