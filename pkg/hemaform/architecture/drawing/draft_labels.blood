@@ -1,0 +1,498 @@
+namespace hemaform
+
+pub struct OpeningTag { opening: u64, at: P2, u: P2, n: P2, spot: P2, radius: f64, door: bool, mark: str }
+
+pub struct RoomLabel { note: u64, at: P2, spot: P2, wide: f64, tall: f64, lines: Vec<str>, area: str, level_mark: str, leader: bool }
+
+pub struct PlanLabels { tags: Vec<OpeningTag> = [], rooms: Vec<RoomLabel> = [], notes: Vec<RoomLabel> = [] }
+
+priv const NAME_SIZE: f64 = 3.5
+priv const NAME_ROW: f64 = 4.4
+priv const AREA_ROW: f64 = 4.4
+priv const LEVEL_ROW: f64 = 4.8
+priv const TAG_GAP: f64 = 1.0
+priv const CHAIN_CLEAR: f64 = 9.5
+priv const HARD: u64 = 1000
+priv const LABEL_REACH: i64 = 32
+priv const NOTE_NEAR: f64 = 8.0
+
+priv struct LabelShape { ring: Vec<P2>, frame: LabelBox, weight: u64 }
+
+priv struct LabelSpace { cell: f64, cells: Map<i64, Vec<u64>>, shapes: Vec<LabelShape> = [] }
+
+priv fn LabelSpace.add(mut f: LabelSpace, move ring: Vec<P2>, weight: u64) {
+    if ring.len() < 3 { return }
+    let frame = plan_box(ring.view_of())
+    let index = f.shapes.len()
+    for i in (frame.left / f.cell).floor().to_i64()..(frame.right / f.cell).floor().to_i64() + 1 {
+        for j in (frame.low / f.cell).floor().to_i64()..(frame.high / f.cell).floor().to_i64() + 1 {
+            let key = label_key(i, j)
+            let next: Vec<u64> = f.cells.remove(key) ?? []
+            next.push(index)
+            f.cells.insert(key, move next)
+        }
+    }
+    f.shapes.push(LabelShape { ring: move ring, frame, weight })
+}
+
+priv fn LabelSpace.add_box(mut f: LabelSpace, b: LabelBox, weight: u64) { f.add(box_ring(b), weight) }
+
+priv fn box_ring(b: LabelBox) -> Vec<P2> {
+    [P2 { x: b.left, y: b.low }, P2 { x: b.right, y: b.low }, P2 { x: b.right, y: b.high }, P2 { x: b.left, y: b.high }]
+}
+
+priv fn shape_apart(ring: [P2], b: LabelBox) -> bool {
+    let turn: f64 = if base_area(ring) < 0.0 { -1.0 } else { 1.0 }
+    for i in 0..ring.len() {
+        let p = ring[i]
+        let q = ring[(i + 1) % ring.len()]
+        let nx = (q.y - p.y) * turn
+        let ny = (p.x - q.x) * turn
+        if nx == 0.0 && ny == 0.0 { continue }
+        let near = nx * (if nx > 0.0 { b.left } else { b.right } - p.x) + ny * (if ny > 0.0 { b.low } else { b.high } - p.y)
+        if near >= -0.001 { return true }
+    }
+    false
+}
+
+priv fn LabelSpace.cost(f: LabelSpace, b: LabelBox) -> u64 {
+    let total: u64 = 0
+    let seen: Vec<u64> = []
+    for i in (b.left / f.cell).floor().to_i64()..(b.right / f.cell).floor().to_i64() + 1 {
+        for j in (b.low / f.cell).floor().to_i64()..(b.high / f.cell).floor().to_i64() + 1 {
+            let .Some(held) = f.cells.get_view(label_key(i, j)) else { continue }
+            for k in 0..held.len() {
+                let at = held[k]
+                if !f.shapes[at].frame.hits(b) || seen.contains(at) || shape_apart(f.shapes[at].ring.view_of(), b) { continue }
+                seen.push(at)
+                total += f.shapes[at].weight
+            }
+        }
+    }
+    total
+}
+
+priv struct LevelPlanFacts { ids: Vec<u64>, built: LevelExtent, middle: P2, edge: LevelExtent }
+
+priv fn plan_facts(b: Building, level_id: u64) -> Option<LevelPlanFacts> {
+    let elevation = for level in b.levels {
+        if level.id == level_id { break level.elevation }
+    } else { return .None }
+    let ids: Vec<u64> = [level.id for level in b.levels if level.elevation == elevation]
+    let built = empty_extent()
+    for wall in b.walls {
+        if !ids.contains(wall.level) { continue }
+        cover_extent(mut built, wall.x, wall.y, if wall.vertical { wall.thickness } else { wall.span }, if wall.vertical { wall.span } else { wall.thickness })
+    }
+    let ends = empty_extent()
+    if b.angled is .Some(walls) {
+        for w in walls {
+            if !ids.contains(w.level) { continue }
+            cover_extent(mut ends, w.x, w.y, 0, 0)
+            cover_extent(mut ends, w.x2, w.y2, 0, 0)
+        }
+    }
+    let middle = level_center(built, ends)
+    let edge = built
+    if ends.left <= ends.right { cover_extent(mut edge, ends.left, ends.south, ends.right - ends.left, ends.north - ends.south) }
+    for p in b.plates { if ids.contains(p.level) { cover_extent(mut edge, p.x, p.y, p.width, p.depth) } }
+    if b.outlines is .Some(plates) {
+        for plate in plates {
+            if !ids.contains(plate.level) { continue }
+            for p in plate.points { cover_extent(mut edge, p.x, p.y, 0, 0) }
+        }
+    }
+    .Some(LevelPlanFacts { ids: move ids, built, middle, edge })
+}
+
+priv struct OpeningAnchor { opening: u64, at: P2, u: P2, n: P2, depth: f64, width: f64, door: bool, leaves: Vec<(P2, P2, P2)>, placed: Option<P2> }
+
+priv fn plan_outdoors(rooms: [Vec<Vec<P2>>], p: P2) -> bool {
+    for outline in rooms { if rings_contain(outline.view_of(), p) { return false } }
+    true
+}
+
+priv fn plan_anchor(a: Aperture, axis: WallAxis, side: f64, facts: LevelPlanFacts, rooms: [Vec<Vec<P2>>]) -> OpeningAnchor {
+    let middle = (a.offset + a.width / 2).to_f64()
+    let way = if a.sill == 0 { -side } else { -level_swing(axis, facts.middle) }
+    if !plan_outdoors(rooms, axis_point(axis, middle, way * (axis.half + 300.0))) && plan_outdoors(rooms, axis_point(axis, middle, -way * (axis.half + 300.0))) { way = -way }
+    let at = axis_point(axis, middle, way * axis.half)
+    let tip = axis_point(axis, middle, way * (axis.half + 1.0))
+    let leaves: Vec<(P2, P2, P2)> = []
+    if a.sill == 0 && !a.sliding() && a.void is .None {
+        for leaf in a.leaves() {
+            let hinge = leaf.hinge.to_f64()
+            let reach = leaf.reach.to_f64()
+            let along = leaf.along.to_f64()
+            leaves.push((axis_point(axis, hinge, side * axis.half), axis_point(axis, hinge, side * (axis.half + reach)), axis_point(axis, hinge + along * reach, side * axis.half)))
+        }
+    }
+    let u = P2 { x: axis.u.x, y: axis.u.y }
+    let n = P2 { x: tip.x - at.x, y: tip.y - at.y }
+    let placed: Option<P2> = if a.tag is .Some(t) {
+        .Some(P2 { x: at.x + u.x * t.along.to_f64() + n.x * t.out.to_f64(), y: at.y + u.y * t.along.to_f64() + n.y * t.out.to_f64() })
+    } else { .None }
+    OpeningAnchor { opening: a.id, at, u, n, depth: 2.0 * axis.half, width: a.width.to_f64(), door: a.sill == 0, leaves: move leaves, placed }
+}
+
+priv fn plan_anchors(b: Building, facts: LevelPlanFacts) -> Vec<OpeningAnchor> {
+    let rooms: Vec<Vec<Vec<P2>>> = []
+    for id in facts.ids {
+        for found in room_regions(b, id) { rooms.push(found.outline.clone()) }
+    }
+    let walls: Map<u64, Partition> = Map.new()
+    for wall in b.walls { if facts.ids.contains(wall.level) { walls.insert(wall.id, wall) } }
+    let out: Vec<OpeningAnchor> = []
+    for a in b.openings {
+        if a.void is .Some(_) { continue }
+        if walls.lookup(a.host) is .Some(wall) {
+            let axis = plan_wall_axis(wall)
+            out.push(plan_anchor(a, axis, plan_swing_side(a, wall, facts.built), facts, rooms.view_of()))
+            continue
+        }
+        let .Some(angled) = b.angled else { continue }
+        for w in angled {
+            if w.id != a.host || !facts.ids.contains(w.level) { continue }
+            let axis = wall_axis(w)
+            out.push(plan_anchor(a, axis, level_side(axis, a, facts.middle), facts, rooms.view_of()))
+        }
+    }
+    out
+}
+
+priv fn plan_space(b: Building, facts: LevelPlanFacts, anchors: [OpeningAnchor], s: f64) -> LabelSpace {
+    let f = LabelSpace { cell: 12.0 * s, cells: Map.new() }
+    for w in b.walls {
+        if !facts.ids.contains(w.level) { continue }
+        f.add(rect_ring(w.x, w.y, if w.vertical { w.thickness } else { w.span }, if w.vertical { w.span } else { w.thickness }), HARD)
+    }
+    if b.angled is .Some(walls) {
+        for w in walls {
+            if !facts.ids.contains(w.level) { continue }
+            let axis = wall_axis(w)
+            f.add([axis_point(axis, 0.0, -axis.half), axis_point(axis, axis.length, -axis.half), axis_point(axis, axis.length, axis.half), axis_point(axis, 0.0, axis.half)], HARD)
+        }
+    }
+    if b.members is .Some(parts) {
+        for level in b.levels {
+            if !facts.ids.contains(level.id) { continue }
+            for m in b.plan_detail(level).members { f.add(rect_ring(m.x, m.y, m.dx, m.dy), HARD) }
+        }
+    }
+    for anchor in anchors {
+        for (hinge, open, closed) in anchor.leaves {
+            let mid = P2 { x: hinge.x + (open.x - hinge.x + closed.x - hinge.x) * 0.7071, y: hinge.y + (open.y - hinge.y + closed.y - hinge.y) * 0.7071 }
+            f.add([hinge, open, mid, closed], 60)
+        }
+    }
+    if b.stairs is .Some(stairs) {
+        for stair in stairs {
+            if !(facts.ids.contains(stair.level) || facts.ids.contains(stair.upper)) { continue }
+            let (wide, deep) = stair.footprint()
+            f.add(rect_ring(stair.x, stair.y, wide, deep), 80)
+        }
+    }
+    if b.objects is .Some(items) {
+        for item in items {
+            if !facts.ids.contains(item.level) { continue }
+            f.add(item_footprint(item), if plant_item(item.kind) { 2 } else { 40 })
+        }
+    }
+    let e = facts.edge
+    if e.left <= e.right {
+        let clear = CHAIN_CLEAR * s
+        let far = 60.0 * s
+        let left = e.left.to_f64() - clear
+        let low = e.south.to_f64() - clear
+        let right = e.right.to_f64() + clear
+        let high = e.north.to_f64() + clear
+        f.add_box(LabelBox { left: left - far, low: low - far, right: right + far, high: low }, HARD)
+        f.add_box(LabelBox { left: left - far, low: high, right: right + far, high: high + far }, HARD)
+        f.add_box(LabelBox { left: left - far, low, right: left, high }, HARD)
+        f.add_box(LabelBox { left: right, low, right: right + far, high }, HARD)
+    }
+    f
+}
+
+priv fn label_offsets() -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    for i in -LABEL_REACH..LABEL_REACH + 1 {
+        for j in -LABEL_REACH..LABEL_REACH + 1 { out.push((i, j)) }
+    }
+    out.sort_by { a, b => (a.0 * a.0 + a.1 * a.1).cmp(b.0 * b.0 + b.1 * b.1) }
+    out
+}
+
+priv struct LabelSpot { at: P2, cost: u64, found: bool }
+
+priv fn room_holds(outline: [Vec<P2>], b: LabelBox) -> bool {
+    if outline.is_empty() { return true }
+    for p in box_ring(b) { if !rings_contain(outline, p) { return false } }
+    rings_contain(outline, P2 { x: (b.left + b.right) * 0.5, y: (b.low + b.high) * 0.5 })
+}
+
+priv fn label_search(f: LabelSpace, offsets: [(i64, i64)], outline: [Vec<P2>], from: P2, wide: f64, tall: f64, step: f64) -> LabelSpot {
+    let best = LabelSpot { at: from, cost: u64.MAX, found: false }
+    for (i, j) in offsets {
+        let at = P2 { x: from.x + i.to_f64() * step, y: from.y + j.to_f64() * step }
+        let b = LabelBox.around(at, wide, tall)
+        if !room_holds(outline, b) { continue }
+        let cost = f.cost(b)
+        if cost < best.cost { best = LabelSpot { at, cost, found: true } }
+        if cost == 0 { break }
+    }
+    best
+}
+
+priv fn room_block(lines: [str], area: str, level_mark: str, s: f64) -> (f64, f64) {
+    let wide: f64 = label_width(area, LETTER * s)
+    if !level_mark.is_empty() { wide = wide.max(label_width(level_mark, LETTER * s) + 4.5 * s) }
+    for line in lines { wide = wide.max(label_width(line, NAME_SIZE * s)) }
+    let tall = lines.len().to_f64() * NAME_ROW * s + (if area.is_empty() { 0.0 } else { AREA_ROW * s }) + (if level_mark.is_empty() { 0.0 } else { LEVEL_ROW * s })
+    (wide + 0.6 * s, tall)
+}
+
+priv fn room_forms(name: str, s: f64) -> Vec<Vec<str>> {
+    if name.is_empty() { return [[]] }
+    let out: Vec<Vec<str>> = [[name.clone()]]
+    let (split, _) = label_fit(name, NAME_SIZE * s, 0.0)
+    if split.len() > 1 { out.push(split.clone()) }
+    out
+}
+
+priv struct RoomPlace { lines: Vec<str>, wide: f64, tall: f64, spot: LabelSpot }
+
+priv fn room_place(f: LabelSpace, offsets: [(i64, i64)], outline: [Vec<P2>], at: P2, name: str, area: str, level_mark: str, step: f64, s: f64) -> RoomPlace {
+    let chosen = RoomPlace { lines: [], wide: 0.0, tall: 0.0, spot: LabelSpot { at, cost: u64.MAX, found: false } }
+    for form in room_forms(name, s) {
+        let (wide, tall) = room_block(form.view_of(), area, level_mark, s)
+        let spot = label_search(f, offsets, outline, at, wide, tall, step)
+        if spot.found && spot.cost < chosen.spot.cost { chosen = RoomPlace { lines: form.clone(), wide, tall, spot } }
+        if chosen.spot.cost == 0 { break }
+    }
+    chosen
+}
+
+priv struct PendingRoom { note: u64, at: P2, name: str, area: str, level_mark: str, outline: Vec<Vec<P2>> }
+
+priv fn room_shift(b: Building, id: u64) -> Option<P2> {
+    let .Some(notes) = b.notes else { return .None }
+    for n in notes {
+        if n.id != id { continue }
+        let .Some(shift) = n.shift else { return .None }
+        let at = note_point(b, n.points[0])
+        return .Some(P2 { x: at.x + shift.x.to_f64(), y: at.y + shift.y.to_f64() })
+    }
+    .None
+}
+
+priv fn room_labelled(mut out: PlanLabels, mut f: LabelSpace, move room: PendingRoom, move placed: RoomPlace) {
+    f.add_box(LabelBox.around(placed.spot.at, placed.wide, placed.tall), HARD)
+    let PendingRoom { note, at, area, level_mark, outline, .. } = move room
+    let RoomPlace { lines, wide, tall, spot } = move placed
+    let leader = !outline.is_empty() && !rings_contain(outline.view_of(), spot.at)
+    out.rooms.push(RoomLabel { note, at, spot: spot.at, wide, tall, lines: move lines, area: move area, level_mark: move level_mark, leader })
+}
+
+priv fn plan_room_labels(mut out: PlanLabels, mut f: LabelSpace, offsets: [(i64, i64)], b: Building, facts: LevelPlanFacts, s: f64) -> Vec<PendingRoom> {
+    let crowded: Vec<PendingRoom> = []
+    for level in b.levels {
+        if !facts.ids.contains(level.id) { continue }
+        let regions = room_regions(b, level.id)
+        let tags = room_tags_in(b, level.id, regions.view_of())
+        let largest: u64 = 0
+        for i in 1..tags.len() { if tags[i].area > tags[largest].area { largest = i } }
+        let shifts: Vec<Option<P2>> = [room_shift(b, tag.note) for tag in tags]
+        let order: Vec<u64> = [i for i in 0..tags.len()]
+        order.sort_by { i, j => match shifts[j].is_some().cmp(shifts[i].is_some()) { .Equal => tags[i].area.cmp(tags[j].area), other => other } }
+        for i in order {
+            let tag = tags[i]
+            let area = if tag.area >= 0 { room_area_text(tag.area) } else { "" }
+            let level_mark = if i == largest { draft_level_text(level.elevation) } else { "" }
+            if tag.name.is_empty() && area.is_empty() { continue }
+            let outline: Vec<Vec<P2>> = []
+            for found in regions {
+                if !rings_contain(found.outline.view_of(), tag.at) { continue }
+                outline = found.outline.clone()
+                break
+            }
+            let placed = if shifts[i] is .Some(spot) {
+                let lines: Vec<str> = if tag.name.is_empty() { [] } else { [tag.name.clone()] }
+                let (wide, tall) = room_block(lines.view_of(), area, level_mark, s)
+                RoomPlace { lines: move lines, wide, tall, spot: LabelSpot { at: spot, cost: 0, found: true } }
+            } else {
+                room_place(f, offsets, outline.view_of(), tag.at, tag.name, area, level_mark, 2.0 * s, s)
+            }
+            let room = PendingRoom { note: tag.note, at: tag.at, name: tag.name.clone(), area: move area, level_mark: move level_mark, outline: move outline }
+            if placed.spot.cost < HARD { room_labelled(mut out, mut f, move room, move placed) } else { crowded.push(move room) }
+        }
+    }
+    crowded
+}
+
+priv fn plan_crowded_rooms(mut out: PlanLabels, mut f: LabelSpace, offsets: [(i64, i64)], move rooms: Vec<PendingRoom>, s: f64) {
+    for room in move rooms {
+        let placed = room_place(f, offsets, [], room.at, room.name, room.area, room.level_mark, 3.0 * s, s)
+        room_labelled(mut out, mut f, move room, move placed)
+    }
+}
+
+priv fn tag_radius(mark: str, s: f64) -> f64 { (label_width(mark, LETTER * s) * 0.5 + 0.5 * s).max(3.0 * s) }
+
+priv fn tag_spot(f: LabelSpace, offsets: [(i64, i64)], a: OpeningAnchor, radius: f64, s: f64) -> P2 {
+    let best = a.at
+    let least = u64.MAX
+    let gap = radius + TAG_GAP * s
+    let slides: [f64; 5] = [0.0, 1.0, -1.0, 2.0, -2.0]
+    for ring in 0..3u64 {
+        let out = gap + ring.to_f64() * radius * 1.5
+        for slide in slides {
+            let along = slide * (radius + 0.5 * s).max(a.width * 0.25)
+            if along.abs() > a.width * 0.5 + 2.0 * radius { continue }
+            for back in [false, true] {
+                let across = if back { -(a.depth + out) } else { out }
+                let at = P2 { x: a.at.x + a.u.x * along + a.n.x * across, y: a.at.y + a.u.y * along + a.n.y * across }
+                let cost = f.cost(LabelBox.around(at, 2.0 * radius, 2.0 * radius)) * 10 + ring + if back { 1u64 } else { 0 }
+                if cost < least {
+                    least = cost
+                    best = at
+                }
+                if cost < 10 { return best }
+            }
+        }
+    }
+    if least < HARD * 10 { return best }
+    let start = P2 { x: a.at.x + a.n.x * gap, y: a.at.y + a.n.y * gap }
+    let spot = label_search(f, offsets, [], start, 2.0 * radius, 2.0 * radius, 1.5 * s)
+    if spot.found && spot.cost * 10 < least { spot.at } else { best }
+}
+
+priv fn plan_tag_labels(mut out: PlanLabels, mut f: LabelSpace, offsets: [(i64, i64)], b: Building, anchors: [OpeningAnchor], manual: bool, s: f64) {
+    let types = opening_types(b)
+    let by_id: Map<u64, u64> = Map.new()
+    for i in 0..types.len() {
+        for id in types[i].ids { by_id.insert(id, i) }
+    }
+    for a in anchors {
+        if a.placed.is_some() != manual { continue }
+        let .Some(at) = by_id.lookup(a.opening) else { continue }
+        let mark = types[at].mark.clone()
+        if mark.is_empty() { continue }
+        let radius = tag_radius(mark, s)
+        let spot = a.placed ?? tag_spot(f, offsets, a, radius, s)
+        f.add_box(LabelBox.around(spot, 2.0 * radius, 2.0 * radius), HARD)
+        out.tags.push(OpeningTag { opening: a.opening, at: a.at, u: a.u, n: a.n, spot, radius, door: a.door, mark: move mark })
+    }
+}
+
+priv fn stair_riser_text(b: Building, stair: Stair) -> Option<str> {
+    let lower = for level in b.levels { if level.id == stair.level { break level.elevation } } else { return .None }
+    let upper = for level in b.levels { if level.id == stair.upper { break level.elevation } } else { return .None }
+    let tenths = ((upper - lower) * 10 + stair.risers / 2) / std.num.max(stair.risers, 1)
+    let riser = if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+    .Some("${stair.risers} R x $riser / ${stair.going}")
+}
+
+priv fn plan_stair_notes(mut out: PlanLabels, mut f: LabelSpace, offsets: [(i64, i64)], b: Building, facts: LevelPlanFacts, s: f64) {
+    let .Some(stairs) = b.stairs else { return }
+    for stair in stairs {
+        if !facts.ids.contains(stair.level) { continue }
+        let .Some(text) = stair_riser_text(b, stair) else { continue }
+        let wide = label_width(text, LETTER * s) + 0.6 * s
+        let tall = AREA_ROW * s
+        let (across, deep) = stair.footprint()
+        let middle = P2 { x: stair.x.to_f64() + across.to_f64() * 0.5, y: stair.y.to_f64() + deep.to_f64() * 0.5 }
+        let beside: [P2; 4] = [
+            P2 { x: middle.x, y: stair.y.to_f64() - tall }, P2 { x: middle.x, y: (stair.y + deep).to_f64() + tall },
+            P2 { x: stair.x.to_f64() - wide * 0.5 - s, y: middle.y }, P2 { x: (stair.x + across).to_f64() + wide * 0.5 + s, y: middle.y },
+        ]
+        let best = LabelSpot { at: beside[0], cost: u64.MAX, found: false }
+        for from in beside {
+            let spot = label_search(f, offsets, [], from, wide, tall, s)
+            let cost = spot.cost
+            if spot.found && cost < best.cost { best = spot }
+            if best.cost == 0 { break }
+        }
+        f.add_box(LabelBox.around(best.at, wide, tall), HARD)
+        let gap_x = (best.at.x - middle.x).abs() - (across.to_f64() + wide) * 0.5
+        let gap_y = (best.at.y - middle.y).abs() - (deep.to_f64() + tall) * 0.5
+        out.notes.push(RoomLabel { note: stair.id, at: middle, spot: best.at, wide, tall, lines: [move text], area: "", level_mark: "", leader: gap_x.max(gap_y) > NOTE_NEAR * s })
+    }
+}
+
+pub fn plan_labels(b: Building, level_id: u64, scale: i64) -> PlanLabels {
+    let out = PlanLabels {}
+    let .Some(facts) = plan_facts(b, level_id) else { return out }
+    let s = std.num.max(scale, 1).to_f64()
+    let anchors = plan_anchors(b, facts)
+    let f = plan_space(b, facts, anchors.view_of(), s)
+    for level in b.levels {
+        if !facts.ids.contains(level.id) { continue }
+        for tag in b.plan_detail(level).tags { f.add_box(LabelBox.around(tag.at, label_width(tag.text, LETTER * s), LETTER * s), HARD) }
+    }
+    let offsets = label_offsets()
+    plan_tag_labels(mut out, mut f, offsets.view_of(), b, anchors.view_of(), true, s)
+    let crowded = plan_room_labels(mut out, mut f, offsets.view_of(), b, facts, s)
+    plan_tag_labels(mut out, mut f, offsets.view_of(), b, anchors.view_of(), false, s)
+    plan_stair_notes(mut out, mut f, offsets.view_of(), b, facts, s)
+    plan_crowded_rooms(mut out, mut f, offsets.view_of(), move crowded, s)
+    out
+}
+
+priv fn label_leader(mut out: Vec<DrawItem>, pens: Pens, from: P2, to: P2, wide: f64, tall: f64) {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let reach = if dx.abs() * tall > dy.abs() * wide { wide * 0.5 / dx.abs().max(0.001) } else { tall * 0.5 / dy.abs().max(0.001) }
+    if reach >= 1.0 { return }
+    pens.pen_line(mut out, from, P2 { x: to.x - dx * reach, y: to.y - dy * reach }, LineClass { category: .Text }, .Soft, false)
+    out.push(.Face { ring: circle_ring(from, 0.5 * pens.scale, 8), ink: .Line, tone: TONE_PLAIN })
+}
+
+priv fn tag_marks(mut out: Vec<DrawItem>, pens: Pens, tag: OpeningTag) {
+    let s = pens.scale
+    let dx = tag.spot.x - tag.at.x
+    let dy = tag.spot.y - tag.at.y
+    let away = (dx * dx + dy * dy).sqrt()
+    if away > tag.radius + 3.0 * s {
+        let reach = 1.0 - tag.radius / away
+        pens.pen_line(mut out, tag.at, P2 { x: tag.at.x + dx * reach, y: tag.at.y + dy * reach }, LineClass { category: .Text }, .Soft, false)
+        out.push(.Face { ring: circle_ring(tag.at, 0.5 * s, 8), ink: .Line, tone: TONE_PLAIN })
+    }
+    let ring = if tag.door { circle_ring(tag.spot, tag.radius) } else { circle_ring(tag.spot, tag.radius * 1.1, 6) }
+    out.push(.Face { ring: ring.clone(), ink: .Paper, tone: TONE_PLAIN })
+    pens.ring(mut out, ring.view_of(), LineClass { category: .Text })
+    pens.word(mut out, P2 { x: tag.spot.x, y: tag.spot.y - LETTER * CAP_HALF * s }, LETTER, tag.mark.clone())
+}
+
+pub fn tag_items(tag: OpeningTag, scale: i64) -> Vec<DrawItem> {
+    let out: Vec<DrawItem> = []
+    tag_marks(mut out, pens_of(DraftSpec { scale }), tag)
+    out
+}
+
+priv fn riser_marks(mut out: Vec<DrawItem>, pens: Pens, note: RoomLabel) {
+    if note.leader { label_leader(mut out, pens, note.at, note.spot, note.wide, note.tall) }
+    for line in note.lines { pens.word(mut out, P2 { x: note.spot.x, y: note.spot.y - LETTER * CAP_HALF * pens.scale }, LETTER, line.clone()) }
+}
+
+priv fn room_marks(mut out: Vec<DrawItem>, pens: Pens, room: RoomLabel) {
+    let s = pens.scale
+    if room.leader { label_leader(mut out, pens, room.at, room.spot, room.wide, room.tall) }
+    let y = room.spot.y + room.tall * 0.5
+    for line in room.lines {
+        y -= NAME_ROW * s
+        pens.text(mut out, P2 { x: room.spot.x, y: y + 1.1 * s }, NAME_SIZE, line.clone(), 1, .Line, true)
+    }
+    if !room.area.is_empty() {
+        y -= AREA_ROW * s
+        pens.text(mut out, P2 { x: room.spot.x, y: y + 1.1 * s }, LETTER, room.area.clone(), 1, .Soft, false)
+    }
+    if room.level_mark.is_empty() { return }
+    y -= LEVEL_ROW * s
+    let left = room.spot.x - (label_width(room.level_mark, LETTER * s) + 4.5 * s) * 0.5
+    let centre = P2 { x: left + 1.5 * s, y: y + 2.4 * s }
+    pens.ring(mut out, circle_ring(centre, 1.4 * s, 12).view_of(), LineClass { category: .Text })
+    pens.line(mut out, P2 { x: centre.x - 2.1 * s, y: centre.y }, P2 { x: centre.x + 2.1 * s, y: centre.y }, LineClass { category: .Text })
+    pens.line(mut out, P2 { x: centre.x, y: centre.y - 2.1 * s }, P2 { x: centre.x, y: centre.y + 2.1 * s }, LineClass { category: .Text })
+    pens.text(mut out, P2 { x: left + 4.5 * s, y: y + 1.1 * s }, LETTER, room.level_mark.clone(), 0, .Line, false)
+}
