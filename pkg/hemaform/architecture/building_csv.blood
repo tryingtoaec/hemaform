@@ -1,17 +1,6 @@
 namespace hemaform
 
-priv fn push_building_row(mut csv: str, revision: u64, level: u64, record: str, id: u64, area: i64) {
-    std.text.push_u64(mut csv, revision)
-    csv.push(",")
-    std.text.push_u64(mut csv, level)
-    csv.push(",")
-    csv.push(record)
-    csv.push(",")
-    std.text.push_u64(mut csv, id)
-    csv.push(",")
-    std.text.push_i64(mut csv, area)
-    csv.push(",")
-}
+pub struct TakeoffLine { level: u64, kind: str, host: u64, area_mm2: i64 = 0, volume_mm3: i64 = 0, length_mm: i64 = 0 }
 
 fn solid_is_gable(s: Solid) -> bool { s.low.a == 0.0 && s.low.b == 0.0 }
 
@@ -34,25 +23,20 @@ priv fn centreline_run(base: [P2], from: P2, ux: f64, uy: f64) -> f64 {
     (high - low).max(0.0)
 }
 
-fn angled_face_area(w: AngledWall, shapes: [Solid]) -> f64 {
+priv fn angled_face_strip(w: AngledWall, s: Solid) -> f64 {
     let length = w.length()
     let ux = (w.x2 - w.x).to_f64() / length
     let uy = (w.y2 - w.y).to_f64() / length
     let left = P2 { x: w.x.to_f64() - uy * 0.000001, y: w.y.to_f64() + ux * 0.000001 }
     let right = P2 { x: w.x.to_f64() + uy * 0.000001, y: w.y.to_f64() - ux * 0.000001 }
-    let sum: f64 = 0.0
-    for s in shapes {
-        if s.host != w.id { continue }
-        let run = centreline_run(s.base.view_of(), left, ux, uy) + centreline_run(s.base.view_of(), right, ux, uy)
-        sum += run * 0.5 * (s.high.c - s.low.c)
-    }
-    sum
+    let run = centreline_run(s.base.view_of(), left, ux, uy) + centreline_run(s.base.view_of(), right, ux, uy)
+    run * 0.5 * (s.high.c - s.low.c)
 }
 
-priv fn solid_total(shapes: [Solid], host: u64) -> f64 {
+fn angled_face_area(w: AngledWall, shapes: [Solid]) -> f64 {
     let sum: f64 = 0.0
     for s in shapes {
-        if s.host == host { sum += s.volume() }
+        if s.host == w.id { sum += angled_face_strip(w, s) }
     }
     sum
 }
@@ -97,31 +81,22 @@ pub fn Building.slab_quantities(b: Building, blocks: [Block], shapes: [Solid], o
     out
 }
 
-priv fn push_solid_row(mut csv: str, revision: u64, level: u64, record: str, id: u64, area: f64, volume: f64) {
-    push_building_row(mut csv, revision, level, record, id, area.round().to_i64())
-    std.text.push_i64(mut csv, volume.round().to_i64())
-    csv.push("\n")
+@derive(Copy)
+priv struct HostSum { area: f64 = 0.0, volume: f64 = 0.0, gable: f64 = 0.0 }
+
+priv fn solid_line(level: u64, kind: str, host: u64, area: f64, volume: f64, length: i64 = 0) -> TakeoffLine {
+    TakeoffLine { level, kind: kind.clone(), host, area_mm2: area.round().to_i64(), volume_mm3: volume.round().to_i64(), length_mm: length }
 }
 
-priv fn push_pitched_rows(mut csv: str, revision: u64, r: PitchedRoof, shapes: [Solid]) {
-    let area: f64 = 0.0
-    let volume: f64 = 0.0
-    let gable: f64 = 0.0
-    for s in shapes {
-        if s.host != r.id { continue }
-        if solid_is_gable(s) {
-            gable += s.volume()
-        } else {
-            area += base_area(s.base.view_of()) * (1.0 + s.high.a * s.high.a + s.high.b * s.high.b).sqrt()
-            volume += s.volume()
-        }
+priv fn member_length(m: Member) -> i64 {
+    match m.kind {
+        "beam" | "lintel" | "parapet" | "guard" | "flashing" => std.num.max(m.dx, m.dy),
+        "column" => m.dz,
+        _ => 0,
     }
-    push_solid_row(mut csv, revision, r.level, "roof", r.id, area, volume)
-    if gable > 0.0 { push_solid_row(mut csv, revision, r.level, "gable", r.id, gable / r.gable.to_f64(), gable) }
 }
 
-pub fn building_csv(b: Building, blocks: [Block]) -> str fails { BuildingError } {
-    let shapes = b.solids(blocks)?
+priv fn element_lines(b: Building, blocks: [Block], shapes: [Solid]) -> Vec<TakeoffLine> fails { BuildingError } {
     let angled_levels: Map<u64, u64> = Map.new()
     let positions: Map<u64, u64> = Map.new()
     let volumes: Vec<i64> = Vec.with_capacity(b.walls.len())
@@ -159,33 +134,62 @@ pub fn building_csv(b: Building, blocks: [Block]) -> str fails { BuildingError }
         volumes[i] += block.dx * block.dy * block.dz
     }
 
-    let csv: str = "revision,level,record,id,area_mm2,volume_mm3\n"
+    let lines: Vec<TakeoffLine> = Vec.with_capacity(b.walls.len() + b.openings.len() + b.plates.len())
     for i in 0..b.walls.len() {
         let wall = b.walls[i]
-        push_building_row(mut csv, b.revision, wall.level, "wall", wall.id, volumes[i] / wall.thickness)
-        std.text.push_i64(mut csv, volumes[i])
-        csv.push("\n")
+        lines.push(TakeoffLine { level: wall.level, kind: "wall", host: wall.id, area_mm2: volumes[i] / wall.thickness, volume_mm3: volumes[i], length_mm: wall.span })
     }
     if b.angled is .Some(angled) {
-        for w in angled {
-            angled_levels.insert(w.id, w.level)
-            let area = if w.bulge is .None { angled_face_area(w, shapes.view_of()) } else { solid_total(shapes.view_of(), w.id) / w.thickness.to_f64() }
-            push_solid_row(mut csv, b.revision, w.level, "wall", w.id, area, solid_total(shapes.view_of(), w.id))
+        let at: Map<u64, u64> = Map.new()
+        let sums: Vec<HostSum> = Vec.with_capacity(angled.len())
+        for i in 0..angled.len() {
+            angled_levels.insert(angled[i].id, angled[i].level)
+            at.insert(angled[i].id, i)
+            sums.push(HostSum {})
+        }
+        for s in shapes {
+            let .Some(i) = at.lookup(s.host) else { continue }
+            sums[i].volume += s.volume()
+            if angled[i].bulge is .None { sums[i].area += angled_face_strip(angled[i], s) }
+        }
+        for i in 0..angled.len() {
+            let w = angled[i]
+            let area = if w.bulge is .None { sums[i].area } else { sums[i].volume / w.thickness.to_f64() }
+            lines.push(solid_line(w.level, "wall", w.id, area, sums[i].volume, w.length().round().to_i64()))
         }
     }
-    let slabs = b.slab_quantities(blocks, shapes.view_of())?
+    let slabs = b.slab_quantities(blocks, shapes)?
     for plate in b.plates {
         let q = slabs.lookup(plate.id) ?? SlabQuantity {}
-        push_solid_row(mut csv, b.revision, plate.level, if plate.roof { "roof" } else { "slab" }, plate.id, q.area, q.volume)
+        lines.push(solid_line(plate.level, if plate.roof { "roof" } else { "slab" }, plate.id, q.area, q.volume))
     }
     if b.outlines is .Some(outlines) {
         for plate in outlines {
             let q = slabs.lookup(plate.id) ?? SlabQuantity {}
-            push_solid_row(mut csv, b.revision, plate.level, if plate.roof { "roof" } else { "slab" }, plate.id, q.area, q.volume)
+            lines.push(solid_line(plate.level, if plate.roof { "roof" } else { "slab" }, plate.id, q.area, q.volume))
         }
     }
     if b.pitched is .Some(roofs) {
-        for r in roofs { push_pitched_rows(mut csv, b.revision, r, shapes.view_of()) }
+        let at: Map<u64, u64> = Map.new()
+        let sums: Vec<HostSum> = Vec.with_capacity(roofs.len())
+        for i in 0..roofs.len() {
+            at.insert(roofs[i].id, i)
+            sums.push(HostSum {})
+        }
+        for s in shapes {
+            let .Some(i) = at.lookup(s.host) else { continue }
+            if solid_is_gable(s) {
+                sums[i].gable += s.volume()
+            } else {
+                sums[i].area += base_area(s.base.view_of()) * (1.0 + s.high.a * s.high.a + s.high.b * s.high.b).sqrt()
+                sums[i].volume += s.volume()
+            }
+        }
+        for i in 0..roofs.len() {
+            let r = roofs[i]
+            lines.push(solid_line(r.level, "roof", r.id, sums[i].area, sums[i].volume))
+            if sums[i].gable > 0.0 { lines.push(solid_line(r.level, "gable", r.id, sums[i].gable / r.gable.to_f64(), sums[i].gable)) }
+        }
     }
     for opening in b.openings {
         let level = match positions.lookup(opening.host) {
@@ -194,17 +198,14 @@ pub fn building_csv(b: Building, blocks: [Block]) -> str fails { BuildingError }
         }
         let .Some(level) = level else { continue }
         let kind = if opening.void is .Some(depth) { if depth > 0 { "niche" } else { "opening" } } else if opening.sill == 0 { "door" } else { "window" }
-        push_building_row(mut csv, b.revision, level, kind, opening.id, opening.width * opening.height)
-        csv.push("\n")
+        lines.push(TakeoffLine { level, kind, host: opening.id, area_mm2: opening.width * opening.height, length_mm: opening.width })
     }
     if b.stairs is .Some(stairs) {
         for i in 0..stairs.len() {
             let stair = stairs[i]
             let (across, deep) = stair.footprint()
             let footprint = if stair.shape is .Some(.L) { across * stair.width + (deep - stair.width) * stair.width } else { across * deep }
-            push_building_row(mut csv, b.revision, stair.level, "stair", stair.id, footprint)
-            std.text.push_i64(mut csv, stair_volumes[i])
-            csv.push("\n")
+            lines.push(TakeoffLine { level: stair.level, kind: "stair", host: stair.id, area_mm2: footprint, volume_mm3: stair_volumes[i] })
         }
     }
     if b.members is .Some(members) {
@@ -212,10 +213,68 @@ pub fn building_csv(b: Building, blocks: [Block]) -> str fails { BuildingError }
             let volume = if solids.lookup(member.id) is .Some(k) { solid_volumes[k] } else { member.dx * member.dy * member.dz }
             let area = volume / member.dz
             let face = if member.kind == "finish" { std.num.max(area, std.num.max(member.dx * member.dz, member.dy * member.dz)) } else { area }
-            push_building_row(mut csv, b.revision, member.level, member.kind, member.id, face)
-            std.text.push_i64(mut csv, volume)
-            csv.push("\n")
+            lines.push(TakeoffLine { level: member.level, kind: member.kind.clone(), host: member.id, area_mm2: face, volume_mm3: volume, length_mm: member_length(member) })
         }
+    }
+    lines
+}
+
+fn item_line(b: Building, item: Item) -> TakeoffLine {
+    let volume: f64 = 0.0
+    for part in b.item_volumes(item) { volume += part.volume }
+    let length = match item.kind {
+        "cold_pipe" | "hot_pipe" | "drain_pipe" | "conduit" | "duct" | "railing" | "curtain" => item.width,
+        "riser" => item.height,
+        _ => 0,
+    }
+    let area = if item.kind == "curtain" { item.width * item.height } else { 0 }
+    TakeoffLine { level: item.level, kind: "item:${item.kind}", host: item.id, area_mm2: area, volume_mm3: volume.round().to_i64(), length_mm: length }
+}
+
+pub fn Building.takeoff_lines(b: Building) -> Vec<TakeoffLine> fails { BuildingError } {
+    let (blocks, shapes) = b.geometry()?
+    let lines = element_lines(b, blocks.view_of(), shapes.view_of())?
+    let attached: Map<u64, u64> = Map.new()
+    for i in 0..b.walls.len() {
+        if b.walls[i].attached() { attached.insert(b.walls[i].id, i) }
+    }
+    if !attached.is_empty() {
+        let volumes: Map<u64, f64> = Map.new()
+        for s in shapes {
+            let .Some(i) = attached.lookup(s.host) else { continue }
+            volumes.insert(i, (volumes.lookup(i) ?? 0.0) + s.volume())
+        }
+        for i in volumes.keys_view() {
+            let volume = volumes.lookup(i) ?? 0.0
+            lines[i].area_mm2 = (volume / b.walls[i].thickness.to_f64()).round().to_i64()
+            lines[i].volume_mm3 = volume.round().to_i64()
+        }
+    }
+    if b.objects is .Some(items) {
+        for item in items { lines.push(item_line(b, item)) }
+    }
+    lines
+}
+
+pub fn building_csv(b: Building, blocks: [Block]) -> str fails { BuildingError } {
+    let shapes = b.solids(blocks)?
+    let csv: str = "revision,level,record,id,area_mm2,volume_mm3\n"
+    for line in element_lines(b, blocks, shapes.view_of())? {
+        std.text.push_u64(mut csv, b.revision)
+        csv.push(",")
+        std.text.push_u64(mut csv, line.level)
+        csv.push(",")
+        csv.push(line.kind)
+        csv.push(",")
+        std.text.push_u64(mut csv, line.host)
+        csv.push(",")
+        std.text.push_i64(mut csv, line.area_mm2)
+        csv.push(",")
+        match line.kind {
+            "door" | "window" | "opening" | "niche" => {},
+            _ => std.text.push_i64(mut csv, line.volume_mm3),
+        }
+        csv.push("\n")
     }
     if b.objects is .Some(items) {
         for item in items {
