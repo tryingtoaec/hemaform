@@ -231,6 +231,7 @@ fn sight(origin: vec3f, direction: vec3f, skip_glass: bool) -> Hit {
         let speed = dot(params.clip.xyz, direction);
         let room = params.clip.w - dot(params.clip.xyz, origin);
         if room < 0.0 && speed < 0.0 && origin.z + direction.z * (room / speed) < 0.0 { return Hit(true, room / speed, params.clip.xyz, POCHE, 0u, 0u); }
+        if room < 0.0 && speed >= 0.0 && direction.z < 0.0 { return Hit(true, 1000000.0, params.clip.xyz, POCHE, 0u, 0u); }
     }
     if !veiled { return hit; }
     var passed = 0.0;
@@ -382,7 +383,7 @@ fn trace_view(origin: vec3f, d: vec3f, probe: bool) -> View {
             seen.spec += ray.weight * surface.glow;
             seen.albedo = kept * surface.base;
         } else {
-            var color = surface.glow + surface.base * (open_sky(surface.normal) * select(0.12, 0.8, params.view.y > 0.5) + direct_light(p, surface.normal, params.sun.xyz, -1.0));
+            var color = surface.glow + surface.base * (open_sky(surface.normal) * select(0.12, 0.8, params.view.y > 0.5) + direct_light(p, surface.normal, params.sun.xyz, -1.0, false));
             seen.spec += ray.weight * aerial(color, hit.distance, ray.direction);
         }
     }
@@ -421,27 +422,65 @@ fn primary(x: f32, y: f32, dx: f32, dy: f32, lens: vec2f) -> array<vec3f, 2> {
 
 
 
+fn interface_() {
+    _ = &params;
+    _ = &parts;
+    _ = &nodes;
+    _ = &accum;
+    _ = &pixels;
+    _ = &tilts;
+    _ = &lamps;
+    _ = &guides;
+    _ = &filtered;
+    _ = &cells;
+    _ = &stored;
+    _ = &dome;
+}
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
+    interface_();
+    shade_pixel(id.xy, false);
+}
+@compute @workgroup_size(8, 8)
+fn whole(@builtin(global_invocation_id) id: vec3u) {
+    interface_();
+    shade_pixel(id.xy, true);
+}
+@compute @workgroup_size(8, 8)
+fn edges(@builtin(global_invocation_id) id: vec3u) {
+    interface_();
     if id.x >= params.width || id.y >= params.height { return; }
     let pixel = id.y * params.width + id.x;
-    let edges = params.stage == 6u;
-    if edges && filtered[3u * layer() + pixel].w < 0.5 { return; }
+    if filtered[3u * layer() + pixel].w < 0.5 { return; }
     let at = id.xy + params.tile;
+    veil_at(vec2f(at) + vec2f(0.5));
+    let x = f32(at.x) - f32(params.full.x) * 0.5;
+    let y = f32(params.full.y) * 0.5 - f32(at.y);
+    let own = color_at(i32(id.x), i32(id.y));
+    let amount = clamp((8.0 - f32(params.count)) / 6.0, 0.0, 1.0);
+    var color = vec3f(0.0);
+    if params.cache.x != 0u && !clipped() {
+        color = border(i32(id.x), i32(id.y), x, y, own);
+    } else {
+        let steps = select(4u, 2u, params.fast != 0u);
+        for (var s = 0u; s < steps; s += 1u) {
+            let lane = s * (4u / steps);
+            let ray = primary(x, y, 0.125 + 0.25 * f32(lane), fract(0.375 + 0.25 * f32(lane * 3u)), vec2f(0.0));
+            color += covering(i32(id.x), i32(id.y), trace_view(ray[0], ray[1], true), own);
+        }
+        color /= f32(steps);
+    }
+    filtered[3u * layer() + pixel] = vec4f(mix(own, color, amount), 1.0);
+}
+fn shade_pixel(id: vec2u, uncached: bool) {
+    if id.x >= params.width || id.y >= params.height { return; }
+    let pixel = id.y * params.width + id.x;
+    let at = id + params.tile;
     let global = at.y * params.full.x + at.x;
-    let traced_edges = params.cache.x != 0u && !clipped();
     veil_at(vec2f(at) + vec2f(0.5));
     let x = f32(at.x) - f32(params.full.x) * 0.5;
     let y = f32(params.full.y) * 0.5 - f32(at.y);
     let moving = params.fast != 0u;
-    var steps = params.samples;
-    var own = vec3f(0.0);
-    var amount = 0.0;
-    if edges {
-        own = color_at(i32(id.x), i32(id.y));
-        amount = clamp((8.0 - f32(params.count)) / 6.0, 0.0, 1.0);
-        steps = select(4u, 2u, moving);
-    }
     let shift = rand(add64(mul_wide(global, 4096u), vec2u(1u, 0u)));
     let seed = rand(vec2u(global * 4u + 1u, 0u));
     let side = params.history.z;
@@ -451,40 +490,26 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     var bounce_sum = vec3f(0.0);
     var bounced = 0.0;
     var sunned = 0.0;
-    var covered = vec3f(0.0);
     var radiance = vec3f(0.0);
     var old = array<vec4f, 2>(vec4f(0.0), vec4f(0.0));
     var first_view: View;
     var first_face = 0u;
     var part = 0u;
     var penumbra = 0.0;
-    if edges && traced_edges {
-        let color = border(i32(id.x), i32(id.y), x, y, own);
-        filtered[3u * layer() + pixel] = vec4f(mix(own, color, amount), 1.0);
-        return;
-    }
-    for (var s = 0u; s < steps; s += 1u) {
+    for (var s = 0u; s < params.samples; s += 1u) {
         var index = params.first + s;
         if moving { index = params.history.y; }
         var dx = 0.5;
         var dy = 0.5;
         var lens = vec2f(0.0);
         let centred = params.cache.x != 0u && index == 0u;
-        if edges {
-            let lane = s * (4u / steps);
-            dx = 0.125 + 0.25 * f32(lane);
-            dy = fract(0.375 + 0.25 * f32(lane * 3u));
-        } else if !moving && !centred {
+        if !moving && !centred {
             dx = fract(shift + f32(index) * 0.7548776662);
             dy = fract(seed + f32(index) * 0.5698402910);
             lens = vec2f(fract(seed + f32(index) * 0.618034), fract(shift + f32(index) * 0.41421356));
         }
         let ray = primary(x, y, dx, dy, lens);
-        let view = trace_view(ray[0], ray[1], edges);
-        if edges {
-            covered += covering(i32(id.x), i32(id.y), view, own);
-            continue;
-        }
+        let view = trace_view(ray[0], ray[1], false);
         spec += view.spec;
         base += view.albedo;
         radiance += view.spec;
@@ -504,16 +529,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             var toward = sun_direction(params.sun.xyz, strata(at, index, 1u));
             blocker = -1.0;
             lamplit = false;
-            var sun = direct_light(view.point, view.shade, toward, strata(at, index, 2u).x);
+            let sun = direct_light(view.point, view.shade, toward, strata(at, index, 2u).x, (view.key - 1u & 31u) == FOLIAGE);
             let foot = max(0.1, select(view.depth * params.eye.w, params.forward.w, params.right.w == 1.0));
             if blocker >= 0.0 { penumbra = max(penumbra, min(8.0, blocker * params.sun.w / foot)); }
             if lamplit { penumbra = max(penumbra, 5.0); }
-            if (view.key - 1u & 31u) == FOLIAGE { sun += translucent(view.point, view.shade, toward); }
             sun_sum += sun;
             sunned += 1.0;
             radiance += view.albedo * sun;
         }
-        if params.cache.x == 0u && (!moving || old[1].w < 1.0 || (((id.x >> 3u) + (id.y >> 3u) * 5u + params.history.y * 3u) & 15u) == 0u) {
+        if uncached && (!moving || old[1].w < 1.0 || (((id.x >> 3u) + (id.y >> 3u) * 5u + params.history.y * 3u) & 15u) == 0u) {
             var light = indirect(view.point, view.shade, at, index, (view.key - 1u & 31u) == FOLIAGE);
             let peak = max(light.x, max(light.y, light.z));
             if peak > 100.0 { light *= 100.0 / peak; }
@@ -521,16 +545,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             bounced += 1.0;
         }
     }
-    if edges {
-        filtered[3u * layer() + pixel] = vec4f(mix(own, covered / f32(steps), amount), 1.0);
-        return;
-    }
     let limit = select(100000.0, 24.0, moving);
     let sun = blend(old[0], sun_sum, sunned, select(100000.0, 12.0, moving));
     let bounce = blend(old[1], bounce_sum, bounced, limit);
     guides[side * 2u * layer() + pixel] = sun;
     guides[(side * 2u + 1u) * layer() + pixel] = bounce;
-    var spec_total = vec4f(spec, f32(steps));
+    var spec_total = vec4f(spec, f32(params.samples));
     var base_total = vec4f(base, f32(part));
     if params.first != 0u {
         spec_total += accum[pixel];
