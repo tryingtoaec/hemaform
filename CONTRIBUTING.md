@@ -135,7 +135,11 @@ A full product count does not mean an exact reconstruction. For instance, Duplex
 
 `./hemaform mcp house.json` serves the model over MCP on stdio with five tools: `read`, `run`, `render`, `check` and `export`. An agent changes the model by sending a program to `run`, which is atomic and answers with what changed and the rule findings it added; `preview` writes nothing. An edit that adds a required finding from the project's rules is refused unless it passes `waive` with the reason, which is saved in the model. The language is also the resource `hemaform://language`. Pass `revision` to have a write refused if the file has changed.
 
-`./hemaform mcp --live` attaches to the Studio that is open instead of a file. The socket is `$XDG_RUNTIME_DIR/hemaform/live.sock` and only accepts the same user. Studio asks once per session and shows a bar while the agent is connected, with "Auto accept" and "Disconnect". `read` also reports the view and the selection, and `selected()` names the selected elements in a program. A change shows on the canvas until you accept or discard it, or applies at once with auto accept; either way it is one undo step with the agent's name. Further runs add to a waiting proposal. Your own edit discards it.
+Several `mcp FILE` processes can share a project. Read before editing. Independent edits combine; an edit to the same record changed since your last read is refused. Read again and decide whether the change still makes sense. The model and scene settings are separate files, not a single transaction.
+
+`./hemaform mcp --live` connects to the open Studio through `$XDG_RUNTIME_DIR/hemaform/live.sock` as the same user. Allow each client separately. Up to eight clients can use the same project. `read` includes the view and selection, and `selected()` refers to selected elements. Each client sees its own proposal, not another client's preview.
+
+Use **Show** to review a waiting proposal. Escape hides it; **Discard** rejects it. **Auto accept** applies only to that connection and waits while another preview is visible. Independent edits merge; a conflict names the element to read again. Each accepted proposal is one undo step. Opening another project requires fresh approval. After refusal or **Disconnect**, restart that MCP client to ask again.
 
 `bench agent OLD_BINARY NEW_BINARY` runs editing tasks on a two-storey house, Umbral House and the Burj Khalifa against two `hemaform` builds and reports tokens, calls, time and whether each result is right.
 
@@ -143,7 +147,12 @@ A full product count does not mean an exact reconstruction. For instance, Duplex
 
 The same programs run from the command line. Without `--apply` they only show what would change.
 
-On an empty project, `house bedrooms=2 area=90; upper` makes a starting design with two connected floors. The area is per floor. On an existing single-storey plan, `expand 25` grows **both** plan dimensions by 25%, not the floor area. Run it before `upper`. On a building with a return stair, `upper` repeats the top floor, continues the stair and lifts the roof. These examples run through `hemaform run`, MCP or AI chat.
+These examples run through `hemaform run`, MCP or AI chat:
+
+- `house bedrooms=2 area=90; upper` starts an empty project with two connected floors. The area is per floor. `upper to=6` extends the building to six storeys including ground when the stair and landings fit.
+- `expand width_pct=20` makes every floor 20% wider without changing depth. `expand depth=50000` sets the outside length to 50 m. `expand 25` grows **both** dimensions by 25%, not the floor area. This stretches the existing plan, not the number of rooms or windows.
+- `window auto n=2` adds two windows to free exterior spans on the active floor. Use `window selected() n=2` to restrict placement to selected walls.
+- `house count=24 columns=6 gap=6000` adds rows of furnished homes east of any existing building. Each defaults to one bedroom and 55 m². Columns and wall spacing are optional. The 20,000 element limit fits 500 of these homes or 400 two-bedroom homes per program.
 
 ```sh
 ./hemaform run house.json -e 'set windows("bed") width+=200'
@@ -220,9 +229,15 @@ In **AI chat → DeepSeek key**, paste your key and choose **Save key**. Replace
 ./hemaform ask house.json "Have two agents work on the north windows and the south doors separately" --team > offer.json
 ```
 
-**AI → Expand → Team off** enables delegation. In `ask` or `design`, add `--team`. The assistant can split one request into two independent assignments. Each agent gets its own conversation with the same model summary, active level and selection, not the chat history. Each gets up to two responses of 1,024 output tokens each, counted within the shared 12 calls. This can cost more than one agent. Agents can read or propose an element edit, not waive rules or delegate again.
+**Auto off** beside Send switches on automatic acceptance for this project session. It applies finished edits without saving the file. Undo reverts the whole edit. Partial proposals still need review. This setting is separate from MCP permissions.
+
+**Expand → Reasoning** selects Off (default), Low, High or Max for `deepseek-flash` and its subagents. More reasoning can take longer and use more tokens. In `ask` or `design`, add `--reasoning low`, `--reasoning high` or `--reasoning max`.
+
+**Expand → Team off** enables delegation. In `ask` or `design`, add `--team`. The assistant can split one request into two independent assignments. Each agent gets its own conversation with the same model summary, active level and selection, not the chat history. Each gets up to two responses within the shared 12 calls. Each response is limited to 1,024 output tokens with reasoning off or 8,192 with it on. This can cost more than one agent. Agents can read or propose an element edit, not waive rules or delegate again.
 
 Review the combined proposal and its programs before accepting. If both agents edit the same element or their programs conflict, neither edit is applied. An accepted proposal is one undo step. **Stop** discards the preview.
+
+**Expand → Rejected attempts** shows the program and model error for failed tools, even when a later attempt succeeded. The assistant receives the failing line and syntax help to try again. Studio keeps this record in memory, not in the project file.
 
 For a local preview without a key, use `./hemaform propose house.json '{"changes":[{"id":302,"field":"width","value":1000}]}' > review.json`. Use a separate output file: shell redirection truncates it before launch. Studio rejects reviews if the source file has changed. Choose Save to commit the preview or Discard to return to the original.
 

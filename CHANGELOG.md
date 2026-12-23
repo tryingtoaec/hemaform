@@ -21,8 +21,11 @@ The first release, for Linux on x86-64.
 - See changes on the canvas while the assistant works. Stop discards the preview. If a request stalls after making changes, review the partial proposal.
 - Ask for edits at the bottom of the canvas. Expand the latest reply to see the project conversation, program, API response count and wait time.
 - Turn on Team in the expanded chat or use `--team` to let two agents work on separate elements in parallel. Review and undo their combined proposal as one edit.
+- Chat sits just above the bottom toolbar. Turn on Auto to apply complete proposals without a confirmation. Choose Off, Low, High or Max reasoning in the expanded chat.
+- Connect up to eight MCP clients to an open project. Review or automatically accept proposals per connection. Escape hides a proposal without discarding it.
 - Copy a storey with its actual floor thickness. The assistant checks the declared floor count and connecting stairs before reporting success.
-- Grow an existing single-storey plan with `expand`, or add a connected storey with `upper`. Jump to the highest connected plan from chat.
+- Grow either axis across floors, extend the stairs to a target floor count, add windows to available spans or place rows of furnished homes.
+- Inspect rejected programs and their model errors in expanded chat. Multiple MCP clients can work on the same file and see conflicts instead of overwriting intervening edits.
 - Ask about selected elements and edit them in place. Chat shows token usage when the API provides it.
 - Every change can be made from the command line or over MCP, and reviewed before it is saved.
 
