@@ -10,6 +10,9 @@ The first release, for Linux on x86-64.
 - Click a selected room name, double-click it or use its card to rename it. Drag room names and dimension lines and watch them move; Reset position puts them back. Names and dimensions are picked over the walls and floor under them.
 - A second name in an open room offers a separation line, so each zone gets its own area. Drag the line to adjust the zones.
 - A dimension shows its line, witness lines and value at the cursor before you place it.
+- Moving an exterior wall takes the slabs and roofs that end on it, on the same storey, keeping the roof's pitch and overhang. When a wall above or below lines up with it, one click moves that one too.
+- Stretch (Shift+M): box one side of the building in plan, then drag it or type a distance, on this level or all levels. Walls, slabs and roofs that cross the box stretch; openings, stairs and furniture keep their size. `stretch` does the same in programs.
+- A new level over closed walls, from Add level or the stair tool, gets its floor slab between the storeys, with the stairwell open.
 - Edit in plan, section, elevation or 3D: drag handles, push and pull faces, type exact lengths, or type commands in English or Spanish.
 - Ctrl-click or Ctrl-drag to add to a selection in plan or 3D. Shift-click toggles membership. Press U in 3D, click a face, type a signed distance and press Enter.
 - Drag right to left across part of a 3D face to select it, even if the box touches no edges. Drag left to right to select only fully enclosed elements.
@@ -17,6 +20,7 @@ The first release, for Linux on x86-64.
 - Filter the door and window schedule by type. Show locates an instance in plan and Next steps through matching openings in split view.
 - New views on a sheet use free space first. If none is left, Studio warns about the overlap.
 - Views, sheets and quantities follow the same model as you edit it.
+- Plans, sections and elevations use one graphic standard on screen and on paper: walls cut solid with a clear outline, material tones and overhang shadows in elevation, quiet grids and annotation, and a light drawing mode that matches the print.
 - Inspect door landings, narrow ledges and unguarded drops on the plan.
 - Add pipe runs, ducts, conduit, risers, outlets, switches and distribution boards from Library → Services. Exchange them as typed IFC elements.
 - Run `furnish all fill=true` to complete partly furnished rooms across floors without replacing existing furniture. Guest toilets get a basin rather than a shower.
