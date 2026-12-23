@@ -17,8 +17,7 @@ The first release, for Linux on x86-64.
 
 ### Agents and scripts
 
-- Studio chat, `ask` and `design` can read a DeepSeek key from `~/.config/hemaform/deepseek.key`. Exporting settings leaves the key out.
-
+- Save, replace or remove your DeepSeek key in AI chat. Studio, `ask` and `design` share the key. Exporting settings leaves it out.
 - Every change can be made from the command line or over MCP, and reviewed before it is saved.
 
 ### On your computer

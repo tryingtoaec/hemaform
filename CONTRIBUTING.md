@@ -197,7 +197,7 @@ Rows run south to north. Width includes two 250 mm outside walls. Depth is clear
 
 ## Review a change
 
-Studio chat, `ask` and `design` need `/usr/bin/curl` and a DeepSeek key. Save just the key on one line in `~/.config/hemaform/deepseek.key` (or `$XDG_CONFIG_HOME/hemaform/deepseek.key`) with permissions `600`. Never put it in a command argument or project file. `DEEPSEEK_API_KEY` takes precedence. For local replays at `HEMAFORM_ASSISTANT_URL=http://127.0.0.1:…`, set a dummy key in the environment. Replays never read the key file.
+In **AI chat → DeepSeek key**, paste your key and choose **Save key**. Replace or remove it in the same panel. Studio, `ask` and `design` use `/usr/bin/curl` and read the key from `~/.config/hemaform/deepseek.key` (or `$XDG_CONFIG_HOME/hemaform/deepseek.key`). It is a local plain text file with permissions `600`, not part of the project or settings export. Never put the key in a command argument. `DEEPSEEK_API_KEY` takes precedence. For local replays at `HEMAFORM_ASSISTANT_URL=http://127.0.0.1:…`, set a dummy key in the environment. Replays never read the key file.
 
 `ask` sends your prompt and an outline of the building to DeepSeek Flash. Each invocation allows up to 24 model calls. The model has the same `read` and `run` as an MCP client. It cannot save files: `ask` prints the proposed model and the programs that made it, which the Studio chat shows on the canvas.
 
