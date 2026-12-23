@@ -12,14 +12,22 @@ fn tangent(p: vec3f, n: vec3f) -> vec2f {
     if a.x >= a.y { return p.yz; }
     return p.xz;
 }
-fn cell_key(at: vec2i, p: vec3f, n: vec3f, size: f32) -> vec2u {
+fn axis_of(n: vec3f) -> vec3f {
+    let a = abs(n);
+    if a.z >= a.x && a.z >= a.y { return vec3f(0.0, 0.0, sign_of(n.z)); }
+    if a.x >= a.y { return vec3f(sign_of(n.x), 0.0, 0.0); }
+    return vec3f(0.0, sign_of(n.y), 0.0);
+}
+fn cell_soft(key: u32) -> bool { return ((key - 1u) & 15u) == FOLIAGE; }
+fn cell_key(at: vec2i, p: vec3f, n: vec3f, size: f32, thick: f32) -> vec2u {
+    let level = u32(log2(size) + 0.5);
     let facing = vec3u(vec3i(round(n * 31.0)) + vec3i(31));
-    let layer_of = u32(i32(floor(dot(p, n) * 0.25)));
+    let layer_of = u32(i32(floor(dot(p, n) / thick)));
     var h = u32(at.x) * 0x8da6b343u ^ u32(at.y) * 0xd8163841u ^ layer_of * 0xcb1ab31fu;
-    h ^= (facing.x | (facing.y << 6u) | (facing.z << 12u) | (u32(size) << 18u)) * 0x165667b1u;
+    h ^= (facing.x | (facing.y << 6u) | (facing.z << 12u) | (level << 18u)) * 0x165667b1u;
     h = (h ^ (h >> 16u)) * 0x7feb352du;
     h = (h ^ (h >> 15u)) * 0x846ca68bu;
-    var mark = u32(at.y) * 0x9e3779b1u ^ u32(at.x) * 0x85ebca77u ^ layer_of * 0xc2b2ae3du ^ (facing.x + facing.y * 64u + facing.z * 4096u + u32(size) * 262144u) * 0x27d4eb2fu;
+    var mark = u32(at.y) * 0x9e3779b1u ^ u32(at.x) * 0x85ebca77u ^ layer_of * 0xc2b2ae3du ^ (facing.x + facing.y * 64u + facing.z * 4096u + level * 262144u) * 0x27d4eb2fu;
     mark = (mark ^ (mark >> 15u)) * 0x2c1b3c6du;
     return vec2u(h ^ (h >> 16u), (mark ^ (mark >> 13u)) | 1u);
 }
@@ -38,17 +46,37 @@ fn cell_claim(key: vec2u) -> u32 {
         let won = atomicCompareExchangeWeak(&cells[slot * 6u], 0u, key.y);
         if won.exchanged || won.old_value == key.y { return slot; }
     }
-    return NONE;
+    var worst = NONE;
+    var age = 1u;
+    for (var k = 0u; k < 8u; k += 1u) {
+        let slot = (key.x + k) & (SLOTS - 1u);
+        let idle = params.cache.z - atomicLoad(&cells[slot * 6u + 5u]);
+        if idle > age { age = idle; worst = slot; }
+    }
+    if worst == NONE { return NONE; }
+    let old = atomicLoad(&cells[worst * 6u]);
+    let won = atomicCompareExchangeWeak(&cells[worst * 6u], old, key.y);
+    if !won.exchanged { return NONE; }
+    for (var k = 1u; k <= 4u; k += 1u) { atomicStore(&cells[worst * 6u + k], 0u); }
+    atomicStore(&cells[worst * 6u + 5u], params.cache.z);
+    stored[worst] = vec4f(0.0);
+    return worst;
 }
-fn cell_read(p: vec3f, n: vec3f, depth: f32) -> vec3f {
-    let size = cell_size(depth);
-    let fine = cell_blend(p, n, size);
+fn cell_read(p: vec3f, normal: vec3f, depth: f32, soft: bool) -> vec3f {
+    let size = cell_size(depth) * select(1.0, 4.0, soft);
+    let n = select(normal, axis_of(normal), soft);
+    let fine = cell_blend(p, n, size, soft);
     if fine.w > 2048.0 { return fine.xyz; }
-    let coarse = cell_blend(p, n, size * 4.0);
-    if coarse.w <= 0.0 { return select(open_sky(n) * 0.25, fine.xyz, fine.w > 0.0); }
+    let coarse = cell_blend(p, n, size * 4.0, soft);
+    if coarse.w <= 0.0 {
+        if fine.w > 0.0 { return fine.xyz; }
+        let wide = cell_blend(p, n, size * 16.0, soft);
+        if wide.w > 0.0 { return wide.xyz; }
+        return max(open_sky(n) * 0.25, open_sky(vec3f(0.0, 0.0, 1.0)) * 0.10);
+    }
     return mix(coarse.xyz, fine.xyz, fine.w / (fine.w + 96.0));
 }
-fn cell_blend(p: vec3f, n: vec3f, size: f32) -> vec4f {
+fn cell_blend(p: vec3f, n: vec3f, size: f32, soft: bool) -> vec4f {
     let q = tangent(p, n) / size - vec2f(0.5);
     let base = vec2i(floor(q));
     let f = q - floor(q);
@@ -57,7 +85,7 @@ fn cell_blend(p: vec3f, n: vec3f, size: f32) -> vec4f {
     var seen = 0.0;
     for (var k = 0u; k < 4u; k += 1u) {
         let corner = vec2u(k & 1u, k >> 1u);
-        let slot = cell_find(cell_key(base + vec2i(corner), p, n, size));
+        let slot = cell_find(cell_key(base + vec2i(corner), p, n, size, select(4.0, size, soft)));
         if slot == NONE { continue; }
         atomicStore(&cells[slot * 6u + 5u], params.cache.z);
         let held = stored[slot];
@@ -253,7 +281,7 @@ fn compose(pixel: u32) {
         if g.z != 0u && dot(base, base) > 0.0 {
             let n = open_normal(g.x);
             let depth = bitcast<f32>(g.y);
-            bounce = cell_read(surface_point(i32(pixel % params.width), i32(pixel / params.width), depth) + n * 0.4, n, depth);
+            bounce = cell_read(surface_point(i32(pixel % params.width), i32(pixel / params.width), depth) + n * 0.4, n, depth, cell_soft(g.z));
         }
         ambient = base * bounce;
     }
@@ -373,9 +401,12 @@ fn gleam(@builtin(global_invocation_id) id: vec3u) {
     let at = spot + params.tile;
     let ray = primary(f32(at.x) - f32(params.full.x) * 0.5, f32(params.full.y) * 0.5 - f32(at.y), 0.5, 0.5, vec2f(0.0));
     let p = ray[0] + ray[1] * max(0.0, depth - 0.3) + n * 0.4;
-    let size = cell_size(depth);
-    let slot = cell_claim(cell_key(vec2i(floor(tangent(p, n) / size)), p, n, size));
-    let wide = cell_claim(cell_key(vec2i(floor(tangent(p, n) / (size * 4.0))), p, n, size * 4.0));
+    let soft = cell_soft(g.z);
+    let size = cell_size(depth) * select(1.0, 4.0, soft);
+    let facing = select(n, axis_of(n), soft);
+    let slot = cell_claim(cell_key(vec2i(floor(tangent(p, facing) / size)), p, facing, size, select(4.0, size, soft)));
+    let wide = cell_claim(cell_key(vec2i(floor(tangent(p, facing) / (size * 4.0))), p, facing, size * 4.0, select(4.0, size * 4.0, soft)));
+    let vast = cell_claim(cell_key(vec2i(floor(tangent(p, facing) / (size * 16.0))), p, facing, size * 16.0, select(4.0, size * 16.0, soft)));
     var held = 0.0;
     if slot != NONE {
         atomicStore(&cells[slot * 6u + 5u], params.cache.z);
@@ -390,6 +421,7 @@ fn gleam(@builtin(global_invocation_id) id: vec3u) {
     let scaled = vec3u(light * 256.0 + vec3f(0.5));
     cell_add(slot, scaled);
     cell_add(wide, scaled);
+    cell_add(vast, scaled);
 }
 fn cell_add(slot: u32, scaled: vec3u) {
     if slot == NONE { return; }
