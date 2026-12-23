@@ -8,6 +8,15 @@ priv struct Session {
     steps: Vec<str> = [],
     changed: bool = false,
     defaults: Vec<hemaform.RuleSet> = [],
+    digest: str = "",
+    studio: bool = false,
+    edits: u64 = 0,
+    asked: Vec<str> = [],
+    applied: Vec<str> = [],
+    problem: str = "",
+    turns: u64 = 0,
+    idle: u64 = 0,
+    repeats: u64 = 0,
 }
 
 @derive(std.Json)
@@ -20,7 +29,22 @@ priv struct Offer {
     code: Vec<str>,
 }
 
-priv const TURN_LIMIT: u64 = 24
+@derive(std.Json)
+priv struct AnswerArguments { answer: str = "" }
+
+@derive(Copy, Eq)
+priv enum StepState { Applied, Read, Failed, Repeated }
+
+priv struct Step { text: str, state: StepState }
+
+priv enum Ending { Answered { text: str }, Stopped { cause: str }, Failed { cause: str } }
+
+priv const TURN_LIMIT: u64 = 12
+priv const IDLE_LIMIT: u64 = 6
+priv const REPEAT_LIMIT: u64 = 2
+priv const CALL_LIMIT: u64 = 16
+priv const FACT_LIMIT: u64 = 3
+priv const PREVIEW_LIMIT: u64 = 1048576
 
 priv fn assistant_session(move base: hemaform.Building, move defaults: Vec<hemaform.RuleSet>) -> Session {
     let model = base.clone()
@@ -41,49 +65,193 @@ priv fn session_tool(mut s: Session, call: Call) -> str fails { std.json.Bad, Re
     let AgentRun { model, report, changed, look, refused } = move run
     if request.preview { return "preview, not kept\n$report${if refused == "" { "" } else { "\n$refused" }}" }
     if refused != "" { fail refuse(refused) }
-    if look is .Some(air) { s.look = .Some(move air) }
+    if look is .Some(air) {
+        s.look = .Some(move air)
+        s.edits += 1
+    }
     if changed {
         s.model = move model
         s.changed = true
+        s.edits += 1
         s.code.push(request.code.clone())
     }
     report
 }
 
-priv fn session_call(mut s: Session, call: Call) -> str {
-    try { session_tool(mut s, call)? } catch {
-        Refusal { message } => message.clone(),
-        hemaform.ProgramError { line, message } => hemaform.program_error(line, message).text(),
-        std.json.Bad { field, expected, .. } => "Error: invalid arguments, field ${field ?? "?"}: expected $expected.",
+priv fn session_call(mut s: Session, call: Call) -> Step {
+    let asked = "${call.name} ${call.arguments}"
+    if s.applied.contains(asked) {
+        return Step { text: "Error: this exact program is already applied and was not run again. Send a different one, or answer in text.", state: .Repeated }
+    }
+    if s.asked.contains(asked) {
+        return Step { text: "Error: this exact call was already answered and the model has not changed since. Send a different one, or answer in text.", state: .Repeated }
+    }
+    let before = s.edits
+    let failed = false
+    let text = try { session_tool(mut s, call)? } catch {
+        Refusal { message } => { failed = true; message.clone() },
+        hemaform.ProgramError { line, message } => { failed = true; hemaform.program_error(line, message).text() },
+        std.json.Bad { field, expected, .. } => { failed = true; "Error: invalid arguments, field ${field ?? "?"}: expected $expected." },
+    }
+    if s.edits > before {
+        s.asked = []
+        s.applied.push(move asked)
+        s.problem = ""
+        return Step { text, state: .Applied }
+    }
+    s.asked.push(move asked)
+    if !failed { return Step { text, state: .Read } }
+    if call.name == "run" { s.problem = session_problem(text) }
+    Step { text, state: .Failed }
+}
+
+priv fn session_problem(text: str) -> str {
+    let lines = text.lines()
+    if lines.is_empty() { return "" }
+    let line: view str = if lines.len() > 1 && lines[0].starts_with("Refused, nothing changed") { lines[1] } else { lines[0] }
+    let clean = std.text.strip_prefix(line, "Error: ") ?? std.text.strip_prefix(line, "- ") ?? line
+    if clean.ends_with(".") { clean.clone() } else { "$clean." }
+}
+
+priv fn session_answer(call: Call, report: str) -> str {
+    let answer = (std.json.decode<AnswerArguments>(call.arguments) ?? AnswerArguments {}).answer.trim()
+    if answer.is_empty() { return "" }
+    let facts: Vec<str> = []
+    let more: u64 = 0
+    for line in report.lines() {
+        let fact: view str = if line.starts_with("warning: ") { line[9..line.len()] } else if line.starts_with("required: ") || line.starts_with("waived: ") { line } else { continue }
+        if facts.len() < FACT_LIMIT { facts.push("- $fact") } else { more += 1 }
+    }
+    if facts.is_empty() { return answer }
+    if more > 0 { facts.push("- $more more") }
+    "$answer\n\nMeasured in the model:\n${std.text.join(facts, "\n")}"
+}
+
+priv fn reply_cause(fault: ReplyFault) -> str {
+    match fault {
+        .Cut => "DeepSeek's answer was too long and got cut off. Ask for a smaller part at a time.",
+        .Refused => "DeepSeek declined this request. Rephrase it.",
+        .Busy => "DeepSeek ran out of capacity. Try again in a moment.",
+        .Malformed => "DeepSeek sent an answer that could not be read. Try again.",
     }
 }
 
-priv fn assistant_turn(mut s: Session, mut messages: str, body: str) -> bool needs { std.sys.Stdio } fails { RemoteError, std.json.Bad } {
-    let reply = parse_reply(body)?
-    if reply.calls.len() == 0 {
-        std.sys.Stdio.eprintln(std.json.encode(reply.text))
-        return true
+priv fn assistant_turn(mut s: Session, mut messages: str, body: str) -> Option<Ending> needs { std.sys.Stdio } {
+    let parsed = try parse_reply(body)
+    let reply = match move parsed {
+        .Ok(found) => move found,
+        .Err(fault) => return .Some(.Failed { cause: reply_cause(fault) }),
     }
-    if reply.calls.len() > 16 { fail .Rejected }
+    if reply.calls.is_empty() { return .Some(.Answered { text: reply.text.clone() }) }
+    let before = s.edits
+    let clean = true
+    let repeated = true
+    let answer = ""
     let results: Vec<str> = []
-    for call in reply.calls {
-        std.sys.Stdio.eprintln("> ${call.name}")
-        results.push(session_call(mut s, call))
-        s.steps.push(call.name.clone())
+    for i in 0..reply.calls.len() {
+        let call = reply.calls[i]
+        if i >= CALL_LIMIT {
+            results.push("Error: not run. Send at most $CALL_LIMIT calls at once.")
+            clean = false
+            continue
+        }
+        if call.name == "read" || call.name == "run" {
+            std.sys.Stdio.eprintln("> ${call.name}")
+            s.steps.push(call.name.clone())
+        }
+        let step = session_call(mut s, call)
+        if step.state == .Failed || step.state == .Repeated { clean = false }
+        if step.state != .Repeated { repeated = false }
+        answer = if step.state == .Applied { session_answer(call, step.text) } else { "" }
+        results.push(step.text.clone())
+    }
+    if clean && !answer.is_empty() { return .Some(.Answered { text: move answer }) }
+    s.turns += 1
+    if s.edits > before {
+        s.idle = 0
+        s.repeats = 0
+    } else {
+        s.idle += 1
+        if repeated { s.repeats += 1 }
+    }
+    if s.repeats >= REPEAT_LIMIT { return .Some(.Stopped { cause: "The assistant kept repeating the same step." }) }
+    if s.idle >= IDLE_LIMIT { return .Some(.Stopped { cause: "The assistant made no change in $IDLE_LIMIT turns." }) }
+    if s.turns >= TURN_LIMIT { return .Some(.Stopped { cause: "The assistant used its $TURN_LIMIT turns without finishing." }) }
+    if s.idle + 1 == IDLE_LIMIT || s.turns + 1 == TURN_LIMIT {
+        results[results.len() - 1].push("\nThis is the last turn. Send one program that completes the request, with answer, or say in text what is missing.")
     }
     messages = continue_chat(messages, reply, results.view_of())
-    false
+    if s.studio && s.edits > before { assistant_preview(s) }
+    .None
 }
 
-priv fn assistant(mut s: Session, prompt: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { RemoteError, std.json.Bad } {
-    let url = remote_url()
-    let key = remote_key(url)?
-    let summary = if s.base.walls.is_empty() && !s.base.has_solids() { "" } else { s.base.outline_text() }
-    let messages = start_chat(prompt, summary)
-    for turn in 0..TURN_LIMIT {
-        if assistant_turn(mut s, mut messages, completion(key, url, chat_request(messages))?)? { return }
+priv fn assistant_preview(s: Session) needs { std.sys.Stdio } {
+    let offer = Offer {
+        base: s.digest.clone(), model: s.model.clone(), look: s.look.clone(),
+        steps: [step.clone() for step in s.steps], code: [code.clone() for code in s.code],
     }
-    fail .Rejected
+    let line = std.json.encode(offer)
+    if line.len() <= PREVIEW_LIMIT { std.sys.Stdio.eprintln("> preview $line") }
+}
+
+priv fn assistant_state(b: hemaform.Building) -> str {
+    let outline = b.outline_text()
+    if !b.walls.is_empty() || b.has_solids() { return outline }
+    outline.push("\nNothing is built yet.")
+    if !b.levels.is_empty() { outline.push(" Build on the level above; the command level would add a second storey.") }
+    outline
+}
+
+priv fn assistant(mut s: Session, prompt: str) -> Ending needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let cause = try {
+        let url = remote_url()
+        let key = remote_key(url)?
+        let messages = start_chat(prompt, assistant_state(s.base))
+        loop {
+            let ending = assistant_turn(mut s, mut messages, completion(key, url, chat_request(messages))?)
+            if move ending is .Some(found) { return found }
+        }
+    } catch {
+        RemoteError.MissingKey => "Put your DeepSeek key in ~/.config/hemaform/deepseek.key or set DEEPSEEK_API_KEY.",
+        RemoteError.InvalidKey | RemoteError.Authentication => "Check DEEPSEEK_API_KEY or the key in ~/.config/hemaform/deepseek.key.",
+        RemoteError.Transport => "DeepSeek connection failed. Check /usr/bin/curl and network access.",
+        RemoteError.RateLimited => "DeepSeek rate limit reached. Wait a moment and try again.",
+        RemoteError.Rejected => "DeepSeek did not accept the request. Check the account balance and the service status, then try again.",
+    }
+    .Failed { cause }
+}
+
+priv fn assistant_message(s: Session, ending: Ending, kept: bool) -> str {
+    let last = if s.problem.is_empty() { "" } else { " Last problem: ${s.problem}" }
+    match ending {
+        .Answered { text } => {
+            if !kept { return "$text\n\nNo changes proposed.$last" }
+            if last.is_empty() { text.clone() } else { "$text\n\nThe last program failed and is not in this proposal. ${s.problem}" }
+        },
+        .Stopped { cause } | .Failed { cause } => {
+            if kept { return "Partial proposal: part of the request may be missing. $cause$last\n\nReview what is here before accepting it, or ask for the rest." }
+            let example = if s.base.walls.is_empty() && !s.base.has_solids() { "one-storey house, two bedrooms, 90 m2" } else { "make the south windows 1.8 m wide" }
+            "No changes proposed. $cause$last\n\nSay which rooms, sizes or elements you want, for example: $example."
+        },
+    }
+}
+
+priv fn assistant_finish(move s: Session, ending: Ending, create: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let kept = s.changed || (!create && s.look.is_some())
+    if !kept && ending is .Failed { cause } {
+        std.sys.Stdio.eprintln(cause)
+        return 2
+    }
+    std.sys.Stdio.eprintln(std.json.encode(assistant_message(s, ending, kept)))
+    if !kept { return 1 }
+    let Session { model, look, steps, code, digest, .. } = move s
+    if create {
+        std.sys.Stdio.write_out(std.json.encode_pretty(model))?
+        return 0
+    }
+    let offer = Offer { base: move digest, model: move model, look: move look, steps: move steps, code: move code }
+    std.sys.Stdio.write_out(std.json.encode_pretty(offer))?
+    0
 }
 
 priv fn run_review(base: hemaform.Building, source: str, request: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -109,7 +277,8 @@ priv fn run_assistant(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, s
     let create = args[0] == "design" || args[0] == "layout"
     let defaults = agent_rules()
     let count: u64 = if create { 2 } else { 3 }
-    if args.len() != count || args[count - 1].is_empty() {
+    let studio = args[0] == "ask" && args.len() == 4 && args[3] == "--studio"
+    if (args.len() != count && !studio) || args[count - 1].is_empty() {
         std.sys.Stdio.eprintln("Usage: hemaform design PROMPT | layout JSON | ask FILE PROMPT | propose FILE JSON")
         return 2
     }
@@ -128,22 +297,8 @@ priv fn run_assistant(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, s
     }
     if args[0] == "propose" { return run_review(base, source, args[2])? }
     let session = assistant_session(move base, move defaults)
-    try { assistant(mut session, args[count - 1])? } catch {
-        RemoteError.MissingKey => { std.sys.Stdio.eprintln("Put your DeepSeek key in ~/.config/hemaform/deepseek.key or set DEEPSEEK_API_KEY."); return 2 },
-        RemoteError.InvalidKey | RemoteError.Authentication => { std.sys.Stdio.eprintln("Check DEEPSEEK_API_KEY or the key in ~/.config/hemaform/deepseek.key."); return 2 },
-        RemoteError.Transport => { std.sys.Stdio.eprintln("DeepSeek connection failed. Check /usr/bin/curl and network access."); return 2 },
-        RemoteError.RateLimited => { std.sys.Stdio.eprintln("DeepSeek rate limit reached."); return 2 },
-        RemoteError.Rejected => { std.sys.Stdio.eprintln("Request rejected or tool limit exceeded."); return 2 },
-        std.json.Bad { .. } => { std.sys.Stdio.eprintln("Incomplete assistant response."); return 2 },
-    }
-    if create {
-        if !session.changed { std.sys.Stdio.eprintln("No layout proposed."); return 1 }
-        std.sys.Stdio.write_out(std.json.encode_pretty(session.model))?
-        return 0
-    }
-    if !session.changed && session.look is .None { std.sys.Stdio.eprintln("No changes proposed."); return 1 }
-    let Session { model, look, steps, code, .. } = move session
-    let offer = Offer { base: hemaform.review_key(source), model: move model, look: move look, steps: move steps, code: move code }
-    std.sys.Stdio.write_out(std.json.encode_pretty(offer))?
-    0
+    session.digest = hemaform.review_key(source)
+    session.studio = studio
+    let ending = assistant(mut session, args[count - 1])
+    assistant_finish(move session, ending, create)?
 }

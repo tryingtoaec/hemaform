@@ -1,11 +1,5 @@
 namespace hf
 
-priv const RECORDED_READ: str = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"q\\\":\\\"walls()\\\"}\"}}]}}]}"
-
-priv const RECORDED_RUN: str = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":null,\"tool_calls\":[{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"run\",\"arguments\":\"{\\\"code\\\":\\\"for i in 0..3 { column i*2000,-900 }\\\"}\"}}]}}]}"
-
-priv const RECORDED_DONE: str = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"Three columns along the south.\"}}]}"
-
 priv fn assistant_test_house() -> hemaform.Building fails { hemaform.ProgramError } {
     let empty = design_empty()
     let done = empty.run_script("level 3000; rect 8000 6000", [])?
@@ -14,22 +8,202 @@ priv fn assistant_test_house() -> hemaform.Building fails { hemaform.ProgramErro
 }
 
 priv fn assistant_test_call(mut s: Session, name: str, arguments: str) -> str {
-    session_call(mut s, Call { id: "t", name: name.clone(), arguments: arguments.clone() })
+    session_call(mut s, Call { id: "t", name: name.clone(), arguments: arguments.clone() }).text.clone()
 }
 
-test "a recorded reply reads, runs and leaves the original model untouched" {
-    provide { std.sys.Host } {
-        let session = assistant_session(assistant_test_house()?, [])
-        let messages = start_chat("columns", "")
-        for body in [RECORDED_READ, RECORDED_RUN] {
-            assert !assistant_turn(mut session, mut messages, body)?
+priv fn assistant_test_tool(id: str, name: str, arguments: str) -> str {
+    "{\"id\":\"$id\",\"type\":\"function\",\"function\":{\"name\":\"$name\",\"arguments\":${std.json.encode(arguments.clone())}}}"
+}
+
+priv fn assistant_test_reply(calls: [str]) -> str {
+    let list = std.text.join([call.clone() for call in calls], ",")
+    "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":null,\"tool_calls\":[$list]}}]}"
+}
+
+priv fn assistant_test_run(code: str, answer: str) -> str {
+    let extra = if answer.is_empty() { "" } else { ",\"answer\":${std.json.encode(answer.clone())}" }
+    assistant_test_reply([assistant_test_tool("r", "run", "{\"code\":${std.json.encode(code.clone())}$extra}")])
+}
+
+priv fn assistant_test_read(query: str) -> str {
+    assistant_test_reply([assistant_test_tool("q", "read", "{\"q\":${std.json.encode(query.clone())}}")])
+}
+
+priv fn assistant_test_text(text: str) -> str {
+    "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":${std.json.encode(text.clone())}}}]}"
+}
+
+priv struct TestTalk { turns: u64, code: u8, message: str, model: Option<hemaform.Building> }
+
+priv fn assistant_test_talk(move base: hemaform.Building, studio: bool, bodies: [str]) -> TestTalk needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let session = assistant_session(move base, [])
+    session.studio = studio
+    let messages = start_chat("test", assistant_state(session.base))
+    let turns: u64 = 0
+    let ending = Ending.Failed { cause: "DeepSeek connection failed." }
+    for body in bodies {
+        turns += 1
+        let reached = assistant_turn(mut session, mut messages, body)
+        if move reached is .Some(found) {
+            ending = move found
+            break
         }
-        assert assistant_turn(mut session, mut messages, RECORDED_DONE)?
-        assert session.changed && session.code.len() == 1
-        assert session.base.members is .None
-        let .Some(columns) = session.model.members else { assert false; return }
-        assert columns.len() == 3
-        assert messages.contains("Ground") || messages.contains("wall")
+    }
+    let code = assistant_finish(move session, ending, false)?
+    let said = std.sys.Stdio.Capture.stderr_text()?
+    let last = ""
+    for line in said.lines() { if !line.starts_with("> ") { last = line.clone() } }
+    let message = if code == 2 { move last } else { std.json.decode<str>(last)? }
+    let out = std.sys.Stdio.Capture.stdout_text()?
+    let model: Option<hemaform.Building> = if out.is_empty() { .None } else { .Some(std.json.decode<Offer>(out)?.model.clone()) }
+    TestTalk { turns, code, message: move message, model: move model }
+}
+
+priv fn assistant_test_blank() -> hemaform.Building {
+    let b = design_empty()
+    b.levels.push(hemaform.Level { id: 1, elevation: 0, height: 2800 })
+    b
+}
+
+priv fn assistant_test_recipe(number: u64) -> str {
+    let code: Vec<str> = []
+    let inside = false
+    for line in SYSTEM_PROMPT.lines() {
+        if line.starts_with("${number + 1}. ") { break }
+        if inside { code.push(line.clone()) }
+        if line.starts_with("$number. ") { inside = true }
+    }
+    std.text.join(code, "\n")
+}
+
+test "the layouts taught to the assistant build furnished houses from a new project and an empty file" {
+    for number in [2u64, 3] {
+        for base in [design_empty(), assistant_test_blank()] {
+            provide { std.sys.Stdio.Capture } {
+                let done = assistant_test_talk(base.clone(), false, [assistant_test_run(assistant_test_recipe(number), "A furnished house.")])?
+                assert done.turns == 1 && done.code == 0
+                assert done.message.starts_with("A furnished house.\n\nMeasured in the model:\n- Level 1")
+                let .Some(model) = done.model else { assert false; return }
+                assert model.levels.len() == number - 1
+                assert !model.openings.is_empty() && model.objects.is_some()
+                assert model.stairs.is_some() == (number == 3)
+            }
+        }
+    }
+}
+
+test "the assistant is told that a new project is empty and already has a level" {
+    assert assistant_state(design_empty()).ends_with("Nothing is built yet.")
+    assert assistant_state(assistant_test_blank()).contains("would add a second storey")
+    assert !assistant_state(assistant_test_house()?).contains("Nothing is built")
+}
+
+test "reads and runs build the proposal and leave the original model untouched" {
+    provide { std.sys.Stdio.Capture } {
+        let base = assistant_test_house()?
+        let done = assistant_test_talk(base.clone(), false, [
+            assistant_test_read("walls()"), assistant_test_run("for i in 0..3 { column i*2000,-900 }", ""), assistant_test_text("Three columns along the south."),
+        ])?
+        assert done.turns == 3 && done.code == 0 && done.message == "Three columns along the south."
+        let .Some(model) = done.model else { assert false; return }
+        assert (model.members ?? []).len() == 3 && base.members is .None
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("> read\n> run\n\"")
+    }
+}
+
+test "repeating a failed program stops after three turns and says why" {
+    provide { std.sys.Stdio.Capture } {
+        let wrong = assistant_test_run("layout {rows:[{depth:3600, cuts:[]}]}", "Built a house.")
+        let bodies: Vec<str> = [wrong.clone() for _ in 0..24]
+        let done = assistant_test_talk(design_empty(), false, bodies.view_of())?
+        assert done.turns == 3 && done.code == 1 && done.model is .None
+        assert done.message.starts_with("No changes proposed. The assistant kept repeating the same step. Last problem: line 1: layout")
+        assert done.message.contains("two bedrooms")
+    }
+}
+
+test "different attempts without a change stop after six turns" {
+    provide { std.sys.Stdio.Capture } {
+        let bodies: Vec<str> = [assistant_test_read("el($i)") for i in 0..24u64]
+        let done = assistant_test_talk(assistant_test_house()?, false, bodies.view_of())?
+        assert done.turns == 6 && done.code == 1
+        assert done.message.starts_with("No changes proposed. The assistant made no change in 6 turns.")
+    }
+}
+
+test "steady progress keeps going up to twelve turns and is offered as partial" {
+    provide { std.sys.Stdio.Capture } {
+        let bodies: Vec<str> = [assistant_test_run("column ${i * 1000},-900", "") for i in 0..24u64]
+        let done = assistant_test_talk(assistant_test_house()?, false, bodies.view_of())?
+        assert done.turns == 12 && done.code == 0
+        assert done.message.starts_with("Partial proposal: part of the request may be missing. The assistant used its 12 turns")
+        let .Some(model) = done.model else { assert false; return }
+        assert (model.members ?? []).len() == 12
+    }
+}
+
+test "a change survives a later loop or a lost connection and is offered as partial" {
+    let column = assistant_test_run("column 0,-900", "")
+    let wrong = assistant_test_run("colum 2000,-900", "Two columns.")
+    for count in [4u64, 2] {
+        provide { std.sys.Stdio.Capture } {
+            let bodies: Vec<str> = [if i == 0 { column.clone() } else { wrong.clone() } for i in 0..count]
+            let done = assistant_test_talk(assistant_test_house()?, false, bodies.view_of())?
+            assert done.code == 0 && done.message.starts_with("Partial proposal:")
+            assert done.message.contains("Last problem: line 1:")
+            let .Some(model) = done.model else { assert false; return }
+            assert (model.members ?? []).len() == 1
+        }
+    }
+}
+
+test "a lost connection before any change is a plain error" {
+    provide { std.sys.Stdio.Capture } {
+        let done = assistant_test_talk(assistant_test_house()?, false, [assistant_test_read("walls()")])?
+        assert done.code == 2 && done.message == "DeepSeek connection failed." && done.model is .None
+    }
+}
+
+test "an applied program is not run twice" {
+    provide { std.sys.Stdio.Capture } {
+        let wider = assistant_test_run("set walls(south) height-=100", "")
+        let base = assistant_test_house()?
+        let once = base.run_script("set walls(south) height-=100", [])?
+        let done = assistant_test_talk(move base, false, [wider.clone(), assistant_test_run("column 0,-1900", ""), wider.clone(), assistant_test_text("Done.")])?
+        let .Some(model) = done.model else { assert false; return }
+        model.members = .None
+        assert std.json.encode(model) == std.json.encode(once.model)
+    }
+}
+
+test "a claim without a change says that nothing is proposed" {
+    provide { std.sys.Stdio.Capture } {
+        let done = assistant_test_talk(design_empty(), false, [assistant_test_text("I built the house.")])?
+        assert done.code == 1 && done.message == "I built the house.\n\nNo changes proposed."
+    }
+}
+
+test "an early answer waits when another call in the same turn failed" {
+    provide { std.sys.Stdio.Capture } {
+        let both = assistant_test_reply([
+            assistant_test_tool("a", "run", "{\"code\":\"colum 0,-900\"}"), assistant_test_tool("b", "run", "{\"code\":\"column 2000,-900\",\"answer\":\"Two columns.\"}"),
+        ])
+        let done = assistant_test_talk(assistant_test_house()?, false, [both.clone(), assistant_test_text("Only one column fits.")])?
+        assert done.turns == 2 && done.message == "Only one column fits."
+    }
+}
+
+test "Studio receives each unfinished change as one line and the terminal none" {
+    for studio in [true, false] {
+        provide { std.sys.Stdio.Capture } {
+            let _ = assistant_test_talk(assistant_test_house()?, studio, [
+                assistant_test_run("column 0,-900", ""), assistant_test_read("boxes()"), assistant_test_run("column 2000,-900", "Two columns."),
+            ])?
+            let shown: Vec<str> = []
+            for line in std.sys.Stdio.Capture.stderr_text()?.lines() { if line.starts_with("> preview ") { shown.push(line[10..line.len()].clone()) } }
+            assert shown.len() == if studio { 1 } else { 0 }
+            if studio { assert (std.json.decode<Offer>(shown[0])?.model.members ?? []).len() == 1 }
+        }
     }
 }
 
