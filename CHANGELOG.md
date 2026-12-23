@@ -19,7 +19,8 @@ The first release, for Linux on x86-64.
 
 ### Agents and scripts
 
-- Build groups of editable tower shells on shared levels. Each tower has its own stairs and roof.
+- Place furnished homes and tower groups at exact site coordinates. Towers share levels but have their own walls, stairs and roofs.
+- Read `check` to inspect rule findings on the current proposal before accepting it.
 - Follow-up requests include recent answers and outcomes. The assistant can check its work against the model and retry unfinished steps without repeating earlier edits.
 - Accepting a proposal reuses its preview. Saving after Undo or Redo keeps the file revision moving forward.
 
