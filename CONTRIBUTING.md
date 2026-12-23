@@ -197,7 +197,9 @@ Rows run south to north. Width includes two 250 mm outside walls. Depth is clear
 
 ## Review a change
 
-`ask` sends your prompt and an outline of the building to DeepSeek Flash. It needs `/usr/bin/curl` and `DEEPSEEK_API_KEY` in the environment. Never put the key in a command argument or project file. Each invocation allows up to 24 model calls. The model has the same `read` and `run` as an MCP client. It cannot save files: `ask` prints the proposed model and the programs that made it, which the Studio chat shows on the canvas. `HEMAFORM_ASSISTANT_URL` may point at a server on `http://127.0.0.1:` to replay recorded replies.
+Studio chat, `ask` and `design` need `/usr/bin/curl` and a DeepSeek key. Save just the key on one line in `~/.config/hemaform/deepseek.key` (or `$XDG_CONFIG_HOME/hemaform/deepseek.key`) with permissions `600`. Never put it in a command argument or project file. `DEEPSEEK_API_KEY` takes precedence. For local replays at `HEMAFORM_ASSISTANT_URL=http://127.0.0.1:…`, set a dummy key in the environment. Replays never read the key file.
+
+`ask` sends your prompt and an outline of the building to DeepSeek Flash. Each invocation allows up to 24 model calls. The model has the same `read` and `run` as an MCP client. It cannot save files: `ask` prints the proposed model and the programs that made it, which the Studio chat shows on the canvas.
 
 ```sh
 ./hemaform ask house.json "Make door 302 one metre wide" > offer.json
@@ -250,7 +252,7 @@ On Linux, right-click and middle drag need [blood#299](https://github.com/anomal
 
 Studio traces the 3D view on the GPU through wgpu and draws Shaded, Hidden line, Wireframe and X-ray there too. A short measurement at first launch picks Full, Balanced or Light quality, and machines without a usable GPU get a shaded CPU view with sun shadows and edges. Settings overrides the choice. Set `HEMAFORM_WATCHDOG=report.txt` to record every action that takes longer than 50 ms. `HEMAFORM_WALK=1 blood test apps/studio/walk_tests.blood --release --timeout=600` fails if a palette command does. It reads camera, finishes and weather from `NAME.scene.json` beside the model. It reloads the model when another program changes it, unless you have unsaved edits.
 
-AI chat runs `hemaform ask` from the same directory as Studio. Set `DEEPSEEK_API_KEY` before launch. Each message starts a separate request against the saved model. The proposal shows on the canvas: accept it, discard it, or keep its program as a procedure.
+AI chat runs `hemaform ask` from the same directory as Studio. Each message reads the key again and starts a separate request against the current model. The proposal shows on the canvas: accept it, discard it, or keep its program as a procedure.
 
 ## Studio code map
 
