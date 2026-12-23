@@ -92,7 +92,7 @@ To write a pack for another country, save a JSON file like this as `rules/NAME.j
 
 Take every limit from the official text and name the article. Leave out what you cannot measure or cannot read.
 
-- `check` is one of `RULE_CHECKS` in `pkg/hemaform/architecture/rules.blood`. `min` and `max` are in that check's unit: mm, m2, %, degrees or a count. A count with `max` 0 flags each offender.
+- `check` is one of `RULE_CHECKS` in `pkg/hemaform/architecture/rules/rules.blood`. `min` and `max` are in that check's unit: mm, m2, %, degrees or a count. A count with `max` 0 flags each offender.
 - `use` selects rooms, or openings with such a room on either side, by the ids in `room_use.blood`; join several with `|`.
 - `where` narrows further: `kind` (`entrance`, `exterior`, `interior`, `blind`, `upper_exterior`, `glazed`, `hinged`; `opening` makes `window_ratio` count every outside opening), `to` (the use on the other side of a door), `except` (uses to leave out), `level` (`ground`, `upper`), `scope` (`level` to count per storey), `having` (only storeys with that use), `per` (the second use of `room_per`, or the private uses of `room_through`), `min_width`, `min_height`, `min_area` (square centimetres), `max_sill`, `above` (height of the sill over the ground), `min_turn`, `max_through`. A count of openings of a minimum size is judged once an opening of that kind exists.
 - `where.guardable: true` accepts a guard or fixed lower panels up to the minimum sill height. `where.operable: true` excludes fully fixed openings. Opening sizes are overall dimensions, not measured clearances through an open sash.
@@ -103,7 +103,7 @@ Take every limit from the official text and name the article. Leave out what you
 
 A room has a use besides its name: bedroom, living room, kitchen, corridor and so on. Hemaform reads it from the name in English or Spanish ("Bedroom 2", "Dormitorio") until you choose one in the room's card or write `room "Sala" 2000,2000 use=study`. IFC files carry it as a classification reference on each space, and files from other tools are read back the same way.
 
-The codes are from the Spaces/locations table of [Uniclass](https://uniclass.thenbs.com/), © NBS, [CC BY-ND 4.0](https://creativecommons.org/licenses/by-nd/4.0/). The list is in `pkg/hemaform/architecture/room_use.blood`. Uniclass was chosen because its licence allows use in any product without fees and it covers dwellings room by room; IFC itself defines no room uses and OmniClass is licensed commercially.
+The codes are from the Spaces/locations table of [Uniclass](https://uniclass.thenbs.com/), © NBS, [CC BY-ND 4.0](https://creativecommons.org/licenses/by-nd/4.0/). The list is in `pkg/hemaform/architecture/elements/room_use.blood`. Uniclass was chosen because its licence allows use in any product without fees and it covers dwellings room by room; IFC itself defines no room uses and OmniClass is licensed commercially.
 
 ## Exchange and schedules
 
@@ -325,7 +325,7 @@ Settings has keyboard presets (Hemaform, Revit, Archicad, AutoCAD, SketchUp, Ble
 
 On Linux, right-click and middle drag need [blood#299](https://github.com/anomalyco/blood/pull/299). Until it is released, use the Edit menu and P to pan.
 
-Studio traces the 3D view on the GPU through wgpu and draws Shaded, Hidden line, Wireframe and X-ray there too. A short measurement at first launch picks Full, Balanced or Light quality, and machines without a usable GPU get a shaded CPU view with sun shadows and edges. Settings overrides the choice. Set `HEMAFORM_WATCHDOG=report.txt` to record every action that takes longer than 50 ms. `HEMAFORM_WALK=1 blood test apps/studio/walk_tests.blood --release --timeout=600` fails if a palette command does. It reads camera, finishes and weather from `NAME.scene.json` beside the model. It reloads the model when another program changes it, unless you have unsaved edits.
+Studio traces the 3D view on the GPU through wgpu and draws Shaded, Hidden line, Wireframe and X-ray there too. A short measurement at first launch picks Full, Balanced or Light quality, and machines without a usable GPU get a shaded CPU view with sun shadows and edges. Settings overrides the choice. Set `HEMAFORM_WATCHDOG=report.txt` to record every action that takes longer than 50 ms. `HEMAFORM_WALK=1 blood test apps/studio/app/walk_tests.blood --release --timeout=600` fails if a palette command does. It reads camera, finishes and weather from `NAME.scene.json` beside the model. It reloads the model when another program changes it, unless you have unsaved edits.
 
 Full and Balanced can render still views at display resolution up to 2,560 pixels wide. Balanced takes half as many samples. During navigation the image can be softer; let the camera settle to judge sharpness.
 
@@ -334,6 +334,8 @@ AI chat runs `hemaform ask` from the same directory as Studio. Each message read
 Studio can show intermediate changes while DeepSeek continues working. Stop removes the temporary preview. When the assistant declares a target floor count, Hemaform checks for walls, slabs and stairs between storeys. Review the final proposal on the canvas, then accept or dismiss it.
 
 ## Studio code map
+
+Folders group files only: they share their package's namespace and need no manifest. Studio keeps `main.blood` and `state.blood` at the top, then `app` (process, remote control, packaging), `commands` (palette, keys, menus, help), `ui` (chrome and widgets), `document` (edits, history, selection), `tools`, `direct` (handles and push and pull), `views`, `render`, `panels` and `files`. `pkg/hemaform/architecture` has `model` (the saved building and edits to it), `elements` (one kind of thing each), `edit`, `rules`, `drawing`, `plates` (presentation sheets), `exchange`, `program` and `work`. Tests sit beside their subject.
 
 `Studio` in `apps/studio/state.blood` is a set of owned modules. `main.blood` routes each message to one of them. A change to the building is recorded with `commit` and a live preview calls `touch`, both in `document.blood`.
 
@@ -395,7 +397,7 @@ done
     mkdir -p pkg/trace/lib
     cp pkg/ui/lib/libwgpu_native.a pkg/trace/lib/
     blood pkg lock
-    blood test apps/studio/*_tests.blood
+    blood test apps/studio/*/*_tests.blood
     blood build studio.main -o studio
 )
 cp "$dir/studio" ./studio
