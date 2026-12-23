@@ -1,5 +1,17 @@
 namespace studio
 
+pub struct Properties { field: str = "", at: u64 = 0 }
+
+pub enum PropertyEvent {
+    Drop { field: str },
+    Pick { field: str, value: str },
+    Set { field: str, on: bool },
+    Preset { preset: Preset },
+    Reset { id: u64, name: str },
+    AutoType,
+    ToolFamily { name: str },
+}
+
 priv const INSPECTOR_WIDTH: f32 = 288.0
 priv const INSPECTOR_PAD: f32 = 16.0
 priv const INSPECTOR_ROW: f32 = 28.0
@@ -22,6 +34,7 @@ priv struct InspectorStyles {
     heading: ui.StyleId,
     unit: ui.StyleId,
     meta: ui.StyleId,
+    warning: ui.StyleId,
     accent: ui.StyleId,
     rule: ui.StyleId,
     stepper: ui.StyleId,
@@ -100,6 +113,7 @@ priv fn inspector_styles(mut v: ui.View<Msg>) -> InspectorStyles {
         heading: inspector_text(mut v, TYPE_CAPTION, ui.FACE_SEMIBOLD, INK_SOFT),
         unit: inspector_text(mut v, TYPE_CAPTION, ui.FACE_REGULAR, INK_FAINT),
         meta: inspector_text(mut v, TYPE_CAPTION, ui.FACE_TABULAR_MONO, INK_SOFT),
+        warning: inspector_text(mut v, TYPE_CAPTION, ui.FACE_REGULAR, ACCENT_INK),
         accent: inspector_fill(mut v, PAINT_EDGE, 1.0),
         rule: inspector_fill(mut v, PAINT_LINE, 0.0),
         stepper: inspector_button(mut v, PAINT_RAISED, PAINT_HOVER, PAINT_RAISED, INK_SOFT, .Center, ui.FACE_MEDIUM),
@@ -163,20 +177,6 @@ priv fn wall_angle(w: hemaform.AngledWall) -> str {
     inspector_degrees((w.y2 - w.y).to_f64().atan2((w.x2 - w.x).to_f64()))
 }
 
-priv fn roof_pitch(r: hemaform.PitchedRoof) -> str {
-    let inner = ((if r.along_y { r.width } else { r.depth }) - 2 * r.overhang).to_f64()
-    inspector_degrees(r.rise.to_f64().atan2(if r.kind == "shed" { inner } else { inner * 0.5 }))
-}
-
-priv fn roof_title(kind: str) -> str {
-    match kind {
-        "gable" => "Gable roof",
-        "hip" => "Hip roof",
-        "shed" => "Shed roof",
-        _ => "Pitched roof",
-    }
-}
-
 priv fn slab_square_metres(s: Studio, id: u64) -> str {
     try {
         let found = s.doc.building.slab_quantities(s.doc.blocks.view_of(), s.doc.solids.view_of(), id)?
@@ -184,24 +184,18 @@ priv fn slab_square_metres(s: Studio, id: u64) -> str {
     } catch { _ => "?" }
 }
 
-priv fn element_fields(element: hemaform.Element) -> Vec<Field> {
-    [Field { group: f.group.clone(), field: f.name.clone(), label: f.label.clone(), value: f.number } for f in element.card_numbers()]
+priv fn element_fields(b: hemaform.Building, element: hemaform.Element) -> Vec<Field> {
+    [Field { group: f.group.clone(), field: f.name.clone(), label: f.label.clone(), value: f.number } for f in b.element_schema(element) if f.grid]
 }
 
 priv fn field_value(b: hemaform.Building, id: u64, field: str) -> Option<i64> {
     let .Some(element) = b.element(id) else { return .None }
-    for f in element_fields(element) { if f.field == field { return .Some(f.value) } }
+    for f in element_fields(b, element) { if f.field == field { return .Some(f.value) } }
     .None
 }
 
-priv fn field_group(b: hemaform.Building, id: u64, field: str) -> str {
-    let .Some(element) = b.element(id) else { return "" }
-    for f in element_fields(element) { if f.field == field { return f.group.clone() } }
-    ""
-}
-
 priv fn field_unit(field: str) -> Unit {
-    if field == "angle" { .Degrees } else if field == "risers" { .Count } else { .Length }
+    if field == "angle" { .Degrees } else if field == "risers" || field == "turn" { .Count } else { .Length }
 }
 
 priv fn field_text(field: str, value: i64) -> str {
@@ -225,7 +219,7 @@ priv fn common_fields(b: hemaform.Building, ids: [u64]) -> Vec<Common> {
     for p in b.placed() {
         if !wanted.contains(p.element.id()) { continue }
         total += 1
-        for f in element_fields(p.element) {
+        for f in element_fields(b, p.element) {
             for k in 0..COMMON_FIELDS.len() {
                 if f.field != COMMON_FIELDS[k] { continue }
                 if seen[k] == 0 {
@@ -365,17 +359,10 @@ priv fn calc_value(text: str, unit: Unit, current: Option<i64>) -> Option<i64> {
     .Some(value.round().to_i64())
 }
 
-priv fn field_put(mut s: Studio, id: u64, field: str, value: i64) -> str {
-    let done = try {
-        if id == 0 { set_common(mut s, field, value)? } else { adjust(mut s, id, field, value)? }
-    }
-    if done is .Err(e) { std.text.lower(problem(s.doc.building, e)) } else { "" }
-}
-
 priv fn field_title(b: hemaform.Building, id: u64, field: str) -> str {
     let target = if id == 0 { 0u64 } else { id }
     if b.element(target) is .Some(element) {
-        for f in element_fields(element) { if f.field == field { return std.text.lower(f.label) } }
+        for f in element_fields(b, element) { if f.field == field { return std.text.lower(f.label) } }
     }
     field.clone()
 }
@@ -481,38 +468,33 @@ priv fn browser_apply(mut s: Studio) -> () fails { hemaform.BuildingError } {
             clear_input(mut s)
             name_put(mut s, id, draft)
         },
-        .Setting { id, name } => {
-            let problem = component_value(mut s, id, name, draft)
-            if problem == "" {
-                clear_input(mut s)
-            } else {
-                s.notices.text = "Cannot set $name: $problem"
-                s.browser.target = .Some(Target.Setting { id, name: name.clone() })
-                s.browser.input.select_all()
-            }
-        },
         .TypeSize => type_typed(mut s, draft),
         .Value { id, field } => {
-            if param_typed(mut s, id, field, draft) {
+            let ids: Vec<u64> = if id == 0 { selection(s) } else { [id] }
+            let .Some(f) = property_named(s.doc.building.properties(ids.view_of()).view_of(), field) else {
                 clear_input(mut s)
                 return
             }
-            let current: Option<i64> = if id != 0 { field_value(s.doc.building, id, field) } else {
-                let found: Option<i64> = .None
-                for common in common_fields(s.doc.building, selection(s).view_of()) { if common.field == field { found = common.value } }
-                found
-            }
-            let .Some(value) = calc_value(draft, field_unit(field), current) else {
-                s.notices.text = if current is .None && draft.starts_with("+") { "Type one value for mixed fields" } else { "Not a number: $draft" }
-                s.browser.target = .Some(Target.Value { id, field: field.clone() })
-                s.browser.input.select_all()
+            if f.kind != .Text && param_typed(mut s, id, field, draft) {
+                clear_input(mut s)
                 return
             }
-            let problem = field_put(mut s, id, field, value)
+            let value: hemaform.FieldValue = if f.kind == .Text { .Word(std.text.trim(draft).clone()) } else {
+                let current: Option<i64> = if f.mixed { .None } else { .Some(f.number) }
+                let .Some(number) = calc_value(draft, kind_unit(f.kind), current) else {
+                    s.notices.text = if current is .None && draft.starts_with("+") { "Type one value for mixed fields" } else { "Not a number: $draft" }
+                    s.browser.target = .Some(Target.Value { id, field: field.clone() })
+                    s.browser.input.select_all()
+                    return
+                }
+                .Number(number)
+            }
+            let to: str = if value is .Number(n) { " to ${field_text(field, n)}" } else { "" }
+            let problem = property_write(mut s, ids.view_of(), field, value)
             if problem == "" {
                 clear_input(mut s)
             } else {
-                s.notices.text = "Cannot set ${field_title(s.doc.building, id, field)} to ${field_text(field, value)}: $problem"
+                s.notices.text = "Cannot set ${std.text.lower(f.label)}$to: $problem"
                 s.browser.target = .Some(Target.Value { id, field: field.clone() })
                 s.browser.input.select_all()
             }
@@ -523,7 +505,6 @@ priv fn browser_apply(mut s: Studio) -> () fails { hemaform.BuildingError } {
 priv struct Spot { id: u64, field: str }
 
 priv fn browser_spots(s: Studio, id: u64) -> Vec<Spot> {
-    if id == 0 { return [Spot { id, field: f.field.clone() } for f in common_fields(s.doc.building, selection(s).view_of())] }
     let out: Vec<Spot> = []
     for level in s.doc.building.levels {
         if level.id != id || s.cam.selected != 0 { continue }
@@ -534,10 +515,17 @@ priv fn browser_spots(s: Studio, id: u64) -> Vec<Spot> {
         }
         return out
     }
-    if s.doc.building.element(id) is .Some(element) {
-        for f in element_fields(element) { out.push(Spot { id, field: f.field.clone() }) }
+    let ids: Vec<u64> = if id == 0 { selection(s) } else { [id] }
+    let renamed = id != 0 && !(s.doc.building.element(id) is .Some(.Axis(_)))
+    for f in s.doc.building.properties(ids.view_of()) {
+        if property_typed(f) && !(renamed && f.name == "name") { out.push(Spot { id, field: f.name.clone() }) }
     }
     out
+}
+
+priv fn field_put(mut s: Studio, id: u64, field: str, value: i64) -> str {
+    let ids: Vec<u64> = if id == 0 { selection(s) } else { [id] }
+    property_write(mut s, ids.view_of(), field, .Number(value))
 }
 
 priv fn browser_next(mut s: Studio, back: bool, mut cmds: ui.Cmds<Msg>) -> () fails { hemaform.BuildingError } {
@@ -558,12 +546,11 @@ priv fn browser_next(mut s: Studio, back: bool, mut cmds: ui.Cmds<Msg>) -> () fa
     let next = if back { (at + spots.len() - 1) % spots.len() } else { (at + 1) % spots.len() }
     let target_id = spots[next].id
     let name = spots[next].field.clone()
-    let value: Option<i64> = if target_id != 0 { field_value(s.doc.building, target_id, name) } else {
-        let found: Option<i64> = .None
-        for common in common_fields(s.doc.building, selection(s).view_of()) { if common.field == name { found = common.value } }
-        found
+    let ids: Vec<u64> = if target_id == 0 { selection(s) } else { [target_id] }
+    let shown: str = match property_named(s.doc.building.properties(ids.view_of()).view_of(), name) {
+        .Some(f) => if f.mixed { "" } else if f.kind == .Text { f.word.clone() } else { field_text(name, f.number) },
+        .None => "",
     }
-    let shown = if value is .Some(n) { field_text(name, n) } else { "" }
     browser_begin(mut s, Target.Value { id: target_id, field: move name }, move shown, mut cmds)
 }
 
@@ -729,7 +716,7 @@ priv fn match_apply(mut s: Studio, source: u64, move targets: Vec<u64>) -> () fa
     let .Some(from) = s.doc.building.element(source) else { return }
     let wanted: Map<u64, bool> = Map.new()
     for id in targets { wanted.insert(id, true) }
-    let values: Vec<Field> = [Field { group: "", field: f.field.clone(), label: "", value: f.value } for f in element_fields(from) if match_carries(from, f.field)]
+    let values: Vec<Field> = [Field { group: "", field: f.field.clone(), label: "", value: f.value } for f in element_fields(s.doc.building, from) if match_carries(from, f.field)]
     let before: Vec<hemaform.Placed> = []
     let after: Vec<hemaform.Placed> = []
     let nudges: Vec<Nudge> = []
@@ -782,12 +769,6 @@ priv fn inspector_editing(s: Studio, id: u64, field: str) -> bool {
     false
 }
 
-priv fn inspector_setting(s: Studio, id: u64, name: str) -> bool {
-    if s.chrome.editing != "browser" { return false }
-    if s.browser.target is .Some(target) && target is .Setting { id: at, name: held } { return at == id && held == name }
-    false
-}
-
 priv fn inspector_renaming(s: Studio, id: u64) -> bool {
     if s.chrome.editing != "browser" { return false }
     if s.browser.target is .Some(target) && target is .Rename { id: at } { return at == id }
@@ -817,13 +798,6 @@ priv fn inspector_number(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, id
     v.on_drag { e => Option.Some(Msg.BrowserEvent { event: .Scrub { id, field: field.clone(), value: start, event: e } }) }
 }
 
-priv fn inspector_cell(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, id: u64, field: str, label: str, value: Option<i64>) {
-    v.row_at(field, id, ui.Box { h: .Fixed { pt: INSPECTOR_CELL }, gap: 2.0, align: .Center, style: st.segments, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-        v.text_box("label", label, .Fixed { pt: INSPECTOR_LABEL }, .Hug, st.unit)
-        inspector_number(s, mut v, st, id, field, label, value)
-    }
-}
-
 priv fn inspector_heading(mut v: ui.View<Msg>, st: InspectorStyles, key: str, title: str, unit: str) {
     v.row(key, ui.Box { h: .Fixed { pt: 20.0 }, align: .Center }) { mut v =>
         v.text_box("title", title, .Fill, .Hug, st.heading)
@@ -831,20 +805,12 @@ priv fn inspector_heading(mut v: ui.View<Msg>, st: InspectorStyles, key: str, ti
     }
 }
 
-priv fn inspector_fields(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, id: u64, fields: [Field]) {
-    let cols: [ui.GridTrack; 2] = [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]
-    let from: u64 = 0
-    while from < fields.len() {
-        let group = fields[from].group.clone()
-        let to = from
-        while to < fields.len() && fields[to].group == group { to += 1 }
-        inspector_heading(mut v, st, "head-$group", group, if group == "Flight" { "" } else { "mm" })
-        v.grid(group, ui.Box { h: .Hug, gap: 4.0 }, cols) { mut v =>
-            for i in from..to {
-                inspector_cell(s, mut v, st, id, fields[i].field, fields[i].label, .Some(fields[i].value))
-            }
-        }
-        from = to
+priv fn roof_title(kind: str) -> str {
+    match kind {
+        "gable" => "Gable roof",
+        "hip" => "Hip roof",
+        "shed" => "Shed roof",
+        _ => "Pitched roof",
     }
 }
 
@@ -917,24 +883,6 @@ priv fn inspector_types(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles) {
     }
 }
 
-priv fn inspector_pitched(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles) {
-    let .Some(roofs) = s.doc.building.pitched else { return }
-    for r in roofs {
-        if r.id != s.cam.selected { continue }
-        v.row("kinds", ui.Box { style: st.segments, h: .Hug, gap: 2.0, pad: ui.Insets.all(2.0) }) { mut v =>
-            for (kind, title) in [("gable", "Gable"), ("hip", "Hip"), ("shed", "Shed")] {
-                let style = if r.kind == kind { st.segment_on } else { st.segment }
-                v.button_box(kind, title, .Fill, .Fixed { pt: 22.0 }, style, Msg.Build(.Reshape { id: r.id, kind: kind.clone() }))
-            }
-        }
-    }
-}
-
-priv fn card_word(fields: [hemaform.CardField], name: str) -> str {
-    for f in fields { if f.name == name { return f.word.clone() } }
-    ""
-}
-
 priv fn shape_set(mut s: Studio, id: u64, what: str, value: str) -> () fails { hemaform.BuildingError } {
     let .Some(element) = s.doc.building.element(id) else { return }
     let next: hemaform.Element = match element {
@@ -952,69 +900,6 @@ priv fn shape_set(mut s: Studio, id: u64, what: str, value: str) -> () fails { h
     if problem != "" { s.notices.text = "Cannot change the shape: $problem" }
 }
 
-priv fn inspector_choice(mut v: ui.View<Msg>, st: InspectorStyles, id: u64, what: str, choices: [(str, str)], current: str) {
-    v.row(what, ui.Box { style: st.segments, h: .Hug, gap: 2.0, pad: ui.Insets.all(2.0) }) { mut v =>
-        for (value, title) in choices {
-            let style = if current == value { st.segment_on } else { st.segment }
-            v.button_box(value, title, .Fill, .Fixed { pt: 22.0 }, style, .BrowserEvent(.Shape { id, what: what.clone(), value: value.clone() }))
-        }
-    }
-}
-
-priv fn browser_across(b: hemaform.Building, host: u64) -> (str, str) {
-    for w in b.walls { if w.id == host && w.vertical { return ("East", "West") } }
-    ("North", "South")
-}
-
-priv fn inspector_shape(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, element: hemaform.Element) {
-    match element {
-        .Wall(_) | .Angled(_) | .Plate(_) | .Outline(_) | .Pitched(_) => {
-            inspector_heading(mut v, st, "head-assembly", "Type", "")
-            v.row("assembly-edit", ui.Box { h: .Fixed { pt: 24.0 }, gap: 4.0 }) { mut v =>
-                inspector_link(mut v, st, "assemblies", if element is .Wall(_) || element is .Angled(_) { "Type, height and curve…" } else { "Choose layers…" }, false, .AssemblyEvent { event: .Open })
-            }
-        },
-        .Opening(a) => {
-            family_inspector(s, mut v, st, a)
-            if a.sill > 0 {
-                let on = a.guarded == .Some(true)
-                v.row("guarded", ui.Box { h: .Fixed { pt: 28.0 } }) { mut v =>
-                    inspector_link(mut v, st, "guarded", "Fixed glass or guard at the sill", on, .Adjust { id: a.id, field: "guarded", value: if on { 0 } else { 1 } })
-                }
-            }
-            if a.sill != 0 || s.doc.building.typed(a) is .Some(_) { return }
-            let fields = s.doc.building.card_fields(a.id)
-            inspector_heading(mut v, st, "head-door", "Door style", "")
-            inspector_choice(mut v, st, a.id, "kind", [("auto", "Auto"), ("swing", "Swing"), ("sliding", "Slide"), ("double", "Double")], card_word(fields.view_of(), "style"))
-            if a.sliding() { return }
-            let held = card_word(fields.view_of(), "swing")
-            let side = if held == "north" || held == "east" { "north" } else if held == "auto" { "auto" } else { "south" }
-            let across = browser_across(s.doc.building, a.host)
-            inspector_choice(mut v, st, a.id, "swing", [("auto", "Auto side"), ("north", across.0), ("south", across.1)], side)
-            if !a.double() {
-                inspector_choice(mut v, st, a.id, "hinge", [("near", "Near hinge"), ("far", "Far hinge")], card_word(fields.view_of(), "hinge"))
-            }
-        },
-        .Stair(a) => {
-            let shape = card_word(s.doc.building.card_fields(a.id).view_of(), "shape")
-            inspector_heading(mut v, st, "head-stair", "Stair shape", "")
-            inspector_choice(mut v, st, a.id, "shape", [("straight", "Straight"), ("l", "L"), ("u", "U")], shape)
-            v.row("turning", ui.Box { h: .Fixed { pt: 24.0 }, gap: 4.0 }) { mut v =>
-                inspector_link(mut v, st, "turns", "Turn 90°", false, .BrowserEvent(.Shape { id: a.id, what: "turns", value: "" }))
-                inspector_link(mut v, st, "mirrored", "Mirrored", a.mirrored ?? false, .BrowserEvent(.Shape { id: a.id, what: "mirrored", value: "" }))
-                inspector_link(mut v, st, "rails", "Rails", a.rails ?? false, .BrowserEvent(.Shape { id: a.id, what: "rails", value: "" }))
-            }
-            for level in s.doc.building.levels {
-                if level.id != a.upper { continue }
-                for base in s.doc.building.levels {
-                    if base.id == a.level { v.text("readout", a.readout(level.elevation - base.elevation), st.context) }
-                }
-            }
-        },
-        _ => {},
-    }
-}
-
 priv fn inspector_context(s: Studio, element: hemaform.Element, item: Listed, index: BrowserIndex) -> str {
     let level = ""
     for entry in index.levels { if entry.id == item.level { level = entry.name.clone() } }
@@ -1024,9 +909,9 @@ priv fn inspector_context(s: Studio, element: hemaform.Element, item: Listed, in
         .Opening(a) => "$level  ·  in wall #${a.host}",
         .Plate(p) => "$level  ·  ${slab_square_metres(s, p.id)} m²",
         .Outline(p) => "$level  ·  ${slab_square_metres(s, p.id)} m²  ·  ${p.points.len()} points",
-        .Pitched(r) => "$level  ·  pitch ${roof_pitch(r)}°",
+        .Pitched(r) => "$level  ·  pitch ${inspector_tenths(r.pitch())}°",
         .Stair(a) => "$level  ·  ${a.risers} risers",
-        .Item(it) => "$level  ·  ${it.width} × ${it.depth} × ${it.height} mm${if it.component is .None { "  ·  edit in Library" } else { "" }}",
+        .Item(_) => level,
         .Member(_) | .Level(_) => level,
         .Axis(a) => "Grid axis ${a.name}",
     }
@@ -1046,16 +931,13 @@ priv fn inspector_element(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, i
             inspector_link(mut v, st, "delete", "Delete level", s.browser.doomed == id, .BrowserEvent(.DropLevel(id)))
         }
         if s.browser.doomed == id { inspector_confirm(s, mut v, st, index, id) }
-        let fields = element_fields(element)
-        inspector_fields(s, mut v, st, id, fields.view_of())
+        property_fields(s, mut v, st, [id])
         return
     }
     if element is .Axis(a) {
-        let length = std.f32.hypot((a.x2 - a.x).to_f32(), (a.y2 - a.y).to_f32()).round().to_i64()
-        inspector_header(s, mut v, st, 0, "Axis ${a.name}", "#$id", "Grid axis  ·  $length mm")
+        inspector_header(s, mut v, st, 0, "Axis ${a.name}", "#$id", "Grid axis")
         v.row("actions", ui.Box { h: .Fixed { pt: HIT } }) { mut v => inspector_action(mut v, "delete", .Trash, "Delete axis", false, .DeleteSelection) }
-        let fields = element_fields(element)
-        inspector_fields(s, mut v, st, id, fields.view_of())
+        property_fields(s, mut v, st, [id])
         return
     }
     let .Some(at) = index.at.lookup(id) else {
@@ -1063,22 +945,31 @@ priv fn inspector_element(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, i
         return
     }
     let item = index.items[at]
-    let open = card_detail(s)
-    inspector_header(s, mut v, st, id, item.name, "#$id", if open || !(element is .Item(_)) { inspector_context(s, element, item, index) } else { "" })
+    inspector_header(s, mut v, st, id, item.name, "#$id", inspector_context(s, element, item, index))
     inspector_made(s, mut v, st, id)
-    let _ = card_section(s, mut v, st, SECTION_MORE, "All properties", "", false)
-    if !open {
-        card_values(s, mut v, st, id, element)
-        return
-    }
-    if !bar_home(s) { inspector_actions(s, mut v) }
-    inspector_pitched(s, mut v, st)
+    property_fields(s, mut v, st, [id])
     if element is .Item(placed) { component_inspector(s, mut v, st, placed) }
-    let fields = element_fields(element)
-    inspector_fields(s, mut v, st, id, fields.view_of())
-    param_inspector(s, mut v, st, id, fields.view_of())
-    inspector_shape(s, mut v, st, element)
-    inspector_extras(s, mut v, st)
+    let numbers = element_fields(s.doc.building, element)
+    param_inspector(s, mut v, st, id, numbers.view_of())
+    if !bar_home(s) { inspector_actions(s, mut v) }
+    if card_section(s, mut v, st, SECTION_SIMILAR, "Select similar", "", false) { inspector_types(s, mut v, st) }
+}
+
+priv fn inspector_many(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, index: BrowserIndex, ids: [u64]) {
+    let counts: Vec<u64> = [0u64 for _ in 0..CATEGORIES.len()]
+    for id in ids {
+        if index.at.lookup(id) is .Some(i) { counts[category_code(index.items[i].kind)] += 1 }
+    }
+    let parts: str = ""
+    for code in 0..CATEGORIES.len() {
+        if counts[code] == 0 { continue }
+        if parts != "" { parts.push("  ·  ") }
+        parts.push("${counts[code]} ${category_noun(CATEGORIES[code], counts[code])}")
+    }
+    inspector_header(s, mut v, st, 0, "${ids.len()} selected", "", parts)
+    property_fields(s, mut v, st, ids)
+    if !bar_home(s) { inspector_actions(s, mut v) }
+    if card_section(s, mut v, st, SECTION_SIMILAR, "Select similar", "", false) { inspector_types(s, mut v, st) }
 }
 
 priv fn inspector_room_use(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, note: hemaform.Note) {
@@ -1112,121 +1003,339 @@ priv fn inspector_made(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, id: 
     }
 }
 
-priv fn inspector_extras(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles) {
-    let picked = selection(s)
-    let takes = false
-    for i in 0..std.num.min(picked.len(), 64) { if finish_host(s.doc.building, picked[i]) { takes = true } }
-    if takes && card_section(s, mut v, st, SECTION_MATERIAL, "Material", "", true) { finish_picker(s, mut v) }
-    if card_section(s, mut v, st, SECTION_SIMILAR, "Select similar", "", false) { inspector_types(s, mut v, st) }
+priv fn kind_unit(kind: hemaform.FieldKind) -> Unit {
+    match kind { .Angle => .Degrees, .Count => .Count, _ => .Length }
 }
 
-priv fn inspector_many(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, index: BrowserIndex, ids: [u64]) {
-    let counts: Vec<u64> = [0u64 for _ in 0..CATEGORIES.len()]
+priv fn property_text(f: hemaform.CardField) -> str {
+    if f.mixed { return "Varies" }
+    match f.kind {
+        .Length => "${f.number}",
+        .Angle => "${field_text("angle", f.number)}°",
+        .Count => "${f.number}",
+        .Flag => if f.number != 0 { "Yes" } else { "No" },
+        .Choice | .Text => if f.listed || !f.choices.is_empty() { hemaform.choice_title(f.name, f.word) } else { f.word.clone() },
+    }
+}
+
+priv fn property_named(fields: [hemaform.CardField], name: str) -> Option<hemaform.CardField> {
+    for f in fields { if f.name == name { return .Some(f.clone()) } }
+    .None
+}
+
+priv fn property_listed(f: hemaform.CardField) -> bool { f.listed || f.kind == .Choice }
+
+priv fn property_typed(f: hemaform.CardField) -> bool { !f.locked && !f.off && f.kind != .Flag && !property_listed(f) }
+
+priv fn property_choices(s: Studio, ids: [u64], name: str) -> Vec<str> {
+    let out = s.doc.building.field_choices(ids[0], name)
+    for i in 1..ids.len() {
+        if out.is_empty() { break }
+        let next = s.doc.building.field_choices(ids[i], name)
+        out.retain { c => next.contains(c) }
+    }
+    move out
+}
+
+priv fn property_target(s: Studio) -> Vec<u64> {
+    let ids = selection(s)
+    if ids.is_empty() && s.cam.selected != 0 { return [s.cam.selected] }
+    move ids
+}
+
+priv fn property_refusal(f: hemaform.CardField, value: hemaform.FieldValue) -> str {
+    let .Number(v) = value else { return "" }
+    let under = f.low != 0 && v < f.low
+    let over = f.high != 0 && v > f.high
+    if !under && !over { return "" }
+    if f.high == 0 { "${f.low} mm or more" } else { "${f.low} to ${f.high} mm" }
+}
+
+priv fn property_write(mut s: Studio, ids: [u64], name: str, value: hemaform.FieldValue) -> str {
+    if ids.is_empty() { return "nothing is selected" }
+    let .Some(f) = property_named(s.doc.building.properties(ids).view_of(), name) else { return "it does not apply to this selection" }
+    if f.locked { return "it is read-only" }
+    let refusal = property_refusal(f, value)
+    if refusal != "" { return refusal }
+    let done = try {
+        match value {
+            .Number(v) => {
+                if f.grid && ids.len() == 1 {
+                    adjust(mut s, ids[0], name, v)?
+                    return ""
+                }
+                if f.grid && name == "thickness" {
+                    set_common(mut s, name, v)?
+                    return ""
+                }
+                if ids.len() == 1 && property_stretch(mut s, ids[0], name, v)? { return "" }
+            },
+            .Word(_) => {},
+        }
+        let next = s.doc.building.clone()
+        for id in ids {
+            let written = try next.set_field(id, name, value)
+            if written is .Err(e) { return std.text.lower(e.message) }
+        }
+        model_commit(mut s, move next)?
+    }
+    if done is .Err(e) { return std.text.lower(problem(s.doc.building, e)) }
+    s.notices.text = if name == "mark" && ids.any({ id => s.doc.building.mark_clash(id) }) { "Another type also has this mark" } else { "${f.label} changed" }
+    ""
+}
+
+priv fn property_stretch(mut s: Studio, id: u64, name: str, value: i64) -> bool fails { hemaform.BuildingError } {
+    if name != "span" && name != "angle" { return false }
+    let .Some(.Angled(wall)) = s.doc.building.element(id) else { return false }
+    if wall.bulge is .Some(_) { return false }
+    let (x2, y2) = if name == "span" { wall.stretched(value) } else { wall.turned(value) }
+    let changes: Vec<hemaform.Change> = []
+    for (field, to) in [("x2", x2), ("y2", y2)] {
+        if joint_changes(s.doc.building, id, field, to) is .Some(found) { for c in found { changes.push(c.clone()) } }
+    }
+    let previous: Vec<i64> = []
+    if !apply_changes(mut s, changes.view_of(), mut previous)? { return true }
+    commit(mut s, .Batch { changes: move changes, previous: move previous })
+    s.notices.text = "Wall ${if name == "span" { "length" } else { "angle" }} changed"
+    true
+}
+
+priv fn property_choose(mut s: Studio, field: str, value: str) {
+    let ids = property_target(s)
+    let problem = property_write(mut s, ids.view_of(), field, .Word(value.clone()))
+    if problem != "" { s.notices.text = "Cannot change it: $problem" }
+}
+
+priv fn property_family(s: Studio, ids: [u64]) -> Family {
+    let found: Family = .Empty
     for id in ids {
-        if index.at.lookup(id) is .Some(i) { counts[category_code(index.items[i].kind)] += 1 }
+        let family: Family = match s.doc.building.element(id) {
+            .Some(.Member(m)) => if m.kind == "column" { .Column } else if m.kind == "beam" { .Beam } else { .Empty },
+            .Some(.Stair(_)) => .Stair,
+            _ => .Empty,
+        }
+        if family == .Empty || (found != .Empty && family != found) { return .Empty }
+        found = family
     }
-    let parts: str = ""
-    for code in 0..CATEGORIES.len() {
-        if counts[code] == 0 { continue }
-        if parts != "" { parts.push("  ·  ") }
-        parts.push("${counts[code]} ${category_noun(CATEGORIES[code], counts[code])}")
-    }
-    let open = card_detail(s)
-    inspector_header(s, mut v, st, 0, "${ids.len()} selected", "", parts)
-    let _ = card_section(s, mut v, st, SECTION_MORE, "All properties", "", false)
-    let fields = common_fields(s.doc.building, ids)
-    if !open {
-        if !fields.is_empty() {
-            inspector_heading(mut v, st, "head-Common", "Common properties", "mm")
-            v.col("Common", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
-                for i in 0..std.num.min(CARD_FIELDS, fields.len()) { inspector_cell(s, mut v, st, 0, fields[i].field, fields[i].label, fields[i].value) }
+    found
+}
+
+priv fn property_preset(mut s: Studio, preset: Preset) {
+    let ids = property_target(s)
+    let next = s.doc.building.clone()
+    let done = try {
+        for id in ids {
+            match next.element(id) {
+                .Some(.Member(m)) => {
+                    if preset.family == .Column {
+                        let _ = next.set(id, "dx", preset.a)?
+                        let _ = next.set(id, "dy", preset.a)?
+                        let _ = next.set(id, "dy", preset.b)?
+                    } else {
+                        let _ = next.set(id, if m.dx >= m.dy { "dy" } else { "dx" }, preset.a)?
+                        let _ = next.set(id, "dz", preset.b)?
+                    }
+                },
+                .Some(.Stair(_)) => { let _ = next.set(id, "width", preset.a)? },
+                _ => {},
             }
         }
-        return
+        model_commit(mut s, move next)?
     }
-    if !bar_home(s) { inspector_actions(s, mut v) }
-    if !fields.is_empty() {
-        inspector_heading(mut v, st, "head-Common", "Common properties", "mm")
-        let cols: [ui.GridTrack; 2] = [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]
-        v.grid("Common", ui.Box { h: .Hug, gap: 4.0 }, cols) { mut v =>
-            for f in fields { inspector_cell(s, mut v, st, 0, f.field, f.label, f.value) }
-        }
-    } else {
-        v.text("nothing", "No properties in common", st.context)
-    }
-    inspector_extras(s, mut v, st)
+    let failed: str = if done is .Err(e) { std.text.lower(problem(s.doc.building, e)) } else { "" }
+    s.notices.text = if failed == "" { "${type_title(preset.family)} ${type_label(preset)} mm" } else { "Cannot change the type: $failed" }
 }
 
-priv fn card_detail(s: Studio) -> bool { card_open(s) }
-
-priv fn card_fields(element: hemaform.Element) -> Vec<str> {
-    match element {
-        .Wall(_) => ["span", "thickness"],
-        .Angled(_) => ["thickness"],
-        .Opening(a) => ["width", "height", if a.sill == 0 { "offset" } else { "sill" }],
-        .Plate(_) => ["width", "depth", "thickness"],
-        .Stair(_) => ["width", "going", "risers"],
-        .Member(_) => ["dx", "dy", "dz"],
-        .Pitched(_) => ["rise", "overhang", "thickness"],
-        .Outline(_) => ["thickness", "base"],
-        .Level(_) => ["elevation", "height"],
-        .Axis(_) => ["x", "y", "x2", "y2"],
-        .Item(_) => [],
-    }
-}
-
-priv fn card_values(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, id: u64, element: hemaform.Element) {
-    if element is .Item(item) {
-        if s.doc.building.component_of(item) is .None {
-            v.text("size", "${item.width} × ${item.depth} × ${item.height} mm", st.meta)
+priv fn property_update(mut s: Studio, move event: PropertyEvent) needs { std.sys.Fs, std.sys.Env } {
+    match move event {
+        .Drop { field } => {
+            let at = if draws(s.tool) { 0 } else { s.cam.selected }
+            let open = s.editors.properties.field == field && s.editors.properties.at == at
+            s.editors.properties.field = if open { "" } else { field.clone() }
+            s.editors.properties.at = at
             return
-        }
-        let rows = s.doc.building.value_rows(item)
-        v.col("component-values", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
-            for i in 0..std.num.min(CARD_FIELDS, rows.len()) { component_row(s, mut v, st, item.id, rows[i]) }
-        }
-        return
+        },
+        .Pick { field, value } => property_choose(mut s, field, value),
+        .Set { field, on } => {
+            let ids = property_target(s)
+            let problem = property_write(mut s, ids.view_of(), field, .Number(if on { 1 } else { 0 }))
+            if problem != "" { s.notices.text = "Cannot change it: $problem" }
+        },
+        .Preset { preset } => property_preset(mut s, preset),
+        .Reset { id, name } => {
+            let problem = component_value(mut s, id, name, "")
+            if problem != "" { s.notices.text = "Cannot reset $name: $problem" }
+        },
+        .AutoType => preferences_keep_auto(mut s),
+        .ToolFamily { name } => tool_family(mut s, name),
     }
-    let fields = element_fields(element)
-    v.col("values", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
-        for key in card_fields(element) {
-            for f in fields { if f.field == key { inspector_cell(s, mut v, st, id, f.field, f.label, .Some(f.value)) } }
+    s.editors.properties.field = ""
+}
+
+priv fn property_open(s: Studio, field: str) -> bool {
+    s.editors.properties.field == field && s.editors.properties.at == if draws(s.tool) { 0 } else { s.cam.selected }
+}
+
+priv fn property_arrow(mut v: ui.View<Msg>, st: InspectorStyles, key: str, shown: str, open: bool, move msg: Msg) {
+    v.button_box(key, "$shown ${if open { "▴" } else { "▾" }}", .Fill, .Fixed { pt: INSPECTOR_CELL }, st.value_left, move msg)
+}
+
+priv fn property_options(mut v: ui.View<Msg>, st: InspectorStyles, choices: [(str, Msg, bool)]) {
+    v.col("choices", ui.Box { h: .Hug, gap: 2.0, style: st.segments, pad: ui.Insets.all(2.0) }) { mut v =>
+        if choices.is_empty() { v.text("none", "No choice fits the whole selection", st.context) }
+        for i in 0..choices.len() {
+            v.row_at("choice", i, ui.Box { h: .Fixed { pt: 28.0 } }) { mut v =>
+                let (title, msg, on) = (choices[i].0.clone(), choices[i].1.clone(), choices[i].2)
+                v.button_box("pick", title, .Fill, .Fixed { pt: 28.0 }, if on { st.segment_on } else { st.segment }, msg)
+            }
         }
     }
 }
 
-priv fn card_needs_selection(s: Studio) -> f32 {
-    let flipped = s.chrome.look.flipped
-    let extras = if section_on(flipped, SECTION_MATERIAL, true) { 210.0f32 } else { 34.0 } + if section_on(flipped, SECTION_SIMILAR, false) { 110.0f32 } else { 34.0 }
-    let out = 2.0 * INSPECTOR_EDGE + 54.0 + 34.0 + extras + if bar_home(s) { 0.0f32 } else { 66.0 }
-    let ids = selection(s)
-    if ids.len() > 1 { return out + 26.0 + ((common_fields(s.doc.building, ids.view_of()).len() + 1) / 2).to_f32() * 34.0 }
-    let .Some(element) = s.doc.building.element(s.cam.selected) else { return out }
-    let fields = element_fields(element)
-    let group = ""
-    let in_group: u64 = 0
-    for f in fields {
-        if f.group != group {
-            group = f.group.clone()
-            out += 26.0 + ((in_group + 1) / 2).to_f32() * 34.0
-            in_group = 0
+priv fn property_finishes(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, ids: [u64], current: str) {
+    let coated = ids.all({ id => finish_host(s.doc.building, id) })
+    v.col("choices", ui.Box { h: .Hug, gap: 2.0, style: st.segments, pad: ui.Insets.all(2.0) }) { mut v =>
+        if coated {
+            v.row("scope", ui.Box { h: .Fixed { pt: 28.0 }, gap: 2.0 }) { mut v =>
+                for (all, title) in [(false, "Selection"), (true, "All of type")] {
+                    v.button_box(title, title, .Fill, .Fixed { pt: 28.0 }, if s.browser.all_type == all { st.segment_on } else { st.segment }, .BrowserEvent(.Scope(all)))
+                }
+            }
         }
-        in_group += 1
+        for i in 0..FINISH_CHOICES.len() + 1 {
+            let name: str = if i == 0 { "" } else { FINISH_CHOICES[i - 1].0.clone() }
+            let title: str = if i == 0 { "Default" } else { FINISH_CHOICES[i - 1].1.clone() }
+            let msg: Msg = if coated { .BrowserEvent(.Finish { name: name.clone() }) } else { .Property { event: .Pick { field: "finish", value: name.clone() } } }
+            v.row_at("finish", i, ui.Box { h: .Fixed { pt: SWATCH_H }, gap: 6.0, align: .Center }) { mut v =>
+                if coated && name != "" { finish_swatch(mut v, "swatch", name, current == name) }
+                v.button_box("pick", title, .Fill, .Fixed { pt: 28.0 }, if current == name { st.segment_on } else { st.segment }, msg)
+            }
+        }
     }
-    out += ((in_group + 1) / 2).to_f32() * 34.0
-    if !(s.doc.building.made_by(s.cam.selected) is .None) { out += 34.0 }
-    match element {
-        .Item(item) => if s.doc.building.component_of(item) is .Some(_) {
-            out += 102.0 + s.doc.building.value_rows(item).len().to_f32() * 34.0 + s.doc.building.item_volumes(item).len().to_f32() * 24.0
-        },
-        .Opening(a) => out += if a.sill == 0 && s.doc.building.typed(a) is .None { 170.0f32 } else { 54.0 },
-        .Stair(_) => out += 116.0,
-        .Pitched(_) => out += 82.0,
-        .Wall(_) | .Angled(_) | .Plate(_) | .Outline(_) => out += 50.0,
-        _ => {},
-    }
-    out
 }
+
+priv fn property_label(row: f32) -> f32 { std.num.clamp(row * 0.45, 84.0, 150.0).floor() }
+
+priv fn property_row(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, ids: [u64], f: hemaform.CardField, params: [hemaform.ValueRow]) {
+    let param = for row in params { if row.name == f.name { break Option.Some(row.clone()) } } else { .None }
+    let id = if ids.len() > 1 { 0 } else { ids[0] }
+    let name = f.name.clone()
+    let open = property_listed(f) && property_open(s, name)
+    v.row_at(name, id, ui.Box { h: .Fixed { pt: INSPECTOR_CELL }, gap: 6.0, align: .Center }) { mut v =>
+        v.text_box("label", f.label, .Fixed { pt: property_label(v.width()) }, .Hug, st.context)
+        if f.locked {
+            v.text_box("value", property_text(f), .Fill, .Hug, st.dims)
+        } else if inspector_editing(s, id, name) {
+            inspector_input(s, mut v, st, f.label)
+        } else if f.kind == .Flag {
+            v.button_box("value", property_text(f), .Fill, .Fixed { pt: INSPECTOR_CELL }, if !f.mixed && f.number != 0 { st.segment_on } else { st.stepper },
+                .Property { event: .Set { field: name.clone(), on: f.mixed || f.number == 0 } })
+        } else if property_listed(f) {
+            property_arrow(mut v, st, "value", property_text(f), open, .Property { event: .Drop { field: name.clone() } })
+        } else {
+            let shown = if param is .Some(row) { row.shown.clone() } else { property_text(f) }
+            let typed = if f.mixed { "" } else if f.kind == .Angle { field_text("angle", f.number) } else if f.kind == .Text { f.word.clone() } else { "${f.number}" }
+            v.button_box("value", shown, .Fill, .Fixed { pt: INSPECTOR_CELL }, if f.mixed { st.value_hint } else { st.value },
+                .BrowserEvent(.Edit { target: .Value { id, field: name.clone() }, value: move typed }))
+            if f.kind != .Text && !f.mixed {
+                let start = f.number
+                v.on_drag { e => Option.Some(Msg.BrowserEvent { event: .Scrub { id, field: name.clone(), value: start, event: e } }) }
+            }
+        }
+        if param is .Some(row) && row.own {
+            v.button_box("reset", "Reset", .Fixed { pt: 48.0 }, .Fixed { pt: INSPECTOR_CELL }, st.stepper, .Property { event: .Reset { id, name: name.clone() } })
+        }
+    }
+    if name == "mark" && ids.any({ one => s.doc.building.mark_clash(one) }) {
+        v.text_box("clash", "Another type also has this mark", .Fill, .Hug, st.warning)
+    }
+    if open {
+        v.col_at("list", id, ui.Box { h: .Hug }) { mut v =>
+            if name == "finish" {
+                property_finishes(s, mut v, st, ids, if f.mixed { "?" } else { f.word.clone() })
+            } else {
+                let choices = property_choices(s, ids, name)
+                let listed: Vec<(str, Msg, bool)> = [(hemaform.choice_title(name, c), Msg.Property { event: .Pick { field: name.clone(), value: c.clone() } }, !f.mixed && c == f.word) for c in choices]
+                property_options(mut v, st, listed.view_of())
+            }
+        }
+    }
+}
+
+priv fn property_type(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, ids: [u64], fields: [hemaform.CardField]) {
+    let family = property_family(s, ids)
+    let typed = property_named(fields, "type")
+    if typed is .None && family == .Empty { return }
+    let open = property_open(s, "type")
+    v.col("type", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+        let presets: Vec<Preset> = []
+        if family != .Empty {
+            for choice in TYPE_CHOICES { if choice.preset.family == family { presets.push(choice.preset) } }
+            for preset in saved_slots(s.prefs.types.saved) { if preset.family == family { presets.push(preset) } }
+        }
+        v.row("current", ui.Box { h: .Fixed { pt: INSPECTOR_CELL } }) { mut v =>
+            let title = if typed is .Some(f) { property_text(f) } else {
+                let now = type_of(s.doc.building, ids[0])
+                if ids.any({ id => type_of(s.doc.building, id) != now }) { "Varies" } else { "${type_title(family)} ${type_label(now)}" }
+            }
+            v.button_box("pick", "$title ${if open { "▴" } else { "▾" }}", .Fill, .Fixed { pt: INSPECTOR_CELL }, st.value_left, .Property { event: .Drop { field: "type" } })
+        }
+        if open {
+            let listed: Vec<(str, Msg, bool)> = []
+            if typed is .Some(f) {
+                for c in property_choices(s, ids, "type") {
+                    listed.push((hemaform.choice_title("type", c), Msg.Property { event: .Pick { field: "type", value: c.clone() } }, !f.mixed && c == f.word))
+                }
+            } else {
+                for preset in presets { listed.push(("${type_title(family)} ${type_label(preset)}", Msg.Property { event: .Preset { preset } }, preset == type_of(s.doc.building, ids[0]))) }
+            }
+            property_options(mut v, st, listed.view_of())
+        }
+        if typed is .Some(_) {
+            if property_editor(s) is .Some(msg) {
+                v.row("edit", ui.Box { h: .Fixed { pt: 28.0 } }) { mut v =>
+                    inspector_link(mut v, st, "type", "Edit type…", false, msg)
+                }
+            }
+        }
+    }
+}
+
+priv fn property_editor(s: Studio) -> Option<Msg> {
+    match s.doc.building.element(s.cam.selected)? {
+        .Opening(a) => if a.void is .None { .Some(.FamilyEvent { event: .Open { id: a.family ?? 0 } }) } else { .None },
+        .Item(item) => if item.component is .Some(_) { .Some(.FamilyEvent { event: .Open { id: 0 } }) } else { .None },
+        .Wall(_) | .Angled(_) | .Plate(_) | .Outline(_) | .Pitched(_) => .Some(.AssemblyEvent { event: .Open }),
+        _ => .None,
+    }
+}
+
+priv fn property_fields(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, ids: [u64]) {
+    let fields = s.doc.building.properties(ids)
+    property_type(s, mut v, st, ids, fields.view_of())
+    let params: Vec<hemaform.ValueRow> = []
+    if ids.len() == 1 && s.doc.building.element(ids[0]) is .Some(.Item(item)) {
+        for row in s.doc.building.value_rows(item) { if hemaform.component_size_index(row.name) is .None { params.push(row.clone()) } }
+    }
+    let renamed = ids.len() > 1 || s.cam.selected != 0 && !(s.doc.building.element(ids[0]) is .Some(.Axis(_)))
+    v.col(if ids.len() > 1 { "Common" } else { "values" }, ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+        let group = ""
+        for i in 0..fields.len() {
+            let f = fields[i].clone()
+            if f.off || f.name == "type" || (renamed && f.name == "name") { continue }
+            if f.group != group {
+                group = f.group.clone()
+                v.row_at("head", i, ui.Box { h: .Fixed { pt: 22.0 }, align: .End }) { mut v =>
+                    v.text_box("title", group, .Fill, .Hug, st.heading)
+                    v.text("unit", if group == "Dimensions" || group == "Position" || group == "Constraints" { "mm" } else { "" }, st.unit)
+                }
+            }
+            property_row(s, mut v, st, ids, f, params.view_of())
+        }
+        if fields.is_empty() { v.text("nothing", "No properties in common", st.context) }
+    }
+}
+
 
 priv fn inspector_confirm(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, index: BrowserIndex, id: u64) {
     let count: u64 = 0
@@ -1253,9 +1362,42 @@ priv fn inspector_total(mut v: ui.View<Msg>, st: InspectorStyles, key: str, titl
     }
 }
 
+priv fn view_name(mode: Mode) -> str {
+    match mode { .Orbit => "3D view", .Plan => "Floor plan", .Section => "Section", .Elevation => "Elevation", .Layout => "Sheet", .Page => "Page" }
+}
+
+priv fn view_row(mut v: ui.View<Msg>, st: InspectorStyles, key: str, title: str, content: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { h: .Fixed { pt: INSPECTOR_CELL }, gap: 6.0, align: .Center }) { mut v =>
+        v.text_box("label", title, .Fixed { pt: property_label(v.width()) }, .Hug, st.context)
+        content(mut v)
+    }
+}
+
+priv fn view_properties(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, index: BrowserIndex) {
+    v.col("view", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+        v.text("title", "View", st.heading)
+        view_row(mut v, st, "kind", "Kind") { mut v => v.text_box("value", view_name(s.cam.mode), .Fill, .Hug, st.dims) }
+        if s.cam.mode == .Plan {
+            let open = property_open(s, "view:level")
+            view_row(mut v, st, "level", "Level") { mut v =>
+                let current = s.doc.building.level_title(s.cam.level)
+                property_arrow(mut v, st, "value", current, open, .Property { event: .Drop { field: "view:level" } })
+            }
+            if open {
+                let listed: Vec<(str, Msg, bool)> = [(entry.name.clone(), Msg.LevelChange { id: entry.id }, entry.id == s.cam.level) for entry in index.levels]
+                property_options(mut v, st, listed.view_of())
+            }
+        }
+        view_row(mut v, st, "roofs", "Roofs") { mut v =>
+            v.button_box("value", if s.cam.roofs { "Shown" } else { "Hidden" }, .Fill, .Fixed { pt: INSPECTOR_CELL }, st.value_left, .Roof)
+        }
+    }
+}
+
 priv fn inspector_project(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, index: BrowserIndex) {
     v.row("title", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center }) { mut v => v.text_box("name", "Project", .Fill, .Hug, st.title) }
     v.text("about", "${files_name(s)}  ·  ${index.items.len()} elements", st.context)
+    view_properties(s, mut v, st, index)
     if card_section(s, mut v, st, SECTION_LEVELS, "Levels", "${index.levels.len()}", true) { inspector_levels(s, mut v, st, index) }
     if card_section(s, mut v, st, SECTION_TOOLS, "Types and tools", "", true) {
         v.col("tools", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
@@ -1268,7 +1410,7 @@ priv fn inspector_project(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, i
             inspector_link(mut v, st, "construction", "Construction", false, .SiteBook(.Open))
         }
     }
-    if card_section(s, mut v, st, SECTION_TOTALS, "Totals", "", false) {
+    if card_section(s, mut v, st, SECTION_TOTALS, "Totals", "", true) {
         let t = index.totals
         v.col("totals", ui.Box { h: .Hug }) { mut v =>
             inspector_total(mut v, st, "floor", "Floor slab area", "${inspector_metres(t.floor)} m²")
@@ -1300,8 +1442,8 @@ priv fn inspector_project(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, i
 priv fn inspector_levels(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, index: BrowserIndex) {
     v.row("levels-head", ui.Box { h: .Fixed { pt: 16.0 }, gap: 4.0, align: .Center }) { mut v =>
         v.text_box("name", "Name", .Fill, .Hug, st.unit)
-        v.text_box("elevation", "Elevation", .Fixed { pt: 56.0 }, .Hug, st.unit)
-        v.text_box("height", "Height", .Fixed { pt: 46.0 }, .Hug, st.unit)
+        v.text_box("elevation", "Elevation", .Fixed { pt: 60.0 }, .Hug, st.unit)
+        v.text_box("height", "Height", .Fixed { pt: 56.0 }, .Hug, st.unit)
         v.rect("actions", ui.Box { w: .Fixed { pt: BROWSER_PICK * 2.0 + 4.0 }, h: .Fixed { pt: 1.0 } })
     }
     v.col("levels", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
@@ -1316,7 +1458,7 @@ priv fn inspector_levels(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, in
                             .BrowserEvent(.Edit { target: .Rename(id), value: entry.name.clone() }))
                     }
                 }
-                for (field, width, value) in [("elevation", 56.0f32, entry.elevation), ("height", 46.0f32, entry.height)] {
+                for (field, width, value) in [("elevation", 60.0f32, entry.elevation), ("height", 56.0f32, entry.height)] {
                     v.row_at(field, id, ui.Box { w: .Fixed { pt: width }, h: .Hug }) { mut v =>
                         inspector_number(s, mut v, st, id, field, field, .Some(value))
                     }
@@ -1334,18 +1476,6 @@ priv fn inspector_levels(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, in
 
 priv fn section_on(flipped: u64, bit: u64, at_first: bool) -> bool { ((flipped >> bit) & 1 == 1) != at_first }
 
-priv fn card_needs(s: Studio, index: BrowserIndex) -> f32 {
-    if tool_card(s) { return 460.0 }
-    let flipped = s.chrome.look.flipped
-    if s.cam.mode == .Layout { return f32.MAX }
-    let out = 180.0f32
-    if section_on(flipped, SECTION_LEVELS, true) { out += 60.0 + index.levels.len().to_f32() * 33.0 }
-    if section_on(flipped, SECTION_TOOLS, true) { out += 202.0 }
-    if section_on(flipped, SECTION_TOTALS, false) { out += 100.0 }
-    if section_on(flipped, SECTION_ROOMS, false) { out += 20.0 + std.num.min(index.rooms.len(), INSPECTOR_ROOMS).to_f32() * 18.0 }
-    out
-}
-
 priv fn card_contents(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, index: BrowserIndex, width: f32) {
     if tool_card(s) { tool_body(s, mut v, st, width) }
     else if s.cam.selected != 0 {
@@ -1358,15 +1488,7 @@ priv fn card_contents(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, index
 
 priv fn inspector_panel(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, index: BrowserIndex, width: f32, tall: f32) {
     let inner = width - 2.0 * INSPECTOR_EDGE
-    let needs = if !card_selection(s) { card_needs(s, index) }
-        else if selected_note(s) is .Some(note) { card_note_height(s, note) }
-        else if card_detail(s) { card_needs_selection(s) }
-        else { 0.0 }
-    if needs <= tall {
-        v.col("properties", ui.Box { w: .Fixed { pt: inner }, h: .Hug, gap: 6.0 }) { mut v => card_contents(s, mut v, st, index, inner) }
-    } else {
-        v.scroll("properties", ui.Box { w: .Fixed { pt: inner }, h: .Fixed { pt: tall - 2.0 * INSPECTOR_EDGE }, gap: 6.0 }) { mut v => card_contents(s, mut v, st, index, inner) }
-    }
+    v.scroll("properties", ui.Box { w: .Fixed { pt: inner }, h: .Fixed { pt: tall - 2.0 * INSPECTOR_EDGE }, gap: 6.0 }) { mut v => card_contents(s, mut v, st, index, inner) }
 }
 
 pub fn inspector(s: Studio, mut v: ui.View<Msg>, width: f32, tall: f32) {
