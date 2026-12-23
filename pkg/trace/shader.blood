@@ -2,7 +2,7 @@ namespace trace
 
 priv fn shader_source() -> str {
     "
-struct Params { eye: vec4f, forward: vec4f, right: vec4f, sun: vec4f, width: u32, height: u32, first: u32, samples: u32, clay: u32, selected: u32, nodes: u32, fast: u32, direct: vec4f, zenith: vec4f, horizon: vec4f, glow: vec4f, up: vec4f, side: vec4f, down: vec4f, solar: vec4f, balance: vec4f, camera: vec4f, stage: u32, denoise: u32, count: u32, lamps: u32, tile: vec2u, full: vec2u, prior_eye: vec4f, prior_forward: vec4f, prior_right: vec4f, history: vec4u, cache: vec4u, pick: vec4u, prior: vec4u, local: array<vec4f, 61>, veil: vec4f, plane: vec4f }
+struct Params { eye: vec4f, forward: vec4f, right: vec4f, sun: vec4f, width: u32, height: u32, first: u32, samples: u32, clay: u32, selected: u32, nodes: u32, fast: u32, direct: vec4f, zenith: vec4f, horizon: vec4f, glow: vec4f, up: vec4f, side: vec4f, down: vec4f, solar: vec4f, balance: vec4f, camera: vec4f, stage: u32, denoise: u32, count: u32, lamps: u32, tile: vec2u, full: vec2u, prior_eye: vec4f, prior_forward: vec4f, prior_right: vec4f, history: vec4u, cache: vec4u, pick: vec4u, prior: vec4u, view: vec4f, veil: vec4f, plane: vec4f }
 struct Part { lo: vec3f, surface: u32, hi: vec3f, host: u32 }
 struct Node { lx: array<vec4f, 2>, ly: array<vec4f, 2>, lz: array<vec4f, 2>, hx: array<vec4f, 2>, hy: array<vec4f, 2>, hz: array<vec4f, 2>, link: array<vec4u, 2> }
 struct Hit { found: bool, distance: f32, normal: vec3f, surface: u32, host: u32, part: u32 }
@@ -25,6 +25,7 @@ struct Ray { origin: vec3f, direction: vec3f, weight: vec3f, mode: u32, travelle
 @group(0) @binding(8) var<storage, read_write> filtered: array<vec4f>;
 @group(0) @binding(9) var<storage, read_write> cells: array<atomic<u32>>;
 @group(0) @binding(10) var<storage, read_write> stored: array<vec4f>;
+@group(0) @binding(11) var<uniform> dome: array<vec4f, 1536>;
 var<private> pending: array<u32, 64>;
 var<private> pending_near: array<f32, 64>;
 var<private> width_mm: f32;
@@ -32,6 +33,7 @@ var<private> blocker: f32 = -1.0;
 var<private> lamplit: bool = false;
 var<private> uneven: bool = false;
 var<private> veiled: bool = false;
+var<private> shadow_tint: vec3f = vec3f(1.0);
 
 const SLOTS = 524288u;
 const NONE = 4294967295u;
@@ -209,7 +211,7 @@ fn pool_body(part: Part, p: vec3f, d: vec3f, n: vec3f) -> array<vec3f, 2> {
     let scatter = vec3f(0.006, 0.055, 0.074) * (params.up.xyz * 1.1 + params.direct.xyz * 0.14) * (1.0 - exp(-t * 0.00055));
     return array<vec3f, 2>(tile * clear * (0.90 + 0.80 * caustic), scatter);
 }
-fn trace_view(origin: vec3f, d: vec3f, probe: bool) -> View {
+fn trace_view(origin: vec3f, d: vec3f, probe: bool, at: vec2u) -> View {
     var queue: array<Ray, 4>;
     queue[0] = Ray(origin, d, vec3f(1.0), 0u, 0.0);
     var count = 1u;
@@ -299,10 +301,10 @@ fn trace_view(origin: vec3f, d: vec3f, probe: bool) -> View {
                 count = 2u;
             } else {
                 let clear = pane.x > 0.0;
-                let fresnel = select(0.065 + 0.935 * edge, 0.018 + 0.30 * edge, clear);
+                let fresnel = pane_reflectance(clear, cosine);
                 seen.spec += params.up.xyz * params.up.xyz * vec3f(0.004, 0.009, 0.010);
                 queue[1] = Ray(p, bounced, vec3f(fresnel), 1u, travelled);
-                queue[2] = Ray(p, d, select(vec3f(0.76, 0.83, 0.83), vec3f(0.93, 0.972, 0.958), clear) * (1.0 - fresnel), 3u, travelled);
+                queue[2] = Ray(p, d, pane_tint(clear) * (1.0 - fresnel), 3u, travelled);
                 count = 3u;
             }
             continue;
@@ -319,7 +321,7 @@ fn trace_view(origin: vec3f, d: vec3f, probe: bool) -> View {
             seen.spec += ray.weight * surface.glow;
             seen.albedo = kept * surface.base;
         } else {
-            var color = surface.glow + surface.base * (open_sky(surface.normal) * 0.80 + direct_light(p, surface.normal, params.sun.xyz, -1.0));
+            var color = surface.glow + surface.base * (ambient_light(p, surface.normal, hit.surface, at) + direct_light(p, surface.normal, params.sun.xyz, -1.0));
             seen.spec += ray.weight * aerial(color, hit.distance, ray.direction);
         }
     }
@@ -416,7 +418,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             lens = vec2f(fract(seed + f32(index) * 0.618034), fract(shift + f32(index) * 0.41421356));
         }
         let ray = primary(x, y, dx, dy, lens);
-        let view = trace_view(ray[0], ray[1], edges);
+        let view = trace_view(ray[0], ray[1], edges, at);
         if edges {
             covered += covering(i32(id.x), i32(id.y), view, own);
             continue;
@@ -444,9 +446,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             let foot = max(0.1, select(view.depth * params.eye.w, params.forward.w, params.right.w == 1.0));
             if blocker >= 0.0 { penumbra = max(penumbra, min(8.0, blocker * params.sun.w / foot)); }
             if lamplit { penumbra = max(penumbra, 5.0); }
-            if (view.key - 1u & 31u) == GRASS {
-                if dot(view.shade, params.sun.xyz) < 0.3 { sun = max(sun, params.direct.xyz * (0.10 * max(0.0, params.sun.z))); }
-            }
             if (view.key - 1u & 31u) == FOLIAGE { sun += translucent(view.point, view.shade, toward); }
             sun_sum += sun;
             sunned += 1.0;
@@ -455,7 +454,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         if params.cache.x == 0u && (!moving || old[1].w < 1.0 || (((id.x >> 3u) + (id.y >> 3u) * 5u + params.history.y * 3u) & 15u) == 0u) {
             var light = indirect(view.point, view.shade, at, index);
             let peak = max(light.x, max(light.y, light.z));
-            if peak > 12.0 { light *= 12.0 / peak; }
+            if peak > 100.0 { light *= 100.0 / peak; }
             bounce_sum += light;
             bounced += 1.0;
         }
@@ -495,5 +494,5 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         filtered[side * layer() + pixel] = bitcast<vec4f>(vec4u(pack_normal(first_view.normal), bitcast<u32>(first_view.depth), first_view.key, first_face));
     }
 }
-${material_shader()}${light_shader()}${traversal_shader()}${filter_shader()}${foliage_shader()}${blood_shader()}${upscale_shader()}"
+${material_shader()}${light_shader()}${traversal_shader()}${filter_shader()}${foliage_shader()}${blood_shader()}${upscale_shader()}${reference_shader()}"
 }

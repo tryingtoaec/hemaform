@@ -1,0 +1,286 @@
+namespace hemaform
+
+priv const PLANET: f32 = 6360.0
+priv const AIR_TOP: f32 = 6460.0
+priv const OBSERVER: f32 = 0.2
+priv const RAYLEIGH_HEIGHT: f32 = 8.0
+priv const HAZE_HEIGHT: f32 = 1.2
+priv const HAZE_SCATTER: f32 = 0.003996
+priv const HAZE_EXTINCT: f32 = 0.0044
+priv const HAZE_FORWARD: f32 = 0.8
+priv const BOUNCE_GROUND: f32 = 0.3
+priv const SUN_OUTSIDE_LUX: f32 = 128000.0
+priv const MOON_LUX: f32 = 0.25
+priv const SUN_RADIUS: f32 = 0.00465
+priv const RAYLEIGH: R3 = R3 { x: 0.00877, y: 0.01366, z: 0.0269 }
+priv const OZONE: R3 = R3 { x: 0.00274, y: 0.00188, z: 0.0004 }
+priv const MOON_HEIGHT: f32 = 0.5592
+priv const PI: f32 = 3.1415927
+
+priv const DEPTH_WIDE: u64 = 64
+priv const DEPTH_HIGH: u64 = 16
+priv const DEPTH_STEPS: u64 = 32
+priv const SCATTER_HEIGHTS: u64 = 8
+priv const SCATTER_WAYS: u64 = 8
+priv const SCATTER_STEPS: u64 = 16
+
+pub const DOME_WIDE: u64 = 32
+pub const DOME_HIGH: u64 = 48
+priv const DOME_STEPS: u64 = 32
+
+pub struct SkyMemo {
+    haze: f32 = -1.0,
+    depth: Vec<f32> = [],
+    height: f32 = -2.0,
+    night: f32 = -1.0,
+    clear: Vec<f32> = [],
+}
+
+priv fn rayleigh_at(h: f32) -> f32 { (-h / RAYLEIGH_HEIGHT).exp() }
+
+priv fn haze_at(h: f32) -> f32 { (-h / HAZE_HEIGHT).exp() }
+
+priv fn ozone_at(h: f32) -> f32 { std.num.max(0.0f32, 1.0 - (h - 25.0).abs() / 15.0) }
+
+priv fn extinction(h: f32, haze: f32) -> R3 {
+    let r = rayleigh_at(h)
+    let m = haze_at(h) * haze * HAZE_EXTINCT
+    let o = ozone_at(h)
+    rgb3(RAYLEIGH.x * r + m + OZONE.x * o, RAYLEIGH.y * r + m + OZONE.y * o, RAYLEIGH.z * r + m + OZONE.z * o)
+}
+
+priv fn to_top(r: f32, mu: f32) -> f32 {
+    std.num.max(0.0f32, -r * mu + std.num.max(0.0f32, r * r * (mu * mu - 1.0) + AIR_TOP * AIR_TOP).sqrt())
+}
+
+priv fn hits_planet(r: f32, mu: f32) -> bool { mu < 0.0 && r * r * (mu * mu - 1.0) + PLANET * PLANET >= 0.0 }
+
+priv fn exp3(a: R3) -> R3 { rgb3(a.x.exp(), a.y.exp(), a.z.exp()) }
+
+priv fn horizon_length() -> f32 { (AIR_TOP * AIR_TOP - PLANET * PLANET).sqrt() }
+
+priv fn depth_row(row: u64, haze: f32, mut out: [f32]) {
+    let span = horizon_length()
+    let rho = span * row.to_f32() / (DEPTH_HIGH - 1).to_f32()
+    let r = (rho * rho + PLANET * PLANET).sqrt()
+    let low = AIR_TOP - r
+    let high = rho + span
+    for col in 0..DEPTH_WIDE {
+        let d = low + (high - low) * col.to_f32() / (DEPTH_WIDE - 1).to_f32()
+        let mu = if d <= 0.0 { 1.0f32 } else { std.num.clamp((span * span - rho * rho - d * d) / (2.0 * r * d), -1.0f32, 1.0) }
+        let reach = to_top(r, mu)
+        let step = reach / DEPTH_STEPS.to_f32()
+        let sum = rgb3(0.0, 0.0, 0.0)
+        for i in 0..DEPTH_STEPS {
+            let t = (i.to_f32() + 0.5) * step
+            let at = std.num.max(PLANET, (r * r + t * t + 2.0 * r * mu * t).sqrt())
+            sum = r_add(sum, extinction(at - PLANET, haze))
+        }
+        let through = exp3(r_scale(sum, -step))
+        out[col * 3] = through.x
+        out[col * 3 + 1] = through.y
+        out[col * 3 + 2] = through.z
+    }
+}
+
+priv fn table3(t: [f32], wide: u64, high: u64, u: f32, v: f32) -> R3 {
+    let x = std.num.clamp(u, 0.0f32, 1.0) * (wide - 1).to_f32()
+    let y = std.num.clamp(v, 0.0f32, 1.0) * (high - 1).to_f32()
+    let i = std.num.min(x.to_u64(), wide - 2)
+    let j = std.num.min(y.to_u64(), high - 2)
+    let fx = x - i.to_f32()
+    let fy = y - j.to_f32()
+    let at = (j * wide + i) * 3
+    let up = at + wide * 3
+    let low = rgb3(t[at] + (t[at + 3] - t[at]) * fx, t[at + 1] + (t[at + 4] - t[at + 1]) * fx, t[at + 2] + (t[at + 5] - t[at + 2]) * fx)
+    let top = rgb3(t[up] + (t[up + 3] - t[up]) * fx, t[up + 1] + (t[up + 4] - t[up + 1]) * fx, t[up + 2] + (t[up + 5] - t[up + 2]) * fx)
+    r_add(low, r_scale(r_add(top, r_scale(low, -1.0)), fy))
+}
+
+priv fn through_air(depth: [f32], r: f32, mu: f32) -> R3 {
+    if hits_planet(r, mu) { return rgb3(0.0, 0.0, 0.0) }
+    let span = horizon_length()
+    let rho = std.num.max(0.0f32, r * r - PLANET * PLANET).sqrt()
+    let d = to_top(r, mu)
+    let low = AIR_TOP - r
+    let high = rho + span
+    table3(depth, DEPTH_WIDE, DEPTH_HIGH, (d - low) / (high - low), rho / span)
+}
+
+priv fn scatter_row(depth: [f32], haze: f32, sun: f32, row: u64, mut out: [f32]) {
+    let h = std.num.max(0.01f32, row.to_f32() / (SCATTER_HEIGHTS - 1).to_f32())
+    let height = h * h * (AIR_TOP - PLANET)
+    let r = PLANET + height
+    let toward = rgb3(std.num.max(0.0f32, 1.0 - sun * sun).sqrt(), 0.0, sun)
+    let light = rgb3(0.0, 0.0, 0.0)
+    let again = rgb3(0.0, 0.0, 0.0)
+    for a in 0..SCATTER_WAYS {
+        for b in 0..SCATTER_WAYS {
+            let z = 1.0 - 2.0 * (a.to_f32() + 0.5) / SCATTER_WAYS.to_f32()
+            let turn = (b.to_f32() + 0.5) / SCATTER_WAYS.to_f32() * PI
+            let flat = std.num.max(0.0f32, 1.0 - z * z).sqrt()
+            let d = rgb3(flat * turn.cos(), flat * turn.sin(), z)
+            let ground = hits_planet(r, z)
+            let reach = if ground { -r * z - std.num.max(0.0f32, r * r * (z * z - 1.0) + PLANET * PLANET).sqrt() } else { to_top(r, z) }
+            let step = reach / SCATTER_STEPS.to_f32()
+            let kept = rgb3(1.0, 1.0, 1.0)
+            for i in 0..SCATTER_STEPS {
+                let t = (i.to_f32() + 0.5) * step
+                let p = r_add(rgb3(0.0, 0.0, r), r_scale(d, t))
+                let at = std.num.clamp(r_dot(p, p).sqrt(), PLANET, AIR_TOP)
+                let e = extinction(at - PLANET, haze)
+                let pass = exp3(r_scale(e, -step))
+                let m = haze_at(at - PLANET) * haze * HAZE_SCATTER
+                let ray = rayleigh_at(at - PLANET)
+                let spread = rgb3(RAYLEIGH.x * ray + m, RAYLEIGH.y * ray + m, RAYLEIGH.z * ray + m)
+                let part = rgb3(spread.x * (1.0 - pass.x) / e.x, spread.y * (1.0 - pass.y) / e.y, spread.z * (1.0 - pass.z) / e.z)
+                let beam = through_air(depth, at, r_dot(p, toward) / at)
+                light = r_add(light, r_mul(kept, r_scale(r_mul(part, beam), 0.25 / PI)))
+                again = r_add(again, r_mul(kept, part))
+                kept = r_mul(kept, pass)
+            }
+            if ground {
+                let p = r_add(rgb3(0.0, 0.0, r), r_scale(d, reach))
+                let cosine = std.num.max(0.0f32, r_dot(r_unit(p), toward))
+                light = r_add(light, r_mul(kept, r_scale(through_air(depth, PLANET, cosine), cosine * BOUNCE_GROUND / PI)))
+            }
+        }
+    }
+    let n = 1.0 / (SCATTER_WAYS * SCATTER_WAYS).to_f32()
+    let first = r_scale(light, n)
+    let echo = r_scale(again, n)
+    out[0] = first.x / (1.0 - echo.x)
+    out[1] = first.y / (1.0 - echo.y)
+    out[2] = first.z / (1.0 - echo.z)
+}
+
+priv fn second_light(multi: [f32], height: f32) -> R3 {
+    let v = std.num.clamp(height / (AIR_TOP - PLANET), 0.0f32, 1.0).sqrt() * (SCATTER_HEIGHTS - 1).to_f32()
+    let i = std.num.min(v.to_u64(), SCATTER_HEIGHTS - 2)
+    let f = v - i.to_f32()
+    r_mix(rgb3(multi[i * 3], multi[i * 3 + 1], multi[i * 3 + 2]), rgb3(multi[i * 3 + 3], multi[i * 3 + 4], multi[i * 3 + 5]), f)
+}
+
+priv fn scattered(depth: [f32], multi: [f32], haze: f32, d: R3, sun: R3) -> R3 {
+    let r = PLANET + OBSERVER
+    let reach = to_top(r, d.z)
+    let mu = r_dot(d, sun)
+    let rayleigh = 3.0 / (16.0 * PI) * (1.0 + mu * mu)
+    let g = HAZE_FORWARD
+    let under = 1.0 + g * g - 2.0 * g * mu
+    let forward = 3.0 / (8.0 * PI) * (1.0 - g * g) * (1.0 + mu * mu) / ((2.0 + g * g) * under * under.sqrt())
+    let kept = rgb3(1.0, 1.0, 1.0)
+    let sum = rgb3(0.0, 0.0, 0.0)
+    let last: f32 = 0.0
+    for i in 0..DOME_STEPS {
+        let part = (i.to_f32() + 1.0) / DOME_STEPS.to_f32()
+        let next = reach * part * part
+        let step = next - last
+        let t = last + step * 0.5
+        last = next
+        let p = r_add(rgb3(0.0, 0.0, r), r_scale(d, t))
+        let at = std.num.clamp(r_dot(p, p).sqrt(), PLANET, AIR_TOP)
+        let e = extinction(at - PLANET, haze)
+        let pass = exp3(r_scale(e, -step))
+        let m = haze_at(at - PLANET) * haze * HAZE_SCATTER
+        let ray = rayleigh_at(at - PLANET)
+        let beam = through_air(depth, at, r_dot(p, sun) / at)
+        let many = second_light(multi, at - PLANET)
+        let source = rgb3(
+            beam.x * (RAYLEIGH.x * ray * rayleigh + m * forward) + many.x * (RAYLEIGH.x * ray + m),
+            beam.y * (RAYLEIGH.y * ray * rayleigh + m * forward) + many.y * (RAYLEIGH.y * ray + m),
+            beam.z * (RAYLEIGH.z * ray * rayleigh + m * forward) + many.z * (RAYLEIGH.z * ray + m),
+        )
+        sum = r_add(sum, r_mul(kept, rgb3(source.x * (1.0 - pass.x) / e.x, source.y * (1.0 - pass.y) / e.y, source.z * (1.0 - pass.z) / e.z)))
+        kept = r_mul(kept, pass)
+    }
+    sum
+}
+
+priv fn dome_direction(col: u64, row: u64) -> R3 {
+    let u = col.to_f32() / (DOME_WIDE - 1).to_f32()
+    let v = row.to_f32() / (DOME_HIGH - 1).to_f32()
+    let turn = u * u * PI
+    let rise = v * v * PI * 0.5
+    rgb3(rise.cos() * turn.cos(), rise.cos() * turn.sin(), rise.sin())
+}
+
+priv fn dome_uv(toward: R3, d: R3) -> (f32, f32) {
+    let flat = (d.x * d.x + d.y * d.y).sqrt() * (toward.x * toward.x + toward.y * toward.y).sqrt()
+    let cosine = if flat > 0.000001 { std.num.clamp((d.x * toward.x + d.y * toward.y) / flat, -1.0f32, 1.0) } else { 1.0 }
+    ((cosine.acos() / PI).sqrt(), (std.num.clamp(d.z, 0.0f32, 1.0).asin() / (PI * 0.5)).sqrt())
+}
+
+priv fn dome_at(dome: [f32], toward: R3, d: R3) -> R3 {
+    let (u, v) = dome_uv(toward, d)
+    table3(dome, DOME_WIDE, DOME_HIGH, u, v)
+}
+
+priv fn clear_dome(depth: [f32], haze: f32, height: f32, lux: f32, mut out: [f32]) {
+    let sun = rgb3(std.num.max(0.0f32, 1.0 - height * height).sqrt(), 0.0, height)
+    let multi: Vec<f32> = Vec.filled(SCATTER_HEIGHTS * 3, 0.0f32)
+    for row in 0..SCATTER_HEIGHTS { scatter_row(depth, haze, height, row, mut multi.items.slice_mut(row * 3, row * 3 + 3)) }
+    for row in 0..DOME_HIGH {
+        for col in 0..DOME_WIDE {
+            let c = scattered(depth, multi.view_of(), haze, dome_direction(col, row), sun)
+            let at = (row * DOME_WIDE + col) * 3
+            out[at] = c.x * lux
+            out[at + 1] = c.y * lux
+            out[at + 2] = c.z * lux
+        }
+    }
+}
+
+priv fn sky_depth(mut memo: SkyMemo, haze: f32) {
+    if memo.haze == haze { return }
+    memo.depth = Vec.filled(DEPTH_WIDE * DEPTH_HIGH * 3, 0.0f32)
+    for row in 0..DEPTH_HIGH { depth_row(row, haze, mut memo.depth.items.slice_mut(row * DEPTH_WIDE * 3, (row + 1) * DEPTH_WIDE * 3)) }
+    memo.haze = haze
+    memo.height = -2.0
+}
+
+priv fn sky_clear(mut memo: SkyMemo, haze: f32, height: f32, night: f32) {
+    sky_depth(mut memo, haze)
+    if memo.height == height && memo.night == night { return }
+    let size = DOME_WIDE * DOME_HIGH * 3
+    memo.clear = Vec.filled(size, 0.0f32)
+    clear_dome(memo.depth.view_of(), haze, height, SUN_OUTSIDE_LUX, mut memo.clear.items.slice_mut(0, size))
+    if night > 0.0 {
+        let moon: Vec<f32> = Vec.filled(size, 0.0f32)
+        clear_dome(memo.depth.view_of(), haze, MOON_HEIGHT, MOON_LUX * night, mut moon.items.slice_mut(0, size))
+        for row in 0..DOME_HIGH {
+            for col in 0..DOME_WIDE {
+                let d = dome_direction(col, row)
+                let c = dome_at(moon.view_of(), rgb3(-1.0, 0.0, 0.0), d)
+                let at = (row * DOME_WIDE + col) * 3
+                memo.clear[at] = memo.clear[at] + c.x
+                memo.clear[at + 1] = memo.clear[at + 1] + c.y
+                memo.clear[at + 2] = memo.clear[at + 2] + c.z
+            }
+        }
+    }
+    memo.height = height
+    memo.night = night
+}
+
+priv fn sun_shining(mut memo: SkyMemo, haze: f32, height: f32) -> R3 {
+    sky_depth(mut memo, haze)
+    let r = PLANET + OBSERVER
+    let dip = -(1.0 - PLANET * PLANET / (r * r)).sqrt()
+    let seen = std.f32.smoothstep(dip - SUN_RADIUS, dip + SUN_RADIUS * 3.0, height)
+    r_scale(through_air(memo.depth.view_of(), r, std.num.max(height, dip + 0.0005)), SUN_OUTSIDE_LUX * seen)
+}
+
+priv fn dome_light(dome: [f32], side: bool) -> R3 {
+    let sum = rgb3(0.0, 0.0, 0.0)
+    for j in 0..24 {
+        let rise = (j.to_f32() + 0.5) / 24.0 * PI * 0.5
+        let weight = rise.cos() * if side { rise.cos() / PI } else { rise.sin() }
+        for i in 0..24 {
+            let turn = (i.to_f32() + 0.5) / 24.0 * PI
+            let (u, v) = ((turn / PI).sqrt(), (rise / (PI * 0.5)).sqrt())
+            sum = r_add(sum, r_scale(table3(dome, DOME_WIDE, DOME_HIGH, u, v), weight))
+        }
+    }
+    r_scale(sum, 2.0 * (PI / 24.0) * (PI * 0.5 / 24.0))
+}

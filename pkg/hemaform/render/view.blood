@@ -97,10 +97,10 @@ priv fn view_ray(lens: Lens, x: f32, y: f32) -> (R3, R3) {
     (lens.eye, r_unit(ray))
 }
 
-pub fn view_sky(scene: RenderScene) -> RenderSky fails { std.Malformed } {
+pub fn view_sky(scene: RenderScene, mut memo: SkyMemo) -> RenderSky fails { std.Malformed } {
     let sun = render_point(scene.sun)?
     if sun.z <= 0.0 { fail std.Malformed { at: 0 } }
-    render_sky(scene.atmosphere, r_unit(sun))?
+    render_sky(scene.atmosphere, r_unit(sun), mut memo)?
 }
 
 pub fn view_lamps(b: Building) -> Vec<RLamp> { room_lamps(b, []) }
@@ -265,44 +265,41 @@ pub fn RayIndex.encode(tree: RayIndex, mut boxes: Vec<u8>, mut nodes: Vec<u8>, m
     for at in 0..tree.tilts.len() { tree.encode_tilt(at, mut tilts) }
 }
 
-priv fn agx_curve(v: f32) -> f32 {
-    let x = std.num.clamp((std.num.max(v, 0.0000000001f32).ln() / 0.69314718 + 12.47393) / 16.5, 0.0f32, 1.0)
-    let x2 = x * x
-    let x4 = x2 * x2
-    let y = 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232
-    let kept = std.num.max(y, 0.0f32)
-    kept * (0.82 + 0.18 * kept)
-}
-
 priv fn graded(y: f32, contrast: f32) -> f32 {
     let v = std.num.clamp(y, 0.0f32, 1.0)
     if v < 0.45 { 0.45 * std.num.max(v / 0.45, 0.0f32).pow(contrast) } else { 1.0 - 0.55 * std.num.max((1.0 - v) / 0.55, 0.0f32).pow(contrast) }
 }
 
-priv fn grade(c: R3, look: f32, lifted: f32) -> R3 {
-    let (contrast, rich): (f32, f32) = if look == 1.0 { (1.10, 1.02) } else if look == 2.0 { (1.22, 1.0) } else { (1.32, 1.14) }
-    let steep = 1.0 + (contrast - 1.0) * std.num.clamp(1.0 - 1.5 * (lifted - 0.1), 0.4f32, 1.0)
-    let v = rgb3(graded(c.x, steep), graded(c.y, steep), graded(c.z, steep))
-    let grey = luminance(v)
-    let keep = 1.0 + (rich - 1.0) * (1.0 - std.f32.smoothstep(0.65, 1.0, grey))
-    let out = rgb3(grey + keep * (v.x - grey), grey + keep * (v.y - grey), grey + keep * (v.z - grey))
-    if look != 2.0 { return out }
-    let warm = grey - 0.45
-    rgb3(out.x * 0.985 + 0.012 + 0.045 * warm, out.y * 0.985 + 0.012 + 0.005 * warm, out.z * 0.985 + 0.018 - 0.045 * warm)
+priv fn grade(c: R3, look: f32) -> R3 {
+    if look == 1.0 { return c }
+    if look == 0.0 {
+        let v = rgb3(graded(c.x, 1.08), graded(c.y, 1.08), graded(c.z, 1.08))
+        let grey = luminance(v)
+        return rgb3(grey + 1.08 * (v.x - grey), grey + 1.08 * (v.y - grey), grey + 1.08 * (v.z - grey))
+    }
+    let warm = luminance(c) - 0.45
+    rgb3(graded(c.x, 1.12) * 0.985 + 0.012 + 0.045 * warm, graded(c.y, 1.12) * 0.985 + 0.012 + 0.005 * warm, graded(c.z, 1.12) * 0.985 + 0.018 - 0.045 * warm)
 }
 
-priv fn display_bytes(c: R3, look: f32, lifted: f32) -> (u8, u8, u8) {
-    let r = agx_curve(0.842479062 * c.x + 0.078433600 * c.y + 0.079223745 * c.z)
-    let g = agx_curve(0.042328242 * c.x + 0.878468636 * c.y + 0.079166127 * c.z)
-    let b = agx_curve(0.042375655 * c.x + 0.078433600 * c.y + 0.879142974 * c.z)
-    let grey = 0.2126 * r + 0.7152 * g + 0.0722 * b
-    let sr = grey + 1.15 * (r - grey)
-    let sg = grey + 1.15 * (g - grey)
-    let sb = grey + 1.15 * (b - grey)
-    let x = 1.196879005 * sr - 0.098020881 * sg - 0.099029744 * sb
-    let y = -0.052896852 * sr + 1.151903130 * sg - 0.098961177 * sb
-    let z = -0.052971636 * sr - 0.098043450 * sg + 1.151073650 * sb
-    let out = grade(rgb3(x, y, z), look, lifted)
+priv fn encoded(v: f32) -> f32 {
+    let c = std.num.clamp(v, 0.0f32, 1.0)
+    if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.pow(1.0 / 2.4) - 0.055 }
+}
+
+priv fn tone(x: R3) -> R3 {
+    let low = std.num.min(x.x, std.num.min(x.y, x.z))
+    let toe = if low < 0.08 { low - 6.25 * low * low } else { 0.04 }
+    let c = rgb3(x.x - toe, x.y - toe, x.z - toe)
+    let peak = std.num.max(c.x, std.num.max(c.y, c.z))
+    if peak >= 0.76 {
+        let squeezed = 1.0 - 0.24 * 0.24 / (peak + 0.24 - 0.76)
+        c = r_mix(r_scale(c, squeezed / peak), rgb3(squeezed, squeezed, squeezed), 1.0 - 1.0 / (0.15 * (peak - squeezed) + 1.0))
+    }
+    rgb3(encoded(c.x), encoded(c.y), encoded(c.z))
+}
+
+priv fn display_bytes(c: R3, look: f32) -> (u8, u8, u8) {
+    let out = grade(tone(c), look)
     (display_byte(out.x), display_byte(out.y), display_byte(out.z))
 }
 
@@ -314,25 +311,25 @@ priv fn vignette(x: f32, y: f32, width: f32, strength: f32) -> f32 {
     1.0 - strength * std.f32.smoothstep(0.08, 0.36, qx * qx + qy * qy)
 }
 
-priv fn view_air(tree: RayIndex, scene: RenderScene, metered: Option<i64>) -> RenderSky fails { std.Malformed } {
-    let air = view_sky(scene)?
+priv fn view_air(tree: RayIndex, scene: RenderScene, mut memo: SkyMemo) -> RenderSky fails { std.Malformed } {
+    let air = view_sky(scene, mut memo)?
     sky_lamps(mut air, tree.lamps.view_of())
     let (fog, far) = haze_fit(air.fog, haze_sphere(tree), scene.eye.x.to_f32(), scene.eye.y.to_f32(), scene.eye.z.to_f32())
     air.fog = fog
     air.shroud = far
-    if metered is .Some(read) && !fixed_exposure(scene) {
-        let compensation = if scene.atmosphere is .Some(a) { a.exposure } else { 0 }
-        air.exposure = exposure_gain(read.to_f32() * 0.001, air.scale, compensation)
-    }
     air
 }
 
-priv fn view_metering(tree: RayIndex, scene: RenderScene) -> (Option<i64>, [f32; 244]) needs { std.tasks.Tasks } fails { std.Malformed } {
-    if fixed_exposure(scene) { return (.None, view_local(scene)) }
-    let read = meter_view(tree, scene)?
-    let local = local_fill(read.zones.view_of())
-    local[243] = view_local(scene)[243]
-    (.Some(read.ev), local)
+priv fn exposed_air(tree: RayIndex, scene: RenderScene) -> RenderSky fails { std.Malformed } {
+    let memo = SkyMemo {}
+    let air = view_air(tree, scene, mut memo)?
+    if !fixed_exposure(scene) {
+        let seen = adapted(tree, render_point(scene.eye)?, air)
+        let compensation = if scene.atmosphere is .Some(a) { a.exposure } else { 0 }
+        air.exposure = exposure_gain(seen.ev.to_f32() * 0.001, air.scale, compensation)
+        if air.blood <= 0.0 { white_balance(mut air, seen.covered) }
+    }
+    air
 }
 
 priv fn fixed_exposure(scene: RenderScene) -> bool {
@@ -340,68 +337,59 @@ priv fn fixed_exposure(scene: RenderScene) -> bool {
     a.iso > 0 || !(a.hold is .None) || !(a.metered is .None) || a.weather == "bloodbath"
 }
 
-priv const METER_WIDE: u64 = 40
-priv const METER_HIGH: u64 = 30
-priv const GRID_WIDE: u64 = 8
-priv const GRID_HIGH: u64 = 5
-priv const GRID_DEEP: u64 = 6
-priv const GRID_CELLS: u64 = 240
+priv const SHELTER_RAYS: u64 = 64
+priv const ADAPT_RAYS: u64 = 256
+priv const GOLDEN_TURN: f32 = 2.3999632
 
-priv fn meter_row(tree: RayIndex, lens: Lens, air: RenderSky, row: u64, mut out: [f32]) {
-    let y = (0.5 - (row.to_f32() + 0.5) / METER_HIGH.to_f32()) * METER_WIDE.to_f32() * 0.5625
-    for col in 0..METER_WIDE {
-        let x = col.to_f32() - METER_WIDE.to_f32() * 0.5 + 0.5
+priv fn fibonacci_direction(i: u64, count: u64, low: f32) -> R3 {
+    let z = 1.0 - (i.to_f32() + 0.5) / count.to_f32() * (1.0 - low)
+    let ring = std.num.max(0.0f32, 1.0 - z * z).sqrt()
+    let turn = i.to_f32() * GOLDEN_TURN
+    rgb3(ring * turn.cos(), ring * turn.sin(), z)
+}
+
+priv fn built_over(tree: RayIndex, eye: R3, d: R3) -> bool {
+    let .Some(hit) = ray_hit(tree, eye, d, 8000000.0, true) else { return false }
+    hit.host != 0 && hit.part > 0 && tree.boxes[hit.part - 1].leaf == 0u32
+}
+
+priv fn shelter(tree: RayIndex, eye: R3) -> f32 {
+    let blocked: u64 = 0
+    for i in 0..SHELTER_RAYS {
+        let z = 1.0 - (i.to_f32() + 0.5) / SHELTER_RAYS.to_f32()
+        let d = fibonacci_direction(i, SHELTER_RAYS, 0.0)
+        if built_over(tree, eye, r_unit(rgb3(d.x * (1.0 - z).sqrt(), d.y * (1.0 - z).sqrt(), z.sqrt()))) { blocked += 1 }
+    }
+    std.f32.smoothstep(0.55, 0.85, blocked.to_f32() / SHELTER_RAYS.to_f32())
+}
+
+priv fn adapted(tree: RayIndex, eye: R3, air: RenderSky) -> ViewExposure {
+    let lux = 3.1415927 / air.scale
+    let outside = air.adapt
+    let within = shelter(tree, eye)
+    let light = outside
+    if within > 0.0 {
+        let lamps = LAMP_REFERENCE_LUX * air.lamp / air.scale
+        let cap = std.num.max(0.1 * outside, lamps) / lux
         let sum = 0.0f32
-        for sample in 0u64..4 {
-            let (origin, d) = view_ray(lens, x, y)
-            sum += luminance(trace_view(tree, origin, d, air, (row * METER_WIDE + col) * 4096 + 1 + 16 * sample, false, 0, false))
+        for i in 0..ADAPT_RAYS {
+            let d = fibonacci_direction(i % (ADAPT_RAYS / 2), ADAPT_RAYS / 2, -1.0)
+            sum += std.num.min(luminance(trace_view(tree, eye, d, air, i * 4096 + 1, false, 0)), cap)
         }
-        out[col] = sum * 0.25 / air.scale
+        let room = std.num.clamp(sum / ADAPT_RAYS.to_f32() * lux, 1.0f32, std.num.max(outside, lamps))
+        let share = 0.7 * within
+        light = (room.ln() * share + outside.ln() * (1.0 - share)).exp()
     }
+    ViewExposure { ev: (metered_ev(light) * 1000.0).round().to_i64(), covered: built_over(tree, eye, rgb3(0.0, 0.0, 1.0)) }
 }
 
-priv fn grid_centre(bin: u64) -> f32 { bin.to_f32() * 3.0 - 10.0 }
-
-priv fn local_grid(seen: [f32], scale: f32) -> Vec<i64> {
-    let sum = [0.0f32; 240]
-    let weight = [0.0f32; 240]
-    for row in 0..METER_HIGH {
-        let gy = std.num.clamp((row.to_f32() + 0.5) / METER_HIGH.to_f32() * GRID_HIGH.to_f32() - 0.5, 0.0f32, (GRID_HIGH - 1).to_f32())
-        for col in 0..METER_WIDE {
-            let gx = std.num.clamp((col.to_f32() + 0.5) / METER_WIDE.to_f32() * GRID_WIDE.to_f32() - 0.5, 0.0f32, (GRID_WIDE - 1).to_f32())
-            let level = std.num.max(seen[row * METER_WIDE + col] * scale, 0.00001f32).ln() / 0.69314718
-            let gz = std.num.clamp((level + 10.0) / 3.0, 0.0f32, (GRID_DEEP - 1).to_f32())
-            for corner in 0u64..8 {
-                let x = std.num.min(gx.to_u64() + (corner & 1), GRID_WIDE - 1)
-                let y = std.num.min(gy.to_u64() + ((corner >> 1) & 1), GRID_HIGH - 1)
-                let z = std.num.min(gz.to_u64() + (corner >> 2), GRID_DEEP - 1)
-                let wx = if corner & 1 == 1 { gx.fract() } else { 1.0 - gx.fract() }
-                let wy = if (corner >> 1) & 1 == 1 { gy.fract() } else { 1.0 - gy.fract() }
-                let wz = if corner >> 2 == 1 { gz.fract() } else { 1.0 - gz.fract() }
-                let at = (z * GRID_HIGH + y) * GRID_WIDE + x
-                sum[at] = sum[at] + level * wx * wy * wz
-                weight[at] = weight[at] + wx * wy * wz
-            }
-        }
-    }
-    let zones: Vec<i64> = Vec.with_capacity(GRID_CELLS + 2)
-    for at in 0..GRID_CELLS {
-        let centre = grid_centre(at / (GRID_WIDE * GRID_HIGH))
-        zones.push(((sum[at] + 0.2 * centre) / (weight[at] + 0.2) * 1000.0).round().to_i64())
-    }
-    zones
+pub fn view_exposure(tree: RayIndex, scene: RenderScene, mut memo: SkyMemo) -> ViewExposure fails { std.Malformed } {
+    adapted(tree, render_point(scene.eye)?, view_air(tree, scene, mut memo)?)
 }
 
-pub fn view_local(scene: RenderScene) -> [f32; 244] {
-    let local = [0.0f32; 244]
-    local[241] = 1.0
-    let .Some(air) = scene.atmosphere else { return local }
-    local[243] = look_index(air.look)
-    let .Some(zones) = air.zones else { return local }
-    if zones.len() != GRID_CELLS + 2 { return local }
-    let filled = local_fill(zones.view_of())
-    filled[243] = local[243]
-    filled
+pub fn view_grade(scene: RenderScene) -> [f32; 4] {
+    let .Some(air) = scene.atmosphere else { return [0.0f32, 1.0, 0.0, 0.0] }
+    [look_index(air.look), if air.covered { 0.0f32 } else { 1.0 }, 0.0, 0.0]
 }
 
 priv fn look_index(name: str) -> f32 {
@@ -412,79 +400,6 @@ priv fn look_index(name: str) -> f32 {
     }
 }
 
-priv fn local_fill(zones: [i64]) -> [f32; 244] {
-    let local = [0.0f32; 244]
-    for at in 0..GRID_CELLS { local[at] = zones[at].to_f32() * 0.001 }
-    local[240] = 1.0
-    local[241] = if zones[GRID_CELLS] == 0 { 1.0 } else { 0.0 }
-    local[242] = zones[GRID_CELLS + 1].to_f32() * 0.001
-    local
-}
-
-priv fn local_gain(local: [f32; 244], u: f32, v: f32, x: R3, exposure: f32) -> f32 {
-    if local[240] <= 0.0 { return 1.0 }
-    let shift = std.num.max(exposure, 0.000001f32).ln() / 0.69314718
-    let level = std.num.max(luminance(x), 0.000001f32).ln() / 0.69314718
-    let gx = std.num.clamp(u * GRID_WIDE.to_f32() - 0.5, 0.0f32, (GRID_WIDE - 1).to_f32())
-    let gy = std.num.clamp(v * GRID_HIGH.to_f32() - 0.5, 0.0f32, (GRID_HIGH - 1).to_f32())
-    let gz = std.num.clamp((level - shift + 10.0) / 3.0, 0.0f32, (GRID_DEEP - 1).to_f32())
-    let base = 0.0f32
-    for corner in 0u64..8 {
-        let cx = std.num.min(gx.to_u64() + (corner & 1), GRID_WIDE - 1)
-        let cy = std.num.min(gy.to_u64() + ((corner >> 1) & 1), GRID_HIGH - 1)
-        let cz = std.num.min(gz.to_u64() + (corner >> 2), GRID_DEEP - 1)
-        let wx = if corner & 1 == 1 { gx.fract() } else { 1.0 - gx.fract() }
-        let wy = if (corner >> 1) & 1 == 1 { gy.fract() } else { 1.0 - gy.fract() }
-        let wz = if corner >> 2 == 1 { gz.fract() } else { 1.0 - gz.fract() }
-        base += local[(cz * GRID_HIGH + cy) * GRID_WIDE + cx] * wx * wy * wz
-    }
-    let d = base + shift + 2.0
-    let kept = 1.0 - local[242] * if d > 0.0 { std.f32.smoothstep(0.5, 3.0, d) } else { std.f32.smoothstep(1.0, 5.0, -d) }
-    ((d * kept - d) * 0.69314718).exp()
-}
-
-pub fn meter_view(tree: RayIndex, scene: RenderScene) -> RenderMeter needs { std.tasks.Tasks } fails { std.Malformed } {
-    let lens = camera_lens(scene, METER_WIDE)?
-    let air = view_air(tree, scene, .None)?
-    let seen: Vec<f32> = Vec.filled(METER_WIDE * METER_HIGH, 0.0f32)
-    lanes_chunks(mut seen.items.slice_mut(0, METER_WIDE * METER_HIGH), METER_WIDE, |row, mut out| meter_row(tree, lens, air, row, mut out))
-    let bins = [0.0f32; 64]
-    let logs = 0.0f32
-    let total = 0.0f32
-    let highlights = 0.0f32
-    for row in 0u64..6 {
-        let v = (row.to_f32() + 0.5) / 6.0 * 2.0 - 1.0
-        for col in 0u64..8 {
-            let u = (col.to_f32() + 0.5) / 8.0 * 2.0 - 1.0
-            let weight = 1.0 - 0.75 * std.f32.smoothstep(0.1, 1.2, u * u + v * v)
-            let zone = 0.0f32
-            for y in 0u64..5 {
-                for x in 0u64..5 {
-                    let value = seen[(row * 5 + y) * METER_WIDE + col * 5 + x]
-                    zone += value
-                    bins[std.num.clamp((std.num.max(value, 0.001f32).ln() / 0.69314718 + 12.0) * 2.0, 0.0f32, 63.0).to_u64()] += weight
-                    highlights += weight
-                }
-            }
-            logs += std.num.max(zone * 0.04, 0.001f32).ln() / 0.69314718 * weight
-            total += weight
-        }
-    }
-    let above = highlights * 0.008
-    let top: u64 = 63
-    while top > 0 && above > bins[top] {
-        above -= bins[top]
-        top -= 1
-    }
-    let ev = metered_ev(((logs / total) * 0.69314718).exp())
-    let bright = (((top.to_f32() + 0.5) * 0.5 - 12.0) * 0.69314718).exp() * EXPOSURE_KEY * view_stops(-ev)
-    if bright > 8.0 { ev += std.num.min(5.0f32, 0.8 * (bright / 8.0).ln() / 0.69314718) }
-    let zones = local_grid(seen.view_of(), air.scale)
-    zones.push(if ray_shadow(tree, lens.eye, rgb3(0.0, 0.0, 1.0), 8000000.0) { 1i64 } else { 0 })
-    zones.push(((0.45 - 0.35 * std.f32.smoothstep(6.0, 11.0, ev)) * 1000.0).to_i64())
-    RenderMeter { ev: (ev * 1000.0).round().to_i64(), zones }
-}
-
 priv fn check_frame(width: u64, height: u64) fails { std.Malformed } {
     if width < 1 || width > 4096 || height < 1 || height > 4096 { fail std.Malformed { at: 0 } }
 }
@@ -493,8 +408,7 @@ priv fn check_samples(samples: u64) fails { std.Malformed } {
     if samples < 1 || samples > 256 { fail std.Malformed { at: 0 } }
 }
 
-@derive(Copy)
-priv struct Shot { lens: Lens, air: RenderSky, width: u64, height: u64, samples: u64, channels: u64, clay: bool, selected: u64, fast: bool, local: [f32; 244] = [0.0f32; 244] }
+priv struct Shot { lens: Lens, air: RenderSky, width: u64, height: u64, samples: u64, channels: u64, clay: bool, selected: u64, fast: bool, look: f32 = 0.0 }
 
 priv fn render_row(tree: RayIndex, shot: Shot, row: u64, mut out: [u8]) {
     let inv = 1.0 / shot.samples.to_f32()
@@ -508,12 +422,11 @@ priv fn render_row(tree: RayIndex, shot: Shot, row: u64, mut out: [u8]) {
             let dx = (sample.to_f32() + 0.5) * inv
             let dy = (shift + sample.to_f32() * 0.618034).fract()
             let (origin, d) = view_ray(shot.lens, x + dx, y - dy)
-            sum = r_add(sum, trace_view(tree, origin, d, shot.air, key + 16 * sample + 1, shot.clay, shot.selected, shot.fast))
+            sum = r_add(sum, trace_view(tree, origin, d, shot.air, key + 16 * sample + 1, shot.clay, shot.selected))
         }
         let gain = shot.air.exposure * inv * vignette(x, y, shot.width.to_f32(), shot.air.vignette)
         let linear = r_mul(sum, r_scale(shot.air.balance, gain))
-        let spread = local_gain(shot.local, col.to_f32() / shot.width.to_f32(), row.to_f32() / shot.height.to_f32(), linear, shot.air.exposure)
-        let (r, g, b) = display_bytes(r_scale(linear, spread), shot.local[243], shot.local[242])
+        let (r, g, b) = display_bytes(linear, shot.look)
         let at = col * shot.channels
         out[at] = r
         out[at + 1] = g
@@ -649,8 +562,7 @@ pub fn draw_view(tree: RayIndex, scene: RenderScene, width: u64, height: u64, sa
     check_frame(width, height)?
     check_samples(samples)?
     let lens = camera_lens(scene, width)?
-    let (metered, local) = view_metering(tree, scene)?
-    render_pixels(tree, Shot { lens, air: view_air(tree, scene, metered)?, width, height, samples, channels: 4, clay, selected, fast: samples == 1, local })
+    render_pixels(tree, Shot { lens, air: exposed_air(tree, scene)?, width, height, samples, channels: 4, clay, selected, fast: samples == 1, look: view_grade(scene)[0] })
 }
 
 pub fn pick_view(tree: RayIndex, scene: RenderScene, width: u64, height: u64, x: f32, y: f32) -> u64 fails { std.Malformed } {
@@ -672,13 +584,11 @@ pub fn render_view(b: Building, scene: RenderScene, width: u64, samples: u64) ->
     let blocks = b.blocks()?
     let solids = b.solids(blocks.view_of())?
     let tree = view_index(b, blocks.view_of(), solids.view_of(), scene, true, true)?
-    let (metered, local) = view_metering(tree, scene)?
-    let air = view_air(tree, scene, metered)?
-    let pixels = render_pixels(tree, Shot { lens, air, width, height, samples, channels: 3, clay: false, selected: 0, fast: false, local })
+    let pixels = render_pixels(tree, Shot { lens, air: exposed_air(tree, scene)?, width, height, samples, channels: 3, clay: false, selected: 0, fast: false, look: view_grade(scene)[0] })
     render_png(width, height, pixels.view_of())
 }
 
-pub struct Exposure { width: u64, height: u64, count: u64 = 0, row: u64 = 0, sum: Vec<f32>, gain: R3 = R3 { x: 1.0, y: 1.0, z: 1.0 }, vignette: f32 = 0.0, metered: Option<i64> = .None, local: [f32; 244] = [0.0f32; 244], exposure: f32 = 1.0 }
+pub struct Exposure { width: u64, height: u64, count: u64 = 0, row: u64 = 0, sum: Vec<f32>, gain: R3 = R3 { x: 1.0, y: 1.0, z: 1.0 }, vignette: f32 = 0.0, air: Option<RenderSky> = .None, look: f32 = 0.0 }
 
 pub fn Exposure.new(width: u64, height: u64) -> Exposure fails { std.Malformed } {
     check_frame(width, height)?
@@ -688,7 +598,7 @@ pub fn Exposure.new(width: u64, height: u64) -> Exposure fails { std.Malformed }
 pub fn Exposure.reset(mut e: Exposure) {
     e.count = 0
     e.row = 0
-    e.metered = .None
+    e.air = .None
 }
 
 priv fn expose_row(tree: RayIndex, shot: Shot, sample: u64, row: u64, mut out: [f32]) {
@@ -701,7 +611,7 @@ priv fn expose_row(tree: RayIndex, shot: Shot, sample: u64, row: u64, mut out: [
         let dx = (shift + n * 0.7548777).fract()
         let dy = (shift + n * 0.5698403).fract()
         let (origin, d) = view_ray(shot.lens, x + dx, y - dy)
-        let c = trace_view(tree, origin, d, shot.air, key + 16 * sample + 1, shot.clay, shot.selected, false)
+        let c = trace_view(tree, origin, d, shot.air, key + 16 * sample + 1, shot.clay, shot.selected)
         let at = col * 3
         if sample == 0 {
             out[at] = c.x
@@ -717,20 +627,22 @@ priv fn expose_row(tree: RayIndex, shot: Shot, sample: u64, row: u64, mut out: [
 
 pub fn expose_view(tree: RayIndex, scene: RenderScene, mut e: Exposure, clay: bool, selected: u64, rows: u64) -> bool needs { std.tasks.Tasks } fails { std.Malformed } {
     check_samples(e.count + 1)?
-    if e.count == 0 && e.row == 0 {
-        let (metered, local) = view_metering(tree, scene)?
-        e.metered = metered
-        e.local = local
+    if e.air is .None || e.count == 0 && e.row == 0 {
+        e.air = .Some(exposed_air(tree, scene)?)
+        e.look = view_grade(scene)[0]
     }
-    let shot = Shot { lens: camera_lens(scene, e.width)?, air: view_air(tree, scene, e.metered)?, width: e.width, height: e.height, samples: 1, channels: 3, clay, selected, fast: false }
+    let slot = e.air.take()
+    let .Some(air) = move slot else { return false }
+    let shot = Shot { lens: camera_lens(scene, e.width)?, air: move air, width: e.width, height: e.height, samples: 1, channels: 3, clay, selected, fast: false }
     e.gain = r_scale(shot.air.balance, shot.air.exposure)
-    e.exposure = shot.air.exposure
     e.vignette = shot.air.vignette
     let first = e.row
     let last = std.num.min(e.height, first + std.num.max(rows, 1u64))
     let stride = e.width * 3
     let sample = e.count
     lanes_chunks(mut e.sum.items.slice_mut(first * stride, last * stride), stride, |i, mut out| expose_row(tree, shot, sample, first + i, mut out))
+    let Shot { air: kept, .. } = move shot
+    e.air = .Some(move kept)
     if last < e.height { e.row = last; return false }
     e.row = 0
     e.count += 1
@@ -745,8 +657,7 @@ pub fn Exposure.develop(e: Exposure) -> Vec<u8> needs { std.tasks.Tasks } {
     let sum = e.sum.view_of()
     let gain = e.gain
     let strength = e.vignette
-    let local = e.local
-    let exposure = e.exposure
+    let look = e.look
     let height = e.height
     lanes_chunks(mut pixels.items.slice_mut(0, stride * e.height), stride, |row, mut out| {
         let y = row.to_f32() - height.to_f32() * 0.5
@@ -754,8 +665,7 @@ pub fn Exposure.develop(e: Exposure) -> Vec<u8> needs { std.tasks.Tasks } {
             let from = (row * width + col) * 3
             let fade = inv * vignette(col.to_f32() - width.to_f32() * 0.5, y, width.to_f32(), strength)
             let linear = r_mul(rgb3(sum[from], sum[from + 1], sum[from + 2]), r_scale(gain, fade))
-            let spread = local_gain(local, col.to_f32() / width.to_f32(), row.to_f32() / height.to_f32(), linear, exposure)
-            let (r, g, b) = display_bytes(r_scale(linear, spread), local[243], local[242])
+            let (r, g, b) = display_bytes(linear, look)
             out[col * 4] = r
             out[col * 4 + 1] = g
             out[col * 4 + 2] = b

@@ -1,0 +1,267 @@
+namespace hemaform
+
+priv const PATH_DEPTH: u64 = 32
+priv const PATH_FAR: f32 = 8000000.0
+
+priv struct Rng { base: u64, count: u64 = 0 }
+
+priv fn rng(key: u64) -> Rng { Rng { base: std.hash.mix64(key) } }
+
+priv fn roll(mut r: Rng) -> f32 {
+    r.count += 1
+    r_rand(r.base.wrapping_add(r.count.wrapping_mul(0x9e3779b97f4a7c15u64)))
+}
+
+priv struct Response { base: R3, emit: R3, normal: R3, shine: f32 = 0.0, sheen: R3 = R3 { x: 1.0, y: 1.0, z: 1.0 } }
+
+priv fn pane_of(tree: RayIndex, hit: RHit) -> (bool, bool) {
+    if hit.surface != .Glass || hit.part == 0 { return (false, false) }
+    railing(tree.boxes[hit.part - 1], hit.normal)
+}
+
+priv fn pane_reflectance(clear: bool, cosine: f32) -> f32 {
+    let f = 1.0 - cosine
+    let edge = f * f * f * f * f
+    if clear { 0.018 + 0.30 * edge } else { 0.065 + 0.935 * edge }
+}
+
+priv fn pane_tint(clear: bool) -> R3 { if clear { rgb3(0.93, 0.972, 0.958) } else { rgb3(0.76, 0.83, 0.83) } }
+
+priv fn beyond(tree: RayIndex, origin: R3, d: R3, limit: f32, part: u64) -> Option<RHit> {
+    let passed: f32 = 0.0
+    loop {
+        let .Some(hit) = ray_hit(tree, r_add(origin, r_scale(d, passed)), d, limit - passed, false) else { return .None }
+        if part == 0 || hit.part != part {
+            return .Some(RHit { distance: passed + hit.distance, normal: hit.normal, surface: hit.surface, host: hit.host, part: hit.part })
+        }
+        passed += hit.distance + 0.5
+        if passed >= limit { return .None }
+    }
+}
+
+priv fn transmit(tree: RayIndex, p: R3, d: R3, limit: f32) -> R3 {
+    let through = rgb3(1.0, 1.0, 1.0)
+    let passed: f32 = 0.0
+    let part: u64 = 0
+    while passed < limit {
+        let .Some(hit) = beyond(tree, r_add(p, r_scale(d, passed)), d, limit - passed, part) else { return through }
+        if hit.surface != .Glass { return rgb3(0.0, 0.0, 0.0) }
+        let (clear, _) = pane_of(tree, hit)
+        through = r_scale(r_mul(through, pane_tint(clear)), 1.0 - pane_reflectance(clear, r_dot(hit.normal, d).abs()))
+        passed += hit.distance + 0.5
+        part = hit.part
+    }
+    through
+}
+
+priv fn cone_direction(axis: R3, radius: f32, u: f32, v: f32) -> R3 {
+    let flat = axis.x * axis.x + axis.y * axis.y
+    let side = if flat > 0.000001 { r_scale(rgb3(axis.y, -axis.x, 0.0), 1.0 / flat.sqrt()) } else { rgb3(1.0, 0.0, 0.0) }
+    let up = rgb3(side.y * axis.z - side.z * axis.y, side.z * axis.x - side.x * axis.z, side.x * axis.y - side.y * axis.x)
+    let off = u.sqrt() * radius
+    let angle = v * 6.2831853
+    r_unit(r_add(axis, r_add(r_scale(side, off * angle.cos()), r_scale(up, off * angle.sin()))))
+}
+
+priv fn lamp_fall(lamp: RLamp, square: f32, down: f32) -> f32 {
+    let near = square / (lamp.reach * lamp.reach)
+    let fade = std.num.max(0.0f32, 1.0 - near * near)
+    fade * fade * (0.2 + 3.2 * std.num.max(0.0f32, down)) / std.num.max(square * 0.000001, lamp.radius * lamp.radius * 0.000001)
+}
+
+priv fn lamp_reaching(lamp: RLamp, p: R3, n: R3) -> f32 {
+    let v = r_add(lamp.position, r_scale(p, -1.0))
+    let square = r_dot(v, v)
+    if square >= lamp.reach * lamp.reach { return 0.0 }
+    let span = std.num.max(square, 1.0f32).sqrt()
+    let cosine = r_dot(n, v) / span
+    if cosine <= 0.0 { return 0.0 }
+    luminance(lamp.color) * cosine * lamp_fall(lamp, square, v.z / span)
+}
+
+priv fn lamp_light(tree: RayIndex, p: R3, n: R3, air: RenderSky, mut r: Rng) -> R3 {
+    let dark = rgb3(0.0, 0.0, 0.0)
+    if air.lamp <= 0.0 { return dark }
+    let total = 0.0f32
+    for i in 0..air.count { total += lamp_reaching(air.lamps[i], p, n) }
+    if total <= 0.0 { return dark }
+    let pick = roll(mut r) * total
+    let chosen: u64 = 0
+    let weight = 0.0f32
+    for i in 0..air.count {
+        let w = lamp_reaching(air.lamps[i], p, n)
+        if w <= 0.0 { continue }
+        chosen = i
+        weight = w
+        pick -= w
+        if pick <= 0.0 { break }
+    }
+    let lamp = air.lamps[chosen]
+    let z = roll(mut r) * 2.0 - 1.0
+    let angle = roll(mut r) * 6.2831853
+    let flat = std.num.max(0.0f32, 1.0 - z * z).sqrt()
+    let at = r_add(lamp.position, r_scale(rgb3(flat * angle.cos(), flat * angle.sin(), z), lamp.radius))
+    let v = r_add(at, r_scale(p, -1.0))
+    let square = r_dot(v, v)
+    let span = std.num.max(square, 1.0f32).sqrt()
+    let cosine = r_dot(n, v) / span
+    if cosine <= 0.0 { return dark }
+    let clear = span - lamp.radius
+    let seen = if clear > 1.0 { transmit(tree, p, r_scale(v, 1.0 / span), clear) } else { rgb3(1.0, 1.0, 1.0) }
+    r_mul(r_scale(lamp.color, cosine * lamp_fall(lamp, square, v.z / span) * air.lamp * total / weight), seen)
+}
+
+priv fn sun_light(tree: RayIndex, p: R3, n: R3, air: RenderSky, translucent: bool, mut r: Rng) -> R3 {
+    let toward = cone_direction(air.light, air.soft, roll(mut r), roll(mut r))
+    let cosine = r_dot(n, toward)
+    if cosine > 0.0 { return r_scale(r_mul(air.direct, transmit(tree, p, toward, PATH_FAR)), cosine) }
+    if !translucent { return rgb3(0.0, 0.0, 0.0) }
+    let back = r_add(p, r_scale(n, -14.0))
+    r_scale(r_mul(r_mul(air.direct, rgb3(1.05, 1.20, 0.45)), transmit(tree, back, toward, PATH_FAR)), -cosine)
+}
+
+priv fn sky_light(d: R3, air: RenderSky) -> R3 {
+    if air.blood > 0.0 { return if d.z >= 0.0 { blood_heaven(d, air) } else { air.down } }
+    if d.z >= 0.0 { sky_dome(d, air) } else { air.down }
+}
+
+priv fn respond(tree: RayIndex, hit: RHit, p: R3, air: RenderSky, clay: bool) -> Response {
+    let sprig = hit.surface == .Foliage && hit.part > 0 && tree.boxes[hit.part - 1].leaf != 0u32
+    let n = if sprig { r_unit(r_add(hit.normal, rgb3(0.0, 0.0, 0.45))) } else { hit.normal }
+    let plain = if clay && hit.surface != .Water { clay_albedo(hit.surface) }
+    else if air.environment > 0 && air.environment != 4 && hit.surface == .Grass && hit.host == 0 { site_ground(air.environment, p) }
+    else if sprig { leaf_albedo(tree.boxes[hit.part - 1], p) }
+    else { albedo(hit.surface, p, n) }
+    if hit.surface == .Light {
+        let glow = downlight_glow(air)
+        return Response { base: rgb3(0.72, 0.71, 0.68), emit: if air.blood > 0.0 { r_mul(glow, rgb3(0.17, 0.115, 0.066)) } else { glow }, normal: n }
+    }
+    let base = if clay { plain } else if air.blood > 0.0 { blood_coat(tree, hit, plain, p, n, air) } else { weathered(plain, hit.surface, p, n, air) }
+    let out = Response { base, emit: rgb3(0.0, 0.0, 0.0), normal: n }
+    if clay { return out }
+    match hit.surface {
+        .Opal => { out.emit = if air.blood > 0.0 { r_mul(opal_glow(air), rgb3(0.16, 0.085, 0.045)) } else { opal_glow(air) } },
+        .Onyx => {
+            out.emit = r_mul(base, onyx_glow(air))
+            out.shine = 0.05
+        },
+        .Metal => {
+            out.shine = 0.05
+            out.sheen = rgb3(0.85, 0.88, 0.95)
+        },
+        .Ceramic => { out.shine = 0.045 },
+        .Marble => { out.shine = 0.075 },
+        .Chrome => {
+            out.shine = 0.90
+            out.sheen = rgb3(0.95, 0.92, 0.86)
+        },
+        _ => {},
+    }
+    if air.wet > 0.0 {
+        if hit.surface == .Grass {
+            out.shine = air.wet * 0.006
+        } else if hit.normal.z > 0.96 {
+            let puddle = std.f32.smoothstep(0.52, 0.66, finish_noise(p.x / 1500.0, p.y / 1500.0, 133) * 0.7 + finish_noise(p.x / 420.0, p.y / 420.0, 134) * 0.3) * air.wet
+            out.shine = std.num.max(out.shine, air.wet * 0.035 + puddle * 0.16)
+        } else {
+            out.shine = std.num.max(out.shine, air.wet * 0.02)
+        }
+    }
+    out
+}
+
+priv fn mirrored(d: R3, n: R3, face: R3) -> R3 {
+    let r = r_add(d, r_scale(n, 2.0 * std.num.clamp(-r_dot(n, d), 0.0, 1.0)))
+    if r.z < 0.02 && face.z > 0.5 { r.z = 0.02 }
+    r_unit(r)
+}
+
+priv fn path_radiance(tree: RayIndex, origin: R3, direction: R3, found: RHit, air: RenderSky, key: u64, clay: bool) -> R3 {
+    let r = rng(key)
+    let through = rgb3(1.0, 1.0, 1.0)
+    let sum = rgb3(0.0, 0.0, 0.0)
+    let from = origin
+    let d = direction
+    let hit = found
+    let specular = true
+    let depth: u64 = 0
+    loop {
+        let p = r_add(r_add(from, r_scale(d, std.num.max(0.0f32, hit.distance - 0.3))), r_scale(hit.normal, 0.4))
+        let passing: u64 = 0
+        let water = hit.surface == .Water || (air.blood > 0.0 && hit.surface == .Glass && hit.normal.z > 0.9)
+        if water {
+            let n = water_normal(p, hit.distance)
+            let cosine = std.num.clamp(-r_dot(n, d), 0.0f32, 1.0)
+            let f = 1.0 - cosine
+            let edge = f * f * f * f * f
+            let red = air.blood > 0.0
+            let amount = if red { 0.022 + 0.978 * edge } else { 0.06 + 0.94 * edge }
+            if roll(mut r) >= amount {
+                let part: Option<RBox> = if hit.part > 0 { .Some(tree.boxes[hit.part - 1]) } else { .None }
+                let body = if !red && part is .Some(pool) && pool.surface == .Water { pool_body(tree, pool, p, d, n, air) }
+                else { r_mul(if red { rgb3(0.036, 0.0007, 0.0006) } else { rgb3(0.015, 0.115, 0.125) }, r_add(r_scale(air.up, 1.3), r_scale(air.direct, 0.22))) }
+                return r_add(sum, r_mul(through, body))
+            }
+            d = mirrored(d, n, hit.normal)
+            from = p
+            specular = true
+        } else if hit.surface == .Glass {
+            let (clear, edged) = pane_of(tree, hit)
+            let amount = pane_reflectance(clear, std.num.clamp(-r_dot(hit.normal, d), 0.0f32, 1.0))
+            if edged {
+                sum = r_add(sum, r_mul(through, r_mul(rgb3(0.10, 0.27, 0.21), r_add(r_scale(air.up, 0.9), r_scale(air.direct, 0.12)))))
+                through = r_mul(through, rgb3(0.34, 0.62, 0.52))
+                from = r_add(from, r_scale(d, hit.distance + 0.5))
+                passing = hit.part
+            } else if roll(mut r) < amount {
+                d = mirrored(d, hit.normal, hit.normal)
+                from = p
+                specular = true
+            } else {
+                through = r_mul(through, pane_tint(clear))
+                from = r_add(from, r_scale(d, hit.distance + 0.5))
+                passing = hit.part
+            }
+        } else {
+            let s = respond(tree, hit, p, air, clay)
+            if specular || hit.surface != .Light { sum = r_add(sum, r_mul(through, s.emit)) }
+            let c = std.num.clamp(-r_dot(s.normal, d), 0.0f32, 1.0)
+            let g = 1.0 - c
+            let strength = s.shine + (0.9 - s.shine) * g * g * g * g * g * std.num.clamp(s.shine * 12.0, 0.0, 1.0)
+            if s.shine > 0.0 && roll(mut r) < strength {
+                through = r_mul(through, s.sheen)
+                d = mirrored(d, s.normal, hit.normal)
+                specular = true
+            } else {
+                let light = r_add(sun_light(tree, p, s.normal, air, hit.surface == .Foliage, mut r), lamp_light(tree, p, s.normal, air, mut r))
+                through = r_mul(through, s.base)
+                sum = r_add(sum, r_mul(through, light))
+                if depth >= 2 {
+                    let keep = std.num.clamp(std.num.max(through.x, std.num.max(through.y, through.z)), 0.05f32, 0.95)
+                    if roll(mut r) >= keep { return sum }
+                    through = r_scale(through, 1.0 / keep)
+                }
+                d = cosine_direction(s.normal, roll(mut r), roll(mut r))
+                specular = false
+            }
+            from = p
+        }
+        depth += 1
+        if depth >= PATH_DEPTH { return sum }
+        let next = if passing == 0 { ray_hit(tree, from, d, PATH_FAR, false) } else { beyond(tree, from, d, PATH_FAR, passing) }
+        let .Some(seen) = next else {
+            return r_add(sum, r_mul(through, if specular { surroundings(d, air, clay) } else { sky_light(d, air) }))
+        }
+        hit = seen
+    }
+}
+
+priv fn trace_view(tree: RayIndex, origin: R3, d: R3, air: RenderSky, key: u64, clay: bool, selected: u64) -> R3 {
+    let .Some(found) = ray_hit(tree, origin, d, PATH_FAR, false) else { return surroundings(d, air, clay) }
+    let sea = air.environment == 2 && found.surface == .Grass && found.host == 0 && origin.y + d.y * found.distance > 22000.0
+    let hit = RHit { distance: found.distance, normal: found.normal, surface: if sea { Finish.Water } else { found.surface }, host: found.host, part: found.part }
+    let color = aerial(path_radiance(tree, origin, d, hit, air, key, clay), hit.distance, d, air)
+    if selected == 0 || hit.host != selected { return color }
+    let level = (0.45 + 0.45 * luminance(color) * air.exposure) / air.exposure
+    r_mix(color, r_scale(rgb3(1.0, 0.16, 0.09), level), 0.34)
+}

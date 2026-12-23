@@ -27,6 +27,7 @@ The first release, for Linux on x86-64.
 - Orbit and pan without resetting the lighting at each mouse move. The middle-button pan with Shift follows the surface under the cursor.
 - Check balcony landings and edge protection before flagging upper doors. Interior glazing no longer counts as daylight by default.
 - Balanced 3D sharpens when the camera stops. You can keep navigating while the view changes.
+- Light the rendered view from a physically based sky with real sun, sky and lamp units. Exposure and white balance follow the hour, the weather and whether you stand indoors, never what is in the frame, so the picture holds while you orbit and each view keeps its own.
 
 ### Construction
 
