@@ -8,6 +8,7 @@ The first release, for Linux on x86-64.
 
 - A docked frame: tool rail, project and library panels, a permanent properties column and a status bar with the current step. Panels never cover the drawing, and opening one keeps the plan's scale.
 - Walls, doors, windows, slabs, roofs, stairs, columns, beams, structural grids, rooms, dimensions and parametric components.
+- A Help menu, a warnings list and floor stack that open from the status bar, suggestions that never cover the drawing, and settings that are saved as you change them.
 - `slab` and `roof` follow L, U and courtyard walls instead of covering the patio; pitched roofs on them are hipped.
 - Click a selected room name, double-click it or use its card to rename it. Drag room names and dimension lines and watch them move; Reset position puts them back. Names and dimensions are picked over the walls and floor under them.
 - Drag a door or window tag clear of what it covers; it keeps its place relative to the opening, prints there and resets from the card. Plan tags on screen keep one readable size.
