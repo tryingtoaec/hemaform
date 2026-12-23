@@ -252,7 +252,9 @@ On Linux, right-click and middle drag need [blood#299](https://github.com/anomal
 
 Studio traces the 3D view on the GPU through wgpu and draws Shaded, Hidden line, Wireframe and X-ray there too. A short measurement at first launch picks Full, Balanced or Light quality, and machines without a usable GPU get a shaded CPU view with sun shadows and edges. Settings overrides the choice. Set `HEMAFORM_WATCHDOG=report.txt` to record every action that takes longer than 50 ms. `HEMAFORM_WALK=1 blood test apps/studio/walk_tests.blood --release --timeout=600` fails if a palette command does. It reads camera, finishes and weather from `NAME.scene.json` beside the model. It reloads the model when another program changes it, unless you have unsaved edits.
 
-AI chat runs `hemaform ask` from the same directory as Studio. Each message reads the key again and starts a separate request against the current model. Studio can show intermediate changes while DeepSeek continues working. Stop removes the temporary preview. Review the final proposal on the canvas, then accept or dismiss it.
+AI chat runs `hemaform ask` from the same directory as Studio. Each message reads the key again. For follow-ups, Studio sends up to three previous requests from the current project and whether you accepted them. Opening a different project resets this context. The chat shows the number of API responses and their combined wait time, including transport. Choose **Show program** to inspect the changes, even after accepting them.
+
+Studio can show intermediate changes while DeepSeek continues working. Stop removes the temporary preview. When the assistant declares a target floor count, Hemaform checks for walls, slabs and stairs between storeys. Review the final proposal on the canvas, then accept or dismiss it.
 
 ## Studio code map
 
