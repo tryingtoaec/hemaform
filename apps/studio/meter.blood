@@ -1,0 +1,193 @@
+namespace studio
+
+priv const METER_STAGES: u64 = 7
+priv const METER_NAMES: [str; 7] = ["total", "events", "picture", "lists", "view", "present", "gpu"]
+priv const METER_BUCKETS: [u64; 8] = [2000000, 4000000, 5600000, 7000000, 8300000, 12000000, 16700000, 33000000]
+priv const METER_REFRESH_NS: u64 = 5555555
+priv const METER_STALL_NS: u64 = 33000000
+priv const METER_KEPT: u64 = 100000
+
+@derive(Copy)
+priv struct MeterFrame { total: u64 = 0, events: u64 = 0, picture: u64 = 0, lists: u64 = 0, view: u64 = 0, present: u64 = 0, gpu: u64 = 0 }
+
+priv struct Meter {
+    path: str = "",
+    on: bool = false,
+    input: u64 = 0,
+    mark: u64 = 0,
+    frame: MeterFrame = MeterFrame {},
+    frames: Vec<MeterFrame> = [],
+    what: str = "",
+    within: u64 = 0,
+}
+
+priv fn meter_open() -> Meter needs { std.sys.Env } {
+    let path = std.sys.Env.var("HEMAFORM_FRAMES") ?? ""
+    Meter { on: path != "", path: move path }
+}
+
+priv fn meter_input(mut m: Meter) needs { std.sys.Clock } {
+    if !m.on { return }
+    m.mark = std.sys.Clock.now()
+    if m.input == 0 { m.input = m.mark }
+}
+
+priv fn meter_mark(mut m: Meter) needs { std.sys.Clock } {
+    if m.on { m.mark = std.sys.Clock.now() }
+}
+
+priv fn meter_lap(mut m: Meter) -> u64 needs { std.sys.Clock } {
+    if !m.on { return 0 }
+    let now = std.sys.Clock.now()
+    let took = now - m.mark
+    m.mark = now
+    took
+}
+
+priv fn meter_close(mut m: Meter, drew: bool, gpu_us: u64) needs { std.sys.Clock } {
+    if !m.on || !drew { return }
+    if m.input != 0 && m.frames.len() < METER_KEPT {
+        m.frame.total = std.sys.Clock.now() - m.input
+        m.frame.gpu = gpu_us * 1000
+        m.frames.push(m.frame)
+    }
+    m.input = 0
+    m.frame = MeterFrame {}
+}
+
+priv fn meter_stage(f: MeterFrame, stage: u64) -> u64 {
+    match stage { 0 => f.total, 1 => f.events, 2 => f.picture, 3 => f.lists, 4 => f.view, 5 => f.present, _ => f.gpu }
+}
+
+priv fn meter_ms(ns: u64) -> str {
+    let tenths = (ns + 50000) / 100000
+    "${tenths / 10}.${tenths % 10}"
+}
+
+priv fn meter_at(sorted: [u64], percent: u64) -> u64 {
+    if sorted.is_empty() { return 0 }
+    sorted[std.num.min(sorted.len() - 1, sorted.len() * percent / 100)]
+}
+
+priv fn meter_report(m: Meter) -> (str, bool) {
+    let out = "${if m.what == "" { "session" } else { m.what.clone() }}: ${m.frames.len()} frames\n"
+    let failed = false
+    for stage in 0..METER_STAGES {
+        let values: Vec<u64> = [meter_stage(f, stage) for f in m.frames.view_of()]
+        values.sort()
+        let p95 = meter_at(values.view_of(), 95)
+        let worst = meter_at(values.view_of(), 100)
+        out.push("  ${METER_NAMES[stage]} median ${meter_ms(meter_at(values.view_of(), 50))} p95 ${meter_ms(p95)} worst ${meter_ms(worst)} ms\n")
+        if stage == 0 && m.within != 0 && (p95 > m.within || worst > METER_STALL_NS) { failed = true }
+    }
+    let missed = 0u64
+    let counts = [0u64; 9]
+    for f in m.frames {
+        if f.total > METER_REFRESH_NS { missed += 1 }
+        let bucket = 0u64
+        while bucket < 8 && f.total >= METER_BUCKETS[bucket] { bucket += 1 }
+        counts[bucket] += 1
+    }
+    out.push("  missed ${missed} of ${m.frames.len()} refreshes of 5.6 ms\n  histogram")
+    for bucket in 0..9u64 {
+        let label = if bucket < 8 { "<${meter_ms(METER_BUCKETS[bucket])}" } else { ">=33.0" }
+        out.push(" $label:${counts[bucket]}")
+    }
+    out.push("\n")
+    (move out, failed)
+}
+
+priv fn meter_save(m: Meter) needs { std.sys.Fs } {
+    if m.path == "" || m.frames.is_empty() { return }
+    let (report, _) = meter_report(m)
+    try { std.sys.write_text(m.path, report)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn meter_key(mut queue: Vec<RemoteEvent>, chord: str) {
+    if remote_chord(chord) is .Some(event) { queue.push(event) }
+}
+
+priv fn meter_path(mut queue: Vec<RemoteEvent>, points: [ui.canvas.Pt]) {
+    if points.is_empty() { return }
+    let first = points[0]
+    queue.push(remote_pointer(ui.engine.EV_MOVE, first.x, first.y, 0u32))
+    queue.push(remote_pointer(ui.engine.EV_DOWN, first.x, first.y, 0u32))
+    for p in points[1..points.len()] { queue.push(remote_pointer(ui.engine.EV_MOVE, p.x, p.y, 0u32)) }
+    let last = points[points.len() - 1]
+    queue.push(remote_pointer(ui.engine.EV_UP, last.x, last.y, 0u32))
+}
+
+priv fn meter_loop(cx: f32, cy: f32, rx: f32, ry: f32, steps: u64) -> Vec<ui.canvas.Pt> {
+    [ui.canvas.Pt.new(cx + rx * (i.to_f32() * 6.2831855 / 60.0).cos(), cy + ry * (i.to_f32() * 6.2831855 / 60.0).sin()) for i in 0..steps]
+}
+
+priv fn meter_there_and_back(x0: f32, y0: f32, x1: f32, y1: f32, steps: u64) -> Vec<ui.canvas.Pt> {
+    let half = steps / 2
+    [ui.canvas.Pt.new(
+        x0 + (x1 - x0) * (if i <= half { i } else { steps - i }).to_f32() / half.to_f32(),
+        y0 + (y1 - y0) * (if i <= half { i } else { steps - i }).to_f32() / half.to_f32(),
+    ) for i in 0..steps + 1]
+}
+
+priv fn meter_wall(s: Studio, r: ui.Rect) -> Option<ui.canvas.Pt> {
+    let cam = pane_camera(s, s.panes.focus)
+    let .Some(f) = sheet_fit(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, r.w, r.h) else { return .None }
+    for wall in s.doc.building.walls {
+        if wall.level != cam.level { continue }
+        let at = if wall.vertical { f.screen(wall.x + wall.thickness / 2, wall.y + wall.span / 2) } else { f.screen(wall.x + wall.span / 2, wall.y + wall.thickness / 2) }
+        if at.x > r.w * 0.2 && at.x < r.w * 0.8 && at.y > r.h * 0.2 && at.y < r.h * 0.8 { return .Some(ui.canvas.Pt.new(r.x + at.x, r.y + at.y)) }
+    }
+    .None
+}
+
+priv fn meter_gesture(mut queue: Vec<RemoteEvent>, s: Studio, r: ui.Rect, what: str) -> bool {
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    if what == "pan" {
+        meter_key(mut queue, "p")
+        meter_path(mut queue, meter_there_and_back(cx - r.w * 0.2, cy - r.h * 0.2, cx + r.w * 0.2, cy + r.h * 0.2, 120).view_of())
+        meter_key(mut queue, "v")
+        meter_key(mut queue, "f")
+    } else if what == "zoom" {
+        queue.push(remote_pointer(ui.engine.EV_MOVE, cx, cy, 0u32))
+        for i in 0..60u64 { queue.push(remote_pointer(ui.engine.EV_SCROLL, 0.0, if i < 30 { 1.0 } else { -1.0 }, 0u32)) }
+    } else if what == "hover" {
+        for p in meter_loop(cx, cy, r.w * 0.3, r.h * 0.3, 120) { queue.push(remote_pointer(ui.engine.EV_MOVE, p.x, p.y, 0u32)) }
+    } else if what == "select" {
+        for i in 0..24u64 { remote_click(mut queue, r.x + r.w * (0.2 + 0.12 * (i % 6).to_f32()), r.y + r.h * (0.2 + 0.18 * (i % 4).to_f32()), 0u32, 0u32, 1u64) }
+        meter_key(mut queue, "Escape")
+        meter_key(mut queue, "Escape")
+    } else if what == "orbit" {
+        meter_path(mut queue, meter_loop(cx, cy, r.w * 0.2, r.h * 0.1, 120).view_of())
+    } else if what == "drag" {
+        let .Some(at) = meter_wall(s, r) else { return false }
+        meter_path(mut queue, meter_there_and_back(at.x, at.y, at.x + 80.0, at.y - 80.0, 80).view_of())
+        meter_key(mut queue, "Escape")
+        meter_key(mut queue, "ctrl+z")
+    } else if what == "type" {
+        meter_key(mut queue, "ctrl+k")
+        remote_typed(mut queue, "wall door window section elevation roof")
+        meter_key(mut queue, "Escape")
+    } else { return false }
+    true
+}
+
+priv fn meter_start(mut m: Meter, mut queue: Vec<RemoteEvent>, s: Studio, scene: ui.Scene<Msg>, words: [str]) -> Result<(), str> {
+    if words.len() < 2 { return .Err("measure pan|zoom|hover|select|drag|orbit|type [wall] [within MS]") }
+    let what = words[1].clone()
+    let within = 0u64
+    for i in 2..words.len() {
+        if words[i] == "within" && i + 1 < words.len() {
+            within = (remote_number(words[i + 1]) ?? 0.0).to_u64() * 1000000
+        }
+    }
+    let .Some(r) = remote_rect(s, scene, "view") else { return .Err("no view") }
+    if !meter_gesture(mut queue, s, r, what) { return .Err("cannot measure $what here") }
+    m.on = true
+    m.what = move what
+    m.within = within
+    m.input = 0
+    m.frame = MeterFrame {}
+    m.frames.clear()
+    .Ok(())
+}

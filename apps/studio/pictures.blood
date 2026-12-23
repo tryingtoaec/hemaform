@@ -2,13 +2,28 @@ namespace studio
 
 priv const FRAME_STROKES: u64 = 131072
 priv const FRAME_TRIS: u64 = 65536
-priv const DIRECT_STROKES: u64 = 120000
-priv const DIRECT_TRIS: u64 = 60000
+priv const PANE_PRIMITIVES: u64 = 40000
+priv const SHEET_STROKES: u64 = 110000
+priv const SHEET_TRIS: u64 = 50000
+priv const ORBIT_TRIS: u64 = 60000
+
+@derive(Copy)
+pub struct PictureShot { view: u64 = 0, zoom: f32 = 1.0, pan_x: f32 = 0.0, pan_y: f32 = 0.0, anchor_x: f32 = 0.0, anchor_y: f32 = 0.0 }
+
+pub struct PaneSketch {
+    pane: u64,
+    stamp: u64,
+    marks: Vec<SheetMark>,
+    words: Vec<SheetWord>,
+    strokes: u64,
+    tris: u64,
+    vector: bool = true,
+}
 
 pub struct PanePicture {
     pane: u64,
-    view: u64,
     stamp: u64,
+    shot: PictureShot,
     wide: f32,
     tall: f32,
     words: Vec<SheetWord>,
@@ -110,24 +125,66 @@ priv fn picture_view(s: Studio, pane: u64, size: ui.Size) -> u64 {
     stamp_mix(h, if s.chrome.look.light { 1 } else { 0 })
 }
 
-priv fn picture_shown(s: Studio, pane: u64, stamp: u64) -> Option<u64> {
-    let .Some(at) = picture_find(s.views, pane) else { return .None }
-    if s.views.pictures[at].stamp == stamp { .Some(at) } else { .None }
+priv fn picture_shot(s: Studio, pane: u64, size: ui.Size) -> PictureShot {
+    let cam = pane_camera(s, pane)
+    let off: f32 = if cam.mode == .Section || cam.mode == .Elevation { (FACADE_LEFT - upright_datum_room(s.doc.building)) * 0.5 } else { 0.0 }
+    PictureShot { view: picture_view(s, pane, size), zoom: cam.zoom, pan_x: cam.pan_x, pan_y: cam.pan_y, anchor_x: size.w * 0.5 + off, anchor_y: size.h * 0.5 }
+}
+
+priv fn picture_place(taken: PictureShot, now: PictureShot) -> (f32, f32, f32) {
+    let k = now.zoom / taken.zoom
+    (now.anchor_x + now.pan_x - (taken.anchor_x + taken.pan_x) * k, now.anchor_y + now.pan_y - (taken.anchor_y + taken.pan_y) * k, k)
+}
+
+priv fn sketch_find(views: Views, pane: u64) -> Option<u64> {
+    for i in 0..views.sketches.len() { if views.sketches[i].pane == pane { return .Some(i) } }
+    .None
+}
+
+priv fn sketch_take(mut s: Studio, pane: u64, size: ui.Size, stamp: u64) {
+    let held = sketch_find(s.views, pane)
+    if held is .Some(at) && s.views.sketches[at].stamp == stamp { return }
+    let (marks, words) = picture_marks(s, pane, size)
+    let strokes: u64 = 0
+    let tris: u64 = 0
+    for mark in marks {
+        match mark {
+            .Line { .. } => strokes += 1,
+            .Arc { .. } => strokes += 32,
+            .Tri { .. } => tris += 1,
+        }
+    }
+    let fresh = PaneSketch { pane, stamp, marks: move marks, words: move words, strokes, tris }
+    if held is .Some(at) { s.views.sketches[at] = move fresh } else { s.views.sketches.push(move fresh) }
 }
 
 priv fn pictures_request(mut s: Studio) {
+    let live: Vec<u64> = [view.id for view in s.panes.views]
+    s.views.sketches.retain(|sketch| live.contains(sketch.pane))
+    let strokes = SHEET_STROKES
+    let tris = SHEET_TRIS
     for pane in panes_visible(s) {
         if !picture_mode(s, pane) { continue }
         let .Some(size) = picture_size(s, pane) else { continue }
         let stamp = picture_stamp(s, pane, size)
-        let job = "picture-$pane"
-        if picture_shown(s, pane, stamp) is .Some(_) { continue }
-        if jobs_pending(s.jobs, job, stamp) { continue }
-        let (marks, words) = picture_marks(s, pane, size)
+        sketch_take(mut s, pane, size, stamp)
+        let .Some(at) = sketch_find(s.views, pane) else { continue }
         let paper = pane_camera(s, pane).mode == .Layout
+        let fits = s.views.sketches[at].strokes + s.views.sketches[at].tris <= PANE_PRIMITIVES && s.views.sketches[at].strokes <= strokes && s.views.sketches[at].tris <= tris
+        s.views.sketches[at].vector = fits && !(paper && s.chrome.look.light)
+        if s.views.sketches[at].vector {
+            strokes -= s.views.sketches[at].strokes
+            tris -= s.views.sketches[at].tris
+            continue
+        }
+        let job = "picture-$pane"
+        if picture_find(s.views, pane) is .Some(held) && s.views.pictures[held].stamp == stamp { continue }
+        if jobs_pending(s.jobs, job, stamp) { continue }
+        let marks: Vec<SheetMark> = [mark for mark in s.views.sketches[at].marks]
+        let words: Vec<SheetWord> = [word.clone() for word in s.views.sketches[at].words]
         if s.chrome.look.light && !paper { for i in 0..marks.len() { marks[i] = sheet_retoned(marks[i], false) } }
         let scale = std.num.clamp(s.chrome.look.scale.to_f32() / 1000.0, 1.0, 2.0)
-        jobs_submit(mut s.jobs, job, stamp, .Raster { pane, view: picture_view(s, pane, size), size, scale, marks: move marks, words: move words })
+        jobs_submit(mut s.jobs, job, stamp, .Raster { pane, shot: picture_shot(s, pane, size), size, scale, marks: move marks, words: move words })
     }
 }
 
@@ -153,40 +210,28 @@ priv fn pane_waiting(mut v: ui.View<Msg>) {
     v.text("waiting", "Drawing the view…", inspector_text(mut v, 12.0, ui.FACE_REGULAR, 0x6b7280))
 }
 
-priv fn pane_held(s: Studio, mut v: ui.View<Msg>, at: u64, size: ui.Size) {
-    if s.views.pictures[at].image.is_none() { pane_waiting(mut v); return }
-    v.image("lines", size, s.views.pictures[at].image)
-    sheet_words(mut v, size, s.views.pictures[at].words.view_of())
-}
-
-priv fn pane_behind(s: Studio, mut v: ui.View<Msg>, pane: u64, size: ui.Size) {
-    if picture_find(s.views, pane) is .Some(at) && s.views.pictures[at].view == picture_view(s, pane, size) { pane_held(s, mut v, at, size) }
-    else { pane_waiting(mut v) }
-}
-
-priv fn pane_drawn_direct(s: Studio, mut v: ui.View<Msg>, pane: u64, size: ui.Size) {
-    if pane_camera(s, pane).mode == .Layout { pane_behind(s, mut v, pane, size); return }
-    let (marks, words) = picture_marks(s, pane, size)
-    let strokes: u64 = 0
-    let tris: u64 = 0
-    for mark in marks {
-        match mark {
-            .Line { .. } => strokes += 1,
-            .Arc { .. } => strokes += 32,
-            .Tri { .. } => tris += 1,
-        }
+priv fn pane_moved(s: Studio, mut v: ui.View<Msg>, pane: u64, size: ui.Size) {
+    let now = picture_shot(s, pane, size)
+    let .Some(at) = picture_find(s.views, pane) else { pane_waiting(mut v); return }
+    if s.views.pictures[at].shot.view != now.view || s.views.pictures[at].image.is_none() { pane_waiting(mut v); return }
+    let (left, top, k) = picture_place(s.views.pictures[at].shot, now)
+    let shown = ui.Size { w: s.views.pictures[at].wide * k, h: s.views.pictures[at].tall * k }
+    let across = if left < 0.0 { ui.Box { w: .Fixed(std.num.max(left + shown.w, 0.0)), h: .Hug, align: .End } } else { ui.Box { w: .Hug, h: .Hug }.with_pad(ui.Insets { left, top: 0.0, right: 0.0, bottom: 0.0 }) }
+    let down = if top < 0.0 { ui.Box { w: .Hug, h: .Fixed(std.num.max(top + shown.h, 0.0)), justify: .End } } else { ui.Box { w: .Hug, h: .Hug }.with_pad(ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 }) }
+    v.col("down", down) { mut v =>
+        v.col("across", across) { mut v => v.image("lines", shown, s.views.pictures[at].image) }
     }
-    let sharing = std.num.max(panes_visible(s).len(), 1)
-    if strokes > DIRECT_STROKES / sharing || tris > DIRECT_TRIS / sharing { pane_behind(s, mut v, pane, size) }
-    else { sheet_present(mut v, size, marks.view_of(), words.view_of()) }
+    let words: Vec<SheetWord> = []
+    for word in s.views.pictures[at].words { words.push(SheetWord { x: left + word.x * k, y: top + word.y * k, text: word.text.clone(), size: word.size * k, face: word.face, ink: word.ink }) }
+    sheet_words(mut v, size, words.view_of())
 }
 
 priv fn pane_picture(s: Studio, mut v: ui.View<Msg>, pane: u64, size: ui.Size) {
     let stamp = picture_stamp(s, pane, size)
     v.stack("picture", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
-        if picture_shown(s, pane, stamp) is .Some(at) { pane_held(s, mut v, at, size) }
-        else if pane_camera(s, pane).mode == .Layout { pane_behind(s, mut v, pane, size) }
-        else { v.memo("direct", stamp) { mut v => pane_drawn_direct(s, mut v, pane, size) } }
+        if sketch_find(s.views, pane) is .Some(at) && s.views.sketches[at].vector && s.views.sketches[at].stamp == stamp {
+            sheet_present(mut v, size, s.views.sketches[at].marks.view_of(), s.views.sketches[at].words.view_of())
+        } else { pane_moved(s, mut v, pane, size) }
         if pane_camera(s, pane).mode == .Layout { layout_render(s, mut v, size, pane_camera(s, pane)) }
     }
 }

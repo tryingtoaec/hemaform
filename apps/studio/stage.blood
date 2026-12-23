@@ -1,0 +1,277 @@
+namespace studio
+
+priv const STAGE_TICK_NS: i64 = 8000000
+priv const STAGE_HINT_SEE: u64 = 1
+priv const STAGE_HINT_FLOORS: u64 = 2
+priv const STAGE_HINT_ASK: u64 = 4
+
+pub struct Stage {
+    seen: Vec<Watched3> = [],
+    morph: Option<Morph> = .None,
+    knife: Knife = Knife {},
+    held: Option<Grasp> = .None,
+    pointer: Pointer = Pointer {},
+    base: Option<hemaform.LightModel> = .None,
+    base_epoch: u64 = 0,
+    image: ui.ImageId = ui.ImageId.none(),
+    shown: Option<StageBox> = .None,
+    motion: bool = true,
+    hints: u64 = 0,
+    hinting: u64 = 0,
+    dir: str = "",
+    picking: bool = false,
+    floors: Floors = Floors {},
+    ask: Ask = Ask {},
+    morph_ns: u64 = MORPH_NS,
+    loaded: bool = false,
+}
+
+@derive(Copy)
+priv struct Watched3 { pane: u64, cam: Camera }
+
+@derive(Copy)
+priv struct Pointer { pane: u64 = 0, x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0 }
+
+@derive(Copy)
+priv struct StageBox { pane: u64, x: f32, y: f32, w: f32, h: f32 }
+
+pub enum StageEvent {
+    Tick,
+    Motion,
+    KnifeArm,
+    KnifeDrag { pane: u64, left: f32, top: f32, event: ui.DragEvent },
+    KnifeFlip,
+    KnifeStraighten,
+    KnifeView,
+    KnifeMark,
+    KnifeClose,
+    See { pane: u64 },
+    Sun { pane: u64 },
+    SunDrag { pane: u64, event: ui.DragEvent },
+    HeldMove { x: f32, y: f32 },
+    HeldPick,
+    HeldDeeper { up: bool },
+    Release { cancel: bool },
+    Floor { event: FloorEvent },
+    Ask { event: AskEvent },
+}
+
+priv fn stage_busy(s: Studio) -> bool { s.stage.morph is .Some(_) || s.stage.held is .Some(_) || s.stage.knife.dragging }
+
+priv fn stage_scene(s: Studio, pane: u64) -> Option<hemaform.RenderScene> {
+    let held = if pane == s.panes.focus || !pane_exists(s, pane) { s.photo.scene } else { s.panes.views[pane_index(s, pane)].scene }
+    let .Some(scene) = held else { return .None }
+    .Some(hemaform.RenderScene {
+        eye: scene.eye, target: scene.target, sun: scene.sun, lens: scene.lens,
+        finishes: [], site: [], rails: [], parallel: scene.parallel, tilt: scene.tilt,
+        atmosphere: .Some(pane_air(s)),
+    })
+}
+
+priv fn stage_bounds(s: Studio) -> (hemaform.R3, hemaform.R3) {
+    let lo: [f32; 3] = [f32.MAX, f32.MAX, f32.MAX]
+    let hi: [f32; 3] = [-f32.MAX, -f32.MAX, -f32.MAX]
+    for k in s.doc.blocks {
+        let from: [f32; 3] = [k.x.to_f32(), k.y.to_f32(), k.z.to_f32()]
+        let size: [f32; 3] = [k.dx.to_f32(), k.dy.to_f32(), k.dz.to_f32()]
+        for i in 0..3u64 {
+            lo[i] = std.f32.min(lo[i], from[i])
+            hi[i] = std.f32.max(hi[i], from[i] + size[i])
+        }
+    }
+    for solid in s.doc.solids {
+        let r = solid.bounds()
+        let from: [f32; 3] = [r.lx.to_f32(), r.ly.to_f32(), r.lz.to_f32()]
+        let to: [f32; 3] = [r.hx.to_f32(), r.hy.to_f32(), r.hz.to_f32()]
+        for i in 0..3u64 {
+            lo[i] = std.f32.min(lo[i], from[i])
+            hi[i] = std.f32.max(hi[i], to[i])
+        }
+    }
+    if lo[0] > hi[0] { return (hemaform.R3 { x: 0.0, y: 0.0, z: 0.0 }, hemaform.R3 { x: 4000.0, y: 4000.0, z: 3000.0 }) }
+    (hemaform.R3 { x: lo[0], y: lo[1], z: lo[2] }, hemaform.R3 { x: hi[0], y: hi[1], z: hi[2] })
+}
+
+priv fn stage_base(mut s: Studio, tree: hemaform.RayIndex) {
+    if s.stage.base is .Some(_) && s.stage.base_epoch == s.doc.epoch { return }
+    s.stage.base = .Some(hemaform.LightModel.build(tree))
+    s.stage.base_epoch = s.doc.epoch
+}
+
+priv fn stage_fit_width(w: f32, most: f32) -> u64 { std.num.max(16u64, std.num.min(w, most).to_u64()) }
+
+priv fn stage_show(mut s: Studio, mut window: ui.Window, shown: StageBox, rgba: [u8], width: u64, height: u64) needs { ui.WindowHost } {
+    s.stage.image = window.replace_image(s.stage.image, rgba, width, height)
+    s.stage.shown = if s.stage.image.is_none() { .None } else { .Some(shown) }
+}
+
+priv fn stage_size(s: Studio, pane: u64) -> Option<ui.Size> {
+    let .Some(area) = pane_area(s, pane, s.panes.board) else { return .None }
+    .Some(ui.Size { w: area.w, h: area.h })
+}
+
+priv fn stage_update(mut s: Studio, move event: StageEvent, mut cmds: ui.Cmds<Msg>) -> () needs { std.sys.Fs } fails { hemaform.BuildingError } {
+    match move event {
+        .Tick => {},
+        .Motion => {
+            s.stage.motion = !s.stage.motion
+            s.stage.morph = .None
+            s.notices.text = if s.stage.motion { "View animation on" } else { "View animation off" }
+            stage_remember(s)
+        },
+        .KnifeArm => knife_arm(mut s),
+        .KnifeDrag { pane, left, top, event } => knife_drag(mut s, pane, left, top, event),
+        .KnifeFlip => knife_flip(mut s),
+        .KnifeStraighten => knife_straighten(mut s),
+        .KnifeView => knife_to_view(mut s),
+        .KnifeMark => knife_mark(mut s)?,
+        .KnifeClose => knife_close(mut s),
+        .See(pane) => held_start(mut s, pane, .See, mut cmds),
+        .Sun(pane) => held_start(mut s, pane, .Sun, mut cmds),
+        .SunDrag { pane, event } => sun_drag(mut s, pane, event, mut cmds),
+        .HeldMove { x, y } => held_move(mut s, x, y),
+        .HeldPick => see_pick(mut s),
+        .HeldDeeper(up) => see_deeper(mut s, up),
+        .Release(cancel) => held_release(mut s, cancel),
+        .Floor(event) => floor_update(mut s, move event)?,
+        .Ask(event) => ask_update(mut s, move event, mut cmds)?,
+    }
+}
+
+priv fn stage_refresh(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache) needs { ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    stage_hints_load(mut s)
+    morph_watch(mut s)
+    let tree = cache.tree.take()
+    let .Some(found) = move tree else {
+        s.stage.morph = .None
+        s.stage.shown = .None
+        return
+    }
+    try {
+        if s.stage.morph is .Some(_) { morph_draw(mut s, mut window, found)? }
+        else if s.stage.held is .Some(_) { held_draw(mut s, mut window, found)? }
+        else if s.stage.knife.blade is .Some(_) || floor_peek(s) != 0 { knife_draw(mut s, mut window, found)? }
+        else { s.stage.shown = .None }
+    } catch {
+        std.Malformed { .. } => {
+            s.stage.morph = .None
+            s.stage.held = .None
+            s.stage.shown = .None
+        },
+    }
+    knife_aim(mut s)
+    cache.tree = .Some(move found)
+}
+
+priv fn stage_pick(s: Studio, tree: hemaform.RayIndex, scene: hemaform.RenderScene, width: u64, height: u64, at: ui.canvas.Pt) -> Option<u64> {
+    let .Some(b) = s.stage.knife.blade else { return .None }
+    if b.pane != s.panes.focus { return .None }
+    let camera = hemaform.view_rig(scene, width) catch { std.Malformed { .. } => return .None }
+    let (origin, dir) = camera.ray(width.to_f32(), height.to_f32(), at.x * width.to_f32(), at.y * height.to_f32())
+    let found = hemaform.view_ahead(tree, origin, dir, hemaform.LitCut { clip: .Some(blade_clip(b)) })
+    .Some(if found is .Some(seen) { let (_, hit) = seen; hit.host } else { 0u64 })
+}
+
+priv fn stage_pointed(mut s: Studio, event: GripEvent) {
+    if event is .Hover { pane, x, y, w, h, .. } { s.stage.pointer = Pointer { pane, x, y, w, h } }
+}
+
+priv fn stage_keys(s: Studio, mut v: ui.View<Msg>) {
+    if s.stage.knife.blade is .Some(_) || s.stage.knife.armed { v.key(.Escape, ui.Mods {}, .Stage(.KnifeClose)) }
+    if s.stage.held is .Some(_) { v.key(.Escape, ui.Mods {}, .Stage(.Release(true))) }
+}
+
+priv fn stage_layer(s: Studio, mut v: ui.View<Msg>, pane: u64, size: ui.Size) {
+    let cam = pane_camera(s, pane)
+    if pane_page(s, pane) != .Canvas { return }
+    let shown: Option<StageBox> = if s.stage.shown is .Some(at) && at.pane == pane { s.stage.shown } else { Option.None }
+    let orbit = cam.mode == .Orbit
+    if !orbit && shown is .None { return }
+    v.stack("stage", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        if shown is .Some(at) {
+            v.stack("picture", pane_at(at.x, at.y)) { mut v => v.image("image", ui.Size { w: at.w, h: at.h }, s.stage.image) }
+        }
+        if orbit && !pane_image(s, pane).is_none() {
+            knife_layer(s, mut v, pane, size)
+            held_layer(s, mut v, pane, size)
+            stage_pill(s, mut v, pane, size)
+        }
+    }
+}
+
+priv fn stage_pill(s: Studio, mut v: ui.View<Msg>, pane: u64, size: ui.Size) {
+    if size.w < 320.0 || size.h < 240.0 { return }
+    let width: f32 = 96.0
+    let card = theme_card(mut v)
+    let knife = theme_button(mut v, s.stage.knife.armed || s.stage.knife.blade is .Some(b) && b.pane == pane)
+    let seeing = theme_button(mut v, s.stage.held is .Some(h) && h.kind == .See)
+    let sunning = theme_button(mut v, s.stage.held is .Some(h) && h.kind == .Sun)
+    v.stack("tools", pane_at(size.w - width - 8.0, 8.0)) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(width), gap: 4.0, style: card }.with_pad_all(4.0)) { mut v =>
+            v.button_box("cut", "Cut", .Fill, .Fixed(26.0), knife, .Stage(.KnifeArm))
+            v.button_box("see", "See through", .Fill, .Fixed(26.0), seeing, .Stage(.See { pane }))
+            v.row("sun", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, justify: .Center, style: sunning }) { mut v =>
+                let label = theme_text(mut v, TYPE_BODY, ui.FACE_SEMIBOLD, INK)
+                v.text("name", "☀ Sun ${stage_clock(s.weather.air)}", label)
+                v.on_drag { e => .Some(.Stage(.SunDrag { pane, event: e })) }
+            }
+        }
+    }
+    let line = if s.stage.knife.armed { "Drag across the view: sideways cuts a wall, down cuts a floor. Esc leaves" }
+        else if s.stage.hinting & STAGE_HINT_SEE != 0 { "Drag the blade on an edge to cut · hold Shift+X to see through · drag the sun to move the shadows" }
+        else { "" }
+    if line != "" { stage_caption(mut v, "hint", line, size) }
+}
+
+priv fn stage_caption(mut v: ui.View<Msg>, key: str, line: str, size: ui.Size) {
+    let card = theme_card(mut v)
+    let text = theme_text(mut v, TYPE_BODY, ui.FACE_MEDIUM, INK)
+    let width = std.num.min(size.w - 16.0, theme_width(mut v, line, TYPE_BODY, ui.FACE_MEDIUM) + 24.0)
+    v.stack(key, pane_at((size.w - width) * 0.5, size.h - 92.0)) { mut v =>
+        v.row("card", ui.Box { w: .Fixed(width), h: .Fixed(28.0), align: .Center, justify: .Center, style: card }.with_pad_xy(8.0, 0.0)) { mut v =>
+            v.text("line", line, text)
+        }
+    }
+}
+
+priv fn stage_clock(air: hemaform.RenderAtmosphere) -> str {
+    let minute = air.minute % 60
+    "${air.minute / 60}:${if minute < 10 { "0" } else { "" }}$minute"
+}
+
+priv fn stage_hints_load(mut s: Studio) needs { std.sys.Fs } {
+    if s.stage.loaded || s.stage.dir == "" { return }
+    s.stage.loaded = true
+    let path = "${s.stage.dir}/hints"
+    let seen = try { std.num.parse_u64(std.sys.Fs.read_text(path)?.trim())? } catch {
+        std.sys.IoError { .. } | std.Malformed {} | std.Overflow {} => 0u64,
+    }
+    s.stage.hints = seen
+    s.stage.hinting = (STAGE_HINT_SEE | STAGE_HINT_FLOORS | STAGE_HINT_ASK) & ~seen
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str("${seen | s.stage.hinting}").view_of())? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn stage_used(mut s: Studio, hint: u64) { s.stage.hinting = s.stage.hinting & ~hint }
+
+priv fn stage_setup(mut s: Studio) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = preferences_dir() else { return }
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return }
+    s.stage.dir = dir.clone()
+    if std.sys.Env.var("HEMAFORM_MORPH_MS") is .Some(text) { try { s.stage.morph_ns = std.num.parse_u64(text)? * 1000000 } catch { std.Malformed {} | std.Overflow {} => () } }
+    try {
+        if std.sys.Fs.exists("$dir/still")? { s.stage.motion = false }
+    } catch { std.sys.IoError { .. } => () }
+    let gtk = "${std.sys.Env.var("HOME") ?? ""}/.config/gtk-3.0/settings.ini"
+    try {
+        if std.sys.Fs.read_text(gtk)?.replace(" ", "").contains("gtk-enable-animations=false") || std.sys.Fs.read_text(gtk)?.replace(" ", "").contains("gtk-enable-animations=0") { s.stage.motion = false }
+    } catch { std.sys.IoError { .. } | std.Malformed {} => () }
+}
+
+priv fn stage_remember(s: Studio) needs { std.sys.Fs } {
+    if s.stage.dir == "" { return }
+    let still = "${s.stage.dir}/still"
+    try {
+        if !s.stage.motion { std.sys.Fs.write_atomic(still, std.bytes.of_str("still").view_of())? }
+        else if std.sys.Fs.exists(still)? { std.sys.Fs.remove(still)? }
+    } catch { std.sys.IoError { .. } => () }
+}

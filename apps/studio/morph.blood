@@ -1,0 +1,196 @@
+namespace studio
+
+priv const MORPH_NS: u64 = 250000000
+priv const MORPH_SLOW_NS: u64 = 60000000
+priv const MORPH_PIXELS: f32 = 1280.0
+priv const ORTHO_BACK: f32 = 200000.0
+
+@derive(Copy)
+priv struct Pose { yaw: f32, pitch: f32, shear: f32, pxmm: f32, aim: hemaform.R3, near: f32, clip: Option<hemaform.Clip> }
+
+@derive(Copy)
+priv struct Morph { pane: u64, from: Pose, now: Pose, source: Mode, target: Mode, start: u64 }
+
+priv fn morph_views(mode: Mode) -> bool { mode == .Orbit || mode == .Plan || mode == .Section || mode == .Elevation }
+
+priv fn stage_step(a: hemaform.R3, b: hemaform.R3, k: f32) -> hemaform.R3 {
+    hemaform.R3 { x: a.x + b.x * k, y: a.y + b.y * k, z: a.z + b.z * k }
+}
+
+priv fn stage_dot(a: hemaform.R3, b: hemaform.R3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+priv fn pose_solid(scene: hemaform.RenderScene, pane_w: f32) -> Option<Pose> {
+    let dx = (scene.target.x - scene.eye.x).to_f32()
+    let dy = (scene.target.y - scene.eye.y).to_f32()
+    let dz = (scene.target.z - scene.eye.z).to_f32()
+    let flat = (dx * dx + dy * dy).sqrt()
+    if flat < 1.0 || scene.lens == 0 { return .None }
+    let aim = hemaform.R3 { x: scene.target.x.to_f32(), y: scene.target.y.to_f32(), z: scene.target.z.to_f32() }
+    let yaw = std.f32.atan2(dy, dx)
+    let focal = scene.lens.to_f32() * pane_w / 36.0
+    let parallel = scene.parallel is .Some(true)
+    let tilted = scene.tilt is .Some(true)
+    if parallel { return .Some(Pose { yaw, pitch: std.f32.atan2(dz, flat), shear: 0.0, pxmm: focal / flat, aim, near: 0.0, clip: .None }) }
+    if tilted {
+        let far = (flat * flat + dz * dz).sqrt()
+        return .Some(Pose { yaw, pitch: std.f32.atan2(dz, flat), shear: 0.0, pxmm: focal / far, aim, near: 1.0 / far, clip: .None })
+    }
+    .Some(Pose { yaw, pitch: 0.0, shear: dz / flat, pxmm: focal / flat, aim, near: 1.0 / flat, clip: .None })
+}
+
+priv fn pose_of(s: Studio, pane: u64, cam: Camera, size: ui.Size) -> Option<Pose> {
+    if cam.mode == .Orbit {
+        let .Some(scene) = stage_scene(s, pane) else { return .None }
+        return pose_solid(scene, size.w)
+    }
+    let .Some(f) = sheet_fit(s.doc.building, s.doc.blocks.view_of(), s.doc.solids.view_of(), cam, size.w, size.h) else { return .None }
+    if f.scale <= 0.0 { return .None }
+    let u = f.mid_u + (size.w * 0.5 - f.x) / f.scale
+    let v = f.mid_v - (size.h * 0.5 - f.y) / f.scale
+    let quarter: f32 = 1.5707964
+    if cam.mode == .Plan {
+        let .Some(level) = sheet_level(s.doc.building, cam.level) else { return .None }
+        let cut = hemaform.plan_height(level).to_f32()
+        let clip = hemaform.Clip { n: hemaform.R3 { x: 0.0, y: 0.0, z: 1.0 }, d: cut }
+        return .Some(Pose { yaw: quarter, pitch: -quarter, shear: 0.0, pxmm: f.scale, aim: hemaform.R3 { x: u, y: v, z: cut }, near: 0.0, clip: .Some(clip) })
+    }
+    let side = upright_side(cam)
+    let (lo, hi) = stage_bounds(s)
+    let yaw = if side == "south" { quarter } else if side == "north" { -quarter } else if side == "east" { 2.0 * quarter } else { 0.0 }
+    let along = u * upright_sign(side)
+    let across = upright_axis(side) == 0
+    let at = if upright_cut(cam) is .Some(cut) { cut.to_f32() } else if across { (lo.y + hi.y) * 0.5 } else { (lo.x + hi.x) * 0.5 }
+    let aim = if across { hemaform.R3 { x: along, y: at, z: v } } else { hemaform.R3 { x: at, y: along, z: v } }
+    let clip: Option<hemaform.Clip> = if upright_cut(cam) is .Some(_) {
+        let n = hemaform.R3 { x: -orbit_axis(yaw.cos()), y: -orbit_axis(yaw.sin()), z: 0.0 }
+        .Some(hemaform.Clip { n, d: stage_dot(n, aim) })
+    } else { .None }
+    .Some(Pose { yaw, pitch: 0.0, shear: 0.0, pxmm: f.scale, aim, near: 0.0, clip })
+}
+
+priv fn pose_camera(p: Pose, pane_w: f32, width: u64) -> hemaform.RefCamera {
+    let scale = p.pxmm * width.to_f32() / pane_w
+    let cy = orbit_axis(p.yaw.cos())
+    let sy = orbit_axis(p.yaw.sin())
+    let cp = orbit_axis(p.pitch.cos())
+    let sp = orbit_axis(p.pitch.sin())
+    let forward = hemaform.R3 { x: cp * cy, y: cp * sy, z: sp }
+    let right = hemaform.R3 { x: sy, y: -cy, z: 0.0 }
+    let rise = hemaform.R3 { x: -sp * cy, y: -sp * sy, z: cp }
+    let up = stage_step(rise, forward, -p.shear)
+    let ortho = p.near < 0.0000005
+    let back = if ortho { ORTHO_BACK } else { 1.0 / p.near }
+    let eye = stage_step(stage_step(p.aim, forward, -back), rise, -p.shear * back)
+    hemaform.RefCamera { eye, right, up, forward, focal: if ortho { scale } else { scale * back }, ortho, near: if ortho { 0.0 } else { 100.0 } }
+}
+
+priv fn pose_lerp(from: f32, to: f32, e: f32) -> f32 { from + (to - from) * e }
+
+priv fn pose_mix(a: Pose, b: Pose, e: f32, lo: hemaform.R3, hi: hemaform.R3) -> Pose {
+    let turn: f32 = 6.2831855
+    let spin = b.yaw - a.yaw
+    spin -= turn * (spin / turn + 0.5).floor()
+    let clip: Option<hemaform.Clip> = if b.clip is .Some(c) {
+        let open = c.span(lo, hi).1 + 1.0
+        let begin = if a.clip is .Some(held) && stage_dot(held.n, c.n) > 0.99 { held.d } else { std.f32.max(open, c.d) }
+        .Some(hemaform.Clip { n: c.n, d: pose_lerp(begin, c.d, e) })
+    } else if a.clip is .Some(held) {
+        .Some(hemaform.Clip { n: held.n, d: pose_lerp(held.d, std.f32.max(held.span(lo, hi).1 + 1.0, held.d), e) })
+    } else { .None }
+    Pose {
+        yaw: a.yaw + spin * e,
+        pitch: pose_lerp(a.pitch, b.pitch, e),
+        shear: pose_lerp(a.shear, b.shear, e),
+        pxmm: pose_lerp(std.f32.ln(a.pxmm), std.f32.ln(b.pxmm), e).exp(),
+        aim: stage_step(a.aim, stage_step(b.aim, a.aim, -1.0), e),
+        near: pose_lerp(a.near, b.near, e),
+        clip,
+    }
+}
+
+priv fn morph_ease(t: f32) -> f32 {
+    let x = std.num.clamp(t, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+priv fn morph_alpha(source: Mode, target: Mode, t: f32) -> f32 {
+    if target == .Orbit { return morph_ease(t / 0.3) }
+    if source == .Orbit { return 1.0 - morph_ease((t - 0.6) / 0.4) }
+    std.f32.min(morph_ease(t / 0.2), 1.0 - morph_ease((t - 0.6) / 0.4))
+}
+
+priv fn morph_watch(mut s: Studio) {
+    for pane in panes_visible(s) {
+        if pane_page(s, pane) != .Canvas { continue }
+        let cam = pane_camera(s, pane)
+        let found = false
+        for i in 0..s.stage.seen.len() {
+            if s.stage.seen[i].pane != pane { continue }
+            found = true
+            let before = s.stage.seen[i].cam
+            s.stage.seen[i].cam = cam
+            if before.mode != cam.mode { morph_begin(mut s, pane, before, cam) }
+        }
+        if !found { s.stage.seen.push(Watched3 { pane, cam }) }
+    }
+}
+
+priv fn morph_begin(mut s: Studio, pane: u64, before: Camera, cam: Camera) {
+    let held: Option<Pose> = if s.stage.morph is .Some(m) && m.pane == pane { Option.Some(m.now) } else { Option.None }
+    s.stage.morph = .None
+    s.stage.shown = .None
+    if s.stage.knife.blade is .Some(b) && b.pane == pane { knife_close(mut s) }
+    s.stage.held = .None
+    if !s.stage.motion || !morph_views(before.mode) || !morph_views(cam.mode) { return }
+    let .Some(size) = stage_size(s, pane) else { return }
+    let from: Option<Pose> = if held is .Some(pose) { Option.Some(pose) } else { pose_of(s, pane, before, size) }
+    let .Some(start) = from else { return }
+    s.stage.morph = .Some(Morph { pane, from: start, now: start, source: before.mode, target: cam.mode, start: 0 })
+}
+
+priv fn morph_draw(mut s: Studio, mut window: ui.Window, tree: hemaform.RayIndex) needs { ui.WindowHost, std.tasks.Tasks, std.sys.Clock } fails { std.Malformed } {
+    let .Some(m) = s.stage.morph else { return }
+    let now = std.sys.Clock.now()
+    let start = if m.start == 0 { now } else { m.start }
+    let t = (now - start).to_f32() / std.num.max(s.stage.morph_ns, 1u64).to_f32()
+    let cam = pane_camera(s, m.pane)
+    let .Some(size) = stage_size(s, m.pane) else { s.stage.morph = .None; return }
+    let goal = pose_of(s, m.pane, cam, size)
+    let scene = stage_scene(s, m.pane)
+    if t >= 1.0 || goal is .None || scene is .None || cam.mode != m.target {
+        s.stage.morph = .None
+        s.stage.shown = .None
+        return
+    }
+    let .Some(to) = goal else { return }
+    let .Some(look) = scene else { return }
+    let (lo, hi) = stage_bounds(s)
+    let pose = pose_mix(m.from, to, morph_ease(t), lo, hi)
+    let width = stage_fit_width(size.w, MORPH_PIXELS)
+    let height = std.num.max(16u64, (width.to_f32() * size.h / size.w).to_u64())
+    let toward = if m.target == .Orbit { 1.0 - morph_ease(t) } else if m.source == .Orbit { morph_ease(t) } else { 1.0 }
+    stage_base(mut s, tree)
+    let rgba = stage_render(mut s, tree, look, pose.clip, width, height, .Some(pose_camera(pose, size.w, width)), toward, true)?
+    let alpha = (morph_alpha(m.source, m.target, t) * 255.0 + 0.5).to_u64().to_u8()
+    for i in 0..width * height { rgba[i * 4 + 3] = alpha }
+    stage_show(mut s, mut window, StageBox { pane: m.pane, x: 0.0, y: 0.0, w: size.w, h: size.h }, rgba.view_of(), width, height)
+    s.stage.morph = if std.sys.Clock.now() - now > MORPH_SLOW_NS { Option.None } else { Option.Some(Morph { now: pose, start, ..m }) }
+    if s.stage.morph is .None { s.stage.shown = .None }
+}
+
+priv fn stage_render(mut s: Studio, tree: hemaform.RayIndex, scene: hemaform.RenderScene, clip: Option<hemaform.Clip>, width: u64, height: u64, aim: Option<hemaform.RefCamera>, fade: f32, inherit: bool) -> Vec<u8> needs { std.tasks.Tasks } fails { std.Malformed } {
+    let held = s.stage.base.take()
+    let .Some(base) = move held else { fail std.Malformed { at: 0 } }
+    let chosen = s.cam.selected
+    if clip is .None {
+        let rgba = base.draw(scene, width, height, chosen, .Shaded, false, aim, fade)?
+        s.stage.base = .Some(move base)
+        return move rgba
+    }
+    let model = hemaform.LightModel.build(tree, hemaform.LitCut { clip })
+    if inherit { model.trade(mut base) }
+    let rgba = model.draw(scene, width, height, chosen, .Shaded, false, aim, fade)?
+    if inherit { model.trade(mut base) }
+    s.stage.base = .Some(move base)
+    move rgba
+}

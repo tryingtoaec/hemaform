@@ -70,6 +70,7 @@ const IFC_MM: i64 = 1000000
 const IFC_SNAP: i64 = 1000
 const IFC_OFF_GRID: str = "not on a whole millimetre"
 const IFC_REACH: i64 = 2000000
+const IFC_SLAB_OFFSET: i64 = 500
 const IFC_LISTED_CONFLICTS: u64 = 20
 
 pub fn ImportError.message(e: ImportError) -> str {
@@ -81,7 +82,7 @@ pub fn ImportError.message(e: ImportError) -> str {
         .Invalid { cause } => match cause {
             .Collision => "imported elements overlap; Hemaform does not allow intersecting solids",
             .Dimensions => "a dimension or position is outside the model range",
-            .Opening => "imported openings do not fit their walls",
+            .Opening | .Stranded { .. } => "imported openings do not fit their walls",
             .Version | .Duplicate | .MissingLevel | .MissingWall | .UnknownField | .Conflict =>
                 "the imported model is not a valid Hemaform building",
         },
@@ -1638,9 +1639,9 @@ fn IfcSource.add_solids(s: IfcSource, mut d: IfcDraft, mut building: Building, s
             let z1 = d.exact(prism.z1 - move_by.z, mut shift)?
             if z1 <= z0 || !ifc_within(z0) || !ifc_within(z1) { fail IfcSkip.Why { reason: "outside the model range" } }
             let storey = s.home(mut d, storeys, prism.id, z1)
-            let at = d.plate_level(storeys[storey].id, primary[storey], prism.roof, Block { host: prism.id, x: 0, y: 0, z: z0, dx: 1, dy: 1, dz: z1 - z0 })
+            let (at, offset) = d.plate_level(storeys[storey].id, primary[storey], prism.roof, Block { host: prism.id, x: 0, y: 0, z: z0, dx: 1, dy: 1, dz: z1 - z0 })
             building.levels = d.levels.clone()
-            let plate = OutlinePlate { id: prism.id + IFC_TEMPORARY, level: d.levels[at].id, roof: prism.roof, points: move points, thickness: z1 - z0 }
+            let plate = OutlinePlate { id: prism.id + IFC_TEMPORARY, level: d.levels[at].id, roof: prism.roof, points: move points, thickness: z1 - z0, base: offset }
             ifc_push(mut building.outlines, move plate)
             if !ifc_accepts(building) {
                 ifc_drop_last(mut building.outlines)
@@ -2150,19 +2151,23 @@ fn IfcDraft.level_for(mut d: IfcDraft, owner: u64, elevation: i64, height: i64, 
     d.add_level(owner, elevation, height)
 }
 
-fn IfcDraft.plate_level(mut d: IfcDraft, owner: u64, base: u64, roof: bool, piece: Block) -> u64 {
+fn IfcDraft.plate_level(mut d: IfcDraft, owner: u64, base: u64, roof: bool, piece: Block) -> (u64, Option<i64>) {
     for i in 0..d.levels.len() {
         if d.owners[i] != owner { continue }
         let level = d.levels[i]
         let fits = if roof { level.elevation + level.height == piece.z } else { level.elevation == piece.z + piece.dz }
-        if fits { return i }
+        if fits { return (i, .None) }
     }
     let elevation = d.levels[base].elevation
     let height = d.levels[base].height
     let reason = "extra level added for a slab at another height"
-    if !roof { return d.level_for(owner, piece.z + piece.dz, height, reason) }
-    if piece.z > elevation && piece.z - elevation <= IFC_REACH { return d.level_for(owner, elevation, piece.z - elevation, reason) }
-    d.level_for(owner, std.num.max(piece.z - height, -IFC_REACH), height, reason)
+    if !roof {
+        let offset = piece.z + piece.dz - elevation
+        if offset.abs() <= IFC_SLAB_OFFSET { return (base, .Some(offset)) }
+        return (d.level_for(owner, piece.z + piece.dz, height, reason), .None)
+    }
+    if piece.z > elevation && piece.z - elevation <= IFC_REACH { return (d.level_for(owner, elevation, piece.z - elevation, reason), .None) }
+    (d.level_for(owner, std.num.max(piece.z - height, -IFC_REACH), height, reason), .None)
 }
 
 fn ifc_aperture(mut d: IfcDraft, wall: Partition, level: Level, cut: Block) -> Aperture fails { IfcSkip } {
@@ -2482,14 +2487,14 @@ fn ifc_build(s: IfcSource, mut d: IfcDraft) -> Building fails { ImportError } {
         if slab.pieces.len() == 0 { continue }
         let home = s.home(mut d, storeys, slab.id, slab.pieces[0].z + slab.pieces[0].dz)
         for p in slab.pieces {
-            let level = d.plate_level(storeys[home].id, primary[home], slab.roof, p)
+            let (level, offset) = d.plate_level(storeys[home].id, primary[home], slab.roof, p)
             elements.push(IfcElement {
                 rank: 1, step: slab.id, index: plates.len(), column: false, beam: false,
                 volume: ifc_volume([p]), boxes: [p],
             })
             plates.push(Plate {
                 id: 0, level: d.levels[level].id, roof: slab.roof, x: p.x, y: p.y,
-                width: p.dx, depth: p.dy, thickness: p.dz,
+                width: p.dx, depth: p.dy, thickness: p.dz, base: offset,
             })
         }
     }
@@ -2619,10 +2624,24 @@ fn ifc_build(s: IfcSource, mut d: IfcDraft) -> Building fails { ImportError } {
     if building.notes is .Some(extra) { for note in extra { used.insert(note.level) } }
     building.levels = [level for level in building.levels if used.contains(level.id)]
     let names: Vec<ElementName> = if building.names is .Some(kept) { kept.clone() } else { [] }
-    for i in 0..primary.len() {
-        if storeys[i].id == 0 || !used.contains(d.levels[primary[i]].id) { continue }
-        let name = s.file.record(storeys[i].id).text_at(2)
-        if !name.is_empty() { names.push(ElementName { host: d.levels[primary[i]].id, name: move name }) }
+    let taken: Set<str> = Set.new()
+    for i in 0..d.levels.len() {
+        let level = d.levels[i]
+        let owner = d.owners[i]
+        if owner == 0 || !used.contains(level.id) { continue }
+        let storey = s.file.record(owner).text_at(2)
+        let main = (primary.find_index { p => p == i }).is_some()
+        if main && storey.is_empty() { continue }
+        let plain = if storey.is_empty() { "Level" } else { move storey }
+        if !main { plain = "$plain at ${level.elevation}" }
+        let name = plain.clone()
+        let count: u64 = 2
+        while taken.contains(name) {
+            name = "$plain ($count)"
+            count += 1
+        }
+        taken.insert(name.clone())
+        names.push(ElementName { host: level.id, name: move name })
     }
     if !names.is_empty() { building.names = .Some(move names) }
     for fill in shapes.filling {

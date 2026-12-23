@@ -1,0 +1,162 @@
+namespace hemaform
+
+priv const CUT_DEPTH: u64 = 96
+priv const CUT_STEP: f32 = 0.5
+
+@derive(Copy)
+pub struct Clip { n: R3, d: f32 }
+
+pub struct LitCut { clip: Option<Clip> = .None, hidden: Set<u64> = Set.new(), poche: u32 = 0xd9d9de, earth: u32 = 0x3a3533 }
+
+pub fn Clip.keeps(c: Clip, p: R3) -> bool { r_dot(c.n, p) <= c.d }
+
+pub fn Clip.span(c: Clip, lo: R3, hi: R3) -> (f32, f32) {
+    let near = std.f32.min(c.n.x * lo.x, c.n.x * hi.x) + std.f32.min(c.n.y * lo.y, c.n.y * hi.y) + std.f32.min(c.n.z * lo.z, c.n.z * hi.z)
+    let far = std.f32.max(c.n.x * lo.x, c.n.x * hi.x) + std.f32.max(c.n.y * lo.y, c.n.y * hi.y) + std.f32.max(c.n.z * lo.z, c.n.z * hi.z)
+    (near, far)
+}
+
+pub fn view_rig(scene: RenderScene, width: u64) -> RefCamera fails { std.Malformed } { lit_camera(scene, width)? }
+
+pub fn RefCamera.screen(c: RefCamera, width: f32, height: f32, p: R3) -> Option<(f32, f32)> {
+    let v = ref_view(c, p.x, p.y, p.z)
+    if !c.ortho && v.z < c.near { return .None }
+    let s = ref_project(c, width * 0.5, height * 0.5, v)
+    .Some((s.x, s.y))
+}
+
+pub fn RefCamera.depth(c: RefCamera, p: R3) -> f32 { ref_view(c, p.x, p.y, p.z).z }
+
+pub fn RefCamera.ray(c: RefCamera, width: f32, height: f32, x: f32, y: f32) -> (R3, R3) {
+    let sx = (x - width * 0.5) / c.focal
+    let sy = (height * 0.5 - y) / c.focal
+    let k = -r_dot(c.up, c.forward)
+    let rise = r_add(c.up, r_scale(c.forward, k))
+    let rise2 = std.f32.max(r_dot(rise, rise), 0.000001)
+    if c.ortho {
+        let origin = r_add(c.eye, r_add(r_scale(c.right, sx), r_scale(rise, sy / rise2)))
+        return (r_add(origin, r_scale(c.forward, -PARALLEL_BACK)), r_unit(c.forward))
+    }
+    let dir = r_add(c.forward, r_add(r_scale(c.right, sx), r_scale(rise, (sy + k) / rise2)))
+    (c.eye, r_unit(dir))
+}
+
+pub fn view_ahead(tree: RayIndex, origin: R3, dir: R3, cut: LitCut) -> Option<(R3, RHit)> {
+    let travelled: f32 = 0.0
+    for _ in 0..CUT_DEPTH {
+        let from = r_add(origin, r_scale(dir, travelled))
+        let .Some(hit) = ray_hit(tree, from, dir, 8000000.0, false) else { return .None }
+        let at = r_add(from, r_scale(dir, hit.distance))
+        travelled += hit.distance + CUT_STEP
+        if hit.host != 0 && cut.hidden.contains(hit.host) { continue }
+        if cut.clip is .Some(c) && !c.keeps(at) {
+            let toward = r_dot(c.n, dir)
+            if toward >= -0.000001 { return .None }
+            let enter = (c.d - r_dot(c.n, origin)) / toward
+            let mouth = r_add(origin, r_scale(dir, enter + CUT_STEP))
+            if view_inside(tree, mouth, cut) is .Some(found) { return .Some((mouth, found)) }
+            travelled = std.f32.max(travelled, enter + CUT_STEP)
+            continue
+        }
+        return .Some((at, hit))
+    }
+    .None
+}
+
+priv fn view_inside(tree: RayIndex, p: R3, cut: LitCut) -> Option<RHit> {
+    for part in tree.boxes {
+        if part.leaf != 0u32 || (part.host != 0 && cut.hidden.contains(part.host)) { continue }
+        if !(p.x > part.lo.x && p.x < part.hi.x && p.y > part.lo.y && p.y < part.hi.y && p.z > part.lo.z && p.z < part.hi.z) { continue }
+        if part.tilt != 0u32 {
+            let slot = (part.tilt - 1u32).to_u64()
+            let inside = true
+            for i in 0..tree.tilts[slot].count.to_u64() {
+                let plane = tree.tilts[slot].planes[i]
+                if plane[0] * (p.x - part.lo.x) + plane[1] * (p.y - part.lo.y) + plane[2] * (p.z - part.lo.z) > plane[3] { inside = false; break }
+            }
+            if !inside { continue }
+        }
+        let normal = if cut.clip is .Some(c) { c.n } else { R3 { x: 0.0, y: 0.0, z: 1.0 } }
+        return .Some(RHit { distance: 0.0, normal, surface: part.surface, host: part.host })
+    }
+    .None
+}
+
+pub fn view_layers(tree: RayIndex, origin: R3, dir: R3, cut: LitCut, depth: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let travelled: f32 = 0.0
+    for _ in 0..CUT_DEPTH {
+        if found.len() >= depth { break }
+        let from = r_add(origin, r_scale(dir, travelled))
+        let .Some(hit) = ray_hit(tree, from, dir, 8000000.0, false) else { break }
+        let at = r_add(from, r_scale(dir, hit.distance))
+        travelled += hit.distance + CUT_STEP
+        if hit.host == 0 || (cut.clip is .Some(c) && !c.keeps(at)) || found.contains(hit.host) { continue }
+        found.push(hit.host)
+    }
+    move found
+}
+
+priv fn lit_hull(mut group: LightGroup, mut cap: LightGroup, mut lines: Vec<[R3; 2]>, planes: [[f32; 4]], capping: u64, half: R3, origin: R3) {
+    let reach = (half.x * half.x + half.y * half.y + half.z * half.z).sqrt() * 2.0
+    let poly: Vec<R3> = []
+    let cut: Vec<R3> = []
+    for i in 0..planes.len() {
+        let plane = planes[i]
+        let n = rgb3(plane[0], plane[1], plane[2])
+        let length = r_dot(n, n)
+        if length < 0.000001 { continue }
+        let center = r_add(half, r_scale(n, (plane[3] - r_dot(n, half)) / length))
+        let side = if n.z.abs() < 0.9 * length.sqrt() { rgb3(-n.y, n.x, 0.0) } else { rgb3(0.0, -n.z, n.y) }
+        let u = r_scale(side, reach / r_dot(side, side).sqrt())
+        let v = r_scale(rgb3(n.y * u.z - n.z * u.y, n.z * u.x - n.x * u.z, n.x * u.y - n.y * u.x), 1.0 / length.sqrt())
+        poly.clear()
+        for corner in [r_add(u, v), r_add(r_scale(u, -1.0), v), r_scale(r_add(u, v), -1.0), r_add(u, r_scale(v, -1.0))] { poly.push(r_add(center, corner)) }
+        for j in 0..planes.len() {
+            if j == i || poly.is_empty() { continue }
+            let other = planes[j]
+            let m = rgb3(other[0], other[1], other[2])
+            cut.clear()
+            for k in 0..poly.len() {
+                let a = poly[k]
+                let b = poly[(k + 1) % poly.len()]
+                let da = r_dot(m, a) - other[3]
+                let db = r_dot(m, b) - other[3]
+                if da <= 0.01 { cut.push(a) }
+                if (da <= 0.01) != (db <= 0.01) { cut.push(r_add(a, r_scale(r_add(b, r_scale(a, -1.0)), da / (da - db)))) }
+            }
+            std.mem.swap(mut poly, mut cut)
+        }
+        for k in 0..poly.len() { poly[k] = r_add(poly[k], origin) }
+        if i == capping { lit_face(mut cap, mut lines, poly.view_of(), false) }
+        else { lit_face(mut group, mut lines, poly.view_of(), true) }
+    }
+}
+
+priv fn lit_part(mut group: LightGroup, mut cap: LightGroup, mut lines: Vec<[R3; 2]>, tree: RayIndex, part: RBox, clip: Option<Clip>) {
+    let cuts = if clip is .Some(c) { let (_, far) = c.span(part.lo, part.hi); far > c.d } else { false }
+    if part.leaf != 0u32 {
+        let middle = r_scale(r_add(part.lo, part.hi), 0.5)
+        if !cuts || clip is .Some(c) && c.keeps(middle) { lit_crown(mut group, mut lines, part.lo, part.hi) }
+        return
+    }
+    if part.tilt == 0u32 && !cuts { lit_box(mut group, mut lines, part.lo, part.hi); return }
+    let size = r_add(part.hi, r_scale(part.lo, -1.0))
+    let planes: Vec<[f32; 4]> = []
+    if part.tilt == 0u32 {
+        planes.push([1.0, 0.0, 0.0, size.x])
+        planes.push([-1.0, 0.0, 0.0, 0.0])
+        planes.push([0.0, 1.0, 0.0, size.y])
+        planes.push([0.0, -1.0, 0.0, 0.0])
+        planes.push([0.0, 0.0, 1.0, size.z])
+        planes.push([0.0, 0.0, -1.0, 0.0])
+    } else {
+        let tilt = tree.tilts[(part.tilt - 1u32).to_u64()]
+        for i in 0..tilt.count.to_u64() { planes.push(tilt.planes[i]) }
+    }
+    let capping = if cuts && clip is .Some(c) {
+        planes.push([c.n.x, c.n.y, c.n.z, c.d - r_dot(c.n, part.lo)])
+        planes.len() - 1
+    } else { u64.MAX }
+    lit_hull(mut group, mut cap, mut lines, planes.view_of(), capping, r_scale(size, 0.5), part.lo)
+}

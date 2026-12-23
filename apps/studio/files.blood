@@ -19,6 +19,7 @@ priv const FILES_SHOT_SAMPLES: u64 = 2
 priv const FILES_PICTURE_NS: u64 = 30_000_000
 priv const FILES_LEVEL_HEIGHT: i64 = 2800
 priv const FILES_AUTOSAVE_NS: i64 = 30_000_000_000
+priv const FILES_QUIET_NS: u64 = 2_000_000_000
 
 pub struct FileEntry { name: str, folder: bool, when: str = "" }
 
@@ -436,14 +437,49 @@ priv fn files_autosave(mut s: Studio) needs { std.sys.Fs } {
     }
     if s.files.autosaved == .Some(s.doc.epoch) { return }
     let .Some(slot) = s.files.slot else { return }
-    let index = slot.index
-    let snapshot = FileSnapshot {
-        path: s.doc.path.clone(), source: s.files.source.clone(), dirty: s.doc.dirty,
-        saved: s.doc.saved.clone(), model: std.json.encode(s.doc.building), title: s.files.title.clone(), origin: s.files.origin.clone(),
-    }
-    try {
-        std.sys.Fs.write_durable(files_snapshot_path(s.files.state, index), std.json.encode(snapshot), .Stable)?
+    if files_write_snapshot(files_snapshot_path(s.files.state, slot.index), files_snapshot(s), s.doc.building) {
         s.files.autosaved = .Some(s.doc.epoch)
+    } else { s.notices.text = "Autosave failed" }
+}
+
+priv fn files_snapshot(s: Studio) -> FileSnapshot {
+    FileSnapshot {
+        path: s.doc.path.clone(), source: s.files.source.clone(), dirty: s.doc.dirty,
+        saved: s.doc.saved.clone(), model: "", title: s.files.title.clone(), origin: s.files.origin.clone(),
+    }
+}
+
+priv fn files_write_snapshot(path: str, move snapshot: FileSnapshot, model: hemaform.Building) -> bool needs { std.sys.Fs } {
+    snapshot.model = std.json.encode(model)
+    try {
+        std.sys.Fs.write_durable(path, std.json.encode(snapshot), .Stable)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn files_autosave_due(s: Studio, quiet: u64, since: u64) -> bool {
+    if !files_unsaved(s) { return s.files.autosaved is .Some(_) }
+    s.files.autosaved != .Some(s.doc.epoch) && !jobs_pending(s.jobs, "autosave", s.doc.epoch)
+        && (quiet >= FILES_QUIET_NS && since >= FILES_QUIET_NS || since >= FILES_AUTOSAVE_NS.to_u64())
+}
+
+priv fn files_autosave_queue(mut s: Studio) needs { std.sys.Fs } {
+    if !files_unsaved(s) { files_drop_autosave(mut s); return }
+    let .Some(slot) = s.files.slot else { return }
+    jobs_submit(mut s.jobs, "autosave", s.doc.epoch, .Autosave {
+        pending: "${files_snapshot_path(s.files.state, slot.index)}.pending", revision: s.doc.building.revision,
+        snapshot: files_snapshot(s), model: s.doc.building.clone(),
+    })
+}
+
+priv fn files_autosaved(mut s: Studio, pending: str, revision: u64, epoch: u64, written: bool) needs { std.sys.Fs } {
+    if !written { s.notices.text = "Autosave failed"; return }
+    let path = std.text.strip_suffix(pending, ".pending") ?? return
+    try {
+        if files_unsaved(s) && s.doc.building.revision == revision {
+            std.sys.Fs.rename(pending, path)?
+            s.files.autosaved = .Some(epoch)
+        } else { std.sys.Fs.remove(pending)? }
     } catch { std.sys.IoError { .. } => s.notices.text = "Autosave failed" }
 }
 
@@ -458,8 +494,9 @@ priv fn files_blank() -> Studio {
     }
     let saved = std.json.encode_pretty(building)
     saved.push("\n")
+    let kept = building.ledger()
     Studio {
-        doc: Document { saved: move saved, building: move building },
+        doc: Document { saved: move saved, building: move building, kept: move kept },
         cam: Camera { mode: .Plan, level: 1, cut: 0 }, panes: panes_single(Camera { mode: .Plan, level: 1, cut: 0 }),
     }
 }
@@ -511,7 +548,7 @@ priv fn files_import(mut s: Studio, path: str, round: bool, mut cmds: ui.Cmds<Ms
     json.push("\n")
     let fresh = try { load_model("", move json)? } catch {
         std.json.Bad { .. } | hemaform.BuildingError.Conflict | hemaform.BuildingError.Collision
-        | hemaform.BuildingError.Opening | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel
+        | hemaform.BuildingError.Opening | hemaform.BuildingError.Stranded { .. } | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel
         | hemaform.BuildingError.MissingWall | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate
         | hemaform.BuildingError.UnknownField => { files_fail(mut s, "Nothing in $name could be imported"); return },
     }
@@ -541,6 +578,7 @@ priv fn files_load(mut s: Studio, path: str, mut cmds: ui.Cmds<Msg>) needs { std
         if reference_big(full) {
             s.files.launch = full.clone()
             s.notices.text = "Opening ${files_base(full)} as a reference view"
+            s.files.notice = s.notices.text.clone()
             return
         }
         files_import(mut s, full, false, mut cmds)
@@ -551,7 +589,7 @@ priv fn files_load(mut s: Studio, path: str, mut cmds: ui.Cmds<Msg>) needs { std
     let fresh = try { load_model(full, std.sys.Fs.read_text(full)?)? } catch {
         std.sys.IoError { .. } => { files_fail(mut s, "Cannot read $name"); return },
         std.Malformed {} | std.json.Bad { .. } => { files_fail(mut s, "$name is not a Hemaform model"); return },
-        hemaform.BuildingError.Conflict | hemaform.BuildingError.Collision | hemaform.BuildingError.Opening
+        hemaform.BuildingError.Conflict | hemaform.BuildingError.Collision | hemaform.BuildingError.Opening | hemaform.BuildingError.Stranded { .. }
         | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel | hemaform.BuildingError.MissingWall
         | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate | hemaform.BuildingError.UnknownField => {
             files_fail(mut s, "$name has invalid geometry")
@@ -573,7 +611,7 @@ priv fn files_from_template(mut s: Studio, kind: Template) needs { std.sys.Fs, s
     text.push("\n")
     let fresh = try { load_model("", move text)? } catch {
         std.json.Bad { .. } | hemaform.BuildingError.Conflict | hemaform.BuildingError.Collision
-        | hemaform.BuildingError.Opening | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel
+        | hemaform.BuildingError.Opening | hemaform.BuildingError.Stranded { .. } | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel
         | hemaform.BuildingError.MissingWall | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate
         | hemaform.BuildingError.UnknownField => { files_fail(mut s, "This template cannot be opened"); return },
     }
@@ -587,7 +625,7 @@ priv fn files_copy(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Env } {
     let fresh = try { load_model("", std.sys.Fs.read_text(path)?)? } catch {
         std.sys.IoError { .. } => { files_fail(mut s, "Cannot read $name"); return },
         std.Malformed {} | std.json.Bad { .. } | hemaform.BuildingError.Conflict | hemaform.BuildingError.Collision
-        | hemaform.BuildingError.Opening | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel
+        | hemaform.BuildingError.Opening | hemaform.BuildingError.Stranded { .. } | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel
         | hemaform.BuildingError.MissingWall | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate
         | hemaform.BuildingError.UnknownField => { files_fail(mut s, "$name is not a Hemaform model"); return },
     }
@@ -619,7 +657,7 @@ priv fn files_recover(mut s: Studio, slot: u64) needs { std.sys.Fs, std.sys.Env 
     }
     let fresh = try { load_model(snapshot.path, snapshot.model.clone())? } catch {
         std.json.Bad { .. } | hemaform.BuildingError.Conflict | hemaform.BuildingError.Collision
-        | hemaform.BuildingError.Opening | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel
+        | hemaform.BuildingError.Opening | hemaform.BuildingError.Stranded { .. } | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel
         | hemaform.BuildingError.MissingWall | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate
         | hemaform.BuildingError.UnknownField => { files_fail(mut s, "The autosave holds an invalid model"); return },
     }
@@ -727,7 +765,7 @@ priv fn files_save(mut s: Studio, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, s
             } else { files_fail(mut s, "Cannot save ${files_base(s.doc.path)}: ${kind.message()}") }
             return
         },
-        std.Malformed {} | std.Overflow {} | hemaform.BuildingError.Collision | hemaform.BuildingError.Opening
+        std.Malformed {} | std.Overflow {} | hemaform.BuildingError.Collision | hemaform.BuildingError.Opening | hemaform.BuildingError.Stranded { .. }
         | hemaform.BuildingError.Dimensions | hemaform.BuildingError.MissingLevel | hemaform.BuildingError.MissingWall
         | hemaform.BuildingError.Version | hemaform.BuildingError.Duplicate | hemaform.BuildingError.UnknownField => {
             files_fail(mut s, "Cannot save ${files_base(s.doc.path)}")

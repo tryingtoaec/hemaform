@@ -92,7 +92,7 @@ Use `layout` locally or `design` with DeepSeek. Redirect to a new file. Both pro
 ./hemaform design "An 8.4 m wide house with an open room to the south and two rooms to the north" > draft.json
 ```
 
-Rows run south to north. Width includes two 200 mm outside walls. Depth is clear space. Cuts are the west edges of 120 mm partitions, measured from the building's west face. Each room needs 1600 mm clear in both directions. Doors, windows, floor and flat roof are generated automatically. This is a geometric layout, not a code check.
+Rows run south to north. Width includes two 250 mm outside walls. Depth is clear space. Cuts are the west edges of 150 mm partitions, measured from the building's west face. Each room needs 1600 mm clear in both directions. Doors, windows, floor and flat roof are generated automatically. This is a geometric layout, not a code check.
 
 ## Review a change
 
@@ -124,12 +124,19 @@ Ctrl+K searches every command. `?` or F1 shows the shortcut sheet.
 
 Settings has keyboard presets (Hemaform, Revit, Archicad, AutoCAD, SketchUp, Blender) and mouse presets (those CAD styles, FreeCAD, Rhino and a laptop trackpad), chosen separately. All controls records new shortcuts, warns about conflicts, and imports or exports them as JSON. The choice is kept in `keys.json` beside `studio.json`. Letter shortcuts follow the key position, so they also work with a Russian, Ukrainian or Greek layout. The table above shows the Hemaform preset.
 
-- Walls follow their centreline and chain until Escape or a click on the first point. Type a length such as `5000`, `3.5m`, `11'6"` or `4200<30` and press Enter. F8 frees walls from the axes.
+- Switching between 3D, plan, section and elevation animates the camera and the cut into the drawing. "Animate view changes" turns it off; a GTK setting `gtk-enable-animations=false` does too.
+- Cut: drag from an edge of the 3D view, or press Shift+K and drag anywhere. Sideways cuts a wall plane, downwards a floor. The dot moves it; the bar opens it as a section or plan, or marks the section on the plan.
+- Hold Shift+X over the 3D view to see through what is in front of the pointer. The wheel looks deeper and a click picks inside.
+- Drag the sun button, or press Shift+S and move: sideways changes the hour, up and down the date. Escape puts it back.
+- The floor stack at the bottom left previews a floor on hover, goes there on click, reorders heights by dragging, isolates on Shift+click and copies a floor upwards.
+- Space opens a command line at the pointer: commands, `window 120x150`, `muro 4 m`, `copy up 3`, `sol 18:00`, `select all windows level 2`. Anything else goes to the assistant.
+- Walls follow their centreline and chain until Escape or a click on the first point. New walls are 250 mm until a level has a closed outline and 150 mm after that, unless you pick a thickness. Type a length such as `5000`, `3.5m`, `11'6"` or `4200<30` and press Enter. F8 frees walls from the axes.
 - "Wall, slab and roof types" (Build menu or Ctrl+K) edits layered types and materials, assigns them, and sets the selected wall's top (storey, level above, fixed or attached to a roof), base offset, location line, side and curve, or a slab's slope and edge beam.
+- A curtain wall drawn along a solid wall opens it and moves the opening with itself; Keep the wall in the notice closes it again.
 - Drag a wall's height arrow to change that wall, not the storey. Right-click a wall in plan to curve it through the clicked point or draw a room separator. Curved walls have a bulge handle; arcs are drawn with chords within 2 mm.
 - Double-click inside closed walls with Slab or Roof to cover the whole outline.
 - "Types and components" holds parametric components: furniture, parts and building elements. Each has typed parameters with limits and rules; placed instances follow the definition unless you give one its own value in Properties (or drag its edge), and Reset takes it back. Lengths are millimetres or carry a unit (`1.2 m`); expressions are unit checked and evaluate in micrometres, while stored sizes stay whole millimetres.
-- R turns a stair, F mirrors it and Tab changes its shape. Tab also changes the door type.
+- R turns a stair, F mirrors it and Tab changes its shape. A hole cut for a stair moves, resizes, copies and goes away with it. Tab also changes the door type.
 - With Push and pull, drag a wall face to move the wall. Joined walls, slabs and roofs follow. Hold Ctrl to change its thickness. Digits set the distance while dragging.
 - Drag with the middle button to orbit in 3D and pan in 2D. Right-click for actions. Shift+click adds to the selection.
 - The side panels hold properties and the model tree, furniture, time and weather, AI chat and settings.
@@ -181,6 +188,16 @@ done
     sed -i 's/name: "verify"/name: "verify", source: .Blood/; s/"linux\/third_party", "mac"\]/"linux\/third_party", "mac", "include"]\n            lib_dirs: ["lib"]/' pkg/ui/package.blood
     sed -i -e "s/if (memchr(str, '.0', (size_t)size) != NULL) {/{/" -e 's/xkb_keymap_new_from_string(s->xkb_ctx, str, /xkb_keymap_new_from_buffer(s->xkb_ctx, str, strnlen(str, (size_t)size), /' pkg/ui/linux/wayland_linux.c
     sed -i 's/\.kind = kind, \.a = clamp_fp16(x_pt)/.kind = kind, .mods = s->xkb_st ? xkb_mods(s->xkb_st) : 0u, .a = clamp_fp16(x_pt)/' pkg/ui/linux/shell_linux.c
+    awk '/^"##$/ {on=0} on; /^priv const COMPOSE_HEADER/ {on=1}' apps/dev/compose.blood > pkg/ui/linux/compose_linux.h
+    sed -i -e 's/#include <xkbcommon\/xkbcommon-keysyms.h>/&\n#include <xkbcommon\/xkbcommon-compose.h>/' \
+        -e 's/struct xkb_state     \*xkb_st;/&\n    struct xkb_compose_table *compose_tbl;\n    struct xkb_compose_state *compose;/' pkg/ui/linux/shell_linux.h
+    sed -i -e 's/#include "shell_linux.h"/&\n#include "compose_linux.h"/' \
+        -e 's/s->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);/&\n    compose_open(s);/' \
+        -e 's/uint32_t mods = xkb_mods(s->xkb_st);/&\n    if (compose_key(s, sym, mods, is_repeat)) return;/' \
+        -e 's/if (s->xkb_ctx) xkb_context_unref(s->xkb_ctx);/compose_close(s);\n    &/' \
+        -e 's/s->focused = on;/&\n    if (!on) compose_reset(s);/' \
+        -e 's/if (s->rep_active && now >= s->rep_next_ns) {/if (!s->dead \&\& s->kind == UI_SURFACE_WAYLAND \&\& s->rep_active \&\& now >= s->rep_next_ns) {\n        if (!wayland_wait(s, 0)) shell_die(s);\n        else wayland_dispatch_pending(s);\n    }\n    &/' pkg/ui/linux/shell_linux.c
+    sed -i '/^uint64_t blood_linux_poll(/,/bool is_dead/ s/^    uint64_t now = mono_ns();$/    if (s->kind == UI_SURFACE_WAYLAND \&\& s->frame_cb \&\& !s->frame_skipped) (void)wayland_frame_ready(s);\n&/' pkg/ui/linux/shell_linux.c
     sed -i -E 's/^(#define MAX_QUADS +)4096u/\116384u/; s/^(#define MAX_TRIS +)4096u/\165536u/; s/^(#define MAX_STROKES +)4096u/\1131072u/' pkg/ui/linux/wgpu_linux.c
     curl -fsSL https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip -o wgpu.zip
     echo '95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  wgpu.zip' | sha256sum -c -
@@ -205,5 +222,5 @@ Build the tool once with `blood pkg fetch` and `blood build dev.main --release -
 - `./dev gate start DIR` copies the tree. Edit there, then `./dev gate submit PATHS... --message TEXT` checks the change and writes it back, or reports a conflict. See also `gate rebase`, `gate log` and `gate undo ID`.
 - `./dev drive [SCRIPT...]` runs Studio headless from `apps/dev/scripts`. `--update` records new golden images.
 - `./dev watch` rebuilds on save and restarts a Studio started with `--control`.
-- `./dev perf [--base REV]` prints only the benchmarks that moved.
+- `./dev perf [--base REV]` prints only the benchmarks that moved, then measures Studio's frame times with `apps/dev/scripts/frames.drive` and fails when they are over budget. `-k frames` runs only the frame times. A running Studio answers `measure pan|zoom|hover|select|drag|orbit|type` on its control socket, and `HEMAFORM_FRAMES=report.txt` writes a frame time histogram of a real session on exit.
 - `./dev status` shows tree health and recent results.

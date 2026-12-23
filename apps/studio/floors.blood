@@ -1,0 +1,336 @@
+namespace studio
+
+priv const FLOOR_W: f32 = 112.0
+priv const FLOOR_H: f32 = 72.0
+priv const FLOOR_GROW: f32 = 1.45
+priv const FLOOR_GAP: f32 = 4.0
+
+pub enum FloorEvent {
+    Hover { level: u64 },
+    Leave,
+    Go { level: u64 },
+    Solo { level: u64 },
+    Copy { level: u64 },
+    Drag { level: u64, event: ui.DragEvent },
+}
+
+@derive(Copy)
+priv struct PlanSeat { pane: u64, level: u64 }
+
+pub struct Floors {
+    hover: u64 = 0,
+    seats: Vec<PlanSeat> = [],
+    solo: u64 = 0,
+    drop: u64 = 0,
+}
+
+priv fn floor_order(b: hemaform.Building) -> Vec<hemaform.Level> {
+    let levels = b.levels.clone()
+    levels.sort_by { a, c => if a.elevation < c.elevation { std.Ordering.Less } else if a.elevation > c.elevation { std.Ordering.Greater } else { std.Ordering.Equal } }
+    move levels
+}
+
+priv fn floor_peek(s: Studio) -> u64 { if s.stage.floors.hover != 0 { s.stage.floors.hover } else { s.stage.floors.solo } }
+
+priv fn floor_top(s: Studio, level: u64) -> Option<f32> {
+    for item in s.doc.building.levels { if item.id == level { return .Some((item.elevation + item.height - 150).to_f32()) } }
+    .None
+}
+
+priv fn floor_preview(mut s: Studio, level: u64) {
+    if s.stage.floors.hover == level { return }
+    floor_restore(mut s)
+    s.stage.floors.hover = level
+    for pane in panes_visible(s) {
+        let cam = pane_camera(s, pane)
+        if cam.mode != .Plan || cam.level == level { continue }
+        s.stage.floors.seats.push(PlanSeat { pane, level: cam.level })
+        cam.level = level
+        steer(mut s, pane, cam)
+    }
+}
+
+priv fn floor_restore(mut s: Studio) {
+    let seats = std.mem.replace(mut s.stage.floors.seats, [])
+    for seat in seats {
+        if !pane_exists(s, seat.pane) { continue }
+        let cam = pane_camera(s, seat.pane)
+        cam.level = seat.level
+        steer(mut s, seat.pane, cam)
+    }
+    s.stage.floors.hover = 0
+}
+
+priv fn floor_go(mut s: Studio, level: u64) {
+    floor_restore(mut s)
+    s.cam.level = level
+    for pane in panes_visible(s) {
+        let cam = pane_camera(s, pane)
+        if cam.mode != .Plan { continue }
+        cam.level = level
+        steer(mut s, pane, cam)
+    }
+    clear_selection(mut s)
+    if s.stage.floors.solo != 0 { s.stage.floors.solo = level }
+    s.notices.text = s.doc.building.level_title(level)
+}
+
+priv fn floor_reorder(mut s: Studio, level: u64, onto: u64) -> () fails { hemaform.BuildingError } {
+    if level == onto { return }
+    let slots = floor_order(s.doc.building)
+    let from: u64 = slots.len()
+    let to: u64 = slots.len()
+    for i in 0..slots.len() {
+        if slots[i].id == level { from = i }
+        if slots[i].id == onto { to = i }
+    }
+    if from == slots.len() || to == slots.len() { return }
+    let order: Vec<hemaform.Level> = []
+    for i in 0..slots.len() { if i != from { order.push(slots[i]) } }
+    order.insert(to, slots[from]) catch { std.NotFound {} => fail .MissingLevel }
+    let gaps: Vec<i64> = [slots[i + 1].elevation - slots[i].elevation - slots[i].height for i in 0..slots.len() - 1]
+    let before = std.json.encode(s.doc.building)
+    let next = std.json.decode<hemaform.Building>(before) catch { std.json.Bad { .. } => fail .Version }
+    let at = slots[0].elevation
+    for i in 0..order.len() {
+        let moved = order[i]
+        let lift = at - moved.elevation
+        for k in 0..next.levels.len() { if next.levels[k].id == moved.id { next.levels[k].elevation = at } }
+        if move next.members.take() is .Some(members) {
+            let lifted = move members
+            for m in mut lifted { if m.level == moved.id { m.z += lift } }
+            next.members = .Some(move lifted)
+        }
+        at += moved.height
+        if i < gaps.len() { at += gaps[i] }
+    }
+    let after = std.json.encode(next)
+    chat_swap(mut s, after.clone())?
+    commit(mut s, .Model { before: move before, after: move after })
+    s.notices.text = "Floors reordered. Undo puts them back"
+}
+
+priv struct Lid { plates: Vec<hemaform.Plate> = [], outlines: Vec<hemaform.OutlinePlate> = [], pitched: Vec<hemaform.PitchedRoof> = [] }
+
+priv fn floor_lid(mut b: hemaform.Building, level: u64) -> Lid {
+    let lid = Lid {}
+    for p in b.plates { if p.level == level && p.roof { lid.plates.push(p) } }
+    b.plates.retain(|p| !(p.level == level && p.roof))
+    if move b.outlines.take() is .Some(held) {
+        let kept = move held
+        for i in 0..kept.len() { if kept[i].level == level && kept[i].roof { lid.outlines.push(kept[i].clone()) } }
+        kept.retain(|p| !(p.level == level && p.roof))
+        b.outlines = .Some(move kept)
+    }
+    if move b.pitched.take() is .Some(held) {
+        let kept = move held
+        for i in 0..kept.len() { if kept[i].level == level { lid.pitched.push(kept[i].clone()) } }
+        kept.retain(|r| r.level != level)
+        b.pitched = .Some(move kept)
+    }
+    move lid
+}
+
+priv fn floor_cap(mut b: hemaform.Building, move lid: Lid, level: u64) {
+    let Lid { plates, outlines, pitched } = move lid
+    for p in plates { b.plates.push(hemaform.Plate { level, ..p }) }
+    if !outlines.is_empty() {
+        let kept = b.outlines.take() ?? []
+        for p in move outlines { kept.push(hemaform.OutlinePlate { level, ..p }) }
+        b.outlines = .Some(move kept)
+    }
+    if !pitched.is_empty() {
+        let kept = b.pitched.take() ?? []
+        for r in move pitched { kept.push(hemaform.PitchedRoof { level, ..r }) }
+        b.pitched = .Some(move kept)
+    }
+}
+
+priv fn floor_copy_once(mut s: Studio, source: u64) -> u64 fails { hemaform.BuildingError } {
+    let order = floor_order(s.doc.building)
+    let at: u64 = order.len()
+    for i in 0..order.len() { if order[i].id == source { at = i } }
+    if at == order.len() { fail .MissingLevel }
+    let from = order[at]
+    let end = from.elevation + from.height
+    let gap = if at + 1 < order.len() { std.num.max(order[at + 1].elevation - end, 0) } else if at > 0 { std.num.max(from.elevation - order[at - 1].elevation - order[at - 1].height, 0) } else { LEVEL_GAP }
+    let rise = from.height + gap
+    let next = std.json.decode<hemaform.Building>(std.json.encode(s.doc.building)) catch { std.json.Bad { .. } => fail .Version }
+    let above: Set<u64> = Set.new()
+    for i in at + 1..order.len() { let _ = above.insert(order[i].id) }
+    for i in 0..next.levels.len() { if above.contains(next.levels[i].id) { next.levels[i].elevation += rise } }
+    if move next.members.take() is .Some(held) {
+        let lifted = move held
+        for m in mut lifted { if above.contains(m.level) { m.z += rise } }
+        next.members = .Some(move lifted)
+    }
+    let lid = if at + 1 == order.len() { floor_lid(mut next, source) } else { Lid {} }
+    chat_swap(mut s, std.json.encode(next))?
+    level_copy(mut s, source, .Some(from.elevation + rise))?
+    let made = s.cam.level
+    floor_cap(mut s.doc.building, move lid, made)
+    chat_swap(mut s, std.json.encode(s.doc.building))?
+    made
+}
+
+priv fn floor_copies(mut s: Studio, level: u64, times: i64) -> () fails { hemaform.BuildingError } {
+    let start = s.doc.cursor
+    let before = std.json.encode(s.doc.building)
+    let source = level
+    let refused: Option<hemaform.BuildingError> = .None
+    for _ in 0..times {
+        try { source = floor_copy_once(mut s, source)? } catch { e => refused = .Some(e) }
+        if refused is .Some(_) { break }
+    }
+    if refused is .Some(e) {
+        chat_swap(mut s, before)?
+        s.doc.history.truncate(start)
+        s.doc.cursor = start
+        s.cam.level = level
+        touch(mut s)
+        fail e
+    }
+    let after = std.json.encode(s.doc.building)
+    s.doc.history.truncate(start)
+    s.doc.cursor = start
+    commit(mut s, .Model { before: move before, after: move after })
+    s.notices.text = "Copied the floor up $times ${if times == 1 { "time" } else { "times" }}. Undo removes all of it"
+}
+
+priv fn floor_update(mut s: Studio, move event: FloorEvent) -> () fails { hemaform.BuildingError } {
+    match move event {
+        .Hover { level } => floor_preview(mut s, level),
+        .Leave => floor_restore(mut s),
+        .Go { level } => floor_go(mut s, level),
+        .Solo { level } => {
+            floor_restore(mut s)
+            s.stage.floors.solo = if s.stage.floors.solo == level { 0 } else { level }
+            if s.stage.floors.solo != 0 { floor_go(mut s, level); s.notices.text = "Only ${s.doc.building.level_title(level)} and below. Shift-click it again to show all" }
+            else { s.notices.text = "Showing all floors" }
+        },
+        .Copy { level } => { floor_restore(mut s); activate(mut s, .Navigate); floor_copies(mut s, level, 1)? },
+        .Drag { level, event } => {
+            let order = floor_order(s.doc.building)
+            let at: u64 = 0
+            for i in 0..order.len() { if order[i].id == level { at = i } }
+            let steps = (-event.dy / (FLOOR_H + FLOOR_GAP)).round().to_i64()
+            let target = std.num.clamp(at.to_i64() + steps, 0, order.len().to_i64() - 1).to_u64()
+            match event.kind {
+                .Start | .Move => s.stage.floors.drop = if event.dy.abs() > 8.0 { order[target].id } else { 0 },
+                .End => {
+                    s.stage.floors.drop = 0
+                    floor_restore(mut s)
+                    if event.dy.abs() <= 8.0 { floor_go(mut s, level) }
+                    else { activate(mut s, .Navigate); floor_reorder(mut s, level, order[target].id)? }
+                },
+                .Cancel => s.stage.floors.drop = 0,
+            }
+        },
+    }
+    stage_used(mut s, STAGE_HINT_FLOORS)
+}
+
+priv fn floor_picture(b: hemaform.Building, level: u64, lo: hemaform.R3, hi: hemaform.R3, size: ui.Size) -> Vec<SheetMark> {
+    let marks: Vec<SheetMark> = []
+    let span_x = std.f32.max(hi.x - lo.x, 1.0)
+    let span_y = std.f32.max(hi.y - lo.y, 1.0)
+    let scale = std.f32.min((size.w - 8.0) / span_x, (size.h - 8.0) / span_y)
+    let left = (size.w - span_x * scale) * 0.5
+    let bottom = size.h - (size.h - span_y * scale) * 0.5
+    let map = hemaform.R3 { x: left - lo.x * scale, y: bottom + lo.y * scale, z: scale }
+    let floor = ui.Color.from_rgb(0x5a606c, 0.55)
+    let wall = ui.Color.from_rgb(0xe6e6ea, 1.0)
+    for p in b.plates {
+        if p.level != level || p.roof { continue }
+        sheet_rect(mut marks, SheetBox { left: map.x + p.x.to_f32() * map.z, top: map.y - (p.y + p.depth).to_f32() * map.z, w: p.width.to_f32() * map.z, h: p.depth.to_f32() * map.z }, floor)
+    }
+    if b.outlines is .Some(plates) {
+        for p in plates {
+            if p.level != level || p.roof { continue }
+            for i in 0..p.points.len() {
+                let a = p.points[i]
+                let c = p.points[(i + 1) % p.points.len()]
+                sheet_stroke(mut marks, map.x + a.x.to_f32() * map.z, map.y - a.y.to_f32() * map.z, map.x + c.x.to_f32() * map.z, map.y - c.y.to_f32() * map.z, 1.0, floor)
+            }
+        }
+    }
+    for w in b.walls {
+        if w.level != level { continue }
+        let half = w.thickness.to_f32() * 0.5
+        let x0 = w.x.to_f32() + if w.vertical { half } else { 0.0 }
+        let y0 = w.y.to_f32() + if w.vertical { 0.0 } else { half }
+        let x1 = if w.vertical { x0 } else { x0 + w.span.to_f32() }
+        let y1 = if w.vertical { y0 + w.span.to_f32() } else { y0 }
+        sheet_stroke(mut marks, map.x + x0 * map.z, map.y - y0 * map.z, map.x + x1 * map.z, map.y - y1 * map.z, std.f32.max(half * 2.0 * map.z, 1.5), wall)
+    }
+    if b.angled is .Some(walls) {
+        for w in walls {
+            if w.level != level { continue }
+            sheet_stroke(mut marks, map.x + w.x.to_f32() * map.z, map.y - w.y.to_f32() * map.z, map.x + w.x2.to_f32() * map.z, map.y - w.y2.to_f32() * map.z, std.f32.max(w.thickness.to_f32() * map.z, 1.5), wall)
+        }
+    }
+    move marks
+}
+
+priv fn floors_shown(s: Studio) -> bool {
+    !files_home(s) && !dialog_open(s) && (shows(s, .Plan) || shows(s, .Orbit)) && s.doc.building.walls.len() > 0
+}
+
+priv fn floors_view(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32) {
+    if !floors_shown(s) || h < 320.0 || w < 420.0 { return }
+    let order = floor_order(s.doc.building)
+    let count = order.len().to_f32()
+    let current = s.cam.level
+    let shrink = std.f32.min(1.0, (h * 0.6) / ((count - 1.0) * (FLOOR_H + FLOOR_GAP) + FLOOR_H * FLOOR_GROW + 30.0))
+    let small = ui.Size { w: FLOOR_W * shrink, h: FLOOR_H * shrink }
+    let tall = (count - 1.0) * (small.h + FLOOR_GAP) + small.h * FLOOR_GROW + FLOOR_GAP + 24.0
+    let (lo, hi) = stage_bounds(s)
+    let card = theme_card(mut v)
+    let chosen = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(paint(PAINT_RAISED)), border_w: 2.0, border: .Some(paint(ACCENT_INK)), radius: 8.0 })
+    let target = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(paint(PAINT_HOVER)), border_w: 2.0, border: .Some(paint(INK)), radius: 8.0 })
+    let label = theme_text(mut v, TYPE_CAPTION, ui.FACE_SEMIBOLD, INK_SOFT)
+    let add = theme_button(mut v, false)
+    let top = h - tall - 8.0 - if s.notices.coach.toasts.is_empty() { 0.0 } else { 76.0 }
+    v.stack("floors", pane_at(8.0, std.f32.max(top, 8.0))) { mut v =>
+        v.col("stack", ui.Box { w: .Hug, gap: FLOOR_GAP }) { mut v =>
+            v.row("copycard", ui.Box { w: .Fixed(small.w), h: .Fixed(24.0), style: card }) { mut v =>
+                v.button_box("copy", "+ Copy floor up", .Fill, .Fill, add, .Stage(.Floor { event: .Copy { level: current } }))
+            }
+            for i in 0..order.len() {
+                let level = order[order.len() - 1 - i]
+                let id = level.id
+                let grown = id == current
+                let size = if grown { ui.Size { w: small.w * FLOOR_GROW, h: small.h * FLOOR_GROW } } else { small }
+                let skin = if s.stage.floors.drop == id { target } else if grown || s.stage.floors.solo == id { chosen } else { card }
+                v.stack_at("floor", id, ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: skin }) { mut v =>
+                    let stamp = stamp_mix(stamp_mix(stamp_mix(14695981039346656037, s.doc.epoch), id), size.w.to_bits().to_u64())
+                    v.memo("mini", stamp) { mut v =>
+                        let marks = floor_picture(s.doc.building, id, lo, hi, size)
+                        let none: Vec<SheetWord> = []
+                        sheet_present(mut v, size, marks.view_of(), none.view_of())
+                    }
+                    v.text("name", " ${s.doc.building.level_title(id)}", label)
+                    v.rect("hit", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) })
+                    let hovered = s.stage.floors.hover == id
+                    v.on_drag { e => .Some(.Stage(.Floor { event: .Drag { level: id, event: e } })) }
+                    v.on_input { move e =>
+                        match move e.kind {
+                            .Move => if hovered { .Pass } else { .Send(.Stage(.Floor { event: .Hover { level: id } })) },
+                            .Leave => .Send(.Stage(.Floor { event: .Leave })),
+                            .Down { .. } => if e.mods.shift { .Send(.Stage(.Floor { event: .Solo { level: id } })) } else { .Pass },
+                            _ => .Pass,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if s.stage.hinting & STAGE_HINT_FLOORS != 0 {
+        let text = theme_text(mut v, TYPE_BODY, ui.FACE_MEDIUM, INK)
+        v.stack("floors-hint", pane_at(16.0 + small.w * FLOOR_GROW, h - 40.0)) { mut v =>
+            v.row("card", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: card }.with_pad_xy(8.0, 0.0)) { mut v =>
+                v.text("line", "Hover a floor to peek, click to go, drag to reorder, shift-click to isolate", text)
+            }
+        }
+    }
+}

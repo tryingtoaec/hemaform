@@ -12,11 +12,30 @@ pub enum ViewSpec {
 
 pub enum Work {
     Present { model: hemaform.Building, path: str, sheet: hemaform.Sheet },
-    Raster { pane: u64, view: u64, size: ui.Size, scale: f32, marks: Vec<SheetMark>, words: Vec<SheetWord> },
+    Raster { pane: u64, shot: PictureShot, size: ui.Size, scale: f32, marks: Vec<SheetMark>, words: Vec<SheetWord> },
     Views { model: hemaform.Building, blocks: Vec<hemaform.Block>, solids: Vec<hemaform.Solid>, views: Vec<WantedView> },
     Sheets { model: hemaform.Building, blocks: Vec<hemaform.Block>, solids: Vec<hemaform.Solid>, cut: i64 },
     Index { model: hemaform.Building, blocks: Vec<hemaform.Block>, solids: Vec<hemaform.Solid>, scene: hemaform.RenderScene, roofs: bool },
+    Autosave { pending: str, revision: u64, snapshot: FileSnapshot, model: hemaform.Building },
+    Drawings { model: hemaform.Building, blocks: Vec<hemaform.Block>, cut: i64 },
+    Print { print: Print },
 }
+
+pub struct Print {
+    model: hemaform.Building,
+    blocks: Vec<hemaform.Block>,
+    solids: Vec<hemaform.Solid>,
+    sheets: Vec<(u64, hemaform.Sheet)>,
+    name: str,
+    date: str,
+    north: i64,
+    across: u64,
+    down: u64,
+    rgb: Vec<u8>,
+    target: str,
+}
+
+pub struct Drawn { text: str, error: Option<hemaform.BuildingError> = .None }
 
 pub enum Done {
     View { key: str, drawing: hemaform.Drawing },
@@ -24,6 +43,10 @@ pub enum Done {
     Presented { presented: Presented },
     Sheets { sheets: Vec<hemaform.Sheet> },
     Index { tree: Option<hemaform.RayIndex>, roofs: bool },
+    Autosaved { pending: str, revision: u64, written: bool },
+    Drawn { drawn: Drawn },
+    Printing { sheet: u64, count: u64 },
+    Printed { drawn: Drawn, count: u64, target: str },
     Finished,
 }
 
@@ -94,6 +117,15 @@ priv fn jobs_draw(model: hemaform.Building, blocks: [hemaform.Block], solids: [h
     }
 }
 
+priv fn print_page(print: Print, sheet: hemaform.Sheet, number: u64) -> (hemaform.Drawing, i64, i64) fails { hemaform.BuildingError } {
+    let views: Vec<hemaform.Drawing> = []
+    for f in sheet.frames {
+        views.push(hemaform.frame_view(print.model, print.blocks.view_of(), print.solids.view_of(), f, hemaform.DraftSpec { north: print.north })?)
+    }
+    let (width, height) = hemaform.sheet_size(sheet.paper, sheet.landscape)?
+    (hemaform.page_drawing(print.model, sheet, views.view_of(), print.name.clone(), print.date.clone(), number)?, width, height)
+}
+
 priv fn jobs_sheets(model: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], cut: i64) -> Vec<hemaform.Sheet> {
     hemaform.sheet_set(model, blocks, solids, cut) catch {
         _ => [hemaform.Sheet { name: "Sheet", paper: "A3", landscape: true, frames: [] }],
@@ -104,7 +136,7 @@ priv fn jobs_take(mut jobs: Jobs) -> Vec<Job> { std.mem.replace(mut jobs.queue, 
 
 priv fn jobs_send(mut jobs: Jobs, inbox: std.sync.Channel<Job>, press: std.sync.Channel<Job>) {
     for job in move jobs_take(mut jobs) {
-        if job.work is .Present { .. } { let _ = press.send(move job) }
+        if job.work is .Present { .. } || job.work is .Drawings { .. } || job.work is .Print { .. } { let _ = press.send(move job) }
         else { let _ = inbox.send(move job) }
     }
 }
@@ -136,8 +168,8 @@ priv fn jobs_worker(inbox: std.sync.Channel<Job>, outbox: std.sync.Channel<JobRe
                 let presented = presentation_work(model, path, sheet, revision)
                 let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Presented { presented: move presented } })
             },
-            .Raster { pane, view, size, scale, marks, words } => {
-                let picture = picture_raster(pane, view, revision, size, scale, marks.view_of(), move words)
+            .Raster { pane, shot, size, scale, marks, words } => {
+                let picture = picture_raster(pane, shot, revision, size, scale, marks.view_of(), move words)
                 let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Picture { picture: move picture } })
             },
             .Views { model, blocks, solids, views } => {
@@ -150,6 +182,32 @@ priv fn jobs_worker(inbox: std.sync.Channel<Job>, outbox: std.sync.Channel<JobRe
             .Index { model, blocks, solids, scene, roofs } => {
                 let built: Option<hemaform.RayIndex> = try { .Some(hemaform.prepare_solids(model, blocks.view_of(), solids.view_of(), scene, roofs)?) } catch { std.Malformed {} => .None }
                 let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Index { tree: move built, roofs } })
+            },
+            .Autosave { pending, revision: saved, snapshot, model } => {
+                let written = files_write_snapshot(pending, move snapshot, model)
+                let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Autosaved { pending: move pending, revision: saved, written } })
+            },
+            .Drawings { model, blocks, cut } => {
+                let drawn = match move try { hemaform.drawing_pdf(model, blocks.view_of(), cut)? } {
+                    .Ok(text) => Drawn { text },
+                    .Err(error) => Drawn { text: "", error: .Some(error) },
+                }
+                let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Drawn { drawn: move drawn } })
+            },
+            .Print { print } => {
+                let pages: Vec<(hemaform.Drawing, i64, i64)> = []
+                let count = print.sheets.len()
+                let failed: Option<hemaform.BuildingError> = .None
+                for i in 0..count {
+                    let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Printing { sheet: i + 1, count } })
+                    let (number, sheet) = (print.sheets[i].0, layout_copy(print.sheets[i].1))
+                    match move try { print_page(print, sheet, number)? } {
+                        .Ok(page) => pages.push(move page),
+                        .Err(error) => { failed = .Some(error); break },
+                    }
+                }
+                let text = if failed is .None { hemaform.pages_pdf(pages.view_of(), print.across, print.down, print.rgb.view_of()) } else { "" }
+                let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Printed { drawn: Drawn { text: move text, error: failed }, count, target: print.target.clone() } })
             },
             .Sheets { model, blocks, solids, cut } => {
                 let sheets = jobs_sheets(model, blocks.view_of(), solids.view_of(), cut)

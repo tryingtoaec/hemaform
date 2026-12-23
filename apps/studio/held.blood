@@ -1,0 +1,309 @@
+namespace studio
+
+priv const SEE_RADIUS: f32 = 170.0
+priv const SEE_OPACITY: f32 = 0.9
+priv const SEE_PIXELS: f32 = 1920.0
+priv const SEE_DEEPEST: u64 = 6
+priv const SUN_MINUTES_PER_PX: f32 = 3.0
+priv const SUN_DAYS_PER_PX: f32 = 1.0
+priv const SUN_STEP: u64 = 5
+
+@derive(Copy, Eq)
+pub enum GraspKind { See, Sun }
+
+pub struct Grasp {
+    kind: GraspKind,
+    pane: u64,
+    x: f32,
+    y: f32,
+    from_x: f32 = 0.0,
+    from_y: f32 = 0.0,
+    anchored: bool = false,
+    minute: u64 = 0,
+    day: u64 = 0,
+    clock: bool = false,
+    depth: u64 = 1,
+    stamp: u64 = 0,
+    aimed: u64 = 0,
+    hidden: Vec<u64> = [],
+    full: Vec<u8> = [],
+    full_w: u64 = 0,
+}
+
+priv fn held_field(s: Studio, pane: u64) -> ui.Id { viewport_id(s, pane).child("stage").child("held").child("catch") }
+
+priv fn stage_orbit(s: Studio) -> u64 {
+    if s.cam.mode == .Orbit { return s.panes.focus }
+    panes_find(s, .Orbit) ?? s.panes.focus
+}
+
+priv fn stage_sunning(s: Studio) -> bool { s.stage.held is .Some(h) && h.kind == .Sun }
+
+priv fn held_start(mut s: Studio, pane: u64, kind: GraspKind, mut cmds: ui.Cmds<Msg>) {
+    if s.stage.held is .Some(h) && h.kind == kind { return }
+    if pane_camera(s, pane).mode != .Orbit { s.notices.text = "Open a 3D view first"; return }
+    focus(mut s, pane)
+    knife_close(mut s)
+    s.stage.morph = .None
+    s.stage.shown = .None
+    let .Some(size) = stage_size(s, pane) else { return }
+    let at = if s.stage.pointer.pane == pane { (s.stage.pointer.x, s.stage.pointer.y) } else { (size.w * 0.5, size.h * 0.5) }
+    let (x, y) = at
+    s.stage.held = .Some(Grasp { kind, pane, x, y, minute: s.weather.air.minute, day: s.weather.air.day, clock: s.weather.air.clock })
+    stage_used(mut s, STAGE_HINT_SEE)
+    cmds.focus(held_field(s, pane))
+}
+
+priv fn held_move(mut s: Studio, x: f32, y: f32) {
+    let .Some(h) = s.stage.held.take() else { return }
+    if !h.anchored {
+        h.anchored = true
+        h.from_x = x
+        h.from_y = y
+    }
+    h.x = x
+    h.y = y
+    if h.kind == .Sun { sun_set(mut s, h.minute, h.day, x - h.from_x, y - h.from_y) }
+    s.stage.held = .Some(move h)
+}
+
+priv fn sun_set(mut s: Studio, minute: u64, day: u64, dx: f32, dy: f32) {
+    let moved = (minute.to_f32() + dx * SUN_MINUTES_PER_PX) / SUN_STEP.to_f32()
+    let next = std.num.min(std.num.max(moved.round(), 0.0).to_u64() * SUN_STEP, 1439u64)
+    let turned = (day.to_i64() - 1 - (dy * SUN_DAYS_PER_PX).round().to_i64()) % 365
+    weather_clock(mut s.weather.air, next)
+    s.weather.air.day = (if turned < 0 { turned + 365 } else { turned }).to_u64() + 1
+    s.weather.touched = true
+    s.weather.edit += 1
+    s.photo.refining = true
+}
+
+priv fn sun_drag(mut s: Studio, pane: u64, event: ui.DragEvent, mut cmds: ui.Cmds<Msg>) {
+    match event.kind {
+        .Start => held_start(mut s, pane, .Sun, mut cmds),
+        .Move => {
+            let .Some(h) = s.stage.held.take() else { return }
+            h.anchored = true
+            sun_set(mut s, h.minute, h.day, event.dx, event.dy)
+            s.stage.held = .Some(move h)
+        },
+        .End => held_release(mut s, false),
+        .Cancel => held_release(mut s, true),
+    }
+}
+
+priv fn held_release(mut s: Studio, cancel: bool) {
+    let .Some(h) = s.stage.held.take() else { return }
+    if h.kind == .Sun {
+        if cancel {
+            s.weather.air.minute = h.minute
+            s.weather.air.day = h.day
+            s.weather.air.clock = h.clock
+            s.notices.text = "Sun left where it was"
+        } else { s.notices.text = "Sun at ${stage_clock(s.weather.air)}, ${sun_date(s.weather.air.day)}" }
+        s.weather.edit += 1
+        s.photo.refining = true
+    }
+    s.stage.shown = .None
+}
+
+priv fn sun_date(day: u64) -> str {
+    let months: [(str, u64); 12] = [("Jan", 31), ("Feb", 28), ("Mar", 31), ("Apr", 30), ("May", 31), ("Jun", 30), ("Jul", 31), ("Aug", 31), ("Sep", 30), ("Oct", 31), ("Nov", 30), ("Dec", 31)]
+    let left = std.num.max(day, 1u64)
+    for (name, days) in months {
+        if left <= days { return "$left $name" }
+        left -= days
+    }
+    "31 Dec"
+}
+
+priv fn see_scene(s: Studio, h: Grasp, size: ui.Size) -> Option<(hemaform.RenderScene, hemaform.RefCamera, u64, u64)> {
+    let .Some(scene) = stage_scene(s, h.pane) else { return .None }
+    let width = stage_fit_width(size.w, SEE_PIXELS)
+    let height = std.num.max(16u64, (width.to_f32() * size.h / size.w).to_u64())
+    let camera = hemaform.view_rig(scene, width) catch { std.Malformed { .. } => return .None }
+    .Some((scene, camera, width, height))
+}
+
+priv fn see_layers(s: Studio, tree: hemaform.RayIndex, camera: hemaform.RefCamera, width: u64, height: u64, x: f32, y: f32, depth: u64) -> Vec<u64> {
+    let (origin, dir) = camera.ray(width.to_f32(), height.to_f32(), x, y)
+    let found = hemaform.view_layers(tree, origin, dir, hemaform.LitCut {}, depth)
+    for o in s.doc.building.openings { if found.contains(o.id) && !found.contains(o.host) { found.push(o.host) } }
+    let walls = found.len()
+    for o in s.doc.building.openings {
+        for i in 0..walls { if found[i] == o.host { found.push(o.id); break } }
+    }
+    move found
+}
+
+priv fn see_pick(mut s: Studio) {
+    if s.stage.held is .Some(h) && h.kind == .See { s.stage.picking = true }
+}
+
+priv fn see_deeper(mut s: Studio, up: bool) {
+    let .Some(h) = s.stage.held.take() else { return }
+    h.depth = if up { std.num.min(h.depth + 1, SEE_DEEPEST) } else { std.num.max(h.depth, 2u64) - 1 }
+    h.aimed = 0
+    s.stage.held = .Some(move h)
+}
+
+priv fn held_draw(mut s: Studio, mut window: ui.Window, tree: hemaform.RayIndex) needs { ui.WindowHost, std.tasks.Tasks } fails { std.Malformed } {
+    let .Some(h) = s.stage.held else { return }
+    if h.kind == .Sun { s.stage.shown = .None; return }
+    let .Some(held) = s.stage.held.take() else { return }
+    let .Some(size) = stage_size(s, held.pane) else { return }
+    let .Some((scene, camera, width, height)) = see_scene(s, held, size) else { s.stage.held = .Some(move held); return }
+    let k = width.to_f32() / size.w
+    let px = held.x * k
+    let py = held.y * k
+    let hidden = see_layers(s, tree, camera, width, height, px, py, held.depth)
+    let h_set: u64 = 14695981039346656037
+    for id in hidden { h_set = stamp_mix(h_set, id) }
+    for value in [scene.eye.x, scene.eye.y, scene.eye.z, scene.target.x, scene.target.y, scene.target.z] { h_set = stamp_mix(h_set, stamp_signed(value)) }
+    for value in [width, height, s.doc.epoch, s.cam.selected, s.weather.edit] { h_set = stamp_mix(h_set, value) }
+    if s.stage.picking {
+        s.stage.picking = false
+        let (origin, dir) = camera.ray(width.to_f32(), height.to_f32(), px, py)
+        let gone: Set<u64> = Set.new()
+        for id in hidden { let _ = gone.insert(id) }
+        if hemaform.view_ahead(tree, origin, dir, hemaform.LitCut { hidden: move gone }) is .Some(found) {
+            let (_, hit) = found
+            pick_only(mut s, hit.host)
+        }
+    }
+    if hidden.is_empty() {
+        s.stage.shown = .None
+        held.hidden = []
+        held.stamp = 0
+        s.stage.held = .Some(move held)
+        return
+    }
+    if held.stamp != h_set || held.full.is_empty() {
+        let gone: Set<u64> = Set.new()
+        for id in hidden { let _ = gone.insert(id) }
+        stage_base(mut s, tree)
+        let model = hemaform.LightModel.build(tree, hemaform.LitCut { hidden: move gone })
+        let taken = s.stage.base.take()
+        let .Some(base) = move taken else { fail std.Malformed { at: 0 } }
+        model.trade(mut base)
+        held.full = model.draw(scene, width, height, s.cam.selected, .Shaded, false)?
+        model.trade(mut base)
+        s.stage.base = .Some(move base)
+        held.full_w = width
+        held.stamp = h_set
+        held.aimed = 0
+    }
+    let aimed = stamp_mix(stamp_mix(held.stamp, px.to_bits().to_u64()), py.to_bits().to_u64())
+    if held.aimed != aimed || s.stage.shown is .None {
+        let radius = SEE_RADIUS * k
+        let side = std.num.max((radius * 2.0).to_u64(), 2u64)
+        let patch: Vec<u8> = Vec.filled(side * side * 4, 0u8)
+        let left = (px - radius).floor().to_i64()
+        let top = (py - radius).floor().to_i64()
+        for y in 0..side {
+            let sy = top + y.to_i64()
+            if sy < 0 || sy >= height.to_i64() { continue }
+            for x in 0..side {
+                let sx = left + x.to_i64()
+                if sx < 0 || sx >= width.to_i64() { continue }
+                let dx = x.to_f32() + 0.5 - radius
+                let dy = y.to_f32() + 0.5 - radius
+                let far = (dx * dx + dy * dy).sqrt() / radius
+                if far >= 1.0 { continue }
+                let from = (sy.to_u64() * width + sx.to_u64()) * 4
+                let at = (y * side + x) * 4
+                let rim = far > 1.0 - 2.5 / radius
+                let soft = morph_ease((1.0 - far) / 0.3) * SEE_OPACITY
+                for c in 0..3u64 { patch[at + c] = if rim { 236u8 } else { held.full[from + c] } }
+                patch[at + 3] = if rim { 110u8 } else { (soft * 255.0).to_u64().to_u8() }
+            }
+        }
+        stage_show(mut s, mut window, StageBox { pane: held.pane, x: held.x - SEE_RADIUS, y: held.y - SEE_RADIUS, w: SEE_RADIUS * 2.0, h: SEE_RADIUS * 2.0 }, patch.view_of(), side, side)
+        held.aimed = aimed
+    }
+    held.hidden = move hidden
+    s.stage.held = .Some(move held)
+}
+
+priv fn held_layer(s: Studio, mut v: ui.View<Msg>, pane: u64, size: ui.Size) {
+    let .Some(h) = s.stage.held else { return }
+    if h.pane != pane { return }
+    if h.kind == .Sun { sun_overlay(s, mut v, pane, size) }
+    v.stack("held", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        v.rect("catch", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) })
+        v.on_input { move e =>
+            match move e.kind {
+                .Move => .Send(.Stage(.HeldMove { x: e.x, y: e.y })),
+                .Down { .. } => .Send(.Stage(.HeldPick)),
+                .Wheel { dy, .. } => if dy == 0.0 { .Take } else { .Send(.Stage(.HeldDeeper(dy > 0.0))) },
+                .KeyUp { .. } => .Send(.Stage(.Release(false))),
+                .Blur => .Send(.Stage(.Release(false))),
+                .Key { .. } => .Pass,
+                _ => .Pass,
+            }
+        }
+    }
+    let line = if h.kind == .See { "Release X to close · wheel looks deeper · click picks inside" }
+        else { "${stage_clock(s.weather.air)} · ${sun_date(s.weather.air.day)} · sideways the hour, up and down the date" }
+    stage_caption(mut v, "held-hint", line, size)
+}
+
+priv fn sun_point(camera: hemaform.RefCamera, air: hemaform.RenderAtmosphere, scene: hemaform.RenderScene, minute: u64, center: hemaform.R3, reach: f32, size: ui.Size) -> Option<(f32, f32, bool)> {
+    let held = air.clone()
+    weather_clock(mut held, minute)
+    let dressed = hemaform.RenderScene {
+        eye: scene.eye, target: scene.target, sun: scene.sun, lens: scene.lens,
+        finishes: [], site: [], rails: [], parallel: scene.parallel, tilt: scene.tilt, atmosphere: .Some(move held),
+    }
+    let sky = hemaform.view_sky(dressed) catch { std.Malformed { .. } => return .None }
+    let up = sky.solar.z > 0.02
+    let at = stage_step(center, sky.solar, reach)
+    let .Some((x, y)) = camera.screen(size.w, size.h, at) else { return .None }
+    .Some((x, y, up))
+}
+
+priv fn sun_reach(camera: hemaform.RefCamera, air: hemaform.RenderAtmosphere, scene: hemaform.RenderScene, center: hemaform.R3, widest: f32, size: ui.Size) -> f32 {
+    let reach = widest
+    for _ in 0..8u64 {
+        let inside = true
+        for step in 2..11u64 {
+            if sun_point(camera, air, scene, step * 120, center, reach, size) is .Some(p) && p.2 && (p.0 < 24.0 || p.0 > size.w - 130.0 || p.1 < 48.0 || p.1 > size.h - 110.0) { inside = false; break }
+        }
+        if inside { break }
+        reach = reach * 0.75
+    }
+    reach
+}
+
+priv fn sun_overlay(s: Studio, mut v: ui.View<Msg>, pane: u64, size: ui.Size) {
+    let .Some(scene) = stage_scene(s, pane) else { return }
+    let width = std.num.max(size.w.to_u64(), 16u64)
+    let camera = hemaform.view_rig(scene, width) catch { std.Malformed { .. } => return }
+    let (lo, hi) = stage_bounds(s)
+    let center = hemaform.R3 { x: (lo.x + hi.x) * 0.5, y: (lo.y + hi.y) * 0.5, z: lo.z }
+    let span = stage_step(hi, lo, -1.0)
+    let reach = sun_reach(camera, s.weather.air, scene, center, (span.x * span.x + span.y * span.y).sqrt() * 0.62, size)
+    let marks: Vec<SheetMark> = []
+    let words: Vec<SheetWord> = []
+    let line = ui.Color.from_rgb(0xffc25c, 0.9)
+    let faint = ui.Color.from_rgb(0xffc25c, 0.25)
+    let previous: Option<(f32, f32, bool)> = .None
+    for step in 0..49u64 {
+        let found = sun_point(camera, s.weather.air, scene, std.num.min(step * 30, 1439u64), center, reach, size)
+        if found is .Some(point) && previous is .Some(last) {
+            sheet_stroke(mut marks, last.0, last.1, point.0, point.1, if point.2 { 2.5 } else { 1.0 }, if point.2 { line } else { faint })
+        }
+        if found is .Some(point) && point.2 && step % 6 == 0 { words.push(SheetWord { x: point.0, y: point.1 - 12.0, text: "${step / 2}h", size: 11.0, face: ui.FACE_SEMIBOLD, ink: line }) }
+        previous = found
+    }
+    if sun_point(camera, s.weather.air, scene, s.weather.air.minute, center, reach, size) is .Some(point) {
+        let disc = ui.Color.from_rgb(if point.2 { 0xffd27a } else { 0x8a93a3 }, 1.0)
+        for i in 0..24u64 {
+            let a = i.to_f32() * 0.2617994
+            let b = a + 0.2617994
+            marks.push(.Tri { a: ui.canvas.Pt.new(point.0, point.1), b: ui.canvas.Pt.new(point.0 + a.cos() * 11.0, point.1 + a.sin() * 11.0), c: ui.canvas.Pt.new(point.0 + b.cos() * 11.0, point.1 + b.sin() * 11.0), ink: disc })
+        }
+        words.push(SheetWord { x: point.0, y: point.1 + 24.0, text: stage_clock(s.weather.air), size: 14.0, face: ui.FACE_BOLD, ink: disc })
+    }
+    sheet_present(mut v, size, marks.view_of(), words.view_of())
+}

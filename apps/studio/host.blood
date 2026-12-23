@@ -1,6 +1,6 @@
 namespace studio
 
-priv const PHOTO_TICK_NS: i64 = 8000000
+priv const PHOTO_TICK_NS: i64 = 4000000
 priv const WATCH_NS: u64 = 400000000
 priv const PHOTO_WARM_MS: u64 = 40
 priv const JOBS_WAIT_MS: u64 = 8
@@ -9,7 +9,7 @@ priv const HIDDEN_WAIT_MS: u64 = 120
 priv const HIDDEN_AFTER: u64 = 4
 priv const SETTLE_NS: u64 = 1500000000
 
-priv struct Watched { at: u64 = 0, saved_at: u64 = 0, stamp: i64 = 0, size: u64 = 0, path: str = "" }
+priv struct Watched { at: u64 = 0, saved_at: u64 = 0, epoch: u64 = 0, edited_at: u64 = 0, stamp: i64 = 0, size: u64 = 0, path: str = "" }
 
 priv fn watch_ready(s: Studio) -> bool {
     s.doc.path != "" && !s.doc.dirty && s.gesture.grab is .None && s.gesture.note_grab is .None && s.sculpt.drag is .None && s.chrome.editing == "" && s.draw.anchor is .None
@@ -76,9 +76,12 @@ priv fn studio_loop(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Studio, mut c
     let dog = watchdog_open()
     let acted: u64 = 0
     let trimmed: u64 = 0
+    let meter = meter_open()
+    defer meter_save(meter)
 
     while !r.should_exit() {
         clean = false
+        let drew = false
         r.sh.clear()
         if opened {
             photo_request(mut s, mut cache, wanted)
@@ -88,6 +91,7 @@ priv fn studio_loop(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Studio, mut c
         r.sh.window(ui.app.MAIN, "Hemaform Studio", 1280.0, 820.0)
         r.sh.on_close(.FileEvent { event: .Quit })
         if files_pictures_pending(s) { r.sh.every("pictures", std.time.Duration { ns: PHOTO_TICK_NS }, .FileEvent { event: .Picture }) }
+        if s.stage.morph is .Some(_) && unshown < HIDDEN_AFTER { r.sh.every("stage", std.time.Duration { ns: STAGE_TICK_NS }, .Stage(.Tick)) }
         if s.photo.refining && unshown < HIDDEN_AFTER && (!s.photo.nav.dragging || quality_traces(quality(s))) { r.sh.every("refine", std.time.Duration { ns: PHOTO_TICK_NS }, .Refine) }
         r.reconcile_windows()
         if !opened {
@@ -118,28 +122,36 @@ priv fn studio_loop(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Studio, mut c
                             branded = true
                         }
                         let size = ui.Size { w: lw.session.scene.draft.width(), h: lw.session.scene.draft.height() }
+                        meter_mark(mut meter)
                         refresh_photo(mut s, mut lw.sh, mut cache, size)
+                        stage_refresh(mut s, mut lw.sh, mut cache)
+                        meter.frame.picture += meter_lap(mut meter)
                         files_upload(mut s, mut lw.sh, size.w, size.h)
                         jobs_collect(mut s, outbox)
                         views_refresh(mut s, shows(s, .Layout))
                         jobs_send(mut s.jobs, inbox, press)
                         views_upload(mut s, mut lw.sh)
+                        meter.frame.lists += meter_lap(mut meter)
                         draw(s, mut lw.session.scene.draft)
                         frame_fits(mut s, lw.session.scene.draft)
+                        meter.frame.view += meter_lap(mut meter)
                         let _ = lw.sh.set_ui_scale(s.chrome.look.scale)
                         let _ = lw.sh.set_min_size(736.0, 520.0)
                     }
                     pump = r.after_draw()
+                    meter.frame.present += meter_lap(mut meter)
+                    drew = true
                     watchdog_finish(mut dog)
                 }
                 .On { slot, msg } => {
                     watchdog_start(mut dog, msg)
-                    if !(msg is .Refine) { acted = std.sys.Clock.now(); trimmed = 0 }
+                    if !(msg is .Refine) { acted = std.sys.Clock.now(); trimmed = 0; meter_input(mut meter) } else { meter_mark(mut meter) }
                     let sink = r.begin_on_any(slot)
                     match move msg {
                         .ExportEvent(event) => export_update(mut s, move event, mut sink),
                         other => handle(mut s, mut sink, mut job, move other),
                     }
+                    meter.frame.events += meter_lap(mut meter)
                     pump = r.end_on_any(slot, move sink)
                 }
                 .ShellChange { .. } => {
@@ -148,12 +160,15 @@ priv fn studio_loop(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Studio, mut c
             }
         }
         clean = true
+        let gpu: u64 = 0
         if r.find_slot(ui.app.MAIN) is .Some(ix) {
             if move r.take_slot(ix) is .Some(lw) {
                 unshown = if lw.sh.has_pending_submit() { unshown + 1 } else { 0 }
+                gpu = lw.sh.last_gpu_us
                 r.restore_slot(ix, move lw)
             }
         }
+        meter_close(mut meter, drew, gpu)
         if unshown >= HIDDEN_AFTER { ui.WindowHost.wait(HIDDEN_WAIT_MS) }
         if jobs_busy(s.jobs) {
             let before = s.jobs.received
@@ -183,11 +198,16 @@ priv fn studio_loop(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Studio, mut c
                 r.invalidate(ui.app.MAIN)
             }
         }
-        if now - seen.saved_at >= FILES_AUTOSAVE_NS.to_u64() {
-            seen.saved_at = now
-            files_autosave(mut s)
+        if s.doc.epoch != seen.epoch {
+            seen.epoch = s.doc.epoch
+            seen.edited_at = now
         }
-        if remote_turn(mut remote, mut r, mut s, cache) { return 0u8 }
+        if files_autosave_due(s, now - seen.edited_at, now - seen.saved_at) {
+            seen.saved_at = now
+            files_autosave_queue(mut s)
+            jobs_send(mut s.jobs, inbox, press)
+        }
+        if remote_turn(mut remote, mut r, mut s, cache, mut meter) { return 0u8 }
     }
     0u8
 }

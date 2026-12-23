@@ -1,0 +1,342 @@
+namespace studio
+
+priv const KNIFE_SNAP_PX: f32 = 8.0
+priv const KNIFE_GRIP: f32 = 12.0
+priv const KNIFE_LIVE_PIXELS: f32 = 1280.0
+priv const KNIFE_STILL_PIXELS: f32 = 2560.0
+priv const KNIFE_TILT_MIN: f32 = 0.14
+
+@derive(Copy)
+priv struct Blade { pane: u64, flat: bool, ux: f32, uy: f32, at: f32 }
+
+pub struct Knife {
+    armed: bool = false,
+    blade: Option<Blade> = .None,
+    dragging: bool = false,
+    moving: bool = false,
+    from_x: f32 = 0.0,
+    from_y: f32 = 0.0,
+    stamp: u64 = 0,
+    snapped: str = "",
+    handle: Option<ui.canvas.Pt> = .None,
+}
+
+priv struct KnifeView { camera: hemaform.RefCamera, center: hemaform.R3, mid_x: f32, mid_y: f32, pxmm: f32 }
+
+priv fn blade_clip(b: Blade) -> hemaform.Clip {
+    if b.flat { return hemaform.Clip { n: hemaform.R3 { x: 0.0, y: 0.0, z: 1.0 }, d: b.at } }
+    hemaform.Clip { n: hemaform.R3 { x: -b.ux, y: -b.uy, z: 0.0 }, d: -b.at }
+}
+
+priv fn knife_view(s: Studio, pane: u64, size: ui.Size) -> Option<KnifeView> {
+    let .Some(scene) = stage_scene(s, pane) else { return .None }
+    let width = std.num.max(size.w.to_u64(), 16u64)
+    let camera = hemaform.view_rig(scene, width) catch { std.Malformed { .. } => return .None }
+    let (lo, hi) = stage_bounds(s)
+    let center = hemaform.R3 { x: (lo.x + hi.x) * 0.5, y: (lo.y + hi.y) * 0.5, z: (lo.z + hi.z) * 0.5 }
+    let .Some((mid_x, mid_y)) = camera.screen(size.w, size.h, center) else { return .None }
+    let pxmm = if camera.ortho { camera.focal } else { camera.focal / std.f32.max(camera.depth(center), 100.0) }
+    .Some(KnifeView { camera, center, mid_x, mid_y, pxmm })
+}
+
+priv fn knife_blade(view: KnifeView, pane: u64, dx: f32, dy: f32) -> Blade {
+    if dy.abs() > dx.abs() { return Blade { pane, flat: true, ux: 0.0, uy: 0.0, at: 0.0 } }
+    let way: f32 = if dx >= 0.0 { 1.0 } else { -1.0 }
+    let right = view.camera.right
+    let ahead = view.camera.forward
+    let flat = std.f32.max((ahead.x * ahead.x + ahead.y * ahead.y).sqrt(), 0.000001)
+    let fx = ahead.x / flat
+    let fy = ahead.y / flat
+    let best: (f32, f32) = (1.0, 0.0)
+    let score = -f32.MAX
+    for (x, y) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+        let value = std.f32.min((x * right.x + y * right.y) * way, x * fx + y * fy)
+        if value > score {
+            score = value
+            best = (x, y)
+        }
+    }
+    let lean = dy / std.f32.max(dx.abs(), 1.0)
+    let turn = if lean.abs() < KNIFE_TILT_MIN { 0.0 } else { std.f32.atan2(dy * way, dx.abs()) }
+    let c = orbit_axis(turn.cos())
+    let s = orbit_axis(turn.sin())
+    Blade { pane, flat: false, ux: best.0 * c - best.1 * s, uy: best.0 * s + best.1 * c, at: 0.0 }
+}
+
+priv fn knife_reach(view: KnifeView, blade: Blade, x: f32, y: f32) -> f32 {
+    if blade.flat { return view.center.z + (view.mid_y - y) / view.pxmm }
+    let lean = blade.ux * view.camera.right.x + blade.uy * view.camera.right.y
+    let gain = if lean.abs() < 0.3 { if lean < 0.0 { -0.3 } else { 0.3 } } else { lean }
+    blade.ux * view.center.x + blade.uy * view.center.y + (x - view.mid_x) / (view.pxmm * gain)
+}
+
+priv fn knife_marks(s: Studio, blade: Blade) -> Vec<(f32, str)> {
+    let marks: Vec<(f32, str)> = []
+    let b = s.doc.building
+    if blade.flat {
+        for level in b.levels {
+            let title = b.level_title(level.id)
+            marks.push((hemaform.plan_height(level).to_f32(), "$title plan cut"))
+            marks.push(((level.elevation + level.height - 1).to_f32(), "Top of $title"))
+        }
+        return move marks
+    }
+    if blade.ux.abs() < 0.999 && blade.uy.abs() < 0.999 { return move marks }
+    let along_x = blade.ux.abs() > 0.5
+    let sign = if along_x { blade.ux } else { blade.uy }
+    for w in b.walls {
+        if w.vertical != along_x { continue }
+        let at = if along_x { w.x } else { w.y }
+        marks.push((sign * (at + w.thickness / 2).to_f32(), "Wall centre"))
+    }
+    if b.notes is .Some(notes) {
+        for n in notes {
+            if n.kind != "room" || n.points.is_empty() { continue }
+            let at = if along_x { n.points[0].x } else { n.points[0].y }
+            marks.push((sign * at.to_f32(), n.text.clone() ?? "Room"))
+        }
+    }
+    move marks
+}
+
+priv fn knife_snap(s: Studio, mut blade: Blade, pxmm: f32) -> str {
+    let near = KNIFE_SNAP_PX / pxmm
+    let label = ""
+    let picked = blade.at
+    for (at, name) in knife_marks(s, blade) {
+        let gap = (at - blade.at).abs()
+        if gap < near {
+            near = gap
+            picked = at
+            label = name.clone()
+        }
+    }
+    blade.at = picked
+    label
+}
+
+priv fn knife_arm(mut s: Studio) {
+    if s.stage.knife.armed || s.stage.knife.blade is .Some(_) { knife_close(mut s); return }
+    if !shows(s, .Orbit) { s.notices.text = "Open a 3D view to cut it"; return }
+    s.stage.knife.armed = true
+    s.stage.held = .None
+    stage_used(mut s, STAGE_HINT_SEE)
+}
+
+priv fn knife_close(mut s: Studio) {
+    s.stage.knife = Knife {}
+    if s.stage.morph is .None && s.stage.held is .None { s.stage.shown = .None }
+}
+
+priv fn knife_drag(mut s: Studio, pane: u64, left: f32, top: f32, event: ui.DragEvent) {
+    let x = event.x - event.rect.x + left
+    let y = event.y - event.rect.y + top
+    let .Some(size) = stage_size(s, pane) else { return }
+    match event.kind {
+        .Start => {
+            s.stage.knife.from_x = x - event.dx
+            s.stage.knife.from_y = y - event.dy
+            s.stage.knife.dragging = true
+            s.stage.knife.moving = s.stage.knife.blade is .Some(_) && s.stage.knife.handle is .Some(at) && (at.x - x + event.dx).abs() < 16.0 && (at.y - y + event.dy).abs() < 16.0
+            if !s.stage.knife.moving { s.stage.knife.blade = .None }
+            s.stage.held = .None
+            stage_used(mut s, STAGE_HINT_SEE)
+        },
+        .Move => {
+            let dx = x - s.stage.knife.from_x
+            let dy = y - s.stage.knife.from_y
+            let .Some(view) = knife_view(s, pane, size) else { return }
+            if s.stage.knife.blade is .None {
+                if dx * dx + dy * dy < 100.0 { return }
+                s.stage.knife.blade = .Some(knife_blade(view, pane, dx, dy))
+            }
+            let .Some(held) = s.stage.knife.blade else { return }
+            let blade = held
+            blade.at = knife_reach(view, blade, x, y)
+            s.stage.knife.snapped = knife_snap(s, mut blade, view.pxmm)
+            s.stage.knife.blade = .Some(blade)
+        },
+        .End => {
+            s.stage.knife.dragging = false
+            s.stage.knife.armed = false
+            if s.stage.knife.blade is .Some(b) {
+                let (lo, hi) = stage_bounds(s)
+                let (near, far) = blade_clip(b).span(lo, hi)
+                if b.flat && b.at <= lo.z || !b.flat && (blade_clip(b).d >= far || blade_clip(b).d <= near) { knife_close(mut s) }
+                else { s.notices.text = "Cut. Drag the dot to move it, double-click it to straighten, Esc to close" }
+            }
+        },
+        .Cancel => knife_close(mut s),
+    }
+}
+
+priv fn knife_flip(mut s: Studio) {
+    let .Some(held) = s.stage.knife.blade else { return }
+    if held.flat { return }
+    s.stage.knife.blade = .Some(Blade { ux: -held.ux, uy: -held.uy, at: -held.at, ..held })
+}
+
+priv fn knife_straight(b: Blade) -> bool { b.flat || b.ux.abs() > 0.999 || b.uy.abs() > 0.999 }
+
+priv fn knife_straighten(mut s: Studio) {
+    let .Some(held) = s.stage.knife.blade else { return }
+    if held.flat { return }
+    let ux: f32 = 0.0
+    let uy: f32 = 0.0
+    if held.ux.abs() >= held.uy.abs() { ux = if held.ux < 0.0 { -1.0 } else { 1.0 } } else { uy = if held.uy < 0.0 { -1.0 } else { 1.0 } }
+    let (lo, hi) = stage_bounds(s)
+    let cx = (lo.x + hi.x) * 0.5
+    let cy = (lo.y + hi.y) * 0.5
+    let along = -held.uy * cx + held.ux * cy
+    let px = held.ux * held.at - held.uy * along
+    let py = held.uy * held.at + held.ux * along
+    let at = ((ux * px + uy * py) / 100.0).round() * 100.0
+    s.stage.knife.blade = .Some(Blade { ux, uy, at, ..held })
+    s.stage.knife.snapped = "Straight"
+}
+
+priv fn knife_section(b: Blade) -> (bool, bool, i64) {
+    let cut_x = b.ux.abs() > 0.5
+    let sign = if cut_x { b.ux } else { b.uy }
+    let want = if cut_x { if sign > 0.0 { "west" } else { "east" } } else if sign > 0.0 { "south" } else { "north" }
+    let flip = hemaform.section_side(cut_x, true) == want
+    (cut_x, flip, (b.at * sign).round().to_i64())
+}
+
+priv fn knife_to_view(mut s: Studio) {
+    knife_straighten_off(mut s)
+    let .Some(b) = s.stage.knife.blade else { return }
+    let pane = b.pane
+    knife_close(mut s)
+    focus(mut s, pane)
+    if b.flat {
+        let level = s.doc.building.levels[0]
+        for item in s.doc.building.levels { if item.elevation.to_f32() <= b.at && (level.elevation.to_f32() > b.at || item.elevation > level.elevation) { level = item } }
+        s.cam.level = level.id
+        show_mode(mut s, .Plan)
+        s.notices.text = "Plan of ${s.doc.building.level_title(level.id)}"
+    } else {
+        let (cut_x, flip, cut) = knife_section(b)
+        show_mode(mut s, .Section)
+        s.cam.cut_x = cut_x
+        s.cam.flip = flip
+        s.cam.cut = cut
+        fit(mut s.cam)
+        s.notices.text = "Section at ${if cut_x { "X" } else { "Y" }} $cut mm"
+    }
+    activate(mut s, .Navigate)
+}
+
+priv fn knife_straighten_off(mut s: Studio) {
+    if s.stage.knife.blade is .Some(b) && !knife_straight(b) { knife_straighten(mut s) }
+}
+
+priv fn knife_mark(mut s: Studio) -> () fails { hemaform.BuildingError } {
+    knife_straighten_off(mut s)
+    let .Some(b) = s.stage.knife.blade else { return }
+    if b.flat { s.notices.text = "A section mark needs a vertical cut"; return }
+    let (cut_x, _, cut) = knife_section(b)
+    let (lo, hi) = stage_bounds(s)
+    let reach: f32 = 800.0
+    let from = if cut_x { hemaform.NotePoint { x: cut, y: (lo.y - reach).to_i64() } } else { hemaform.NotePoint { x: (lo.x - reach).to_i64(), y: cut } }
+    let to = if cut_x { hemaform.NotePoint { x: cut, y: (hi.y + reach).to_i64() } } else { hemaform.NotePoint { x: (hi.x + reach).to_i64(), y: cut } }
+    let forward = if cut_x { b.ux < 0.0 } else { b.uy > 0.0 }
+    let points: Vec<hemaform.NotePoint> = if forward { [from, to] } else { [to, from] }
+    let level = sheet_level(s.doc.building, s.cam.level)
+    let note = note_fresh(s, if level is .Some(found) { found.id } else { s.doc.building.levels[0].id }, "section", move points)
+    if !note.valid() { fail .Dimensions }
+    let index = if s.doc.building.notes is .Some(notes) { notes.len() } else { 0u64 }
+    note_record(mut s, index, .None, .Some(move note))
+    s.notices.text = "Section mark added to the plan. Undo removes it"
+}
+
+priv fn knife_draw(mut s: Studio, mut window: ui.Window, tree: hemaform.RayIndex) needs { ui.WindowHost, std.tasks.Tasks } fails { std.Malformed } {
+    let shown = if s.stage.knife.blade is .Some(held) { held } else {
+        let .Some(top) = floor_top(s, floor_peek(s)) else { return }
+        if !shows(s, .Orbit) { s.stage.shown = .None; return }
+        Blade { pane: stage_orbit(s), flat: true, ux: 0.0, uy: 0.0, at: top }
+    }
+    let b = shown
+    let .Some(size) = stage_size(s, b.pane) else { return }
+    if pane_camera(s, b.pane).mode != .Orbit { knife_close(mut s); return }
+    let .Some(scene) = stage_scene(s, b.pane) else { return }
+    let live = s.stage.knife.dragging
+    let h: u64 = 14695981039346656037
+    for value in [scene.eye.x, scene.eye.y, scene.eye.z, scene.target.x, scene.target.y, scene.target.z] { h = stamp_mix(h, stamp_signed(value)) }
+    for value in [size.w, size.h, b.at, b.ux, b.uy] { h = stamp_mix(h, value.to_bits().to_u64()) }
+    for value in [scene.lens, s.cam.selected, s.doc.epoch, s.weather.edit, s.weather.air.minute, s.weather.air.day, if b.flat { 1 } else { 0 }, if live { 1 } else { 0 }] { h = stamp_mix(h, value) }
+    if s.stage.shown is .Some(at) && at.pane == b.pane && s.stage.knife.stamp == h { return }
+    let width = stage_fit_width(size.w, if live { KNIFE_LIVE_PIXELS } else { KNIFE_STILL_PIXELS })
+    let height = std.num.max(16u64, (width.to_f32() * size.h / size.w).to_u64())
+    stage_base(mut s, tree)
+    let rgba = stage_render(mut s, tree, scene, .Some(blade_clip(b)), width, height, .None, 0.0, live)?
+    stage_show(mut s, mut window, StageBox { pane: b.pane, x: 0.0, y: 0.0, w: size.w, h: size.h }, rgba.view_of(), width, height)
+    s.stage.knife.stamp = h
+}
+
+priv fn knife_aim(mut s: Studio) {
+    let .Some(b) = s.stage.knife.blade else { s.stage.knife.handle = .None; return }
+    let .Some(size) = stage_size(s, b.pane) else { return }
+    let .Some(view) = knife_view(s, b.pane, size) else { return }
+    let at = view.center
+    if b.flat { at.z = b.at }
+    else {
+        let off = b.at - (b.ux * at.x + b.uy * at.y)
+        at.x += b.ux * off
+        at.y += b.uy * off
+    }
+    let .Some((x, y)) = view.camera.screen(size.w, size.h, at) else { s.stage.knife.handle = .None; return }
+    s.stage.knife.handle = .Some(ui.canvas.Pt.new(std.num.clamp(x, 24.0, size.w - 24.0), std.num.clamp(y, 24.0, size.h - 24.0)))
+}
+
+priv fn knife_grip(mut v: ui.View<Msg>, key: str, pane: u64, left: f32, top: f32, w: f32, h: f32, style: ui.StyleId) {
+    v.stack(key, pane_at(left, top)) { mut v =>
+        v.rect("grip", ui.Box { w: .Fixed(w), h: .Fixed(h), style })
+        v.on_drag { e => .Some(.Stage(.KnifeDrag { pane, left, top, event: e })) }
+    }
+}
+
+priv fn knife_layer(s: Studio, mut v: ui.View<Msg>, pane: u64, size: ui.Size) {
+    let blade: Option<Blade> = if s.stage.knife.blade is .Some(b) && b.pane == pane { s.stage.knife.blade } else { Option.None }
+    let tab = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(PAINT_EDGE, 0.85)), hover_bg: .Some(paint(ACCENT_INK)), radius: 4.0 })
+    if size.h > 200.0 && size.w > 240.0 {
+        knife_grip(mut v, "left", pane, 0.0, size.h * 0.5 - 36.0, KNIFE_GRIP, 72.0, tab)
+        knife_grip(mut v, "right", pane, size.w - KNIFE_GRIP, size.h * 0.5 - 36.0, KNIFE_GRIP, 72.0, tab)
+        knife_grip(mut v, "topedge", pane, size.w * 0.5 - 36.0, 0.0, 72.0, KNIFE_GRIP, tab)
+    }
+    if s.stage.knife.armed {
+        v.stack("catch", pane_at(0.0, 0.0)) { mut v =>
+            v.rect("area", ui.Box { w: .Fixed(size.w - 112.0), h: .Fixed(size.h) })
+            v.on_drag { e => .Some(.Stage(.KnifeDrag { pane, left: 0.0, top: 0.0, event: e })) }
+        }
+    }
+    let .Some(b) = blade else { return }
+    if s.stage.knife.handle is .Some(at) {
+        let dot = v.style(ui.Style { bg: .Some(paint(ACCENT_INK)), border_w: 2.0, border: .Some(paint(ON_ACCENT)), radius: 9.0 })
+        v.stack("handle", pane_at(at.x - 9.0, at.y - 9.0)) { mut v =>
+            v.rect("dot", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: dot })
+            v.on_drag { e => .Some(.Stage(.KnifeDrag { pane, left: at.x - 9.0, top: at.y - 9.0, event: e })) }
+            v.on_input { move e =>
+                match move e.kind {
+                    .Down { clicks, .. } => if clicks >= 2 { .Send(.Stage(.KnifeStraighten)) } else { .Pass },
+                    _ => .Pass,
+                }
+            }
+        }
+    }
+    let note = if s.stage.knife.snapped != "" { s.stage.knife.snapped.clone() } else if b.flat { "Height ${b.at.round().to_i64()}" } else { "Cut ${b.at.abs().round().to_i64()}" }
+    if s.stage.knife.dragging { stage_caption(mut v, "snap", note, size); return }
+    let card = theme_card(mut v)
+    let button = theme_button(mut v, false)
+    let width: f32 = std.num.min(size.w - 16.0, 436.0)
+    v.stack("bar", pane_at((size.w - width) * 0.5, size.h - 56.0)) { mut v =>
+        v.row("card", ui.Box { w: .Fixed(width), h: .Fixed(40.0), align: .Center, gap: 4.0, style: card }.with_pad_xy(6.0, 0.0)) { mut v =>
+            v.button_box("view", if b.flat { "Open plan" } else { "Open section" }, .Fill, .Fixed(28.0), button, .Stage(.KnifeView))
+            if !b.flat {
+                v.button_box("mark", "Mark section", .Fill, .Fixed(28.0), button, .Stage(.KnifeMark))
+                v.button_box("flip", "Flip side", .Fill, .Fixed(28.0), button, .Stage(.KnifeFlip))
+            }
+            v.button_box("close", "Close cut", .Fill, .Fixed(28.0), button, .Stage(.KnifeClose))
+        }
+    }
+}
