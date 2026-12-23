@@ -65,7 +65,29 @@ priv fn ifc_units(mut f: IfcFile) -> u64 {
     f.add("IFCUNITASSIGNMENT((#$length,#$area,#$volume))")
 }
 
-priv fn ifc_hierarchy(mut f: IfcFile, opt: IfcExport) -> (u64, u64) {
+priv fn ifc_relief(mut f: IfcFile, ground: Option<Terrain>) -> str {
+    let .Some(t) = ground else { return "$$" }
+    let (points, faces) = t.triangles()
+    let coords = "("
+    for k in 0..points.len() {
+        if k > 0 { coords.push(",") }
+        coords.push("(${points[k][0]}.,${points[k][1]}.,${points[k][2]}.)")
+    }
+    coords.push(")")
+    let index = "("
+    for k in 0..faces.len() {
+        if k > 0 { index.push(",") }
+        index.push("(${faces[k][0] + 1},${faces[k][1] + 1},${faces[k][2] + 1})")
+    }
+    index.push(")")
+    let list = f.add("IFCCARTESIANPOINTLIST3D($coords,$$)")
+    let surface = f.add("IFCTRIANGULATEDFACESET(#$list,$$,.F.,$index,$$)")
+    let shape = f.add("IFCSHAPEREPRESENTATION(#${f.context},'Body','Tessellation',(#$surface))")
+    let product = f.add("IFCPRODUCTDEFINITIONSHAPE($$,$$,(#$shape))")
+    "#$product"
+}
+
+priv fn ifc_hierarchy(mut f: IfcFile, opt: IfcExport, ground: Option<Terrain>) -> (u64, u64) {
     f.origin = f.add("IFCCARTESIANPOINT((0.,0.,0.))")
     f.east = f.add("IFCDIRECTION((1.,0.,0.))")
     f.up = f.add("IFCDIRECTION((0.,0.,1.))")
@@ -82,7 +104,8 @@ priv fn ifc_hierarchy(mut f: IfcFile, opt: IfcExport) -> (u64, u64) {
     }
     let frame = f.add("IFCAXIS2PLACEMENT3D(#$point,#${f.up},#$direction)")
     let site_place = f.add("IFCLOCALPLACEMENT($$,#$frame)")
-    let site = f.add("IFCSITE('${f.guid("site", 0)}',$$,'Site',$$,$$,#$site_place,$$,$$,.ELEMENT.,$$,$$,$$,$$,$$)")
+    let relief = ifc_relief(mut f, ground)
+    let site = f.add("IFCSITE('${f.guid("site", 0)}',$$,'Site',$$,$$,#$site_place,$relief,$$,.ELEMENT.,$$,$$,$$,$$,$$)")
     let place = ifc_place(mut f, site_place, 0, 0, 0, false)
     let building = f.add("IFCBUILDING('${f.guid("building", 0)}',$$,'Building',$$,$$,#$place,$$,$$,.ELEMENT.,$$,$$,$$)")
     f.add("IFCRELAGGREGATES('${f.guid("project-site", 0)}',$$,$$,$$,#$project,(#$site))")
@@ -282,6 +305,16 @@ priv fn ifc_outline(
             }
         }
     }
+    for n in 0..plate.holes.len() {
+        let cut: Vec<P2> = [P2 { x: p.x.to_f64(), y: p.y.to_f64() } for p in plate.holes[n]]
+        if base_area(cut.view_of()) < 0.0 { cut.reverse() }
+        let hole_place = ifc_place(mut f, place, 0, 0, 0, false)
+        let hole_shape = ifc_outline_shape(mut f, cut.view_of(), plate.thickness)
+        let hole_guid = f.guid("hole-$n", plate.id)
+        let hole = f.add("IFCOPENINGELEMENT('${hole_guid}',$$,$$,$$,$$,#${hole_place},#${hole_shape},'${plate.id}',.OPENING.)")
+        let relation = f.guid("hole-rel-$n", plate.id)
+        f.add("IFCRELVOIDSELEMENT('${relation}',$$,$$,$$,#${product},#${hole})")
+    }
     let volume: f64 = 0.0
     for s in shapes {
         if s.host == plate.id { volume += s.volume() }
@@ -316,7 +349,7 @@ priv fn ifc_records(b: Building, opt: IfcExport) -> (IfcFile, u64) fails { Build
     let timestamp = std.time.format_rfc3339(opt.timestamp)
     let header = "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Hemaform building'),'2;1');\nFILE_NAME('building.ifc','$timestamp',(''),(''),'Hemaform','Hemaform','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
     let f = IfcFile { text: move header, scope: opt.key.clone() }
-    let (building, placement) = ifc_hierarchy(mut f, opt)
+    let (building, placement) = ifc_hierarchy(mut f, opt, b.terrain)
     let levels: Map<u64, u64> = Map.new()
     let storeys: Vec<u64> = []
     let places: Vec<u64> = []
@@ -358,13 +391,35 @@ priv fn ifc_records(b: Building, opt: IfcExport) -> (IfcFile, u64) fails { Build
     if b.angled is .Some(angled) {
         ifc_angled(mut f, b, angled.view_of(), shapes.view_of(), levels, places.view_of(), mut hosts, mut contents, mut shaped)?
     }
-    for opening in b.openings {
+    let build = b.joinery_build(.Some(0), 0)
+    let instances: Map<u64, u64> = Map.new()
+    for i in 0..build.placed.len() { instances.insert(build.placed[i].index, i) }
+    let typed: Map<u64, str> = Map.new()
+    for k in 0..b.openings.len() {
+        let opening = b.openings[k]
         let .Some(host) = hosts.lookup(opening.host) else { fail .MissingWall }
         let lead = if opening.offset == 0 { host.lead } else { 0.0 }
         let tail = if opening.offset + opening.width == host.span { host.tail } else { 0.0 }
-        let fill = ifc_opening(mut f, opening, host.thickness, host.product, host.place, lead, tail)
+        let shaped_fill: Option<(u64, u64)> = .None
+        if instances.lookup(k) is .Some(i) {
+            let items = ""
+            let at = build.placed[i].place
+            for part in build.meshes[build.placed[i].parts] {
+                ifc_append(mut items, ifc_brep(mut f, at.solid(opening.id, part), b.levels[host.level].elevation.to_f64()))
+            }
+            let place = ifc_place(mut f, places[host.level], 0, 0, 0, false)
+            shaped_fill = .Some((place, ifc_brep_shape(mut f, items)))
+        }
+        let fill = ifc_opening(mut f, opening, host.thickness, host.product, host.place, lead, tail, shaped_fill)
+        if fill == 0 { continue }
         ifc_append(mut contents[host.level], fill)
+        if b.typed(opening) is .Some(at) {
+            let refs = typed.lookup(at) ?? ""
+            ifc_append(mut refs, fill)
+            typed.insert(at, move refs)
+        }
     }
+    ifc_joinery_types(mut f, b, typed)
     if b.stairs is .Some(stairs) {
         for stair in stairs {
             let .Some(i) = levels.lookup(stair.level) else { fail .MissingLevel }

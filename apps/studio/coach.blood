@@ -1,0 +1,389 @@
+namespace studio
+
+priv const TOAST_GOOD_NS: i64 = 4000000000
+priv const TOAST_BAD_NS: i64 = 9000000000
+priv const TOAST_LIMIT: u64 = 3
+priv const TOAST_W: f32 = 440.0
+priv const HINT_H: f32 = 30.0
+priv const TOUR_W: f32 = 320.0
+priv const GRIP_W: f32 = 6.0
+priv const BADGE: f32 = 26.0
+
+@derive(Copy, Eq)
+priv enum Fix { None, Undo, SaveAs, Reload, Walls, AddLevel }
+
+priv struct Toast { id: u64, bad: bool, text: str, fix: Fix }
+
+pub struct Coach {
+    toasts: Vec<Toast> = [],
+    serial: u64 = 0,
+    seen: str = "",
+    tour: Option<u64> = .None,
+    drag_from: f32 = 0.0,
+}
+
+@derive(Copy)
+pub enum CoachEvent {
+    Dismiss { id: u64 },
+    Apply { id: u64 },
+    TourNext,
+    TourSkip,
+    Light { on: bool },
+    Scale { milli: u64 },
+    Resize { event: ui.DragEvent },
+    Describe,
+}
+
+priv const TOUR: [(str, str); 5] = [
+    ("1 of 5 · Pick a tool", "Tools sit on the left. Hover one to see what it does and its key."),
+    ("2 of 5 · Draw", "Click a start point, then an end point. Type a length and press Enter for exact sizes."),
+    ("3 of 5 · Look around", "Switch between 3D, plan, section and elevation at the top. Drag in 3D to orbit."),
+    ("4 of 5 · Change anything", "Select an element and edit its sizes in the right panel. Drag the panel edge to resize it."),
+    ("5 of 5 · Find a command", "Press Ctrl+K to search every command. Undo is Ctrl+Z."),
+]
+
+priv fn tool_help(label: str) -> str {
+    match label {
+        "Select" | "Select and orbit" => "Pick elements, then drag their handles",
+        "Push and pull" => "Drag a face to make it thicker, taller or longer",
+        "Pan" => "Drag to move the view",
+        "Measure" => "Read the distance between two points",
+        "Wall" => "Draw walls from point to point",
+        "Door" => "Click a wall to place a door",
+        "Window" => "Click a wall to place a window",
+        "Slab" => "Draw a floor by corners, or double-click a room",
+        "Roof" => "Draw a flat, gable, hip or shed roof",
+        "Stair" => "Place a stair between levels",
+        "Column" => "Place a column",
+        "Beam" => "Draw a beam between two points",
+        "Move" => "Move the selection from one point to another",
+        "Copy" => "Copy the selection to a new point",
+        "Rotate" => "Turn the selection around a point",
+        "Mirror" => "Flip the selection across a line",
+        "Array" => "Repeat the selection in a row or a circle",
+        "Offset" => "Make a parallel copy at a set distance",
+        "Trim or extend" => "Cut or stretch a wall to meet another",
+        "Split wall" => "Break a wall in two",
+        "Room name or text" => "Name a room or write a note",
+        "Dimension" => "Add a measured line to the plan",
+        "Align" => "Line elements up with an edge",
+        "Fillet walls" => "Join two walls with a rounded corner",
+        "Chamfer walls" => "Join two walls with a cut corner",
+        "Window strip" => "Fill a wall with evenly spaced windows",
+        "Railing" => "Draw a railing between two points",
+        "Ramp" => "Draw a ramp from low to high",
+        "Pool" => "Draw a pool by two corners",
+        "Terrace" => "Draw a terrace by two corners",
+        "Paint" => "Apply a material to elements",
+        "Match properties" => "Copy one element's settings to others",
+        "Undo" => "Take back the last change",
+        "Redo" => "Put the change back",
+        "Save" | "Saved" => "Write the project to disk",
+        "Search commands" => "Find and run any command",
+        "Inspector" => "Sizes, materials and the model list",
+        "Furniture and plants" => "Drag objects into the house",
+        "Time, weather and camera" => "Sun, season, weather and saved views",
+        "AI chat" => "Describe a change and preview it",
+        "Settings" => "Snap, keyboard, mouse and appearance",
+        _ => "",
+    }
+}
+
+priv fn explain(e: hemaform.BuildingError) -> (str, Fix) {
+    match e {
+        .Collision => ("It overlaps another element. Choose a free spot, or move the other element first.", .None),
+        .Opening => ("The opening does not fit. Pick a longer wall, a narrower type or a lower sill.", .None),
+        .Dimensions => ("That size is out of range. Sizes are in millimetres.", .None),
+        .MissingWall => ("That needs a wall. Draw one first.", .Walls),
+        .MissingLevel => ("That needs a level. Add one and try again.", .AddLevel),
+        .Conflict => ("The file changed on disk. Reload it to continue from the newer copy.", .Reload),
+        .Duplicate => ("That name or element already exists. Choose another.", .None),
+        .Version => ("This file comes from a newer Hemaform. Update the app to open it.", .None),
+        .UnknownField => ("This file has data Hemaform does not know. It was left unchanged.", .None),
+    }
+}
+
+priv fn toast_push(mut s: Studio, mut cmds: ui.Cmds<Msg>, bad: bool, text: str, fix: Fix) {
+    if s.coach.toasts.len() > 0 && s.coach.toasts[s.coach.toasts.len() - 1].text == text { return }
+    s.coach.serial += 1
+    let id = s.coach.serial
+    s.coach.toasts.push(Toast { id, bad, text: text.clone(), fix })
+    if s.coach.toasts.len() > TOAST_LIMIT { try { let _ = s.coach.toasts.remove(0)? } catch { std.NotFound => {} } }
+    let wait = if bad { TOAST_BAD_NS } else { TOAST_GOOD_NS }
+    cmds.after(std.time.Duration { ns: wait }, .Coach(.Dismiss { id }))
+}
+
+priv fn toast_class(notice: str) -> Option<(bool, Fix)> {
+    if notice.contains("Cannot write") || notice.contains("could not be saved") { return .Some((true, .SaveAs)) }
+    if notice.contains("Cannot ") || notice.contains("ould not") || notice.contains(" failed") || notice.contains("Invalid ") {
+        return .Some((true, .None))
+    }
+    if notice.starts_with("Deleted") || notice.starts_with("Removed") { return .Some((false, .Undo)) }
+    for start in ["Saved", "Exported", "Imported", "Preferences saved", "Updated from disk", "Copied", "Pasted", "Accepted", "Painted", "Render placed"] {
+        if notice.starts_with(start) { return .Some((false, .None)) }
+    }
+    .None
+}
+
+priv fn coach_watch(mut s: Studio, mut cmds: ui.Cmds<Msg>, refused: Option<hemaform.BuildingError>) {
+    if refused is .Some(e) {
+        let (text, fix) = explain(e)
+        s.coach.seen = s.notice.clone()
+        toast_push(mut s, mut cmds, true, text, fix)
+        return
+    }
+    if s.notice == s.coach.seen { return }
+    s.coach.seen = s.notice.clone()
+    let .Some((bad, fix)) = toast_class(s.notice) else { return }
+    let text = s.notice.clone()
+    toast_push(mut s, mut cmds, bad, text, fix)
+}
+
+priv fn toast_take(mut s: Studio, id: u64) -> Option<Fix> {
+    for i in 0..s.coach.toasts.len() {
+        if s.coach.toasts[i].id == id {
+            let fix = s.coach.toasts[i].fix
+            try { let _ = s.coach.toasts.remove(i)? } catch { std.NotFound => {} }
+            return .Some(fix)
+        }
+    }
+    .None
+}
+
+priv fn tour_end(mut s: Studio) needs { std.sys.Fs, std.sys.Env } {
+    s.coach.tour = .None
+    s.look.toured = true
+    look_save(mut s)
+}
+
+priv fn coach_escape(mut s: Studio) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if s.coach.tour is .None { return false }
+    tour_end(mut s)
+    true
+}
+
+priv fn coach_update(mut s: Studio, event: CoachEvent, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env } {
+    match event {
+        .Dismiss { id } => { let _ = toast_take(mut s, id) },
+        .Apply { id } => {
+            let .Some(fix) = toast_take(mut s, id) else { return }
+            match fix {
+                .Undo => cmds.send(.Undo),
+                .SaveAs => cmds.send(.FileEvent { event: .SaveAs }),
+                .Reload => cmds.send(.Reload),
+                .Walls => cmds.send(.Activate(.Wall)),
+                .AddLevel => cmds.send(.AddLevel),
+                .None => {},
+            }
+        },
+        .TourNext => if s.coach.tour is .Some(step) {
+            if step + 1 < TOUR.len() { s.coach.tour = .Some(step + 1) } else { tour_end(mut s) }
+        },
+        .TourSkip => tour_end(mut s),
+        .Light { on } => { s.look.light = on; look_save(mut s) },
+        .Scale { milli } => { s.look.scale = milli; look_save(mut s) },
+        .Resize { event } => match event.kind {
+            .Start => s.coach.drag_from = s.look.panel_width.to_f32(),
+            .Move => s.look.panel_width = std.num.clamp(s.coach.drag_from - event.dx, PANEL_MIN, PANEL_MAX).round().to_i64(),
+            .End => look_save(mut s),
+            .Cancel => s.look.panel_width = s.coach.drag_from.round().to_i64(),
+        },
+        .Describe => { s.panel = true; s.dock = .Chat },
+    }
+}
+
+priv struct Hint { title: str, step: str, keys: str }
+
+priv fn step_hint(s: Studio) -> Option<Hint> {
+    let started = s.anchor is .Some(_)
+    let keys = if started || !s.trail.is_empty() { "Esc to cancel" } else { "Esc to finish" }
+    let (title, step) = match s.tool {
+        .Navigate => return .None,
+        .Pan => ("Pan", "Drag to move the view"),
+        .Measure => ("Measure", if !started { "Click the first point" } else if s.tip is .None { "Click the second point" } else { "Click to measure again" }),
+        .Sculpt => ("Push and pull", "Drag a face, or type a distance after you start"),
+        .Wall => ("Wall", if started { "Click the end point, or type a length" } else { "Click the start point" }),
+        .Beam => ("Beam", if started { "Click the end point, or type a length" } else { "Click the start point" }),
+        .Slab => ("Slab", if s.polygon {
+            if s.trail.is_empty() { "Click the first corner" } else { "Click the next corner. Enter closes" }
+        } else if started { "Click the opposite corner, or type width and depth" }
+        else { "Click a corner, or double-click a room" }),
+        .Roof => ("Roof", if started { "Click the opposite corner, or type width and depth" } else { "Click a corner, or double-click a room" }),
+        .Door => ("Door", "Click a wall to place it"),
+        .Window => ("Window", "Click a wall to place it"),
+        .Column => ("Column", "Click to place a column"),
+        .Stair => ("Stair", "Click to place the stair"),
+        .Label => ("Label", "Click a room or a spot to name it"),
+        .Dimension => ("Dimension", "Click two points, then where the line goes"),
+        .Move => return .Some(Hint { title: "Move", step: s.notice.clone(), keys }),
+        .Copy => return .Some(Hint { title: "Copy", step: s.notice.clone(), keys }),
+        .Rotate => return .Some(Hint { title: "Rotate", step: s.notice.clone(), keys }),
+        .Mirror => return .Some(Hint { title: "Mirror", step: s.notice.clone(), keys }),
+        .Array => return .Some(Hint { title: "Array", step: s.notice.clone(), keys }),
+        .Offset => return .Some(Hint { title: "Offset", step: s.notice.clone(), keys }),
+        .Paste => return .Some(Hint { title: "Paste", step: s.notice.clone(), keys: "Enter pastes in place · Esc to finish" }),
+        .Trim => return .Some(Hint { title: "Trim or extend", step: s.notice.clone(), keys }),
+        .Divide => return .Some(Hint { title: "Split wall", step: s.notice.clone(), keys }),
+        .Extra(_) => return .Some(Hint { title: tool_title(s), step: s.notice.clone(), keys }),
+    }
+    let keys = if s.tool == .Door || s.tool == .Stair { "F flips · R turns · Esc to finish" } else { keys }
+    .Some(Hint { title: title.clone(), step: step.clone(), keys: keys.clone() })
+}
+
+priv fn absent<T>(list: Option<Vec<T>>) -> bool {
+    if list is .Some(items) { items.is_empty() } else { true }
+}
+
+priv fn empty_plan(s: Studio) -> bool {
+    let b = s.building
+    b.walls.is_empty() && b.plates.is_empty() && b.openings.is_empty() && absent(b.angled) && absent(b.outlines)
+        && absent(b.pitched) && absent(b.objects) && absent(b.stairs) && absent(b.members)
+}
+
+priv fn coach_place(x: f32, y: f32) -> ui.Box {
+    let at = ui.Insets { left: std.num.max(0.0, x), top: std.num.max(0.0, y), right: 0.0, bottom: 0.0 }
+    ui.Box { w: .Fixed(0.0), h: .Fixed(0.0), pad: at }
+}
+
+priv fn hint_view(mut v: ui.View<Msg>, hint: Hint, w: f32) {
+    let title = theme_text(mut v, TYPE_BODY, ui.FACE_BOLD, ACCENT_INK)
+    let step = theme_text(mut v, TYPE_BODY, ui.FACE_MEDIUM, INK)
+    let keys = theme_text(mut v, TYPE_CAPTION, ui.FACE_REGULAR, INK_SOFT)
+    let title_w = theme_width(mut v, hint.title, TYPE_BODY, ui.FACE_BOLD)
+    let step_w = theme_width(mut v, hint.step, TYPE_BODY, ui.FACE_MEDIUM)
+    let keys_w = theme_width(mut v, hint.keys, TYPE_CAPTION, ui.FACE_REGULAR)
+    let room = w - 16.0
+    let full = 2.0 * SPACE_M + title_w + SPACE_M + step_w + SPACE_M + keys_w
+    let shown_keys = full <= room
+    let width = std.num.min(room, if shown_keys { full + 2.0 } else { full - keys_w - SPACE_M + 2.0 })
+    v.stack("hint", coach_place((w - width) * 0.5, 8.0)) { mut v =>
+        let card = v.style(ui.Style {
+            overlay: true, blocks_input: false, clip_children: true,
+            bg: .Some(paint(PAINT_RAISED)), border_w: 1.0, border: .Some(paint(PAINT_EDGE)), radius: 15.0,
+            shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: 0.35,
+        })
+        v.row("card", ui.Box { w: .Fixed(width), h: .Fixed(HINT_H), align: .Center, gap: SPACE_M, style: card }.with_pad_xy(SPACE_M, 0.0)) { mut v =>
+            v.text("title", hint.title, title)
+            v.text_box("step", hint.step, .Fill, .Hug, step)
+            if shown_keys { v.text("keys", hint.keys, keys) }
+        }
+    }
+}
+
+priv fn empty_view(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let width = std.num.min(360.0, w - 24.0)
+    let height = 204.0f32
+    v.stack("empty", coach_place((w - width) * 0.5, (h - height) * 0.5)) { mut v =>
+        let card = theme_card(mut v)
+        let title = theme_text(mut v, TYPE_TITLE, ui.FACE_SEMIBOLD, INK)
+        let body = theme_text(mut v, TYPE_BODY, ui.FACE_REGULAR, INK_SOFT)
+        let primary = theme_button(mut v, true)
+        let plain = theme_button(mut v, false)
+        v.col("card", ui.Box { w: .Fixed(width), h: .Fixed(height), gap: SPACE_S, style: card }.with_pad_all(SPACE_L)) { mut v =>
+            v.text("title", "This plan is empty", title)
+            v.text("body", "Draw it yourself or start from something.", body)
+            v.button_box("walls", "Draw walls   ${shortcut(s, "build.wall")}", .Fill, .Fixed(HIT), primary, .Activate(.Wall))
+            v.button_box("template", "Start from a template", .Fill, .Fixed(HIT), plain, .FileEvent { event: .Close })
+            v.button_box("describe", "Describe a house to the assistant", .Fill, .Fixed(HIT), plain, .Coach { event: .Describe })
+        }
+    }
+}
+
+priv fn toast_views(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let width = std.num.min(TOAST_W, w - 16.0)
+    let count = s.coach.toasts.len()
+    let y = h - 52.0 - count.to_f32() * 52.0
+    v.stack("toasts", coach_place((w - width) * 0.5, y)) { mut v =>
+        let body = theme_text(mut v, TYPE_BODY, ui.FACE_REGULAR, INK)
+        let good = theme_text(mut v, TYPE_CAPTION, ui.FACE_BOLD, STATE_GOOD)
+        let bad = theme_text(mut v, TYPE_CAPTION, ui.FACE_BOLD, STATE_BAD)
+        let action = theme_button(mut v, false)
+        let close = theme_ghost_button(mut v, INK_SOFT)
+        v.col("stack", ui.Box { w: .Fixed(width), h: .Hug, gap: SPACE_XS }) { mut v =>
+            for i in 0..count {
+                let t = s.coach.toasts[i].clone()
+                let card = v.style(ui.Style {
+                    overlay: true, blocks_input: true, fade_enter: true,
+                    bg: .Some(paint(PAINT_RAISED)), border_w: 1.0,
+                    border: .Some(paint(if t.bad { STATE_BAD } else { STATE_GOOD })),
+                    radius: 8.0, shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.4,
+                })
+                let fix = match t.fix {
+                    .None => "", .Undo => "Undo", .SaveAs => "Save as…", .Reload => "Reload",
+                    .Walls => "Draw walls", .AddLevel => "Add level",
+                }
+                v.row_at("toast", t.id, ui.Box { w: .Fixed(width), h: .Fixed(48.0), align: .Center, gap: SPACE_S, style: card }.with_pad_xy(SPACE_M, 0.0)) { mut v =>
+                    v.text_box("kind", if t.bad { "Problem" } else { "Done" }, .Fixed(52.0), .Hug, if t.bad { bad } else { good })
+                    v.text_box("text", t.text, .Fill, .Hug, body)
+                    if fix != "" {
+                        v.button_box("fix", fix, .Fixed(84.0), .Fixed(28.0), action, .Coach { event: .Apply { id: t.id } })
+                    }
+                    v.button_box("close", "×", .Fixed(28.0), .Fixed(28.0), close, .Coach { event: .Dismiss { id: t.id } })
+                }
+            }
+        }
+    }
+}
+
+priv fn tour_view(mut v: ui.View<Msg>, step: u64, w: f32, h: f32) {
+    let height = 148.0f32
+    let width = std.num.min(TOUR_W, w - 24.0)
+    let (x, y) = match step {
+        0 => (8.0f32, 48.0f32),
+        1 => ((w - width) * 0.5, (h - height) * 0.5),
+        2 => ((w - width) * 0.5, 48.0f32),
+        3 => (w - width - 8.0, 48.0f32),
+        _ => (w - width - 8.0, h - height - 56.0),
+    }
+    v.stack("tour", coach_place(x, y)) { mut v =>
+        let card = v.style(ui.Style {
+            overlay: true, blocks_input: true, fade_enter: true,
+            bg: .Some(paint(PAINT_RAISED)), border_w: 1.0, border: .Some(paint(ACCENT_INK)),
+            radius: 8.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.5,
+        })
+        let title = theme_text(mut v, TYPE_LABEL, ui.FACE_BOLD, INK)
+        let body = theme_text(mut v, TYPE_BODY, ui.FACE_REGULAR, INK_SOFT)
+        let primary = theme_button(mut v, true)
+        let plain = theme_ghost_button(mut v, INK_SOFT)
+        let (head, text) = TOUR[std.num.min(step, TOUR.len() - 1)]
+        v.col("card", ui.Box { w: .Fixed(width), h: .Fixed(height), gap: SPACE_S, style: card }.with_pad_all(SPACE_L)) { mut v =>
+            v.text("title", head, title)
+            v.text_box("body", text, .Fill, .Fixed(52.0), body)
+            v.row("actions", ui.Box { w: .Fill, h: .Fixed(HIT), align: .Center, gap: SPACE_S }) { mut v =>
+                v.button_box("skip", "Skip tour", .Fixed(88.0), .Fixed(HIT), plain, .Coach { event: .TourSkip })
+                v.rect("space", ui.Box { w: .Fill })
+                v.button_box("next", if step + 1 == TOUR.len() { "Done" } else { "Next" }, .Fixed(80.0), .Fixed(HIT), primary, .Coach { event: .TourNext })
+            }
+        }
+    }
+}
+
+priv fn badge_view(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32) {
+    if !draws(s.tool) || s.split || s.cam.mode != .Plan { return }
+    let .Some(point) = s.hover else { return }
+    let .Some(icon) = tool_icon(s.tool) else { return }
+    let .Some(f) = sheet_fit(s.building, s.blocks.view_of(), s.solids.view_of(), s.cam, w, h) else { return }
+    let at = precise_screen(f, point)
+    if at.x < 0.0 || at.y < 0.0 || at.x + 14.0 + BADGE > w || at.y + 14.0 + BADGE > h { return }
+    v.stack("badge", coach_place(at.x + 14.0, at.y + 14.0)) { mut v =>
+        let card = v.style(ui.Style {
+            overlay: true, blocks_input: false, radius: 13.0,
+            bg: .Some(paint(PAINT_RAISED)), border_w: 1.0, border: .Some(paint(PAINT_EDGE)),
+        })
+        v.col("card", ui.Box { w: .Fixed(BADGE), h: .Fixed(BADGE), style: card }.with_pad_all(4.0)) { mut v =>
+            draw_icon(mut v, "icon", icon, 18.0, paint(INK), paint(ACCENT_INK))
+        }
+    }
+}
+
+priv fn canvas_layer(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32) {
+    v.stack("layer", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0) }) { mut v =>
+        let calm = !s.palette.open && !s.exports.open && !files_modal(s) && s.menu == "" && s.context is .None
+        if !calm { return }
+        badge_view(s, mut v, w, h)
+        if step_hint(s) is .Some(hint) { hint_view(mut v, hint, w) }
+        else if s.cam.mode == .Plan && !s.split && s.coach.tour is .None && empty_plan(s) { empty_view(s, mut v, w, h) }
+        if !s.coach.toasts.is_empty() { toast_views(s, mut v, w, h) }
+        if s.coach.tour is .Some(step) { tour_view(mut v, step, w, h) }
+    }
+}

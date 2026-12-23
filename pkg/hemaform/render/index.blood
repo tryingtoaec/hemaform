@@ -14,7 +14,7 @@ priv struct RWide {
     link: [u32; 8],
 }
 
-pub struct RayIndex { boxes: Vec<RBox>, nodes: Vec<RWide>, tilts: Vec<RTilt>, live: Option<RLive> = .None }
+pub struct RayIndex { boxes: Vec<RBox>, nodes: Vec<RWide>, tilts: Vec<RTilt>, lamps: Vec<RLamp> = [], live: Option<RLive> = .None }
 
 pub struct RayPatch { rebuilt: bool = false, boxes: Vec<u32> = [], nodes: Vec<u32> = [], tilts: Vec<u32> = [] }
 
@@ -48,7 +48,7 @@ priv const TILT_SLACK: f64 = 0.01
 priv const TILT_PAD: f64 = 0.05
 
 @derive(Copy)
-priv struct RTilt { count: u32, planes: [[f32; 4]; 10] }
+priv struct RTilt { count: u32, planes: [[f32; 4]; 10], soft: u32 = 0 }
 
 @derive(Copy)
 priv struct RCut { distance: f32, face: u32 }
@@ -110,33 +110,141 @@ priv fn ray_rank(value: f32) -> u32 {
     if value < 0.0 { bits ^ 4294967295u32 } else { bits ^ 2147483648u32 }
 }
 
-priv fn ray_sort(mut boxes: Vec<RBox>, first: u64, end: u64, axis: u32) {
-    let part = boxes.items.slice_mut(first, end)
-    part.sort_by_key { p => ray_rank(ray_center(p, axis)) }
+priv const RAY_ID: u64 = 4294967295
+
+priv const RAY_SHORT: u64 = 48
+
+priv const RAY_GRAIN: u64 = 4096
+
+@derive(Copy)
+priv struct RItem { lo: R3, hi: R3, x: u32, y: u32, z: u32, id: u32 }
+
+priv struct RScratch { keys: Vec<u64>, spare: Vec<u64>, areas: Vec<f32>, moved: Vec<RItem> }
+
+priv struct RTree { nodes: Vec<RNode>, items: Vec<RItem> }
+
+priv struct RCutting { items: Vec<RItem>, split: u64, lo: R3, hi: R3 }
+
+priv fn ray_order(mut keys: [u64], mut spare: [u64]) {
+    let n = keys.len()
+    let sorted = true
+    for i in 1..n {
+        if (keys[i - 1] >> 32u32) > (keys[i] >> 32u32) {
+            sorted = false
+            break
+        }
+    }
+    if sorted { return }
+    if n <= RAY_SHORT {
+        for i in 1..n {
+            let held = keys[i]
+            let j = i
+            while j > 0 && (keys[j - 1] >> 32u32) > (held >> 32u32) {
+                keys[j] = keys[j - 1]
+                j -= 1
+            }
+            keys[j] = held
+        }
+        return
+    }
+    let counts = [0u32; 1024]
+    for i in 0..n {
+        let rank = keys[i] >> 32u32
+        counts[rank & 255] += 1u32
+        counts[256 + ((rank >> 8u32) & 255)] += 1u32
+        counts[512 + ((rank >> 16u32) & 255)] += 1u32
+        counts[768 + (rank >> 24u32)] += 1u32
+    }
+    let flipped = false
+    for pass in 0..4u64 {
+        let base = pass * 256
+        let shift = (32 + pass * 8).to_u32()
+        let lead = ((if flipped { spare[0] } else { keys[0] }) >> shift) & 255
+        if counts[base + lead].to_u64() == n { continue }
+        let at: u32 = 0
+        for k in 0..256u64 {
+            let held = counts[base + k]
+            counts[base + k] = at
+            at += held
+        }
+        for i in 0..n {
+            let key = if flipped { spare[i] } else { keys[i] }
+            let slot = base + ((key >> shift) & 255)
+            let to = counts[slot].to_u64()
+            counts[slot] += 1u32
+            if flipped { keys[to] = key } else { spare[to] = key }
+        }
+        flipped = !flipped
+    }
+    if flipped {
+        for i in 0..n { keys[i] = spare[i] }
+    }
 }
 
-priv fn ray_split(mut boxes: Vec<RBox>, mut areas: Vec<f32>, first: u64, end: u64) -> u64 {
+priv fn ray_items(boxes: [RBox]) -> Vec<RItem> {
+    let count = boxes.len()
+    let items: Vec<RItem> = [RItem { lo: boxes[i].lo, hi: boxes[i].hi, x: 0u32, y: 0u32, z: 0u32, id: i.to_u32() } for i in 0..count]
+    let keys: Vec<u64> = [0u64 for _ in 0..count]
+    let spare: Vec<u64> = [0u64 for _ in 0..count]
+    for axis in 0u32..3u32 {
+        for i in 0..count { keys[i] = (ray_rank(ray_center(boxes[i], axis)).to_u64() << 32u32) | i }
+        ray_order(mut keys.items.slice_mut(0, count), mut spare.items.slice_mut(0, count))
+        let dense: u32 = 0
+        for i in 0..count {
+            if i > 0 && (keys[i] >> 32u32) != (keys[i - 1] >> 32u32) { dense += 1u32 }
+            let id = keys[i] & RAY_ID
+            if axis == 0u32 { items[id].x = dense } else if axis == 1u32 { items[id].y = dense } else { items[id].z = dense }
+        }
+    }
+    items
+}
+
+priv fn ray_scratch(items: [RItem]) -> RScratch {
+    let count = items.len()
+    RScratch {
+        keys: [i for i in 0..count],
+        spare: [0u64 for _ in 0..count],
+        areas: [0.0f32 for _ in 0..count],
+        moved: [item for item in items],
+    }
+}
+
+priv fn ray_sort(mut scratch: RScratch, items: [RItem], first: u64, count: u64, axis: u32) {
+    for i in 0..count {
+        let local = scratch.keys[i] & RAY_ID
+        let item = items[first + local]
+        let rank = if axis == 0u32 { item.x } else if axis == 1u32 { item.y } else { item.z }
+        scratch.keys[i] = (rank.to_u64() << 32u32) | local
+    }
+    ray_order(mut scratch.keys.items.slice_mut(0, count), mut scratch.spare.items.slice_mut(0, count))
+}
+
+priv fn ray_split(mut scratch: RScratch, items: [RItem], first: u64, count: u64) -> u64 {
     let best_cost: f32 = 3.0e38
     let best_axis = 0u32
-    let best = first + (end - first) / 2
+    let best = count / 2
     for axis in 0u32..3u32 {
-        ray_sort(mut boxes, first, end, axis)
-        let lo = boxes[end - 1].lo
-        let hi = boxes[end - 1].hi
-        let i = end - 1
-        while i > first {
-            lo = ray_low(lo, boxes[i].lo)
-            hi = ray_high(hi, boxes[i].hi)
-            areas[i] = ray_area(lo, hi)
+        ray_sort(mut scratch, items, first, count, axis)
+        let last = first + (scratch.keys[count - 1] & RAY_ID)
+        let lo = items[last].lo
+        let hi = items[last].hi
+        let i = count - 1
+        while i > 0 {
+            let at = first + (scratch.keys[i] & RAY_ID)
+            lo = ray_low(lo, items[at].lo)
+            hi = ray_high(hi, items[at].hi)
+            scratch.areas[i] = ray_area(lo, hi)
             i = i - 1
         }
-        lo = boxes[first].lo
-        hi = boxes[first].hi
-        let split = first + 1
-        while split < end {
-            lo = ray_low(lo, boxes[split - 1].lo)
-            hi = ray_high(hi, boxes[split - 1].hi)
-            let cost = ray_area(lo, hi) * (split - first).to_f32() + areas[split] * (end - split).to_f32()
+        let head = first + (scratch.keys[0] & RAY_ID)
+        lo = items[head].lo
+        hi = items[head].hi
+        let split: u64 = 1
+        while split < count {
+            let at = first + (scratch.keys[split - 1] & RAY_ID)
+            lo = ray_low(lo, items[at].lo)
+            hi = ray_high(hi, items[at].hi)
+            let cost = ray_area(lo, hi) * split.to_f32() + scratch.areas[split] * (count - split).to_f32()
             if cost < best_cost {
                 best_cost = cost
                 best_axis = axis
@@ -145,18 +253,38 @@ priv fn ray_split(mut boxes: Vec<RBox>, mut areas: Vec<f32>, first: u64, end: u6
             split = split + 1
         }
     }
-    ray_sort(mut boxes, first, end, best_axis)
+    ray_sort(mut scratch, items, first, count, best_axis)
     best
 }
 
-priv fn ray_binary(mut sorted: Vec<RBox>) -> Vec<RNode> {
-    let nodes: Vec<RNode> = Vec.with_capacity(sorted.len() + 1)
-    let areas: Vec<f32> = [0.0f32 for _ in 0..sorted.len()]
-    let tasks: Vec<RTask> = []
+priv fn ray_extent(items: [RItem], first: u64, count: u64) -> (R3, R3) {
+    let lo = items[first].lo
+    let hi = items[first].hi
+    for i in first + 1..first + count {
+        lo = ray_low(lo, items[i].lo)
+        hi = ray_high(hi, items[i].hi)
+    }
+    (lo, hi)
+}
+
+priv fn ray_cleave(mut scratch: RScratch, mut items: Vec<RItem>, first: u64, count: u64, depth: u32) -> u64 {
+    if depth + 32u32 - std.u32.leading_zeros(count.to_u32()) >= 27u32 { return count / 2 }
+    for i in 0..count { scratch.keys[i] = i }
+    let split = ray_split(mut scratch, items.view_of(), first, count)
+    for i in 0..count { scratch.moved[i] = items[first + (scratch.keys[i] & RAY_ID)] }
+    for i in 0..count { items[first + i] = scratch.moved[i] }
+    split
+}
+
+priv fn ray_grow(move items: Vec<RItem>, depth: u32) -> RTree {
+    let count = items.len()
+    let nodes: Vec<RNode> = Vec.with_capacity(count + 1)
+    let scratch = ray_scratch(items.view_of())
+    let tasks: Vec<RTask> = Vec.with_capacity(count / 2 + 1)
     let zero = R3 { x: 0.0, y: 0.0, z: 0.0 }
-    if sorted.len() > 0 {
-        nodes.push(RNode { lo: zero, hi: zero, first: 0u32, count: sorted.len().to_u32() })
-        tasks.push(RTask { node: 0, depth: 0u32 })
+    if count > 0 {
+        nodes.push(RNode { lo: zero, hi: zero, first: 0u32, count: count.to_u32() })
+        tasks.push(RTask { node: 0, depth: depth })
     }
     let next: u64 = 0
     while next < tasks.len() {
@@ -164,30 +292,102 @@ priv fn ray_binary(mut sorted: Vec<RBox>) -> Vec<RNode> {
         next = next + 1
         let node = nodes[task.node]
         let first = node.first.to_u64()
-        let end = first + node.count.to_u64()
-        let lo = sorted[first].lo
-        let hi = sorted[first].hi
-        for i in first + 1..end {
-            lo = ray_low(lo, sorted[i].lo)
-            hi = ray_high(hi, sorted[i].hi)
-        }
-        if end - first <= 8 {
+        let size = node.count.to_u64()
+        let (lo, hi) = ray_extent(items.view_of(), first, size)
+        if size <= 8 {
             nodes[task.node] = RNode { lo: lo, hi: hi, first: node.first, count: node.count }
         } else {
-            let split = if task.depth + 32u32 - std.u32.leading_zeros((end - first).to_u32()) < 27u32 {
-                ray_split(mut sorted, mut areas, first, end)
-            } else {
-                first + (end - first) / 2
-            }
+            let split = ray_cleave(mut scratch, mut items, first, size, task.depth)
             let child = nodes.len()
-            nodes.push(RNode { lo: zero, hi: zero, first: node.first, count: (split - first).to_u32() })
-            nodes.push(RNode { lo: zero, hi: zero, first: split.to_u32(), count: (end - split).to_u32() })
+            nodes.push(RNode { lo: zero, hi: zero, first: node.first, count: split.to_u32() })
+            nodes.push(RNode { lo: zero, hi: zero, first: (first + split).to_u32(), count: (size - split).to_u32() })
             nodes[task.node] = RNode { lo: lo, hi: hi, first: child.to_u32(), count: 0u32 }
             tasks.push(RTask { node: child, depth: task.depth + 1u32 })
             tasks.push(RTask { node: child + 1, depth: task.depth + 1u32 })
         }
     }
+    RTree { nodes: move nodes, items: move items }
+}
+
+priv fn ray_part(range: [RItem], depth: u32) -> RCutting {
+    let items: Vec<RItem> = [item for item in range]
+    let scratch = ray_scratch(items.view_of())
+    let (lo, hi) = ray_extent(items.view_of(), 0, items.len())
+    let split = ray_cleave(mut scratch, mut items, 0, range.len(), depth)
+    RCutting { items: move items, split, lo, hi }
+}
+
+priv fn ray_shifted(node: RNode, first: u64, child: u64) -> RNode {
+    let moved = if node.count == 0u32 { node.first.to_u64() + child - 1 } else { node.first.to_u64() + first }
+    RNode { lo: node.lo, hi: node.hi, first: moved.to_u32(), count: node.count }
+}
+
+priv fn ray_fan(mut items: Vec<RItem>) -> Vec<RNode> needs { std.tasks.Tasks } {
+    let zero = R3 { x: 0.0, y: 0.0, z: 0.0 }
+    let nodes: Vec<RNode> = [RNode { lo: zero, hi: zero, first: 0u32, count: items.len().to_u32() }]
+    let wide: Vec<RTask> = [RTask { node: 0, depth: 0u32 }]
+    let narrow: Vec<RTask> = []
+    while !wide.is_empty() {
+        let parts = std.tasks.par_map(wide.view_of(), |task| {
+            let node = nodes[task.node]
+            ray_part(items[node.first.to_u64()..node.first.to_u64() + node.count.to_u64()], task.depth)
+        })
+        let below: Vec<RTask> = []
+        for i in 0..wide.len() {
+            let task = wide[i]
+            let node = nodes[task.node]
+            let first = node.first.to_u64()
+            let count = node.count.to_u64()
+            for k in 0..count { items[first + k] = parts[i].items[k] }
+            let split = parts[i].split
+            let child = nodes.len()
+            nodes.push(RNode { lo: zero, hi: zero, first: node.first, count: split.to_u32() })
+            nodes.push(RNode { lo: zero, hi: zero, first: (first + split).to_u32(), count: (count - split).to_u32() })
+            nodes[task.node] = RNode { lo: parts[i].lo, hi: parts[i].hi, first: child.to_u32(), count: 0u32 }
+            for (at, size) in [(child, split), (child + 1, count - split)] {
+                let next = RTask { node: at, depth: task.depth + 1u32 }
+                if size > RAY_GRAIN { below.push(next) } else { narrow.push(next) }
+            }
+        }
+        wide = move below
+    }
+    let trees = std.tasks.par_map(narrow.view_of(), |task| {
+        let node = nodes[task.node]
+        let range = items[node.first.to_u64()..node.first.to_u64() + node.count.to_u64()]
+        ray_grow([item for item in range], task.depth)
+    })
+    for i in 0..narrow.len() {
+        let task = narrow[i]
+        let first = nodes[task.node].first.to_u64()
+        let at = nodes.len()
+        for k in 0..trees[i].items.len() { items[first + k] = trees[i].items[k] }
+        nodes[task.node] = ray_shifted(trees[i].nodes[0], first, at)
+        for k in 1..trees[i].nodes.len() { nodes.push(ray_shifted(trees[i].nodes[k], first, at)) }
+    }
     nodes
+}
+
+priv fn ray_settle(mut sorted: Vec<RBox>, items: [RItem]) {
+    let ordered: Vec<RBox> = [sorted[item.id.to_u64()] for item in items]
+    sorted = move ordered
+}
+
+priv fn ray_binary(mut sorted: Vec<RBox>) -> Vec<RNode> {
+    let tree = ray_grow(ray_items(sorted.view_of()), 0u32)
+    ray_settle(mut sorted, tree.items.view_of())
+    tree.nodes.clone()
+}
+
+pub fn prepare_solids_pooled(b: Building, blocks: [Block], solids: [Solid], scene: RenderScene, roofs: bool) -> RayIndex needs { std.tasks.Tasks } fails { std.Malformed } {
+    let (boxes, tilts) = view_parts(b, blocks, solids, scene, roofs, false)?
+    let sorted = move boxes
+    if sorted.len() <= RAY_GRAIN { return ray_index_tilted(move sorted, move tilts) }
+    let items = ray_items(sorted.view_of())
+    let binary = ray_fan(mut items)
+    ray_settle(mut sorted, items.view_of())
+    let nodes: Vec<RWide> = []
+    ray_widen(binary.view_of(), sorted.view_of(), mut nodes, 0)
+    RayIndex { boxes: move sorted, nodes: move nodes, tilts: move tilts }
 }
 
 priv fn ray_pack(lows: [R3; 8], highs: [R3; 8], link: [u32; 8]) -> RWide {
@@ -215,7 +415,7 @@ priv fn ray_leaf(boxes: [RBox], first: u64, count: u64) -> RWide {
         if b.surface == Finish.Glass {
             glass = glass | (1u32 << i.to_u32())
         }
-        if b.tilt != 0u32 {
+        if b.tilt != 0u32 || b.leaf != 0u32 {
             tilted = tilted | (1u32 << i.to_u32())
         }
     }
@@ -406,7 +606,14 @@ priv fn ray_widen(binary: [RNode], sorted: [RBox], mut nodes: Vec<RWide>, shift:
 }
 
 priv fn ray_same_tilt(a: RTilt, b: RTilt) -> bool {
-    if a.count != b.count { return false }
+    if a.count != b.count || a.soft != b.soft { return false }
+    if a.soft != 0u32 {
+        for i in 8..10u64 {
+            for k in 0..4u64 {
+                if a.planes[i][k] != b.planes[i][k] { return false }
+            }
+        }
+    }
     for i in 0..a.count.to_u64() {
         for k in 0..4u64 {
             if a.planes[i][k] != b.planes[i][k] { return false }
@@ -417,7 +624,7 @@ priv fn ray_same_tilt(a: RTilt, b: RTilt) -> bool {
 
 priv fn ray_same_shape(a: RBox, b: RBox) -> bool {
     a.lo.x == b.lo.x && a.lo.y == b.lo.y && a.lo.z == b.lo.z && a.hi.x == b.hi.x && a.hi.y == b.hi.y && a.hi.z == b.hi.z
-        && a.surface == b.surface && a.host == b.host && (a.tilt == 0u32) == (b.tilt == 0u32)
+        && a.surface == b.surface && a.host == b.host && (a.tilt == 0u32) == (b.tilt == 0u32) && a.leaf == b.leaf
 }
 
 priv fn ray_identical(a: RBox, held: [RTilt], b: RBox, tilts: [RTilt]) -> bool {
@@ -867,6 +1074,13 @@ priv fn ray_slabs(node: RWide, probe: RProbe) -> RSlab {
     }
 }
 
+priv fn ray_smooth(tilt: RTilt, x: f32, y: f32) -> R3 {
+    let gx = tilt.planes[8][0] * x + tilt.planes[8][1] * y + tilt.planes[8][2]
+    let gy = tilt.planes[9][0] * x + tilt.planes[9][1] * y + tilt.planes[9][2]
+    let size = (gx * gx + gy * gy + 1.0).sqrt()
+    R3 { x: -gx / size, y: -gy / size, z: 1.0 / size }
+}
+
 pub fn ray_hit(tree: RayIndex, origin: R3, direction: R3, limit: f32, skip_glass: bool) -> Option<RHit> {
     if tree.nodes.len() == 0 {
         return Option.None
@@ -881,6 +1095,7 @@ pub fn ray_hit(tree: RayIndex, origin: R3, direction: R3, limit: f32, skip_glass
     let best = limit
     let found: u64 = 0
     let face = 0u32
+    let leaf_normal = R3 { x: 0.0, y: 0.0, z: 0.0 }
     let hit = false
     loop {
         if current < 2147483648u32 {
@@ -941,12 +1156,22 @@ pub fn ray_hit(tree: RayIndex, origin: R3, direction: R3, limit: f32, skip_glass
                 while loose != 0u32 {
                     let slot = first + std.u32.trailing_zeros(loose).to_u64()
                     let part = tree.boxes[slot]
-                    let cut = ray_cut(tree.tilts[(part.tilt - 1u32).to_u64()], origin, part.lo, direction)
-                    if cut.distance >= 0.05 && (cut.distance < best || (hit && cut.distance == best && part.host < tree.boxes[found].host)) {
-                        best = cut.distance
-                        found = slot
-                        face = cut.face
-                        hit = true
+                    if part.leaf != 0u32 {
+                        let leaf = leaf_cut(part.leaf, part.lo, part.hi, origin, direction, best)
+                        if leaf.distance >= 0.05 && (leaf.distance < best || (hit && leaf.distance == best && part.host < tree.boxes[found].host)) {
+                            best = leaf.distance
+                            found = slot
+                            leaf_normal = leaf.normal
+                            hit = true
+                        }
+                    } else {
+                        let cut = ray_cut(tree.tilts[(part.tilt - 1u32).to_u64()], origin, part.lo, direction)
+                        if cut.distance >= 0.05 && (cut.distance < best || (hit && cut.distance == best && part.host < tree.boxes[found].host)) {
+                            best = cut.distance
+                            found = slot
+                            face = cut.face
+                            hit = true
+                        }
                     }
                     loose = loose & (loose - 1u32)
                 }
@@ -965,13 +1190,20 @@ pub fn ray_hit(tree: RayIndex, origin: R3, direction: R3, limit: f32, skip_glass
         return Option.None
     }
     let b = tree.boxes[found]
-    let normal = if b.tilt == 0u32 {
+    let normal = if b.leaf != 0u32 {
+        leaf_normal
+    } else if b.tilt == 0u32 {
         ray_normal(b, origin, direction, inverse, best)
     } else {
-        let plane = tree.tilts[(b.tilt - 1u32).to_u64()].planes[face.to_u64()]
-        R3 { x: plane[0], y: plane[1], z: plane[2] }
+        let tilt = (b.tilt - 1u32).to_u64()
+        if tree.tilts[tilt].soft == 1u32 && face == tree.tilts[tilt].count - 2u32 {
+            ray_smooth(tree.tilts[tilt], origin.x + direction.x * best - b.lo.x, origin.y + direction.y * best - b.lo.y)
+        } else {
+            let plane = tree.tilts[tilt].planes[face.to_u64()]
+            R3 { x: plane[0], y: plane[1], z: plane[2] }
+        }
     }
-    Option.Some(RHit { distance: best, normal, surface: b.surface, host: b.host })
+    Option.Some(RHit { distance: best, normal, surface: b.surface, host: b.host, part: found + 1 })
 }
 
 pub fn ray_shadow(tree: RayIndex, origin: R3, direction: R3, limit: f32) -> bool {
@@ -1009,8 +1241,12 @@ pub fn ray_shadow(tree: RayIndex, origin: R3, direction: R3, limit: f32) -> bool
                 let first = tree.nodes[at].link[0].to_u64()
                 while loose != 0u32 {
                     let part = tree.boxes[first + std.u32.trailing_zeros(loose).to_u64()]
-                    let cut = ray_cut(tree.tilts[(part.tilt - 1u32).to_u64()], origin, part.lo, direction)
-                    if cut.distance >= 0.05 && cut.distance < limit {
+                    let distance = if part.leaf != 0u32 {
+                        leaf_cut(part.leaf, part.lo, part.hi, origin, direction, limit).distance
+                    } else {
+                        ray_cut(tree.tilts[(part.tilt - 1u32).to_u64()], origin, part.lo, direction).distance
+                    }
+                    if distance >= 0.05 && distance < limit {
                         return true
                     }
                     loose = loose & (loose - 1u32)

@@ -1,0 +1,1460 @@
+namespace hemaform
+
+priv const PARAM_PASSES: u64 = 5
+priv const PARAM_DEPTH: u64 = 24
+priv const PARAM_TEXT: u64 = 240
+priv const PARAM_MILLION: i64 = 1000000
+
+@derive(std.Json, Eq)
+pub struct Parameter {
+    name: str,
+    kind: str,
+    text: str,
+    @std.Json(omit_empty)
+    group: str = "",
+}
+
+@derive(std.Json, Eq)
+pub struct FieldBinding {
+    id: u64,
+    field: str,
+    text: str,
+    @std.Json(omit_empty)
+    of: str = "",
+}
+
+@derive(std.Json, Eq)
+pub struct Relation {
+    kind: str,
+    items: Vec<u64>,
+    @std.Json(omit_empty)
+    axis: str = "",
+    @std.Json(omit_empty)
+    value: str = "",
+}
+
+@derive(std.Json, Eq)
+pub struct Setting { name: str, text: str }
+
+@derive(std.Json, Eq)
+pub struct Variant { name: str, values: Vec<Setting> }
+
+@derive(std.Json, Eq)
+pub struct Parametric {
+    @std.Json(omit_empty)
+    parameters: Vec<Parameter> = [],
+    @std.Json(omit_empty)
+    bindings: Vec<FieldBinding> = [],
+    @std.Json(omit_empty)
+    relations: Vec<Relation> = [],
+    @std.Json(omit_empty)
+    variants: Vec<Variant> = [],
+    @std.Json(omit_empty)
+    rules: Vec<Rule> = [],
+}
+
+pub struct FieldRef { of_type: bool = false, id: u64, field: str }
+
+pub struct FieldWrite { at: FieldRef, value: i64, was: i64 }
+
+pub struct ParamIssue { at: str, message: str }
+
+pub fn Parametric.is_empty(p: Parametric) -> bool {
+    p.parameters.is_empty() && p.bindings.is_empty() && p.relations.is_empty() && p.variants.is_empty() && p.rules.is_empty()
+}
+
+pub fn Parametric.parameter_index(p: Parametric, name: str) -> Option<u64> {
+    for i in 0..p.parameters.len() { if p.parameters[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub fn Parametric.binding_index(p: Parametric, at: FieldRef) -> Option<u64> {
+    for i in 0..p.bindings.len() {
+        let b = p.bindings[i]
+        if b.id == at.id && b.field == at.field && (b.of == "type") == at.of_type { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Parametric.bind(mut p: Parametric, at: FieldRef, text: str) {
+    let next = FieldBinding { id: at.id, field: at.field.clone(), text: text.clone(), of: if at.of_type { "type" } else { "" } }
+    if p.binding_index(at) is .Some(i) { p.bindings[i] = move next } else { p.bindings.push(move next) }
+}
+
+pub fn FieldRef.key(at: FieldRef) -> str {
+    if at.of_type { "t${at.id}.${at.field}" } else { "e${at.id}.${at.field}" }
+}
+
+pub fn param_field_measure(field: str) -> Measure {
+    match field {
+        "angle" => .Angle,
+        "risers" | "gable" => .Count,
+        _ => .Length,
+    }
+}
+
+priv fn param_kind_measure(kind: str) -> Option<Measure> {
+    match kind {
+        "length" => .Some(.Length),
+        "angle" => .Some(.Angle),
+        "count" => .Some(.Count),
+        "number" => .Some(.Number),
+        "flag" => .Some(.Flag),
+        _ => .None,
+    }
+}
+
+priv const PARAM_WORDS: [str; 18] = [
+    "min", "max", "abs", "floor", "ceil", "round", "if", "and", "or", "not", "true", "false", "mm", "cm", "m", "m2", "deg", "x",
+]
+
+priv fn param_reserved(name: str) -> bool {
+    for word in PARAM_WORDS { if name == word { return true } }
+    false
+}
+
+priv fn param_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+priv fn param_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+pub fn param_name_valid(name: str) -> bool {
+    if name.is_empty() || name.len() > 40 || !param_letter(name.byte(0)) || param_reserved(name) { return false }
+    for i in 1..name.len() {
+        if !param_letter(name.byte(i)) && !param_digit(name.byte(i)) { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum ParamTokenKind { Number, Word, Element, Family, Symbol, Bad, End }
+
+@derive(Copy)
+priv struct ParamToken { kind: ParamTokenKind, from: u64, to: u64, value: f64 = 0.0, id: u64 = 0 }
+
+priv fn param_lex(text: str) -> Vec<ParamToken> {
+    let out: Vec<ParamToken> = []
+    let at: u64 = 0
+    let count = text.len()
+    while at < count {
+        let c = text.byte(at)
+        let from = at
+        if c == ' ' || c == '\t' || c == '\n' {
+            at += 1
+        } else if param_digit(c) || (c == '.' && at + 1 < count && param_digit(text.byte(at + 1))) {
+            let value: f64 = 0.0
+            let scale: f64 = 1.0
+            let dotted = false
+            while at < count {
+                let d = text.byte(at)
+                if param_digit(d) {
+                    value = value * 10.0 + (d - '0').to_f64()
+                    if dotted { scale *= 10.0 }
+                } else if d == '.' && !dotted {
+                    dotted = true
+                } else {
+                    break
+                }
+                at += 1
+            }
+            out.push(ParamToken { kind: .Number, from, to: at, value: value / scale })
+        } else if param_letter(c) {
+            while at < count && (param_letter(text.byte(at)) || param_digit(text.byte(at))) { at += 1 }
+            out.push(ParamToken { kind: .Word, from, to: at })
+        } else if c == '#' || c == '$' {
+            at += 1
+            let id: u64 = 0
+            while at < count && param_digit(text.byte(at)) && id < 1000000000000000 {
+                id = id * 10 + (text.byte(at) - '0').to_u64()
+                at += 1
+            }
+            let kind: ParamTokenKind = if id == 0 { .Bad } else if c == '#' { .Element } else { .Family }
+            out.push(ParamToken { kind, from, to: at, id })
+        } else if c == '<' || c == '>' || c == '=' || c == '!' {
+            at += 1
+            if at < count && text.byte(at) == '=' { at += 1 }
+            out.push(ParamToken { kind: .Symbol, from, to: at })
+        } else if c == '+' || c == '-' || c == '*' || c == '/' || c == '(' || c == ')' || c == ',' || c == '.' {
+            at += 1
+            out.push(ParamToken { kind: .Symbol, from, to: at })
+        } else {
+            at += 1
+            out.push(ParamToken { kind: .Bad, from, to: at })
+        }
+    }
+    out.push(ParamToken { kind: .End, from: count, to: count })
+    out
+}
+
+pub enum Reference {
+    Named { name: str },
+    Held { at: FieldRef },
+}
+
+priv struct ParamFormulaRef { at: u64, target: Reference }
+
+pub struct ParamFormula { nodes: Vec<Node> = [], refs: Vec<ParamFormulaRef> = [], root: u64 = 0 }
+
+priv struct ParamParser { text: str, tokens: Vec<ParamToken>, at: u64 = 0, depth: u64 = 0, out: ParamFormula = ParamFormula {} }
+
+priv fn ParamParser.token(p: ParamParser) -> ParamToken { p.tokens[p.at] }
+
+priv fn ParamParser.word(p: ParamParser, t: ParamToken) -> str { p.text[t.from..t.to].clone() }
+
+priv fn ParamParser.is(p: ParamParser, word: str) -> bool {
+    let t = p.token()
+    (t.kind == .Symbol || t.kind == .Word) && t.to - t.from == word.len() && std.text.matches_at(p.text, t.from, word)
+}
+
+priv fn ParamParser.take(mut p: ParamParser, word: str) -> bool {
+    if !p.is(word) { return false }
+    p.at += 1
+    true
+}
+
+priv fn ParamParser.expect(mut p: ParamParser, word: str) -> () fails { ParamError } {
+    if !p.take(word) { fail .Syntax { message: "expected $word" } }
+}
+
+priv fn ParamParser.emit(mut p: ParamParser, expr: Expr) -> u64 {
+    let id = p.out.nodes.len()
+    p.out.nodes.push(Node { id, expr })
+    id
+}
+
+priv fn ParamParser.number(mut p: ParamParser, value: f64) -> u64 fails { ParamError } {
+    if !(value.abs() < 1000000000.0) { fail .Syntax { message: "number too large" } }
+    p.emit(.Literal(.Number((value * 1000000.0).round().to_i64())))
+}
+
+priv fn ParamParser.binary(mut p: ParamParser, op: Operator, a: u64, b: u64) -> u64 { p.emit(.Binary { op, a, b }) }
+
+priv fn ParamParser.refer(mut p: ParamParser, move target: Reference) -> u64 {
+    let id = p.emit(.Literal(.Flag(false)))
+    p.out.refs.push(ParamFormulaRef { at: id, target: move target })
+    id
+}
+
+priv fn ParamParser.expression(mut p: ParamParser) -> u64 fails { ParamError } {
+    p.depth += 1
+    if p.depth > PARAM_DEPTH { fail .Syntax { message: "expression nests too deeply" } }
+    let value = p.both()?
+    while p.take("or") { let other = p.both()?; value = p.binary(.Or, value, other) }
+    p.depth -= 1
+    value
+}
+
+priv fn ParamParser.both(mut p: ParamParser) -> u64 fails { ParamError } {
+    let value = p.compared()?
+    while p.take("and") { let other = p.compared()?; value = p.binary(.And, value, other) }
+    value
+}
+
+priv fn ParamParser.compared(mut p: ParamParser) -> u64 fails { ParamError } {
+    let value = p.sum()?
+    for (word, op) in [("<=", Operator.LessEqual), (">=", Operator.GreaterEqual), ("==", Operator.Equal), ("<", Operator.Less), (">", Operator.Greater)] {
+        if p.take(word) {
+            let other = p.sum()?
+            return p.binary(op, value, other)
+        }
+    }
+    value
+}
+
+priv fn ParamParser.sum(mut p: ParamParser) -> u64 fails { ParamError } {
+    let value = p.product()?
+    loop {
+        if p.take("+") {
+            let other = p.product()?
+            value = p.emit(.Add { a: value, b: other })
+        } else if p.take("-") {
+            let other = p.product()?
+            value = p.emit(.Sub { a: value, b: other })
+        } else { break }
+    }
+    value
+}
+
+priv fn ParamParser.product(mut p: ParamParser) -> u64 fails { ParamError } {
+    let value = p.signed()?
+    loop {
+        if p.take("*") {
+            let other = p.signed()?
+            value = p.emit(.Mul { a: value, b: other })
+        } else if p.take("/") {
+            let other = p.signed()?
+            value = p.binary(.Div, value, other)
+        } else { break }
+    }
+    value
+}
+
+priv fn ParamParser.signed(mut p: ParamParser) -> u64 fails { ParamError } {
+    if p.depth > PARAM_DEPTH { fail .Syntax { message: "expression nests too deeply" } }
+    if p.take("-") {
+        p.depth += 1
+        let a = p.signed()?
+        p.depth -= 1
+        return p.emit(.Unary { step: .Negate, a })
+    }
+    if p.take("not") {
+        p.depth += 1
+        let a = p.signed()?
+        p.depth -= 1
+        return p.emit(.Unary { step: .Not, a })
+    }
+    p.primary()?
+}
+
+priv fn ParamParser.primary(mut p: ParamParser) -> u64 fails { ParamError } {
+    let t = p.token()
+    if p.take("(") {
+        let inner = p.expression()?
+        p.expect(")")?
+        return inner
+    }
+    if t.kind == .Number {
+        p.at += 1
+        if p.take("mm") { return p.emit(.Literal(.Distance(Length { um: (t.value * 1000.0).round().to_i64() }))) }
+        if p.take("cm") { return p.emit(.Literal(.Distance(Length { um: (t.value * 10000.0).round().to_i64() }))) }
+        if p.take("m") { return p.emit(.Literal(.Distance(Length { um: (t.value * 1000000.0).round().to_i64() }))) }
+        if p.take("m2") { return p.emit(.Literal(.Surface(Area { um2: (t.value * 1000000000000.0).round().to_i64() }))) }
+        if p.take("deg") { return p.emit(.Literal(.Angle((t.value * 100.0).round().to_i64()))) }
+        return p.number(t.value)?
+    }
+    if t.kind == .Element || t.kind == .Family {
+        p.at += 1
+        p.expect(".")?
+        let field = p.token()
+        if field.kind != .Word { fail .Syntax { message: "expected a field name" } }
+        p.at += 1
+        return p.refer(.Held(FieldRef { of_type: t.kind == .Family, id: t.id, field: p.word(field) }))
+    }
+    if t.kind != .Word { fail .Syntax { message: if t.kind == .End { "expression is incomplete" } else { "unexpected ${p.word(t)}" } } }
+    if p.take("true") { return p.emit(.Literal(.Flag(true))) }
+    if p.take("false") { return p.emit(.Literal(.Flag(false))) }
+    let name = p.word(t)
+    p.at += 1
+    if p.take("(") { return p.call(name)? }
+    if p.is(".") { fail .Unknown { name } }
+    if param_reserved(name) { fail .Syntax { message: "unexpected $name" } }
+    p.refer(.Named(name))
+}
+
+priv fn ParamParser.call(mut p: ParamParser, name: str) -> u64 fails { ParamError } {
+    let args: Vec<u64> = [p.expression()?]
+    while p.take(",") { args.push(p.expression()?) }
+    p.expect(")")?
+    if name == "min" || name == "max" {
+        let value = args[0]
+        for i in 1..args.len() { value = p.binary(if name == "min" { .Min } else { .Max }, value, args[i]) }
+        return value
+    }
+    if name == "if" && args.len() == 3 { return p.emit(.Choose { when: args[0], a: args[1], b: args[2] }) }
+    let step: Step = match name {
+        "abs" => .Absolute,
+        "floor" => .Floor,
+        "ceil" => .Ceil,
+        "round" => .Round,
+        _ => fail .Syntax { message: "unknown function $name" },
+    }
+    if args.len() != 1 { fail .Syntax { message: "$name takes one value" } }
+    p.emit(.Unary { step, a: args[0] })
+}
+
+@derive(Eq)
+pub enum ParamError {
+    Syntax { message: str },
+    Unknown { name: str },
+    Invalid { message: str },
+}
+
+pub fn param_message(e: ParamError) -> str {
+    match e {
+        .Syntax { message } => message.clone(),
+        .Unknown { name } => "unknown name $name",
+        .Invalid { message } => message.clone(),
+    }
+}
+
+pub fn param_parse(text: str) -> ParamFormula fails { ParamError } {
+    if text.len() > PARAM_TEXT { fail .Syntax { message: "expression is too long" } }
+    let parser = ParamParser { text: text.clone(), tokens: param_lex(text) }
+    let root = parser.expression()?
+    if parser.token().kind != .End { fail .Syntax { message: "unexpected ${parser.word(parser.token())}" } }
+    let ParamParser { out, .. } = move parser
+    out.root = root
+    move out
+}
+
+priv fn param_word_of(b: Building, element: Element) -> str {
+    match element {
+        .Level(_) => "level",
+        .Wall(_) | .Angled(_) => "wall",
+        .Opening(a) => if a.sill == 0 { "door" } else { "window" },
+        .Plate(p) => if p.roof { "roof" } else { "slab" },
+        .Outline(p) => if p.roof { "roof" } else { "slab" },
+        .Pitched(_) => "roof",
+        .Stair(_) => "stair",
+        .Member(m) => m.kind.clone(),
+        .Item(item) => item.kind.replace("-", "_").replace(" ", "_"),
+    }
+}
+
+priv fn param_slug(name: str) -> str {
+    let out = ""
+    let gap = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if param_letter(c) || param_digit(c) {
+            if gap && !out.is_empty() { out.push("_") }
+            gap = false
+            let low = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+            let one: [u8; 1] = [low]
+            out.push(std.text.from_utf8_slice(one) catch { _ => "" })
+        } else {
+            gap = true
+        }
+    }
+    if out.is_empty() || !param_letter(out.byte(0)) { return "" }
+    out
+}
+
+priv fn param_names(b: Building) -> Map<u64, str> {
+    let out: Map<u64, str> = Map.new()
+    let taken: Set<str> = Set.new()
+    if b.names is .Some(names) {
+        for named in names {
+            let slug = param_slug(named.name)
+            if !slug.is_empty() && taken.insert(slug.clone()) { out.insert(named.host, move slug) }
+        }
+    }
+    out
+}
+
+pub fn param_label(b: Building, of_type: bool, id: u64) -> str {
+    if of_type {
+        if b.family_index(id) is .Some(i) && b.types is .Some(types) {
+            let slug = param_slug(types[i].name)
+            if !slug.is_empty() { return slug }
+        }
+        return "type$id"
+    }
+    if b.names is .Some(names) {
+        for named in names {
+            if named.host != id { continue }
+            let slug = param_slug(named.name)
+            if !slug.is_empty() && param_resolve_label(b, slug) == .Some((false, id)) { return slug }
+        }
+    }
+    if b.element(id) is .Some(element) { return "${param_word_of(b, element)}$id" }
+    "#$id"
+}
+
+priv fn param_resolve_label(b: Building, label: str) -> Option<(bool, u64)> {
+    if b.names is .Some(names) {
+        for named in names { if param_slug(named.name) == label { return .Some((false, named.host)) } }
+    }
+    if b.types is .Some(types) {
+        for t in types { if param_slug(t.name) == label { return .Some((true, t.id)) } }
+    }
+    let at = label.len()
+    while at > 0 && param_digit(label.byte(at - 1)) { at -= 1 }
+    if at == 0 || at == label.len() { return .None }
+    let id = std.num.parse_u64(label[at..label.len()].clone()) catch { _ => return .None }
+    let word = label[0..at].clone()
+    if word == "type" { return if b.family_index(id) is .Some(_) { .Some((true, id)) } else { .None } }
+    let .Some(element) = b.element(id) else { return .None }
+    if param_word_of(b, element) != word { return .None }
+    .Some((false, id))
+}
+
+pub fn param_canonical(b: Building, text: str) -> str fails { ParamError } {
+    let tokens = param_lex(text)
+    let out = ""
+    let kept: u64 = 0
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t.kind != .Word || i + 1 >= tokens.len() { continue }
+        let dot = tokens[i + 1]
+        if dot.kind != .Symbol || text.byte(dot.from) != '.' { continue }
+        let label = text[t.from..t.to].clone()
+        let .Some((of_type, id)) = param_resolve_label(b, label) else { fail .Unknown { name: move label } }
+        out.push(text[kept..t.from].clone())
+        out.push(if of_type { "$$id" } else { "#$id" })
+        kept = t.to
+    }
+    out.push(text[kept..text.len()].clone())
+    out.trim()
+}
+
+pub fn param_display(b: Building, text: str) -> str {
+    let tokens = param_lex(text)
+    let out = ""
+    let kept: u64 = 0
+    for t in tokens {
+        if t.kind != .Element && t.kind != .Family { continue }
+        out.push(text[kept..t.from].clone())
+        out.push(param_label(b, t.kind == .Family, t.id))
+        kept = t.to
+    }
+    out.push(text[kept..text.len()].clone())
+    out
+}
+
+pub fn param_renamed(text: str, old: str, next: str) -> str {
+    let tokens = param_lex(text)
+    let out = ""
+    let kept: u64 = 0
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t.kind != .Word || text[t.from..t.to].clone() != old { continue }
+        if i > 0 && tokens[i - 1].kind == .Symbol && text.byte(tokens[i - 1].from) == '.' { continue }
+        if i + 1 < tokens.len() && tokens[i + 1].kind == .Symbol && (text.byte(tokens[i + 1].from) == '.' || text.byte(tokens[i + 1].from) == '(') { continue }
+        out.push(text[kept..t.from].clone())
+        out.push(next)
+        kept = t.to
+    }
+    out.push(text[kept..text.len()].clone())
+    out
+}
+
+pub fn Parametric.rename(mut p: Parametric, old: str, next: str) {
+    for item in mut p.parameters {
+        if item.name == old { item.name = next.clone() }
+        item.text = param_renamed(item.text, old, next)
+    }
+    for item in mut p.bindings { item.text = param_renamed(item.text, old, next) }
+    for item in mut p.relations { item.value = param_renamed(item.value, old, next) }
+    for variant in mut p.variants {
+        for setting in mut variant.values {
+            if setting.name == old { setting.name = next.clone() }
+            setting.text = param_renamed(setting.text, old, next)
+        }
+    }
+    for rule in mut p.rules {
+        rule.min = param_renamed(rule.min, old, next)
+        rule.max = param_renamed(rule.max, old, next)
+    }
+}
+
+pub fn param_amount(value: f64) -> str {
+    let thousandths = (value * 1000.0).round().to_i64()
+    let sign = if thousandths < 0 { "-" } else { "" }
+    let size = thousandths.abs()
+    let rest = size % 1000
+    if rest == 0 { return "$sign${size / 1000}" }
+    let digits = if rest % 100 == 0 { "${rest / 100}" }
+        else if rest % 10 == 0 { if rest < 100 { "0${rest / 10}" } else { "${rest / 10}" } }
+        else if rest < 10 { "00$rest" }
+        else if rest < 100 { "0$rest" }
+        else { "$rest" }
+    "$sign${size / 1000}.$digits"
+}
+
+pub fn param_quantity_text(q: Quantity) -> str {
+    match q {
+        .Distance(v) => "${param_amount(v.um.to_f64() / 1000.0)} mm",
+        .Surface(v) => "${param_amount(v.um2.to_f64() / 1000000000000.0)} m2",
+        .Angle(v) => "${param_amount(v.to_f64() / 100.0)} deg",
+        .Number(v) => param_amount(v.to_f64() / 1000000.0),
+        .Flag(v) => if v { "true" } else { "false" },
+    }
+}
+
+priv fn param_integer(q: Quantity, field: str) -> Option<i64> {
+    let measured = q.as_measure(param_field_measure(field))?
+    match measured {
+        .Distance(v) => .Some((v.um.to_f64() / 1000.0).round().to_i64()),
+        .Angle(v) => .Some(v),
+        .Number(v) => .Some((v.to_f64() / 1000000.0).round().to_i64()),
+        .Surface(_) | .Flag(_) => .None,
+    }
+}
+
+priv fn param_quantity(value: i64, measure: Measure) -> Quantity {
+    let limit: i64 = 9000000000000
+    let held = std.num.clamp(value, -limit, limit)
+    match measure {
+        .Angle => .Angle(held),
+        .Count | .Number | .Flag => .Number(held * PARAM_MILLION),
+        .Length => .Distance(Length { um: held * 1000 }),
+    }
+}
+
+priv fn param_element_field(element: Element, field: str) -> Option<i64> {
+    match element {
+        .Level(v) => match field { "elevation" => .Some(v.elevation), "height" => .Some(v.height), _ => .None },
+        .Wall(v) => match field { "x" => .Some(v.x), "y" => .Some(v.y), "span" => .Some(v.span), "thickness" => .Some(v.thickness), _ => .None },
+        .Angled(v) => match field { "x" => .Some(v.x), "y" => .Some(v.y), "x2" => .Some(v.x2), "y2" => .Some(v.y2), "thickness" => .Some(v.thickness), _ => .None },
+        .Opening(v) => match field { "offset" => .Some(v.offset), "width" => .Some(v.width), "height" => .Some(v.height), "sill" => .Some(v.sill), _ => .None },
+        .Plate(v) => match field { "x" => .Some(v.x), "y" => .Some(v.y), "width" => .Some(v.width), "depth" => .Some(v.depth), "thickness" => .Some(v.thickness), _ => .None },
+        .Pitched(v) => match field {
+            "x" => .Some(v.x), "y" => .Some(v.y), "width" => .Some(v.width), "depth" => .Some(v.depth), "angle" => .Some(v.angle),
+            "thickness" => .Some(v.thickness), "rise" => .Some(v.rise), "overhang" => .Some(v.overhang), "gable" => .Some(v.gable), _ => .None,
+        },
+        .Outline(v) => {
+            if field == "thickness" { return .Some(v.thickness) }
+            if field.len() < 2 { return .None }
+            let axis = field.byte(0)
+            if axis != 'x' && axis != 'y' { return .None }
+            let i = std.num.parse_u64(field[1..field.len()].clone()) catch { _ => return .None }
+            if i >= v.points.len() { return .None }
+            .Some(if axis == 'x' { v.points[i].x } else { v.points[i].y })
+        },
+        .Stair(v) => match field { "x" => .Some(v.x), "y" => .Some(v.y), "width" => .Some(v.width), "going" => .Some(v.going), "risers" => .Some(v.risers), _ => .None },
+        .Member(v) => match field { "x" => .Some(v.x), "y" => .Some(v.y), "z" => .Some(v.z), "dx" => .Some(v.dx), "dy" => .Some(v.dy), "dz" => .Some(v.dz), _ => .None },
+        .Item(v) => match field {
+            "x" => .Some(v.x), "y" => .Some(v.y), "z" => .Some(v.z), "angle" => .Some(v.angle),
+            "width" => .Some(v.width), "depth" => .Some(v.depth), "height" => .Some(v.height), _ => .None,
+        },
+    }
+}
+
+priv const PARAM_TYPE_FIELDS: [str; 12] = ["width", "height", "sill", "frame", "depth", "setback", "mullion", "transom", "stile", "sill_reach", "arch", "open"]
+
+priv fn param_type_field(mut t: JoineryType, field: str, value: Option<i64>) -> Option<i64> {
+    let next = value
+    let slot: i64 = match field {
+        "width" => if next is .Some(v) { std.mem.replace(mut t.width, v) } else { t.width },
+        "height" => if next is .Some(v) { std.mem.replace(mut t.height, v) } else { t.height },
+        "sill" => if next is .Some(v) { std.mem.replace(mut t.sill, v) } else { t.sill },
+        "frame" => if next is .Some(v) { std.mem.replace(mut t.frame, v) } else { t.frame },
+        "depth" => if next is .Some(v) { std.mem.replace(mut t.depth, v) } else { t.depth },
+        "setback" => if next is .Some(v) { std.mem.replace(mut t.setback, v) } else { t.setback },
+        "mullion" => if next is .Some(v) { std.mem.replace(mut t.mullion, v) } else { t.mullion },
+        "transom" => if next is .Some(v) { std.mem.replace(mut t.transom, v) } else { t.transom },
+        "stile" => if next is .Some(v) { std.mem.replace(mut t.stile, v) } else { t.stile },
+        "sill_reach" => if next is .Some(v) { std.mem.replace(mut t.sill_reach, v) } else { t.sill_reach },
+        "arch" => if next is .Some(v) { std.mem.replace(mut t.arch, v) } else { t.arch },
+        "open" => if next is .Some(v) { std.mem.replace(mut t.open, v) } else { t.open },
+        _ => return .None,
+    }
+    .Some(slot)
+}
+
+priv struct ParamIndex { at: Map<u64, u64>, placed: Vec<Placed> }
+
+priv fn param_index(b: Building) -> ParamIndex {
+    let placed = b.placed()
+    let at: Map<u64, u64> = Map.new()
+    for i in 0..placed.len() { at.insert(placed[i].element.id(), i) }
+    ParamIndex { at, placed: move placed }
+}
+
+priv fn param_lookup(b: Building, index: ParamIndex, id: u64) -> Option<Element> {
+    if index.at.lookup(id) is .Some(i) {
+        return .Some(match index.placed[i].element {
+            .Wall(v) => .Wall(v),
+            .Opening(v) => .Opening(v),
+            .Plate(v) => .Plate(v),
+            .Stair(v) => .Stair(v),
+            .Angled(v) => .Angled(v),
+            .Level(v) => .Level(v),
+            .Member(v) => .Member(v.clone()),
+            .Pitched(v) => .Pitched(v.clone()),
+            .Outline(v) => .Outline(v.clone()),
+            .Item(v) => .Item(v.clone()),
+        })
+    }
+    for level in b.levels { if level.id == id { return .Some(.Level(level)) } }
+    .None
+}
+
+priv fn param_read(b: Building, index: ParamIndex, at: FieldRef) -> Option<i64> {
+    if at.of_type {
+        let i = b.family_index(at.id)?
+        let .Some(types) = b.types else { return .None }
+        let copy = types[i].clone()
+        return param_type_field(mut copy, at.field, .None)
+    }
+    if index.at.lookup(at.id) is .Some(i) { return param_element_field(index.placed[i].element, at.field) }
+    for level in b.levels { if level.id == at.id { return param_element_field(.Level(level), at.field) } }
+    .None
+}
+
+pub fn Building.field_value(b: Building, at: FieldRef) -> Option<i64> {
+    if at.of_type {
+        let i = b.family_index(at.id)?
+        let .Some(types) = b.types else { return .None }
+        let copy = types[i].clone()
+        return param_type_field(mut copy, at.field, .None)
+    }
+    let element = b.element(at.id)?
+    param_element_field(element, at.field)
+}
+
+pub fn Building.put_field(mut b: Building, at: FieldRef, value: i64) -> bool {
+    if at.of_type {
+        let .Some(i) = b.family_index(at.id) else { return false }
+        let .Some(types) = b.types else { return false }
+        let next = types[i].clone()
+        if param_type_field(mut next, at.field, .Some(value)) is .None { return false }
+        try { b.put_family(next)? } catch { _ => return false }
+        return true
+    }
+    if move b.objects.take() is .Some(items) {
+        let found = false
+        let done = false
+        for item in mut items {
+            if item.id != at.id { continue }
+            found = true
+            done = match at.field {
+                "x" => { item.x = value; true },
+                "y" => { item.y = value; true },
+                "z" => { item.z = value; true },
+                "angle" => { item.angle = value; true },
+                "width" => { item.width = value; true },
+                "depth" => { item.depth = value; true },
+                "height" => { item.height = value; true },
+                _ => false,
+            }
+        }
+        b.objects = .Some(move items)
+        if found { return done }
+    }
+    try { b.set(at.id, at.field, value)? } catch { _ => return false }
+    true
+}
+
+priv fn param_across(element: Element, along_x: bool) -> str {
+    match element {
+        .Wall(w) => if w.vertical != along_x { "span" } else { "thickness" },
+        .Plate(_) => if along_x { "width" } else { "depth" },
+        .Pitched(_) => if along_x { "width" } else { "depth" },
+        .Member(_) => if along_x { "dx" } else { "dy" },
+        .Item(item) => {
+            let turned = (item.angle % 18000).abs() == 9000
+            if turned != along_x { "width" } else { "depth" }
+        },
+        _ => "",
+    }
+}
+
+priv fn param_virtual(element: Element, at: FieldRef) -> Option<str> {
+    let me = "#${at.id}"
+    if element is .Level(_) { return if at.field == "top" { .Some("$me.elevation + $me.height") } else { .None } }
+    if element is .Opening(_) {
+        return match at.field {
+            "left" | "bottom" => .Some("$me.offset"),
+            "right" | "top" | "end" => .Some("$me.offset + $me.width"),
+            "cx" | "cy" | "center" => .Some("$me.offset + $me.width / 2"),
+            "wide" | "deep" | "length" => .Some("$me.width"),
+            _ => .None,
+        }
+    }
+    let along_x = at.field == "left" || at.field == "right" || at.field == "cx" || at.field == "wide"
+    let pos = if along_x { "x" } else { "y" }
+    if element is .Angled(_) {
+        return match at.field {
+            "left" | "bottom" => .Some("min($me.$pos, $me.${pos}2)"),
+            "right" | "top" => .Some("max($me.$pos, $me.${pos}2)"),
+            "cx" | "cy" => .Some("($me.$pos + $me.${pos}2) / 2"),
+            _ => .None,
+        }
+    }
+    if element is .Wall(w) && at.field == "length" { return .Some("$me.span") }
+    let size = param_across(element, along_x)
+    if size == "" { return .None }
+    let centred = element is .Item(_)
+    match at.field {
+        "left" | "bottom" => .Some(if centred { "$me.$pos - $me.$size / 2" } else { "$me.$pos" }),
+        "right" | "top" => .Some(if centred { "$me.$pos + $me.$size / 2" } else { "$me.$pos + $me.$size" }),
+        "cx" | "cy" => .Some(if centred { "$me.$pos" } else { "$me.$pos + $me.$size / 2" }),
+        "wide" | "deep" => .Some("$me.$size"),
+        _ => .None,
+    }
+}
+
+priv fn param_computed(b: Building, element: Element, field: str) -> Option<i64> {
+    if element is .Level(_) { return .None }
+    if element is .Angled(w) && field == "length" { return .Some(w.length().round().to_i64()) }
+    let cursor: u64 = 0
+    let ring = b.ring_of(element, mut cursor)
+    if ring.is_empty() { return .None }
+    let low_x = f64.MAX
+    let low_y = f64.MAX
+    let high_x = f64.MIN
+    let high_y = f64.MIN
+    for p in ring {
+        low_x = low_x.min(p.x)
+        low_y = low_y.min(p.y)
+        high_x = high_x.max(p.x)
+        high_y = high_y.max(p.y)
+    }
+    let value: f64 = match field {
+        "left" => low_x,
+        "right" => high_x,
+        "bottom" => low_y,
+        "top" => high_y,
+        "cx" => (low_x + high_x) * 0.5,
+        "cy" => (low_y + high_y) * 0.5,
+        "wide" => high_x - low_x,
+        "deep" => high_y - low_y,
+        _ => return .None,
+    }
+    .Some(value.round().to_i64())
+}
+
+priv struct AxisNames { pos: str, low: str, mid: str, high: str, size: str, centred: bool }
+
+priv fn param_axis(element: Element, axis: str) -> Option<AxisNames> {
+    if element is .Opening(_) {
+        return .Some(AxisNames { pos: "offset", low: "left", mid: "center", high: "end", size: "width", centred: false })
+    }
+    if element is .Angled(_) || element is .Outline(_) || element is .Level(_) { return .None }
+    let centred = element is .Item(_)
+    .Some(if axis == "y" {
+        AxisNames { pos: "y", low: "bottom", mid: "cy", high: "top", size: "deep", centred }
+    } else {
+        AxisNames { pos: "x", low: "left", mid: "cx", high: "right", size: "wide", centred }
+    })
+}
+
+priv fn param_placed(id: u64, names: AxisNames, mid: str) -> str {
+    if names.centred { mid.clone() } else { "($mid) - #$id.${names.size} / 2" }
+}
+
+pub fn Building.relation_bindings(b: Building, r: Relation) -> Vec<FieldBinding> fails { ParamError } {
+    if r.items.is_empty() { fail .Invalid { message: "a relation needs elements" } }
+    let axis = if r.axis == "" { "x" } else if r.axis == "-x" { "x" } else if r.axis == "-y" { "y" } else { r.axis.clone() }
+    let elements: Vec<Element> = []
+    for id in r.items {
+        let .Some(element) = b.element(id) else { fail .Invalid { message: "element $id is gone" } }
+        elements.push(move element)
+    }
+    let names: Vec<AxisNames> = []
+    for element in elements {
+        let .Some(found) = param_axis(element, axis) else { fail .Invalid { message: "${r.kind} does not work on angled walls, outlines or levels" } }
+        names.push(move found)
+    }
+    let hosts: Vec<u64> = [if element is .Opening(a) { a.host } else { 0 } for element in elements]
+    let out: Vec<FieldBinding> = []
+    let n = r.items.len()
+    let first = r.items[0]
+    if r.kind == "centre" && n == 1 {
+        if hosts[0] == 0 { fail .Invalid { message: "centre one opening, or pick the elements to centre between" } }
+        out.push(FieldBinding { id: first, field: "offset", text: "(#${hosts[0]}.length - #$first.width) / 2" })
+        return out
+    }
+    for i in 1..n {
+        if (hosts[0] == 0) != (hosts[i] == 0) || hosts[i] != hosts[0] { fail .Invalid { message: "openings must share a wall" } }
+    }
+    match r.kind {
+        "equal" => {
+            if n < 3 { fail .Invalid { message: "equal spacing needs three or more elements" } }
+            let last = r.items[n - 1]
+            let from = "#$first.${names[0].mid}"
+            let to = "#$last.${names[n - 1].mid}"
+            for i in 1..n - 1 {
+                let id = r.items[i]
+                let mid = "$from + ($to - $from) * $i / ${n - 1}"
+                out.push(FieldBinding { id, field: names[i].pos.clone(), text: param_placed(id, names[i], mid) })
+            }
+        },
+        "centre" => {
+            let mid = if n == 2 {
+                "#${r.items[1]}.${names[1].mid}"
+            } else {
+                "(#${r.items[1]}.${names[1].high} + #${r.items[2]}.${names[2].low}) / 2"
+            }
+            out.push(FieldBinding { id: first, field: names[0].pos.clone(), text: param_placed(first, names[0], mid) })
+        },
+        "align" => {
+            if n != 2 { fail .Invalid { message: "align takes two elements" } }
+            let other = r.items[1]
+            let text = match r.value {
+                "right" => if names[0].centred { "#$other.${names[1].high} - #$first.${names[0].size} / 2" } else { "#$other.${names[1].high} - #$first.${names[0].size}" },
+                "center" => param_placed(first, names[0], "#$other.${names[1].mid}"),
+                _ => if names[0].centred { "#$other.${names[1].low} + #$first.${names[0].size} / 2" } else { "#$other.${names[1].low}" },
+            }
+            out.push(FieldBinding { id: first, field: names[0].pos.clone(), text: move text })
+        },
+        "distance" => {
+            if n != 2 || r.value == "" { fail .Invalid { message: "distance takes two elements and a length" } }
+            let other = r.items[1]
+            let before = r.axis.starts_with("-")
+            let text = if before {
+                if names[0].centred { "#$other.${names[1].low} - (${r.value}) - #$first.${names[0].size} / 2" }
+                else { "#$other.${names[1].low} - (${r.value}) - #$first.${names[0].size}" }
+            } else {
+                if names[0].centred { "#$other.${names[1].high} + (${r.value}) + #$first.${names[0].size} / 2" }
+                else { "#$other.${names[1].high} + (${r.value})" }
+            }
+            out.push(FieldBinding { id: first, field: names[0].pos.clone(), text: move text })
+        },
+        "same" => {
+            if n < 2 { fail .Invalid { message: "same size needs two or more elements" } }
+            let other = r.items[n - 1]
+            let fields = r.value.split(",")
+            for i in 0..n - 1 {
+                for field in fields {
+                    let name = field.trim()
+                    if param_element_field(elements[i], name) is .None || param_element_field(elements[n - 1], name) is .None {
+                        fail .Invalid { message: "both elements need a $name field" }
+                    }
+                    out.push(FieldBinding { id: r.items[i], field: move name, text: "#$other.${field.trim()}" })
+                }
+            }
+        },
+        "mirror" => {
+            if n != 2 || r.value == "" { fail .Invalid { message: "symmetry takes two elements and an axis position" } }
+            let other = r.items[1]
+            let mid = "2 * (${r.value}) - #$other.${names[1].mid}"
+            out.push(FieldBinding { id: first, field: names[0].pos.clone(), text: param_placed(first, names[0], mid) })
+        },
+        _ => fail .Invalid { message: "unknown relation ${r.kind}" },
+    }
+    out
+}
+
+priv struct ParamLeaf { at: FieldRef, node: u64, computed: bool }
+
+priv struct ParamTarget { at: FieldRef, node: u64, binding: Option<u64>, relation: Option<u64>, last: Option<i64> = .None }
+
+priv struct ParamRoot { node: u64, label: str }
+
+pub struct Driver {
+    table: Parametric,
+    graph: Graph,
+    next: u64 = 1,
+    params: Map<str, u64>,
+    seen: Map<str, u64>,
+    leaves: Vec<ParamLeaf> = [],
+    targets: Vec<ParamTarget> = [],
+    driven: Map<str, u64>,
+    labels: Map<u64, str>,
+    errors: Vec<ParamIssue> = [],
+    computed: u64 = 0,
+    size: u64 = 0,
+}
+
+priv fn Driver.fresh(mut d: Driver) -> u64 {
+    let id = d.next
+    d.next += 1
+    id
+}
+
+priv fn Driver.literal(mut d: Driver, value: Quantity) -> u64 {
+    let id = d.fresh()
+    try { d.graph.put(Node { id, expr: .Literal(value) })? } catch { _ => {} }
+    id
+}
+
+priv fn Driver.broken(mut d: Driver, node: u64) {
+    let zero = d.literal(.Number(0))
+    try { d.graph.put(Node { id: node, expr: .Binary { op: .Div, a: zero, b: zero } })? } catch { _ => {} }
+}
+
+priv fn Driver.label(d: Driver, node: u64) -> str {
+    if d.labels.get_view(node) is .Some(found) { return found.to_owned() }
+    ""
+}
+
+priv fn Driver.path(d: Driver, path: [u64]) -> str {
+    let out: Vec<str> = []
+    for node in path {
+        let label = d.label(node)
+        if !label.is_empty() && (out.is_empty() || out[out.len() - 1] != label) { out.push(move label) }
+    }
+    std.text.join(out, " -> ")
+}
+
+priv fn Driver.instantiate(mut d: Driver, b: Building, index: ParamIndex, formula: ParamFormula, depth: u64) -> u64 fails { ParamError } {
+    let remap: Vec<u64> = [0u64 for _ in 0..formula.nodes.len()]
+    for r in formula.refs {
+        remap[r.at] = match r.target {
+            .Named(name) => d.params.lookup(name) ?? { fail .Unknown { name: name.clone() } },
+            .Held(at) => d.held(b, index, at, depth)?,
+        }
+    }
+    for i in 0..formula.nodes.len() {
+        if remap[i] != 0 { continue }
+        let expr: Expr = match formula.nodes[i].expr {
+            .Literal(value) => .Literal(value),
+            .Add { a, b } => .Add { a: remap[a], b: remap[b] },
+            .Sub { a, b } => .Sub { a: remap[a], b: remap[b] },
+            .Mul { a, b } => .Mul { a: remap[a], b: remap[b] },
+            .Binary { op, a, b } => .Binary { op, a: remap[a], b: remap[b] },
+            .Unary { step, a } => .Unary { step, a: remap[a] },
+            .Choose { when, a, b } => .Choose { when: remap[when], a: remap[a], b: remap[b] },
+            .Cast { a, to } => .Cast { a: remap[a], to },
+        }
+        let id = d.fresh()
+        try { d.graph.put(Node { id, expr })? } catch { _ => fail .Invalid { message: "cannot build expression" } }
+        remap[i] = id
+    }
+    remap[formula.root]
+}
+
+priv fn Driver.held(mut d: Driver, b: Building, index: ParamIndex, at: FieldRef, depth: u64) -> u64 fails { ParamError } {
+    let key = at.key()
+    if d.driven.lookup(key) is .Some(node) { return node }
+    if d.seen.lookup(key) is .Some(node) { return node }
+    let label = "${param_label(b, at.of_type, at.id)}.${at.field}"
+    if param_read(b, index, at) is .Some(value) {
+        let node = d.literal(param_quantity(value, param_field_measure(at.field)))
+        d.leaves.push(ParamLeaf { at: at.clone(), node, computed: false })
+        d.seen.insert(key, node)
+        d.labels.insert(node, move label)
+        return node
+    }
+    if at.of_type || depth > 8 { fail .Unknown { name: move label } }
+    let .Some(element) = param_lookup(b, index, at.id) else { fail .Unknown { name: move label } }
+    if param_virtual(element, at) is .Some(text) {
+        let formula = param_parse(text)?
+        let node = d.instantiate(b, index, formula, depth + 1)?
+        d.seen.insert(key, node)
+        d.labels.insert(node, move label)
+        return node
+    }
+    let .Some(value) = param_computed(b, element, at.field) else { fail .Unknown { name: move label } }
+    let node = d.literal(param_quantity(value, .Length))
+    d.leaves.push(ParamLeaf { at: at.clone(), node, computed: true })
+    d.seen.insert(key, node)
+    d.labels.insert(node, move label)
+    node
+}
+
+priv fn Driver.define(mut d: Driver, b: Building, index: ParamIndex, root: u64, text: str, measure: Measure) -> () fails { ParamError } {
+    let parsed = try param_parse(text)
+    let formula = match move parsed {
+        .Ok(found) => move found,
+        .Err(e) => { d.broken(root); fail e },
+    }
+    let built = try d.instantiate(b, index, formula, 0)
+    let body = match move built {
+        .Ok(found) => found,
+        .Err(e) => { d.broken(root); fail e },
+    }
+    try { d.graph.put(Node { id: root, expr: .Cast { a: body, to: measure } })? } catch {
+        GraphError.Cycle { path } => {
+            let shown = d.path(path.view_of())
+            d.broken(root)
+            fail .Invalid { message: "cycle: $shown" }
+        },
+        _ => { d.broken(root); fail .Invalid { message: "cannot build expression" } },
+    }
+}
+
+priv fn Driver.target(mut d: Driver, b: Building, at: FieldRef, binding: Option<u64>, relation: Option<u64>) -> Option<u64> {
+    let key = at.key()
+    let label = "${param_label(b, at.of_type, at.id)}.${at.field}"
+    if d.driven.contains(key) {
+        d.errors.push(ParamIssue { at: move label, message: "driven twice; the first one wins" })
+        return .None
+    }
+    let node = d.literal(.Flag(false))
+    d.driven.insert(key, node)
+    d.labels.insert(node, move label)
+    d.targets.push(ParamTarget { at: at.clone(), node, binding, relation })
+    .Some(node)
+}
+
+pub fn Driver.build(table: Parametric, b: Building) -> Driver {
+    let d = Driver { table: table.clone(), graph: Graph.new(), params: Map.new(), seen: Map.new(), driven: Map.new(), labels: Map.new() }
+    let index = param_index(b)
+    let roots: Vec<ParamRoot> = []
+    for p in table.parameters {
+        let node = d.literal(.Flag(false))
+        d.labels.insert(node, p.name.clone())
+        if !param_name_valid(p.name) || d.params.contains(p.name) {
+            d.errors.push(ParamIssue { at: p.name.clone(), message: "invalid or repeated parameter name" })
+        } else {
+            d.params.insert(p.name.clone(), node)
+        }
+        roots.push(ParamRoot { node, label: p.name.clone() })
+    }
+    let bound: Vec<(u64, u64)> = []
+    for i in 0..table.bindings.len() {
+        let binding = table.bindings[i]
+        let at = FieldRef { of_type: binding.of == "type", id: binding.id, field: binding.field.clone() }
+        if param_read(b, index, at) is .None { continue }
+        if d.target(b, at, .Some(i), .None) is .Some(node) { bound.push((node, i)) }
+    }
+    let derived: Vec<(u64, str, str)> = []
+    for i in 0..table.relations.len() {
+        let made = try b.relation_bindings(table.relations[i])
+        match move made {
+            .Ok(list) => {
+                for binding in list {
+                    let at = FieldRef { id: binding.id, field: binding.field.clone() }
+                    if param_read(b, index, at) is .None { continue }
+                    if d.target(b, at, .None, .Some(i)) is .Some(node) { derived.push((node, binding.text.clone(), binding.field.clone())) }
+                }
+            },
+            .Err(e) => d.errors.push(ParamIssue { at: table.relations[i].kind.clone(), message: param_message(e) }),
+        }
+    }
+    for i in 0..table.parameters.len() {
+        let p = table.parameters[i]
+        let measure = param_kind_measure(p.kind) ?? .Length
+        let done = try d.define(b, index, roots[i].node, p.text, measure)
+        if done is .Err(e) { d.errors.push(ParamIssue { at: p.name.clone(), message: param_message(e) }) }
+    }
+    for (node, i) in bound {
+        let binding = table.bindings[i]
+        let done = try d.define(b, index, node, binding.text, param_field_measure(binding.field))
+        if done is .Err(e) {
+            d.errors.push(ParamIssue { at: d.label(node), message: param_message(e) })
+        }
+    }
+    for (node, text, field) in derived {
+        let done = try d.define(b, index, node, text, param_field_measure(field))
+        if done is .Err(e) {
+            d.errors.push(ParamIssue { at: d.label(node), message: param_message(e) })
+        }
+    }
+    d.computed = d.graph.settle()
+    d.size = d.graph.len()
+    for target in mut d.targets { target.last = param_read(b, index, target.at) }
+    move d
+}
+
+priv fn param_fault(fault: Fault) -> str {
+    match fault {
+        .Unit { .. } => "units do not match",
+        .Undefined { .. } => "cannot be computed",
+        .Range { .. } => "number out of range",
+        .Unset { .. } => "depends on a broken expression",
+    }
+}
+
+priv fn Driver.report(d: Driver, mut out: Vec<ParamIssue>, at: str, node: u64) {
+    let .Some(fault) = d.graph.fault(node) else { return }
+    for issue in out { if issue.at == at { return } }
+    out.push(ParamIssue { at: at.clone(), message: param_fault(fault) })
+}
+
+pub fn Driver.issues(d: Driver) -> Vec<ParamIssue> {
+    let out: Vec<ParamIssue> = [ParamIssue { at: issue.at.clone(), message: issue.message.clone() } for issue in d.errors]
+    for p in d.table.parameters {
+        if d.params.lookup(p.name) is .Some(node) { d.report(mut out, p.name, node) }
+    }
+    for target in d.targets { d.report(mut out, d.label(target.node), target.node) }
+    out
+}
+
+priv fn param_same_shape(a: Parametric, b: Parametric) -> bool {
+    if a.parameters.len() != b.parameters.len() || a.bindings.len() != b.bindings.len() || a.relations != b.relations { return false }
+    for i in 0..a.parameters.len() {
+        if a.parameters[i].name != b.parameters[i].name || a.parameters[i].kind != b.parameters[i].kind { return false }
+    }
+    for i in 0..a.bindings.len() {
+        let x = a.bindings[i]
+        let y = b.bindings[i]
+        if x.id != y.id || x.field != y.field || x.of != y.of { return false }
+    }
+    true
+}
+
+priv fn Driver.redefine(mut d: Driver, b: Building, index: ParamIndex, node: u64, at: str, text: str, measure: Measure) {
+    d.errors.retain { issue => issue.at != at }
+    let done = try d.define(b, index, node, text, measure)
+    if done is .Err(e) { d.errors.push(ParamIssue { at: at.clone(), message: param_message(e) }) }
+}
+
+pub fn Driver.follow(mut d: Driver, b: Building, next: Parametric) {
+    if d.table == next { return }
+    if !param_same_shape(d.table, next) || d.graph.len() > 4 * d.size + 1024 {
+        d = Driver.build(next.clone(), b)
+        return
+    }
+    let index = param_index(b)
+    for i in 0..next.parameters.len() {
+        let p = next.parameters[i]
+        if d.table.parameters[i].text == p.text { continue }
+        if d.params.lookup(p.name) is .Some(node) { d.redefine(b, index, node, p.name, p.text, param_kind_measure(p.kind) ?? .Length) }
+    }
+    for k in 0..d.targets.len() {
+        let .Some(i) = d.targets[k].binding else { continue }
+        if d.table.bindings[i].text == next.bindings[i].text { continue }
+        let node = d.targets[k].node
+        d.redefine(b, index, node, d.label(node), next.bindings[i].text, param_field_measure(next.bindings[i].field))
+    }
+    d.table = next.clone()
+}
+
+pub fn Driver.parameter(d: Driver, name: str) -> Option<Quantity> {
+    let node = d.params.lookup(name)?
+    d.graph.value(node)
+}
+
+pub fn Driver.value(d: Driver, at: FieldRef) -> Option<i64> {
+    let node = d.driven.lookup(at.key())?
+    let found = d.graph.value(node)?
+    param_integer(found, at.field)
+}
+
+pub fn Driver.drives(d: Driver, at: FieldRef) -> bool { d.driven.contains(at.key()) }
+
+pub fn Driver.formula(mut d: Driver, b: Building, text: str) -> Quantity fails { ParamError } {
+    let formula = param_parse(text)?
+    let index = param_index(b)
+    let node = d.instantiate(b, index, formula, 0)?
+    d.graph.settle()
+    d.graph.value(node) ?? { fail .Invalid { message: "cannot be computed" } }
+}
+
+pub fn Driver.text_of(d: Driver, at: FieldRef) -> str {
+    for target in d.targets {
+        if target.at.id != at.id || target.at.field != at.field || target.at.of_type != at.of_type { continue }
+        if target.binding is .Some(i) { return d.table.bindings[i].text.clone() }
+        if target.relation is .Some(i) { return "${d.table.relations[i].kind} relation" }
+    }
+    ""
+}
+
+priv fn Driver.refresh(mut d: Driver, b: Building, index: ParamIndex) {
+    for i in 0..d.leaves.len() {
+        let node = d.leaves[i].node
+        let at = d.leaves[i].at
+        let value: Option<i64> = if d.leaves[i].computed {
+            if param_lookup(b, index, at.id) is .Some(element) { param_computed(b, element, at.field) } else { .None }
+        } else {
+            param_read(b, index, at)
+        }
+        if value is .Some(found) {
+            let measure: Measure = if d.leaves[i].computed { .Length } else { param_field_measure(at.field) }
+            try { d.graph.put(Node { id: node, expr: .Literal(param_quantity(found, measure)) })? } catch { _ => {} }
+        } else {
+            d.broken(node)
+        }
+    }
+}
+
+pub fn Driver.sync(mut d: Driver, b: Building) -> Vec<FieldWrite> {
+    let index = param_index(b)
+    d.refresh(b, index)
+    d.computed = d.graph.settle()
+    let writes: Vec<FieldWrite> = []
+    for target in d.targets {
+        let .Some(found) = d.graph.value(target.node) else { continue }
+        let .Some(value) = param_integer(found, target.at.field) else { continue }
+        let .Some(was) = param_read(b, index, target.at) else { continue }
+        if was != value { writes.push(FieldWrite { at: target.at.clone(), value, was }) }
+    }
+    writes
+}
+
+priv fn param_write_all(mut b: Building, writes: [FieldWrite]) -> u64 {
+    let done: u64 = 0
+    let objects = false
+    if b.objects is .Some(_) { objects = true }
+    for w in writes {
+        if !w.at.of_type && !objects {
+            try { b.set(w.at.id, w.at.field, w.value)?; done += 1 } catch { _ => {} }
+        } else if b.put_field(w.at, w.value) {
+            done += 1
+        }
+    }
+    done
+}
+
+pub fn Driver.apply(mut d: Driver, mut b: Building) -> Vec<FieldWrite> {
+    let done: Vec<FieldWrite> = []
+    let computed: u64 = 0
+    for _ in 0..PARAM_PASSES {
+        let writes = d.sync(b)
+        computed += d.computed
+        if writes.is_empty() { break }
+        if param_write_all(mut b, writes.view_of()) == 0 { break }
+        for w in move writes { done.push(move w) }
+    }
+    d.computed = computed
+    d.mark(b)
+    done
+}
+
+pub fn Driver.mark(mut d: Driver, b: Building) {
+    let index = param_index(b)
+    for target in mut d.targets { target.last = param_read(b, index, target.at) }
+}
+
+pub fn Driver.overridden(mut d: Driver, b: Building) -> Vec<FieldWrite> {
+    let index = param_index(b)
+    d.refresh(b, index)
+    d.graph.settle()
+    let out: Vec<FieldWrite> = []
+    for target in d.targets {
+        let .Some(found) = d.graph.value(target.node) else { continue }
+        let .Some(value) = param_integer(found, target.at.field) else { continue }
+        let .Some(now) = param_read(b, index, target.at) else { continue }
+        if now != value && target.last is .Some(last) && now != last {
+            out.push(FieldWrite { at: target.at.clone(), value: now, was: value })
+        }
+    }
+    out
+}
+
+priv fn param_alive(b: Building, index: ParamIndex, of_type: bool, id: u64) -> bool {
+    if of_type { return b.family_index(id) is .Some(_) }
+    if index.at.contains(id) { return true }
+    for level in b.levels { if level.id == id { return true } }
+    false
+}
+
+priv fn param_whole(b: Building, index: ParamIndex, relation: Relation) -> bool {
+    for id in relation.items { if !param_alive(b, index, false, id) { return false } }
+    true
+}
+
+pub fn Parametric.pruned(p: Parametric, b: Building) -> Option<Parametric> {
+    let index = param_index(b)
+    let gone = false
+    for binding in p.bindings {
+        if !param_alive(b, index, binding.of == "type", binding.id) { gone = true }
+    }
+    for relation in p.relations {
+        if !param_whole(b, index, relation) { gone = true }
+    }
+    if !gone { return .None }
+    let next = p.clone()
+    next.bindings.retain { binding => param_alive(b, index, binding.of == "type", binding.id) }
+    next.relations.retain { relation => param_whole(b, index, relation) }
+    .Some(move next)
+}
+
+pub fn Building.drive(mut b: Building) -> Vec<ParamIssue> {
+    let .Some(table) = b.parametric else { return [] }
+    let d = Driver.build(table.clone(), b)
+    let _ = d.apply(mut b)
+    d.issues()
+}
+
+pub fn Building.set_parametric(mut b: Building, move table: Parametric) {
+    b.parametric = if table.is_empty() { .None } else { .Some(move table) }
+}
+
+pub fn Building.table(b: Building) -> Parametric {
+    if b.parametric is .Some(table) { table.clone() } else { Parametric {} }
+}
+
+pub struct ParamEdit { writes: Vec<FieldWrite>, computed: u64 }
+
+pub fn Driver.retable(mut d: Driver, mut b: Building, move next: Parametric) -> ParamEdit fails { ParamError } {
+    let before = d.issues()
+    let previous = d.table.clone()
+    d.follow(b, next)
+    for issue in d.issues() {
+        let old = false
+        for known in before { if known.at == issue.at && known.message == issue.message { old = true } }
+        if !old {
+            d.follow(b, previous)
+            fail .Invalid { message: "${param_display(b, issue.at)}: ${issue.message}" }
+        }
+    }
+    let writes = d.apply(mut b)
+    b.set_parametric(move next)
+    ParamEdit { writes, computed: d.computed }
+}
+
+pub fn Building.retable(mut b: Building, move next: Parametric) -> ParamEdit fails { ParamError } {
+    let d = Driver.build(b.table(), b)
+    d.retable(mut b, move next)?
+}
+
+@derive(Copy)
+priv struct ParamSpot { id: u64, low: i64, high: i64, mid: i64 }
+
+priv fn param_spot(b: Building, id: u64, along_x: bool) -> ParamSpot fails { ParamError } {
+    let .Some(element) = b.element(id) else { fail .Invalid { message: "element $id is gone" } }
+    if element is .Opening(a) { return ParamSpot { id, low: a.offset, high: a.offset + a.width, mid: a.offset + a.width / 2 } }
+    let low = param_computed(b, element, if along_x { "left" } else { "bottom" })
+    let high = param_computed(b, element, if along_x { "right" } else { "top" })
+    if low is .Some(from) && high is .Some(to) { return ParamSpot { id, low: from, high: to, mid: (from + to) / 2 } }
+    fail .Invalid { message: "element $id has no position" }
+}
+
+priv fn param_spread(b: Building, items: [u64]) -> bool fails { ParamError } {
+    let x: [i64; 2] = [i64.MAX, i64.MIN]
+    let y: [i64; 2] = [i64.MAX, i64.MIN]
+    for id in items {
+        let across = param_spot(b, id, true)?
+        let up = param_spot(b, id, false)?
+        x = [std.num.min(x[0], across.mid), std.num.max(x[1], across.mid)]
+        y = [std.num.min(y[0], up.mid), std.num.max(y[1], up.mid)]
+    }
+    x[1] - x[0] >= y[1] - y[0]
+}
+
+priv fn param_same_fields(element: Element) -> str {
+    match element {
+        .Opening(_) => "width,height",
+        .Wall(_) | .Angled(_) | .Outline(_) => "thickness",
+        .Plate(_) | .Item(_) => "width,depth",
+        .Pitched(_) => "thickness,rise,overhang",
+        .Member(_) => "dx,dy",
+        .Stair(_) => "width,going",
+        .Level(_) => "height",
+    }
+}
+
+pub fn Building.relation_of(b: Building, kind: str, items: [u64], axis: str, value: str) -> Relation fails { ParamError } {
+    if items.len() == 0 { fail .Invalid { message: "select the elements first" } }
+    let ids: Vec<u64> = [id for id in items]
+    let out = Relation { kind: kind.clone(), items: [], axis: axis.clone(), value: value.clone() }
+    let .Some(first) = b.element(ids[0]) else { fail .Invalid { message: "element ${ids[0]} is gone" } }
+    if kind == "same" {
+        if value == "" { out.value = param_same_fields(first) }
+        out.items = move ids
+        return out
+    }
+    let along_x = if axis == "" {
+        if ids.len() < 2 || first is .Opening(_) { true } else { param_spread(b, ids.view_of())? }
+    } else {
+        !axis.ends_with("y")
+    }
+    out.axis = if along_x { "x" } else { "y" }
+    let spots: Vec<ParamSpot> = []
+    for id in ids { spots.push(param_spot(b, id, along_x)?) }
+    match kind {
+        "equal" => spots.sort_by { p, q => p.mid.cmp(q.mid) },
+        "centre" => {
+            if spots.len() == 3 && spots[1].mid > spots[2].mid {
+                let held = spots[1]
+                spots[1] = spots[2]
+                spots[2] = held
+            }
+        },
+        "align" => {
+            if spots.len() != 2 { fail .Invalid { message: "align takes two elements" } }
+            if value == "" {
+                let low = (spots[0].low - spots[1].low).abs()
+                let mid = (spots[0].mid - spots[1].mid).abs()
+                let high = (spots[0].high - spots[1].high).abs()
+                out.value = if mid <= low && mid <= high { "center" } else if low <= high { "left" } else { "right" }
+            }
+        },
+        "distance" => {
+            if spots.len() != 2 { fail .Invalid { message: "distance takes two elements" } }
+            let before = spots[0].mid < spots[1].mid
+            if before { out.axis = if along_x { "-x" } else { "-y" } }
+            if value == "" {
+                let gap = if before { spots[1].low - spots[0].high } else { spots[0].low - spots[1].high }
+                out.value = "$gap"
+            }
+        },
+        "mirror" => {
+            if spots.len() != 2 { fail .Invalid { message: "symmetry takes two elements" } }
+            if value == "" { out.value = "${(spots[0].mid + spots[1].mid) / 2}" }
+        },
+        _ => fail .Invalid { message: "unknown relation $kind" },
+    }
+    out.items = [spot.id for spot in spots]
+    out
+}
+
+pub fn Building.drives(b: Building, id: u64, field: str) -> str {
+    let .Some(table) = b.parametric else { return "" }
+    let d = Driver.build(table.clone(), b)
+    let at = FieldRef { id, field: field.clone() }
+    if !d.drives(at) { return "" }
+    param_display(b, d.text_of(at))
+}
+
+pub fn param_is_constant(text: str) -> bool {
+    let parsed = try param_parse(text)
+    if parsed is .Ok(formula) { formula.refs.is_empty() } else { false }
+}
+
+pub fn param_field_integer(q: Quantity, field: str) -> Option<i64> { param_integer(q, field) }

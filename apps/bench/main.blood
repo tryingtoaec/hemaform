@@ -1,0 +1,166 @@
+namespace bench
+
+priv const FILES: [str; 5] = [
+    "pkg/hemaform/compute/graph_bench.blood",
+    "pkg/hemaform/architecture/building_bench.blood",
+    "pkg/hemaform/render/view_bench.blood",
+    "apps/studio/studio_bench.blood",
+    "apps/hf/assistant_bench.blood",
+]
+
+@derive(std.Json)
+priv struct Row { name: str, median_ns: f64, allocs: f64, buffer_copies: f64, insts: Option<f64> }
+
+@derive(std.Json)
+priv struct Report { rows: Vec<Row> }
+
+priv fn budget(name: str) -> Option<(u64, bool)> {
+    for i in 0..BUDGETS.len() {
+        if BUDGETS[i].name == name { return .Some((BUDGETS[i].us, BUDGETS[i].still)) }
+    }
+    .None
+}
+
+priv fn milli(value: f64) -> str {
+    let thousandths = (value * 1000.0).round().to_u64()
+    let part = thousandths % 1000
+    let pad = if part < 10 { "00" } else if part < 100 { "0" } else { "" }
+    "${thousandths / 1000}.$pad$part"
+}
+
+priv fn column(mut line: str, text: str, width: u64) {
+    line.push(text)
+    for _ in text.len()..width { line.push(" ") }
+}
+
+priv fn table(rows: [Row]) -> (str, u64, u64) {
+    let out = ""
+    let over = 0u64
+    let moved = 0u64
+    column(mut out, "benchmark", 34)
+    column(mut out, "target ms", 11)
+    column(mut out, "now ms", 11)
+    column(mut out, "headroom", 10)
+    out.push("allocs\n")
+    for row in rows {
+        let dot = 0u64
+        for i in 0..row.name.len() { if row.name.byte(i) == 46 { dot = i + 1 } }
+        let short = row.name[dot..row.name.len()]
+        let name = std.text.strip_prefix(short, "bench_") ?? short
+        column(mut out, name, 34)
+        let ns = row.median_ns
+        if budget(name) is .Some((us, still)) {
+            let target = us.to_f64() * 1000.0
+            column(mut out, milli(us.to_f64() / 1000.0), 11)
+            column(mut out, milli(ns / 1000000.0), 11)
+            column(mut out, "${milli(target / std.num.max(ns, 1.0))}x", 10)
+            out.push("${row.allocs.to_u64()}")
+            if ns > target { over += 1; out.push("  OVER") }
+            if still && row.allocs >= 1.0 { moved += 1; out.push("  ALLOCATES") }
+        } else {
+            column(mut out, "-", 11)
+            column(mut out, milli(ns / 1000000.0), 11)
+            column(mut out, "-", 10)
+            out.push("${row.allocs.to_u64()}  NO BUDGET")
+        }
+        out.push("\n")
+    }
+    (move out, over, moved)
+}
+
+priv fn regressions(before: [Row], after: [Row]) -> (str, u64) {
+    let out = ""
+    let count = 0u64
+    let slots: Map<str, u64> = Map.new()
+    for i in 0..before.len() { slots.insert(before[i].name.clone(), i) }
+    for i in 0..after.len() {
+        if slots.contains(after[i].name) {
+            let at = slots.get(after[i].name) ?? 0
+            let insts = if after[i].insts is .Some(now) && before[at].insts is .Some(old) { now > old * 1.03 + 100.0 } else { false }
+            let allocs = after[i].allocs > before[at].allocs * 1.02 + 1.0
+            let copies = after[i].buffer_copies > before[at].buffer_copies * 1.01 + 0.5
+            if insts || allocs || copies {
+                count += 1
+                out.push("REGRESSION ${after[i].name}:")
+                if insts { out.push(" instructions") }
+                if allocs { out.push(" allocations") }
+                if copies { out.push(" copies") }
+                out.push("\n")
+            }
+        }
+    }
+    (move out, count)
+}
+
+priv fn saved_rows(path: str) -> Option<Vec<Row>> needs { std.sys.Fs } {
+    try {
+        let report = std.json.decode<Report>(std.sys.Fs.read_text(path)?)?
+        .Some(report.rows.clone())
+    } catch {
+        std.sys.IoError { .. } | std.json.Bad { .. } | std.Malformed {} => .None,
+    }
+}
+
+priv fn microbenches(save: str, filter: str) -> i32 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.NotFound } {
+    let command = std.sys.command("blood")
+    for part in ["bench", "--hw", "--samples", "1", "--warmup-ms", "1", "--min-ms", "3", "--save"] { std.sys.arg(mut command, part) }
+    std.sys.arg(mut command, save)
+    if filter != "" { std.sys.arg(mut command, "-k"); std.sys.arg(mut command, filter) }
+    for file in FILES { std.sys.arg(mut command, file) }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .Inherit
+    let child = std.sys.spawn_io(command, options)?
+    let output = std.bytes.Bytes.new()
+    try {
+        child.close_stdin()
+        while child.read_stdout_some(mut output)? > 0 {}
+    } catch { std.sys.IoError { .. } => () }
+    let status = child.wait()?
+    let code = match status {
+        std.sys.Exit.Code { code } => code.to_i32(),
+        _ => 1i32,
+    }
+    if code != 0 {
+        try { std.sys.Stdio.write_out(output.to_str()?)? } catch { std.sys.IoError { .. } | std.Malformed {} => () }
+    }
+    code
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let args = std.os.args()
+    let save = "bench.json"
+    let compare = ""
+    let filter = ""
+    let at = 0u64
+    while at + 1 < args.len() {
+        if args[at] == "--save" { save = args[at + 1].clone() }
+        else if args[at] == "--compare" { compare = args[at + 1].clone() }
+        else if args[at] == "-k" { filter = args[at + 1].clone() }
+        at += 2
+    }
+    let cleared = try { std.sys.Fs.write_durable(save, "", .Stable)?; true } catch { std.sys.IoError { .. } => false }
+    if !cleared { std.sys.Stdio.eprintln("Cannot write the report"); return 1 }
+    let code = try { microbenches(save, filter)? } catch {
+        std.sys.IoError { .. } | std.NotFound {} => { std.sys.Stdio.eprintln("Cannot run blood bench"); return 1 },
+    }
+    if code != 0 { return code.to_u8() }
+    let .Some(rows) = saved_rows(save) else { std.sys.Stdio.eprintln("No benchmark report"); return 1 }
+    let report = Report { rows: move rows }
+    let changed = 0u64
+    let changes = ""
+    if compare != "" {
+        let .Some(before) = saved_rows(compare) else { std.sys.Stdio.eprintln("Cannot read the baseline"); return 1 }
+        let (text, count) = regressions(before.view_of(), report.rows.view_of())
+        changes = move text
+        changed = count
+    }
+    provide { std.tasks.PoolTasks, trace.Gpu } {
+        fixtures(mut report.rows, filter)
+    }
+    let (text, over, moved) = table(report.rows.view_of())
+    text.push(changes)
+    text.push("${report.rows.len()} benchmarks, $over over budget, $moved allocating on a still path\n")
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => return 1 }
+    if changed > 0 { 2 } else if moved > 0 { 1 } else { 0 }
+}

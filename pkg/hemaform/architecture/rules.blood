@@ -1,0 +1,480 @@
+namespace hemaform
+
+priv const RULE_PROBE: f64 = 120.0
+priv const RULE_HABITABLE: str = "living|bed|kitchen|dining|office|study"
+
+pub const RULES_NOTE: str = "Example rules to edit. This is not a legal code check."
+
+@derive(std.Json, Eq)
+pub struct Rule {
+    name: str,
+    check: str,
+    @std.Json(omit_empty)
+    room: str = "",
+    @std.Json(omit_empty)
+    min: str = "",
+    @std.Json(omit_empty)
+    max: str = "",
+    severity: str = "required",
+}
+
+@derive(std.Json)
+pub struct RuleSet { name: str, note: str = "", rules: Vec<Rule> }
+
+pub struct RuleCheck { name: str, title: str, unit: str }
+
+pub const RULE_CHECKS: [RuleCheck; 9] = [
+    RuleCheck { name: "room_width", title: "Room width", unit: "mm" },
+    RuleCheck { name: "room_area", title: "Room area", unit: "m2" },
+    RuleCheck { name: "door_width", title: "Door width", unit: "mm" },
+    RuleCheck { name: "window_ratio", title: "Window to floor", unit: "%" },
+    RuleCheck { name: "stair_comfort", title: "Stair comfort 2R+G", unit: "mm" },
+    RuleCheck { name: "stair_riser", title: "Stair riser", unit: "mm" },
+    RuleCheck { name: "stair_going", title: "Stair going", unit: "mm" },
+    RuleCheck { name: "headroom", title: "Headroom", unit: "mm" },
+    RuleCheck { name: "setback", title: "Setback", unit: "mm" },
+]
+
+pub struct Finding {
+    rule: u64,
+    name: str,
+    required: bool,
+    level: u64,
+    id: u64 = 0,
+    x: i64,
+    y: i64,
+    measured: f64,
+    limit: f64,
+    message: str,
+    hint: str = "",
+    fix: Vec<FieldWrite> = [],
+}
+
+@derive(Copy)
+priv struct RuleLimits { low: Option<f64> = .None, high: Option<f64> = .None }
+
+priv struct RuleRoom { level: u64, name: str, slug: str, shape: RoomRegion }
+
+pub fn example_rules() -> Vec<Rule> {
+    [
+        Rule { name: "Corridor width", check: "room_width", room: "hall|corridor|passage", min: "1000" },
+        Rule { name: "Door width", check: "door_width", min: "800" },
+        Rule { name: "Bedroom area", check: "room_area", room: "bed", min: "8", severity: "advice" },
+        Rule { name: "Living room area", check: "room_area", room: "living", min: "14", severity: "advice" },
+        Rule { name: "Daylight", check: "window_ratio", min: "10", severity: "advice" },
+        Rule { name: "Stair comfort", check: "stair_comfort", min: "600", max: "650", severity: "advice" },
+        Rule { name: "Stair riser", check: "stair_riser", max: "190" },
+        Rule { name: "Stair going", check: "stair_going", min: "250" },
+        Rule { name: "Headroom", check: "headroom", min: "2300" },
+        Rule { name: "Setback", check: "setback", min: "3000", severity: "advice" },
+    ]
+}
+
+priv fn rule_matches(filter: str, slug: str) -> bool {
+    if filter == "" { return true }
+    for part in filter.split("|") {
+        let wanted = param_slug(part)
+        if !wanted.is_empty() && slug.contains(wanted) { return true }
+    }
+    false
+}
+
+priv fn rule_number(mut d: Driver, b: Building, text: str, unit: str) -> Option<f64> fails { ParamError } {
+    if text.trim() == "" { return .None }
+    let value = d.formula(b, param_canonical(b, text)?)?
+    let number: f64 = match value {
+        .Distance(v) => if unit == "mm" { v.um.to_f64() / 1000.0 } else { fail .Invalid { message: "expected ${unit}, got a length" } },
+        .Surface(v) => if unit == "m2" { v.um2.to_f64() / 1000000000000.0 } else { fail .Invalid { message: "expected ${unit}, got an area" } },
+        .Number(v) => v.to_f64() / 1000000.0,
+        .Angle(_) | .Flag(_) => fail .Invalid { message: "expected a number" },
+    }
+    .Some(number)
+}
+
+priv fn rule_unit(check: str) -> str {
+    for known in RULE_CHECKS { if known.name == check { return known.unit.clone() } }
+    ""
+}
+
+priv fn rule_outside(limits: RuleLimits, value: f64) -> Option<(f64, bool)> {
+    if limits.low is .Some(low) && value < low - 0.0005 { return .Some((low, true)) }
+    if limits.high is .Some(high) && value > high + 0.0005 { return .Some((high, false)) }
+    .None
+}
+
+priv fn rule_text(unit: str, value: f64) -> str {
+    if unit == "%" { return "${param_amount((value * 10.0).round() / 10.0)}%" }
+    if unit == "m2" { return "${param_amount((value * 100.0).round() / 100.0)} m2" }
+    "${value.round().to_i64()} mm"
+}
+
+priv fn rule_finding(rule: Rule, index: u64, unit: str, limit: f64, short: bool, value: f64, level: u64, id: u64, x: f64, y: f64, subject: str) -> Finding {
+    let side = if short { "below" } else { "above" }
+    Finding {
+        rule: index, name: rule.name.clone(), required: rule.severity != "advice", level, id,
+        x: x.round().to_i64(), y: y.round().to_i64(), measured: value, limit,
+        message: "$subject: ${rule_text(unit, value)}, $side ${rule_text(unit, limit)}",
+    }
+}
+
+priv fn rule_rooms(b: Building) -> Vec<RuleRoom> {
+    let out: Vec<RuleRoom> = []
+    for level in b.levels {
+        for shape in move room_regions(b, level.id) {
+            let name = room_name(b, level.id, shape)
+            let slug = param_slug(name)
+            out.push(RuleRoom { level: level.id, name: move name, slug: move slug, shape: move shape })
+        }
+    }
+    out
+}
+
+priv fn rule_extent(ring: [P2]) -> [f64; 4] {
+    let out: [f64; 4] = [f64.MAX, f64.MAX, f64.MIN, f64.MIN]
+    for p in ring {
+        out[0] = out[0].min(p.x)
+        out[1] = out[1].min(p.y)
+        out[2] = out[2].max(p.x)
+        out[3] = out[3].max(p.y)
+    }
+    out
+}
+
+priv struct RuleOpening { level: u64, x: f64, y: f64, nx: f64, ny: f64, half: f64 }
+
+priv fn rule_opening(b: Building, a: Aperture) -> Option<RuleOpening> {
+    let centre = a.offset.to_f64() + a.width.to_f64() * 0.5
+    for w in b.walls {
+        if w.id != a.host { continue }
+        let half = w.thickness.to_f64() * 0.5
+        return .Some(if w.vertical {
+            RuleOpening { level: w.level, x: w.x.to_f64() + half, y: w.y.to_f64() + centre, nx: 1.0, ny: 0.0, half }
+        } else {
+            RuleOpening { level: w.level, x: w.x.to_f64() + centre, y: w.y.to_f64() + half, nx: 0.0, ny: 1.0, half }
+        })
+    }
+    if b.angled is .Some(walls) {
+        for w in walls {
+            if w.id != a.host { continue }
+            let length = w.length()
+            if length <= 0.0 { return .None }
+            let ux = (w.x2 - w.x).to_f64() / length
+            let uy = (w.y2 - w.y).to_f64() / length
+            return .Some(RuleOpening { level: w.level, x: w.x.to_f64() + ux * centre, y: w.y.to_f64() + uy * centre, nx: -uy, ny: ux, half: w.thickness.to_f64() * 0.5 })
+        }
+    }
+    .None
+}
+
+priv fn rule_segment(p: P2, a: P2, b: P2) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let along = dx * dx + dy * dy
+    let t = if along > 0.0 { (((p.x - a.x) * dx + (p.y - a.y) * dy) / along).clamp(0.0, 1.0) } else { 0.0 }
+    let ex = a.x + dx * t - p.x
+    let ey = a.y + dy * t - p.y
+    (ex * ex + ey * ey).sqrt()
+}
+
+priv fn rule_storey_clear(b: Building, level: Level) -> (i64, bool) {
+    let clear = level.height
+    let limited = false
+    for above in b.levels {
+        if above.elevation <= level.elevation { continue }
+        for plate in b.plates {
+            if plate.level != above.id || plate.roof { continue }
+            let under = above.elevation - plate.thickness - level.elevation
+            if under < clear { clear = under; limited = true }
+        }
+    }
+    (clear, limited)
+}
+
+priv fn rule_rank(required: bool) -> u64 { if required { 0 } else { 1 } }
+
+priv fn rule_one(b: Building, mut d: Driver, rule: Rule, index: u64, rooms: [RuleRoom], mut out: Vec<Finding>) -> () fails { ParamError } {
+    let unit = rule_unit(rule.check)
+    if unit == "" { fail .Invalid { message: "unknown check ${rule.check}" } }
+    let limits = RuleLimits { low: rule_number(mut d, b, rule.min, unit)?, high: rule_number(mut d, b, rule.max, unit)? }
+    if limits.low is .None && limits.high is .None && rule.check != "setback" { return }
+    match rule.check {
+        "room_width" | "room_area" => {
+            for room in rooms {
+                if room.name == "" && rule.room != "" { continue }
+                if !rule_matches(rule.room, room.slug) { continue }
+                let r = rule_extent(room.shape.outline[0].view_of())
+                let value = if rule.check == "room_area" { room.shape.area.to_f64() / 1000000.0 } else { (r[2] - r[0]).min(r[3] - r[1]) }
+                if rule_outside(limits, value) is .Some((limit, short)) {
+                    let subject = if room.name == "" { "Unnamed room" } else { room.name.clone() }
+                    let found = rule_finding(rule, index, unit, limit, short, value, room.level, 0, room.shape.label.x, room.shape.label.y, subject)
+                    found.hint = "Move a wall or edit the parameter that sizes this room"
+                    out.push(move found)
+                }
+            }
+        },
+        "door_width" => {
+            for a in b.openings {
+                if a.sill != 0 { continue }
+                let value = a.width.to_f64()
+                if rule_outside(limits, value) is .Some((limit, short)) && rule_opening(b, a) is .Some(at) {
+                    let found = rule_finding(rule, index, unit, limit, short, value, at.level, a.id, at.x, at.y, "Door ${a.id}")
+                    let width = limit.round().to_i64()
+                    found.hint = "Set the width to $width mm"
+                    found.fix = [FieldWrite { at: FieldRef { id: a.id, field: "width" }, value: width, was: a.width }]
+                    out.push(move found)
+                }
+            }
+        },
+        "window_ratio" => {
+            let filter = if rule.room == "" { RULE_HABITABLE } else { rule.room.clone() }
+            let openings: Vec<(u64, RuleOpening)> = []
+            for i in 0..b.openings.len() {
+                let a = b.openings[i]
+                if a.sill == 0 && !a.sliding() { continue }
+                if rule_opening(b, a) is .Some(at) { openings.push((i, at)) }
+            }
+            for room in rooms {
+                if room.name == "" || !rule_matches(filter, room.slug) { continue }
+                let glass: f64 = 0.0
+                let widest: Option<u64> = .None
+                for (i, at) in openings {
+                    if at.level != room.level { continue }
+                    let step = at.half + RULE_PROBE
+                    let one = P2 { x: at.x + at.nx * step, y: at.y + at.ny * step }
+                    let two = P2 { x: at.x - at.nx * step, y: at.y - at.ny * step }
+                    if !rings_contain(room.shape.outline.view_of(), one) && !rings_contain(room.shape.outline.view_of(), two) { continue }
+                    let a = b.openings[i]
+                    glass += a.width.to_f64() * a.height.to_f64()
+                    if widest is .None || (widest is .Some(k) && b.openings[k].width < a.width) { widest = .Some(i) }
+                }
+                let value = glass * 100.0 / room.shape.area.to_f64()
+                if rule_outside(limits, value) is .Some((limit, short)) {
+                    let id: u64 = if widest is .Some(k) { b.openings[k].id } else { 0 }
+                    let found = rule_finding(rule, index, unit, limit, short, value, room.level, id, room.shape.label.x, room.shape.label.y, room.name)
+                    if short && widest is .Some(k) {
+                        let a = b.openings[k]
+                        let missing = limit / 100.0 * room.shape.area.to_f64() - glass
+                        let width = a.width + (missing / a.height.to_f64() / 50.0).ceil().to_i64() * 50
+                        found.hint = "Widen window ${a.id} to $width mm"
+                        found.fix = [FieldWrite { at: FieldRef { id: a.id, field: "width" }, value: width, was: a.width }]
+                    } else {
+                        found.hint = if short { "Add a window to an outside wall of this room" } else { "Reduce the glazing" }
+                    }
+                    out.push(move found)
+                }
+            }
+        },
+        "stair_comfort" | "stair_riser" | "stair_going" => {
+            if b.stairs is .Some(stairs) {
+                for s in stairs {
+                    let low: i64 = 0
+                    let high: i64 = 0
+                    for level in b.levels {
+                        if level.id == s.level { low = level.elevation }
+                        if level.id == s.upper { high = level.elevation }
+                    }
+                    if s.risers <= 0 || high <= low { continue }
+                    let riser = (high - low).to_f64() / s.risers.to_f64()
+                    let value = match rule.check {
+                        "stair_riser" => riser,
+                        "stair_going" => s.going.to_f64(),
+                        _ => 2.0 * riser + s.going.to_f64(),
+                    }
+                    if rule_outside(limits, value) is .Some((limit, short)) {
+                        let found = rule_finding(rule, index, unit, limit, short, value, s.level, s.id, s.x.to_f64() + s.width.to_f64() * 0.5, s.y.to_f64(), "Stair ${s.id}")
+                        if rule.check == "stair_riser" && !short && limit > 0.0 {
+                            let risers = ((high - low).to_f64() / limit).ceil().to_i64()
+                            found.hint = "Use $risers risers"
+                            found.fix = [FieldWrite { at: FieldRef { id: s.id, field: "risers" }, value: risers, was: s.risers }]
+                        } else if rule.check != "stair_riser" {
+                            let going = if rule.check == "stair_going" { limit } else { (limit - 2.0 * riser).ceil() }
+                            let next = going.round().to_i64()
+                            found.hint = "Set the going to $next mm"
+                            found.fix = [FieldWrite { at: FieldRef { id: s.id, field: "going" }, value: next, was: s.going }]
+                        }
+                        out.push(move found)
+                    }
+                }
+            }
+        },
+        "headroom" => {
+            for level in b.levels {
+                let used = false
+                let cx: f64 = 0.0
+                let cy: f64 = 0.0
+                for room in rooms {
+                    if room.level != level.id || used { continue }
+                    used = true
+                    cx = room.shape.label.x
+                    cy = room.shape.label.y
+                }
+                if used {
+                    let (clear, under_slab) = rule_storey_clear(b, level)
+                    if rule_outside(limits, clear.to_f64()) is .Some((limit, short)) {
+                        let found = rule_finding(rule, index, unit, limit, short, clear.to_f64(), level.id, level.id, cx, cy, "Level ${level.id} clear height")
+                        if short && !under_slab {
+                            let height = limit.round().to_i64()
+                            found.hint = "Raise the level height to $height mm"
+                            found.fix = [FieldWrite { at: FieldRef { id: level.id, field: "height" }, value: height, was: level.height }]
+                        } else {
+                            found.hint = "Raise the level above"
+                        }
+                        out.push(move found)
+                    }
+                }
+                if b.members is .Some(parts) {
+                    for m in parts {
+                        if m.level != level.id || m.kind != "beam" { continue }
+                        let under = (m.z - level.elevation).to_f64()
+                        if under <= 0.0 || limits.low is .None { continue }
+                        if rule_outside(limits, under) is .Some((limit, short)) && short {
+                            let found = rule_finding(rule, index, unit, limit, short, under, level.id, m.id, m.x.to_f64() + m.dx.to_f64() * 0.5, m.y.to_f64() + m.dy.to_f64() * 0.5, "Beam ${m.id}")
+                            found.hint = "Raise the beam or make it shallower"
+                            out.push(move found)
+                        }
+                    }
+                }
+            }
+        },
+        "setback" => {
+            let .Some(terrain) = b.terrain else { return }
+            if terrain.boundary.len() < 3 { return }
+            let ring: Vec<P2> = [P2 { x: p.x.to_f64(), y: p.y.to_f64() } for p in terrain.boundary]
+            let floor = limits.low ?? terrain.setback.to_f64()
+            if floor <= 0.0 { return }
+            let bounds: Vec<Vec<P2>> = [ring.clone()]
+            let cursor: u64 = 0
+            for p in b.placed() {
+                let outer = p.element is .Wall(_) || p.element is .Angled(_)
+                if !outer { continue }
+                let id = p.element.id()
+                let worst = f64.MAX
+                let at = P2 { x: 0.0, y: 0.0 }
+                for point in b.ring_of(p.element, mut cursor) {
+                    let near = f64.MAX
+                    for i in 0..ring.len() { near = near.min(rule_segment(point, ring[i], ring[(i + 1) % ring.len()])) }
+                    if !rings_contain(bounds.view_of(), point) { near = -near }
+                    if near < worst { worst = near; at = point }
+                }
+                if worst < floor - 0.5 {
+                    let level = b.level_of(id) ?? 0
+                    let found = rule_finding(rule, index, unit, floor, true, worst, level, id, at.x, at.y, "Wall $id setback")
+                    found.hint = "Move the wall away from the boundary"
+                    out.push(move found)
+                }
+            }
+        },
+        _ => fail .Invalid { message: "unknown check ${rule.check}" },
+    }
+}
+
+pub fn Building.findings(b: Building, rules: [Rule]) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    if rules.len() == 0 { return out }
+    let d = Driver.build(b.table(), b)
+    let rooms: Vec<RuleRoom> = []
+    for rule in rules {
+        if rule.check == "room_width" || rule.check == "room_area" || rule.check == "window_ratio" || rule.check == "headroom" {
+            rooms = rule_rooms(b)
+            break
+        }
+    }
+    for i in 0..rules.len() {
+        let done = try rule_one(b, mut d, rules[i], i, rooms.view_of(), mut out)
+        if done is .Err(e) {
+            out.push(Finding { rule: i, name: rules[i].name.clone(), required: false, level: 0, x: 0, y: 0, measured: 0.0, limit: 0.0, message: "${rules[i].name}: rule not checked, ${param_message(e)}" })
+        }
+    }
+    out.sort_by { a, c => rule_rank(a.required).cmp(rule_rank(c.required)) }
+    out
+}
+
+pub fn Building.check_rules(b: Building) -> Vec<Finding> {
+    let .Some(table) = b.parametric else { return [] }
+    b.findings(table.rules.view_of())
+}
+
+@derive(Copy, Eq)
+pub struct Takeoff {
+    floor_area: i64 = 0,
+    room_area: i64 = 0,
+    roof_area: i64 = 0,
+    wall_length: i64 = 0,
+    wall_area: i64 = 0,
+    window_area: i64 = 0,
+    doors: i64 = 0,
+    windows: i64 = 0,
+}
+
+pub fn Building.takeoff(b: Building) -> Takeoff {
+    let out = Takeoff {}
+    let heights: Map<u64, i64> = Map.new()
+    for level in b.levels {
+        heights.insert(level.id, level.height)
+        for shape in room_regions(b, level.id) { out.room_area += shape.area }
+    }
+    for p in b.plates {
+        if p.roof { out.roof_area += p.width * p.depth } else { out.floor_area += p.width * p.depth }
+    }
+    if b.outlines is .Some(plates) {
+        for p in plates {
+            let area = (ring_area_twice(p.points.view_of()) / 2).abs()
+            if p.roof { out.roof_area += area } else { out.floor_area += area }
+        }
+    }
+    if b.pitched is .Some(roofs) { for r in roofs { out.roof_area += r.width * r.depth } }
+    for w in b.walls {
+        out.wall_length += w.span
+        out.wall_area += w.span * (heights.lookup(w.level) ?? 0)
+    }
+    if b.angled is .Some(walls) {
+        for w in walls {
+            let length = w.length().round().to_i64()
+            out.wall_length += length
+            out.wall_area += length * (heights.lookup(w.level) ?? 0)
+        }
+    }
+    for a in b.openings {
+        if a.void is .Some(_) { continue }
+        if a.sill == 0 { out.doors += 1 } else {
+            out.windows += 1
+            out.window_area += a.width * a.height
+        }
+    }
+    out
+}
+
+pub fn Building.variant_of(b: Building, name: str) -> Variant {
+    let table = b.table()
+    Variant { name: name.clone(), values: [Setting { name: p.name.clone(), text: p.text.clone() } for p in table.parameters] }
+}
+
+pub fn Parametric.with_variant(p: Parametric, variant: Variant) -> Parametric {
+    let next = p.clone()
+    for setting in variant.values {
+        if next.parameter_index(setting.name) is .Some(i) { next.parameters[i].text = setting.text.clone() }
+    }
+    next
+}
+
+pub struct VariantResult { name: str, takeoff: Takeoff, failing: u64, problem: str = "" }
+
+pub fn Building.compare_variants(b: Building) -> Vec<VariantResult> {
+    let table = b.table()
+    let out: Vec<VariantResult> = []
+    for variant in table.variants {
+        let copy = b.clone()
+        let done = try copy.retable(table.with_variant(variant))
+        match move done {
+            .Ok(_) => {
+                let problem = ""
+                try { let _ = copy.geometry()? } catch { _ => problem = "does not fit" }
+                let failing: u64 = 0
+                for finding in copy.check_rules() { if finding.required { failing += 1 } }
+                out.push(VariantResult { name: variant.name.clone(), takeoff: copy.takeoff(), failing, problem: move problem })
+            },
+            .Err(e) => out.push(VariantResult { name: variant.name.clone(), takeoff: Takeoff {}, failing: 0, problem: param_message(e) }),
+        }
+    }
+    out
+}

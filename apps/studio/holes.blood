@@ -1,0 +1,126 @@
+namespace studio
+
+priv const HOLE_CLOSE: i64 = 150
+priv const HOLE_SMALLEST: i64 = 100
+
+priv fn hole_ring(a: MeasurePoint, b: MeasurePoint) -> Vec<hemaform.OutlinePoint> {
+    let west = std.num.min(a.u, b.u)
+    let east = std.num.max(a.u, b.u)
+    let south = std.num.min(a.v, b.v)
+    let north = std.num.max(a.v, b.v)
+    if east - west < HOLE_SMALLEST || north - south < HOLE_SMALLEST { return [] }
+    [hemaform.OutlinePoint { x: west, y: south }, hemaform.OutlinePoint { x: east, y: south },
+        hemaform.OutlinePoint { x: east, y: north }, hemaform.OutlinePoint { x: west, y: north }]
+}
+
+priv fn outline_floats(points: [hemaform.OutlinePoint]) -> Vec<hemaform.P2> {
+    [hemaform.P2 { x: p.x.to_f64(), y: p.y.to_f64() } for p in points]
+}
+
+priv fn hole_host(b: hemaform.Building, level: u64, ring: [hemaform.OutlinePoint], roofs: bool) -> Option<hemaform.Element> {
+    let points = outline_floats(ring)
+    let found: Option<hemaform.Element> = .None
+    for p in b.placed() {
+        let outer: Vec<hemaform.P2> = match p.element {
+            .Plate(plate) => if plate.level == level && (roofs || !plate.roof) { hemaform.rect_ring(plate.x, plate.y, plate.width, plate.depth) } else { [] },
+            .Outline(plate) => if plate.level == level && (roofs || !plate.roof) { outline_floats(plate.points.view_of()) } else { [] },
+            _ => [],
+        }
+        if outer.is_empty() { continue }
+        let inside = true
+        for q in points {
+            if !hemaform.ring_contains(outer.view_of(), q) { inside = false }
+        }
+        if inside { found = .Some(p.element.clone()) }
+    }
+    found
+}
+
+priv fn cut_hole(mut s: Studio, move ring: Vec<hemaform.OutlinePoint>) -> () fails { hemaform.BuildingError } {
+    if ring.len() < 3 {
+        s.notice = "That hole is too small"
+        return
+    }
+    let _ = hemaform.convex_parts(ring.view_of())?
+    let .Some(element) = hole_host(s.building, s.cam.level, ring.view_of(), s.cam.roofs) else {
+        s.notice = "Draw the hole inside a slab or flat roof on this level"
+        return
+    }
+    let index = index_of(s.building, element.id())
+    let id = element.id()
+    let outlines = if s.building.outlines is .Some(plates) { plates.len() } else { 0 }
+    let (next, at) = match element.clone() {
+        .Plate(p) => {
+            let points = [hemaform.OutlinePoint { x: p.x, y: p.y }, hemaform.OutlinePoint { x: p.x + p.width, y: p.y },
+                hemaform.OutlinePoint { x: p.x + p.width, y: p.y + p.depth }, hemaform.OutlinePoint { x: p.x, y: p.y + p.depth }]
+            (hemaform.Element.Outline(hemaform.OutlinePlate { id: p.id, level: p.level, roof: p.roof, points: [q for q in points], thickness: p.thickness, holes: [move ring] }), outlines)
+        },
+        .Outline(p) => {
+            let plate = p.clone()
+            plate.holes.push(move ring)
+            (hemaform.Element.Outline(move plate), index)
+        },
+        _ => return,
+    }
+    commit(mut s, [hemaform.Placed { element, index }], [hemaform.Placed { element: next, index: at }], [], [id], "Hole cut")?
+}
+
+priv fn hole_click(mut s: Studio, point: MeasurePoint) -> () fails { hemaform.BuildingError } {
+    if !s.polygon {
+        let .Some(start) = first_point(mut s, point) else { return }
+        cut_hole(mut s, hole_ring(start, point))?
+        finish(mut s, s.notice.clone())
+        s.ghost.clear()
+        return
+    }
+    if s.anchor is .None { s.trail.clear() }
+    if s.trail.len() >= 3 && within(point, s.trail[0].u, s.trail[0].v, HOLE_CLOSE) {
+        let ring: Vec<hemaform.OutlinePoint> = [hemaform.OutlinePoint { x: p.u, y: p.v } for p in s.trail]
+        cut_hole(mut s, move ring)?
+        finish(mut s, s.notice.clone())
+        s.ghost.clear()
+        return
+    }
+    if !s.trail.is_empty() {
+        let last = s.trail[s.trail.len() - 1]
+        if last.u == point.u && last.v == point.v { return }
+    }
+    s.trail.push(point)
+    s.anchor = .Some(point)
+    s.tip = .None
+    s.notice = "Pick the next corner. Click the first one to close"
+}
+
+priv fn remove_holes(mut s: Studio, element: hemaform.Element) -> () fails { hemaform.BuildingError } {
+    let hemaform.Element.Outline { plate } = element.clone() else { return }
+    let solid = plate.clone()
+    solid.holes = []
+    swap_one(mut s, element.clone(), .Outline(move solid), "Holes filled")?
+}
+
+priv fn void_opening(s: Studio, host: u64, point: MeasurePoint) -> Option<hemaform.Aperture> fails { hemaform.BuildingError } {
+    let .Some((span, along)) = opening_run(s, host, point) else { return .None }
+    let width = s.kit.void_width
+    if width > span { fail .Opening }
+    .Some(hemaform.Aperture {
+        id: s.building.next_id()?,
+        host,
+        offset: std.num.clamp(along - width / 2, 0, span - width),
+        width,
+        sill: s.kit.void_sill,
+        height: s.kit.void_height,
+        swing: if s.kit.depth > 0 { .Some(door_positive(s, host, point)) } else { .None },
+        void: .Some(s.kit.depth),
+    })
+}
+
+priv fn niche_click(mut s: Studio, point: MeasurePoint) -> () fails { hemaform.BuildingError } {
+    let host = ghost_host(s, point)
+    let .Some(opening) = void_opening(s, host, point)? else {
+        s.notice = "Click a wall"
+        return
+    }
+    let index = s.building.openings.len()
+    create(mut s, .Opening(opening), index)?
+    s.notice = if s.kit.depth > 0 { "Niche added" } else { "Opening added" }
+}

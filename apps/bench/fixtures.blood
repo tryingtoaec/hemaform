@@ -1,0 +1,126 @@
+namespace bench
+
+priv const WIDTH: u64 = 960
+priv const HEIGHT: u64 = 540
+
+priv struct Probe { rows: Vec<Row>, filter: str, started: u64 = 0, allocs: u64 = 0, sink: u64 = 0 }
+
+priv fn Probe.wants(p: Probe, name: str) -> bool { p.filter == "" || name.contains(p.filter) }
+
+priv fn Probe.start(mut p: Probe) {
+    p.allocs = std.perf.heap_allocs()
+    p.started = std.perf.now_ns()
+}
+
+priv fn Probe.stop(mut p: Probe, name: str, runs: u64) {
+    let ns = (std.perf.now_ns() - p.started).to_f64() / runs.to_f64()
+    let allocs = (std.perf.heap_allocs() - p.allocs).to_f64() / runs.to_f64()
+    p.rows.push(Row { name: name.clone(), median_ns: ns, allocs, buffer_copies: 0.0, insts: .None })
+}
+
+priv fn fixtures(mut rows: Vec<Row>, filter: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, trace.Gpu } {
+    let probe = Probe { rows: [], filter: filter.clone() }
+    try {
+        for name in ["ladera", "umbral"] { opened(mut probe, name)? }
+        let text = std.sys.Fs.read_text("examples/umbral.json")?
+        let building = std.json.decode<hemaform.Building>(text)?
+        let scene = std.json.decode<hemaform.RenderScene>(std.sys.Fs.read_text("examples/umbral.scene.json")?)?
+        let (blocks, solids) = building.geometry()?
+        exports(mut probe, building, blocks.view_of(), solids.view_of(), scene)?
+        gpu(mut probe, building, blocks.view_of(), solids.view_of(), mut scene)?
+    } catch { _ => std.sys.Stdio.eprintln("A fixture benchmark failed") }
+    probe.sink.black_box()
+    for i in 0..probe.rows.len() { rows.push(Row { name: probe.rows[i].name.clone(), median_ns: probe.rows[i].median_ns, allocs: probe.rows[i].allocs, buffer_copies: 0.0, insts: .None }) }
+}
+
+priv fn opened(mut p: Probe, name: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed, hemaform.BuildingError } {
+    let label = "open_$name"
+    if !p.wants(label) { return }
+    let path = "examples/$name.json"
+    p.start()
+    for _ in 0..5u64 {
+        let building = std.json.decode<hemaform.Building>(std.sys.Fs.read_text(path)?)?
+        let (blocks, solids) = building.geometry()?
+        p.sink = p.sink.wrapping_add(blocks.len() + solids.len())
+    }
+    p.stop(label, 5)
+}
+
+priv fn exports(mut p: Probe, b: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], scene: hemaform.RenderScene) -> () needs { std.tasks.Tasks } fails { std.Malformed, hemaform.BuildingError } {
+    if p.wants("ifc_export_umbral") {
+        let timestamp = std.time.parse_rfc3339("2026-01-01T00:00:00Z") catch { _ => return }
+        p.start()
+        let text = hemaform.building_ifc(b, hemaform.IfcExport { key: "bench", timestamp })?
+        p.sink = p.sink.wrapping_add(text.len())
+        p.stop("ifc_export_umbral", 1)
+    }
+    if p.wants("glb_umbral") {
+        p.start()
+        let boxes = hemaform.render_boxes(b, blocks)
+        p.sink = p.sink.wrapping_add(hemaform.building_glb_solids(b, boxes.view_of(), solids).len())
+        p.stop("glb_umbral", 1)
+    }
+    if p.wants("index_build_umbral") {
+        p.start()
+        let tree = hemaform.prepare_solids(b, blocks, solids, scene, true)?
+        p.sink = p.sink.wrapping_add(tree.counts().0)
+        p.stop("index_build_umbral", 1)
+    }
+    if p.wants("cpu_render_umbral_320") || p.wants("cpu_render_tower_320") {
+        let tree = hemaform.prepare_solids(b, blocks, solids, scene, true)?
+        p.start()
+        p.sink = p.sink.wrapping_add(hemaform.draw_view(tree, scene, 320, 180, 1, false, 0)?.len())
+        p.stop("cpu_render_umbral_320", 1)
+        let tower = hemaform.tower_sample(1)
+        let above = hemaform.RenderScene {
+            eye: hemaform.RenderPoint { x: -30000, y: -40000, z: 45000 }, target: hemaform.RenderPoint { x: 20000, y: 12000, z: 30000 },
+            sun: hemaform.RenderPoint { x: -1, y: -2, z: 3 }, lens: 35, finishes: [], site: [], rails: [],
+        }
+        let (massed, shaped) = tower.geometry()?
+        let big = hemaform.prepare_solids(tower, massed.view_of(), shaped.view_of(), above, true)?
+        p.start()
+        p.sink = p.sink.wrapping_add(hemaform.draw_view(big, above, 320, 180, 1, false, 0)?.len())
+        p.stop("cpu_render_tower_320", 1)
+    }
+}
+
+priv fn gpu(mut p: Probe, b: hemaform.Building, blocks: [hemaform.Block], solids: [hemaform.Solid], mut scene: hemaform.RenderScene) -> () needs { std.sys.Stdio, trace.Gpu } fails { std.Malformed, hemaform.BuildingError, trace.TraceError } {
+    if !(p.wants("gpu_first_frame_umbral") || p.wants("gpu_moving_frame_umbral") || p.wants("gpu_refine_64_umbral") || p.wants("gpu_upload_after_edit_tower") || p.wants("gpu_export_tile_umbral")) { return }
+    let tree = hemaform.prepare_solids(b, blocks, solids, scene, true)?
+    p.start()
+    let opened: Option<trace.Tracer> = try { .Some(trace.Tracer.open()?) } catch { _ => .None }
+    let .Some(tracer) = move opened else {
+        std.sys.Stdio.eprintln("GPU benchmarks skipped: no adapter")
+        return
+    }
+    defer tracer.close()
+    tracer.load(tree)?
+    p.sink = p.sink.wrapping_add(tracer.view(scene, WIDTH, HEIGHT, 0, 1, false, 0)?.len())
+    p.stop("gpu_first_frame_umbral", 1)
+    p.start()
+    for i in 0..5u64 {
+        scene.eye.x += if i % 2 == 0 { 100 } else { -100 }
+        p.sink = p.sink.wrapping_add(tracer.view(scene, WIDTH, HEIGHT, 0, 1, false, 0)?.len())
+    }
+    p.stop("gpu_moving_frame_umbral", 5)
+    p.start()
+    for i in 0..8u64 { p.sink = p.sink.wrapping_add(tracer.view(scene, WIDTH, HEIGHT, i * 8, 8, false, 0)?.len()) }
+    p.stop("gpu_refine_64_umbral", 1)
+    p.start()
+    p.sink = p.sink.wrapping_add(tracer.draw_tile(scene, 3840, 2160, 1792, 896, 256, 256, 0, 4, false, 0)?.len())
+    p.stop("gpu_export_tile_umbral", 1)
+    let tower = hemaform.tower_sample(1)
+    let massing = hemaform.Massing {}
+    let massed: Vec<hemaform.Block> = []
+    let shaped: Vec<hemaform.Solid> = []
+    massing.update(tower, mut massed, mut shaped)?
+    let big = hemaform.prepare_solids(tower, massed.view_of(), shaped.view_of(), scene, true)?
+    tracer.load(big)?
+    p.sink = p.sink.wrapping_add(tracer.view(scene, WIDTH, HEIGHT, 0, 1, false, 0)?.len())
+    p.start()
+    tower.set(1002, "width", 1100)?
+    massing.update(tower, mut massed, mut shaped)?
+    let patch = hemaform.update_solids(mut big, tower, massed.view_of(), shaped.view_of(), scene, true)?
+    tracer.patch(big, patch)?
+    p.stop("gpu_upload_after_edit_tower", 1)
+}

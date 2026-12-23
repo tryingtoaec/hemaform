@@ -1,11 +1,24 @@
 namespace hemaform
 
+priv const MILLION: i64 = 1000000
+
 @derive(Copy, Eq)
 pub enum Quantity {
     Distance { value: Length },
     Surface { value: Area },
     Angle { value: i64 },
+    Number { value: i64 },
+    Flag { value: bool },
 }
+
+@derive(Copy, Eq)
+pub enum Operator { Div, Min, Max, Less, LessEqual, Greater, GreaterEqual, Equal, And, Or }
+
+@derive(Copy, Eq)
+pub enum Step { Negate, Absolute, Not, Floor, Ceil, Round }
+
+@derive(Copy, Eq)
+pub enum Measure { Length, Angle, Count, Number, Flag }
 
 @derive(Copy, Eq)
 pub enum Expr {
@@ -13,6 +26,10 @@ pub enum Expr {
     Add { a: u64, b: u64 },
     Sub { a: u64, b: u64 },
     Mul { a: u64, b: u64 },
+    Binary { op: Operator, a: u64, b: u64 },
+    Unary { step: Step, a: u64 },
+    Choose { when: u64, a: u64, b: u64 },
+    Cast { a: u64, to: Measure },
 }
 
 @derive(Copy, Eq)
@@ -23,7 +40,28 @@ pub enum GraphError {
     DuplicateId { id: u64 },
     MissingId { id: u64 },
     UnitMismatch { id: u64 },
+    Undefined { id: u64 },
     Cycle { path: Vec<u64> },
+}
+
+@derive(Copy, Eq)
+pub enum Fault {
+    Unit { id: u64 },
+    Undefined { id: u64 },
+    Range { id: u64 },
+    Unset { id: u64 },
+}
+
+@derive(Copy)
+priv struct Inputs { at: [u64; 3] = [0, 0, 0], count: u64 = 0 }
+
+priv fn inputs(expr: Expr) -> Inputs {
+    match expr {
+        .Literal(_) => Inputs {},
+        .Add { a, b } | .Sub { a, b } | .Mul { a, b } | .Binary { a, b, .. } => Inputs { at: [a, b, 0], count: 2 },
+        .Unary { a, .. } | .Cast { a, .. } => Inputs { at: [a, 0, 0], count: 1 },
+        .Choose { when, a, b } => Inputs { at: [when, a, b], count: 3 },
+    }
 }
 
 pub fn evaluate(nodes: [Node], target: u64) -> Quantity fails { GraphError, std.Overflow } {
@@ -40,21 +78,24 @@ pub fn evaluate(nodes: [Node], target: u64) -> Quantity fails { GraphError, std.
     loop {
         let at = path[path.len() - 1]
         let node = nodes[at]
-        let value = match node.expr {
-            .Literal(value) => value,
-            .Add { a, b } | .Sub { a, b } | .Mul { a, b } => {
-                let left = position(index, a)?
-                let .Some(x) = values[left] else {
-                    descend(nodes, mut path, mut active, left)?
-                    continue
-                }
-                let right = position(index, b)?
-                let .Some(y) = values[right] else {
-                    descend(nodes, mut path, mut active, right)?
-                    continue
-                }
-                apply(node, x, y)?
-            },
+        let wanted = inputs(node.expr)
+        let given: [Quantity; 3] = [.Flag(false), .Flag(false), .Flag(false)]
+        let waiting = false
+        for i in 0..wanted.count {
+            let next = position(index, wanted.at[i])?
+            let .Some(x) = values[next] else {
+                descend(nodes, mut path, mut active, next)?
+                waiting = true
+                break
+            }
+            given[i] = x
+        }
+        if waiting { continue }
+        let value = match compute(node, given) {
+            .Ok(found) => found,
+            .Err(.Unit { id }) | .Err(.Unset { id }) => fail .UnitMismatch { id },
+            .Err(.Undefined { id }) => fail .Undefined { id },
+            .Err(.Range { .. }) => fail std.Overflow {},
         }
         if at == root { return value }
         path.pop() ?? 0
@@ -95,15 +136,312 @@ priv fn descend(nodes: [Node], mut path: Vec<u64>, mut active: Vec<bool>, next: 
     path.push(next)
 }
 
-priv fn apply(node: Node, left: Quantity, right: Quantity) -> Quantity fails { GraphError, std.Overflow } {
-    match (node.expr, left, right) {
-        (.Add { .. }, .Distance(a), .Distance(b)) => .Distance(Length { um: a.um.checked_add(b.um)? }),
-        (.Add { .. }, .Surface(a), .Surface(b)) => .Surface(Area { um2: a.um2.checked_add(b.um2)? }),
-        (.Add { .. }, .Angle(a), .Angle(b)) => .Angle(a.checked_add(b)?),
-        (.Sub { .. }, .Distance(a), .Distance(b)) => .Distance(a.minus(b)?),
-        (.Sub { .. }, .Surface(a), .Surface(b)) => .Surface(a.minus(b)?),
-        (.Sub { .. }, .Angle(a), .Angle(b)) => .Angle(a.checked_sub(b)?),
-        (.Mul { .. }, .Distance(a), .Distance(b)) => .Surface(a.times(b)?),
-        _ => fail .UnitMismatch { id: node.id },
+priv fn ranged(value: f64, id: u64) -> Result<i64, Fault> {
+    if !(value.abs() < 9.0e18) { return .Err(.Range { id }) }
+    .Ok(value.round().to_i64())
+}
+
+priv fn scaled(x: i64, num: i64, den: i64, id: u64) -> Result<i64, Fault> {
+    if den == 0 { return .Err(.Undefined { id }) }
+    ranged(x.to_f64() * num.to_f64() / den.to_f64(), id)
+}
+
+priv fn summed(a: i64, b: i64, subtract: bool, id: u64) -> Result<i64, Fault> {
+    let done = try { Option.Some(if subtract { a.checked_sub(b)? } else { a.checked_add(b)? }) } catch { std.Overflow {} => .None }
+    if done is .Some(value) { .Ok(value) } else { .Err(.Range { id }) }
+}
+
+pub fn Quantity.as_measure(q: Quantity, to: Measure) -> Option<Quantity> {
+    match (to, q) {
+        (.Length, .Distance(_)) | (.Angle, .Angle(_)) | (.Number, .Number(_)) | (.Flag, .Flag(_)) => .Some(q),
+        (.Length, .Number(n)) => {
+            if !(n.to_f64().abs() < 9.0e15) { return .None }
+            .Some(.Distance(Length { um: (n.to_f64() / 1000.0).round().to_i64() }))
+        },
+        (.Angle, .Number(n)) => {
+            if !(n.to_f64().abs() < 9.0e15) { return .None }
+            .Some(.Angle((n.to_f64() / 10000.0).round().to_i64()))
+        },
+        (.Count, .Number(n)) => .Some(.Number(((n.to_f64() / 1000000.0).round().to_i64()) * MILLION)),
+        _ => .None,
     }
+}
+
+priv fn magnitude(q: Quantity) -> i64 {
+    match q {
+        .Distance(v) => v.um,
+        .Surface(v) => v.um2,
+        .Angle(v) | .Number(v) => v,
+        .Flag(v) => if v { 1 } else { 0 },
+    }
+}
+
+priv fn like(q: Quantity, value: i64) -> Quantity {
+    match q {
+        .Distance(_) => .Distance(Length { um: value }),
+        .Surface(_) => .Surface(Area { um2: value }),
+        .Angle(_) => .Angle(value),
+        .Number(_) => .Number(value),
+        .Flag(_) => .Flag(value != 0),
+    }
+}
+
+priv fn matched(a: Quantity, b: Quantity, id: u64) -> Result<(Quantity, Quantity), Fault> {
+    match (a, b) {
+        (.Distance(_), .Distance(_)) | (.Surface(_), .Surface(_)) | (.Angle(_), .Angle(_)) | (.Number(_), .Number(_)) => .Ok((a, b)),
+        (.Distance(_), .Number(_)) => if b.as_measure(.Length) is .Some(c) { .Ok((a, c)) } else { .Err(.Range { id }) },
+        (.Number(_), .Distance(_)) => if a.as_measure(.Length) is .Some(c) { .Ok((c, b)) } else { .Err(.Range { id }) },
+        (.Angle(_), .Number(_)) => if b.as_measure(.Angle) is .Some(c) { .Ok((a, c)) } else { .Err(.Range { id }) },
+        (.Number(_), .Angle(_)) => if a.as_measure(.Angle) is .Some(c) { .Ok((c, b)) } else { .Err(.Range { id }) },
+        _ => .Err(.Unit { id }),
+    }
+}
+
+priv fn multiplied(a: Quantity, b: Quantity, id: u64) -> Result<Quantity, Fault> {
+    let x = magnitude(a)
+    let y = magnitude(b)
+    match (a, b) {
+        (.Distance(_), .Distance(_)) => {
+            let done = try { Option.Some(x.checked_mul(y)?) } catch { std.Overflow {} => .None }
+            if done is .Some(area) { .Ok(.Surface(Area { um2: area })) } else { .Err(.Range { id }) }
+        },
+        (.Number(_), .Number(_)) | (.Distance(_), .Number(_)) | (.Angle(_), .Number(_)) | (.Surface(_), .Number(_)) => {
+            match scaled(x, y, MILLION, id) { .Ok(v) => .Ok(like(a, v)), .Err(e) => .Err(e) }
+        },
+        (.Number(_), .Distance(_)) | (.Number(_), .Angle(_)) | (.Number(_), .Surface(_)) => {
+            match scaled(y, x, MILLION, id) { .Ok(v) => .Ok(like(b, v)), .Err(e) => .Err(e) }
+        },
+        _ => .Err(.Unit { id }),
+    }
+}
+
+priv fn divided(a: Quantity, b: Quantity, id: u64) -> Result<Quantity, Fault> {
+    let x = magnitude(a)
+    let y = magnitude(b)
+    let (den, out): (i64, Quantity) = match (a, b) {
+        (.Distance(_), .Number(_)) | (.Angle(_), .Number(_)) | (.Surface(_), .Number(_)) | (.Number(_), .Number(_)) => (y, a),
+        (.Distance(_), .Distance(_)) | (.Angle(_), .Angle(_)) | (.Surface(_), .Surface(_)) => (y, .Number(0)),
+        (.Surface(_), .Distance(_)) => return match scaled(x, 1, y, id) { .Ok(v) => .Ok(.Distance(Length { um: v })), .Err(e) => .Err(e) },
+        _ => return .Err(.Unit { id }),
+    }
+    match scaled(x, MILLION, den, id) { .Ok(v) => .Ok(like(out, v)), .Err(e) => .Err(e) }
+}
+
+priv fn binary(op: Operator, a: Quantity, b: Quantity, id: u64) -> Result<Quantity, Fault> {
+    if op == .Div { return divided(a, b, id) }
+    if op == .And || op == .Or {
+        return match (a, b) {
+            (.Flag(x), .Flag(y)) => .Ok(.Flag(if op == .And { x && y } else { x || y })),
+            _ => .Err(.Unit { id }),
+        }
+    }
+    let (x, y) = if op == .Equal && a is .Flag(_) && b is .Flag(_) {
+        (a, b)
+    } else {
+        match matched(a, b, id) { .Ok(pair) => pair, .Err(e) => return .Err(e) }
+    }
+    let m = magnitude(x)
+    let n = magnitude(y)
+    .Ok(match op {
+        .Min => like(x, std.num.min(m, n)),
+        .Max => like(x, std.num.max(m, n)),
+        .Less => .Flag(m < n),
+        .LessEqual => .Flag(m <= n),
+        .Greater => .Flag(m > n),
+        .GreaterEqual => .Flag(m >= n),
+        .Equal => .Flag(m == n),
+        .Div | .And | .Or => return .Err(.Unit { id }),
+    })
+}
+
+priv fn unary(step: Step, a: Quantity, id: u64) -> Result<Quantity, Fault> {
+    if step == .Not {
+        return if a is .Flag(x) { .Ok(.Flag(!x)) } else { .Err(.Unit { id }) }
+    }
+    if a is .Flag(_) { return .Err(.Unit { id }) }
+    let value = magnitude(a)
+    if value == i64.MIN { return .Err(.Range { id }) }
+    let unit: i64 = match a { .Distance(_) => 1000, .Surface(_) => 1000000, .Angle(_) => 100, _ => MILLION }
+    let whole = value / unit
+    let rest = value % unit
+    let out: i64 = match step {
+        .Negate => -value,
+        .Absolute => value.abs(),
+        .Floor => (if rest < 0 { whole - 1 } else { whole }) * unit,
+        .Ceil => (if rest > 0 { whole + 1 } else { whole }) * unit,
+        .Round => (if rest * 2 >= unit { whole + 1 } else if rest * 2 <= -unit { whole - 1 } else { whole }) * unit,
+        .Not => 0,
+    }
+    .Ok(like(a, out))
+}
+
+priv fn compute(node: Node, given: [Quantity; 3]) -> Result<Quantity, Fault> {
+    let id = node.id
+    match node.expr {
+        .Literal(value) => .Ok(value),
+        .Add { .. } | .Sub { .. } => {
+            let (a, b) = match matched(given[0], given[1], id) { .Ok(pair) => pair, .Err(e) => return .Err(e) }
+            match summed(magnitude(a), magnitude(b), node.expr is .Sub { .. }, id) { .Ok(v) => .Ok(like(a, v)), .Err(e) => .Err(e) }
+        },
+        .Mul { .. } => multiplied(given[0], given[1], id),
+        .Binary { op, .. } => binary(op, given[0], given[1], id),
+        .Unary { step, .. } => unary(step, given[0], id),
+        .Choose { .. } => {
+            let .Flag(when) = given[0] else { return .Err(.Unit { id }) }
+            .Ok(if when { given[1] } else { given[2] })
+        },
+        .Cast { to, .. } => if given[0].as_measure(to) is .Some(value) { .Ok(value) } else { .Err(.Unit { id }) },
+    }
+}
+
+pub struct Graph {
+    nodes: Vec<Node> = [],
+    index: Map<u64, u64>,
+    values: Vec<Option<Quantity>> = [],
+    faults: Vec<Option<Fault>> = [],
+    users: Vec<Vec<u64>> = [],
+    order: Vec<u64> = [],
+    dirty: Vec<bool> = [],
+    pending: bool = false,
+    stale: bool = false,
+}
+
+pub fn Graph.new() -> Graph { Graph { index: Map.new() } }
+
+pub fn Graph.len(g: Graph) -> u64 { g.nodes.len() }
+
+pub fn Graph.put(mut g: Graph, node: Node) -> () fails { GraphError } {
+    let wanted = inputs(node.expr)
+    let from: [u64; 3] = [0, 0, 0]
+    for i in 0..wanted.count {
+        if wanted.at[i] == node.id { fail .Cycle { path: [node.id, node.id] } }
+        from[i] = position(g.index, wanted.at[i])?
+    }
+    let at: u64 = 0
+    if g.index.lookup(node.id) is .Some(found) {
+        at = found
+        if g.nodes[at].expr == node.expr { return }
+        if !g.users[at].is_empty() { graph_acyclic(g, at, from, wanted.count)? }
+        let old = inputs(g.nodes[at].expr)
+        for i in 0..old.count {
+            let source = position(g.index, old.at[i])?
+            for k in 0..g.users[source].len() {
+                if g.users[source][k] == at {
+                    let last = g.users[source].len() - 1
+                    g.users[source][k] = g.users[source][last]
+                    g.users[source].truncate(last)
+                    break
+                }
+            }
+        }
+        g.nodes[at] = node
+        if old.count != 0 || wanted.count != 0 { g.stale = true }
+    } else {
+        at = g.nodes.len()
+        g.index.insert(node.id, at)
+        g.nodes.push(node)
+        g.values.push(.None)
+        g.faults.push(.Some(.Unset { id: node.id }))
+        g.users.push([])
+        g.dirty.push(false)
+        if !g.stale { g.order.push(at) }
+    }
+    for i in 0..wanted.count { g.users[from[i]].push(at) }
+    g.dirty[at] = true
+    g.pending = true
+}
+
+priv fn graph_acyclic(g: Graph, target: u64, from: [u64; 3], count: u64) -> () fails { GraphError } {
+    let seen: Vec<bool> = [false for _ in 0..g.nodes.len()]
+    let path: Vec<u64> = []
+    let branch: Vec<u64> = []
+    for i in 0..count {
+        if seen[from[i]] { continue }
+        path.push(from[i])
+        branch.push(0)
+        seen[from[i]] = true
+        while !path.is_empty() {
+            let at = path[path.len() - 1]
+            if at == target {
+                let cycle: Vec<u64> = [g.nodes[target].id]
+                for step in path { cycle.push(g.nodes[step].id) }
+                fail .Cycle { path: cycle }
+            }
+            let below = inputs(g.nodes[at].expr)
+            let next = branch[branch.len() - 1]
+            if next >= below.count {
+                path.truncate(path.len() - 1)
+                branch.truncate(branch.len() - 1)
+                continue
+            }
+            branch[branch.len() - 1] = next + 1
+            let child = position(g.index, below.at[next])?
+            if seen[child] { continue }
+            seen[child] = true
+            path.push(child)
+            branch.push(0)
+        }
+    }
+}
+
+priv fn graph_order(mut g: Graph) {
+    let waiting: Vec<u64> = [inputs(node.expr).count for node in g.nodes]
+    g.order.clear()
+    for i in 0..g.nodes.len() {
+        if waiting[i] == 0 { g.order.push(i) }
+    }
+    let at: u64 = 0
+    while at < g.order.len() {
+        let done = g.order[at]
+        for k in 0..g.users[done].len() {
+            let user = g.users[done][k]
+            waiting[user] -= 1
+            if waiting[user] == 0 { g.order.push(user) }
+        }
+        at += 1
+    }
+    g.stale = false
+}
+
+pub fn Graph.settle(mut g: Graph) -> u64 {
+    if !g.pending { return 0 }
+    if g.stale { graph_order(mut g) }
+    let done: u64 = 0
+    for k in 0..g.order.len() {
+        let at = g.order[k]
+        if !g.dirty[at] { continue }
+        g.dirty[at] = false
+        done += 1
+        let node = g.nodes[at]
+        let wanted = inputs(node.expr)
+        let given: [Quantity; 3] = [.Flag(false), .Flag(false), .Flag(false)]
+        let fault: Option<Fault> = .None
+        for i in 0..wanted.count {
+            let source = g.index.lookup(wanted.at[i]) ?? at
+            if g.values[source] is .Some(x) { given[i] = x } else if fault is .None { fault = g.faults[source] }
+        }
+        let value: Option<Quantity> = .None
+        if fault is .None {
+            match compute(node, given) {
+                .Ok(found) => value = .Some(found),
+                .Err(e) => fault = .Some(e),
+            }
+        }
+        if value == g.values[at] && fault == g.faults[at] { continue }
+        g.values[at] = value
+        g.faults[at] = fault
+        for i in 0..g.users[at].len() { g.dirty[g.users[at][i]] = true }
+    }
+    g.pending = false
+    done
+}
+
+pub fn Graph.value(g: Graph, id: u64) -> Option<Quantity> {
+    let .Some(at) = g.index.lookup(id) else { return .None }
+    g.values[at]
+}
+
+pub fn Graph.fault(g: Graph, id: u64) -> Option<Fault> {
+    let .Some(at) = g.index.lookup(id) else { return .None }
+    g.faults[at]
 }

@@ -18,6 +18,8 @@ priv const GLEAM_PASS: u64 = 8
 priv const SETTLE_PASS: u64 = 9
 priv const CELLS: u64 = 524288
 priv const CELL_BYTES: u64 = 24
+priv const PATCH_GAP: u64 = 64
+priv const CACHE_SETTLED: u64 = 64
 priv const PIXEL_BYTES: u64 = 32
 priv const DENSE_BYTES: u64 = 64
 priv const LAMP_BYTES: u64 = 32
@@ -41,9 +43,9 @@ pub struct Tracer {
     priv adapter: u64,
     priv device: u64,
     priv queue: u64,
-    priv plain: Program,
-    priv shaped: Program,
-    priv full: bool,
+    priv code: Program,
+    priv spare: Program,
+    priv leafy: bool,
     priv scratch: u64,
     priv params: Slot,
     priv boxes: Slot,
@@ -70,7 +72,7 @@ pub struct Tracer {
 
 priv fn blank() -> Tracer {
     let none = Slot { handle: 0, size: 0 }
-    Tracer { instance: 0, adapter: 0, device: 0, queue: 0, plain: Program {}, shaped: Program {}, full: false, scratch: 0, params: none, boxes: none, nodes: none, accum: none, out: none, readback: none, tilts: none, lamps: none, guides: none, filtered: none, cells: none, stored: none, fresh: true, lit: 0, lamp_count: 0, node_count: 0, frame: 0, camera: [0.0f32; 16], look: 0, side: 0, sequence: 0 }
+    Tracer { instance: 0, adapter: 0, device: 0, queue: 0, code: Program {}, spare: Program {}, leafy: true, scratch: 0, params: none, boxes: none, nodes: none, accum: none, out: none, readback: none, tilts: none, lamps: none, guides: none, filtered: none, cells: none, stored: none, fresh: true, lit: 0, lamp_count: 0, node_count: 0, frame: 0, camera: [0.0f32; 16], look: 0, side: 0, sequence: 0 }
 }
 
 priv fn no_text() -> StringView { StringView { data: 0, length: 0 } }
@@ -107,20 +109,14 @@ priv fn connect(mut t: Tracer) needs { Gpu } fails { TraceError } {
     if t.queue == 0 { fail .Device }
 }
 
-priv fn program(t: Tracer) -> Program {
-    if t.full { t.shaped } else { t.plain }
-}
-
-priv fn keep_program(mut t: Tracer, held: Program) {
-    if t.full { t.shaped = held } else { t.plain = held }
-}
-
 priv fn compile(mut t: Tracer) needs { Gpu, std.mem.Arena } fails { TraceError } {
     let source = t.scratch + WHOLE_SPEC
-    let code = text_of(shader_source(t.full)) catch { std.Malformed {} => fail .Pipeline }
+    let whole = shader_source()
+    let source_text = if t.leafy { whole } else { whole.replace("const LEAVES = true;", "const LEAVES = false;") }
+    let code = text_of(source_text) catch { std.Malformed {} => fail .Pipeline }
     Gpu.keep_source(source, [WgslSource { next: 0, kind: 2, code }], 32)
-    let held = program(t)
-    defer { keep_program(mut t, held) }
+    let held = t.code
+    defer { t.code = held }
     held.shader = Gpu.create_shader(t.device, [ShaderSpec { next: source, label: no_text() }])
     if held.shader == 0 || failed(t) { fail .Pipeline }
     held.trace = pipeline(t, held.shader, "main")?
@@ -142,13 +138,32 @@ priv fn pipeline(t: Tracer, module: u64, name: str) -> u64 needs { Gpu, std.mem.
 }
 
 priv fn drop_bind(mut t: Tracer) needs { Gpu } {
-    for held in [t.plain, t.shaped] {
-        for bind in held.binds {
-            if bind != 0 { Gpu.release_bind(bind) }
-        }
+    for bind in t.code.binds {
+        if bind != 0 { Gpu.release_bind(bind) }
     }
-    t.plain.binds = [0u64; 10]
-    t.shaped.binds = [0u64; 10]
+    t.code.binds = [0u64; 10]
+}
+
+priv fn grow(mut t: Tracer, leafy: bool) needs { Gpu } fails { TraceError } {
+    if t.leafy != leafy {
+        drop_bind(mut t)
+        let held = t.code
+        t.code = t.spare
+        t.spare = held
+        t.leafy = leafy
+    }
+    if t.code.trace == 0 {
+        provide { std.mem.Arena } { compile(mut t)? }
+    }
+}
+
+priv fn has_leaves(boxes: [u8]) -> bool {
+    let at: u64 = 15
+    while at < boxes.len() {
+        if boxes[at] >= 128 { return true }
+        at += hemaform.RAY_BOX_BYTES
+    }
+    false
 }
 
 priv fn reserve(mut t: Tracer, mut slot: Slot, size: u64, usage: u64) -> bool needs { Gpu } fails { TraceError } {
@@ -180,7 +195,7 @@ priv fn upload(mut t: Tracer, move boxes: Vec<u8>, move nodes: Vec<u8>, move til
 }
 
 priv fn bind(mut t: Tracer) needs { Gpu } fails { TraceError } {
-    let held = program(t)
+    let held = t.code
     if held.binds[PASSES - 1] != 0 { return }
     let entries = t.scratch + 128
     let slots = [t.params, t.boxes, t.nodes, t.accum, t.out, t.tilts, t.lamps, t.guides, t.filtered, t.cells, t.stored]
@@ -196,7 +211,7 @@ priv fn bind(mut t: Tracer) needs { Gpu } fails { TraceError } {
         }
         let layout = if traced { held.trace_layout } else if pass == GLEAM_PASS { held.gleam_layout } else if pass == SETTLE_PASS { held.settle_layout } else { held.post_layout }
         held.binds[pass] = Gpu.create_bind(t.device, [BindSpec { next: 0, label: no_text(), layout, count, entries }])
-        keep_program(mut t, held)
+        t.code = held
         if held.binds[pass] == 0 || failed(t) { fail .Gpu }
     }
 }
@@ -244,10 +259,10 @@ priv fn run(mut t: Tracer, width: u64, height: u64, stages: [u32], forget: bool)
         Gpu.clear_buffer(encoder, t.stored.handle, 0, t.stored.size)
     }
     let pass = Gpu.begin_pass(encoder, 0)
-    let held = program(t)
+    let held = t.code
     for stage in stages {
         let kind = stage.to_u64()
-        let tiles = if kind == GLEAM_PASS && !forget { 16u64 } else { 8u64 }
+        let tiles = if kind == GLEAM_PASS && !forget { 32u64 } else { 8u64 }
         Gpu.set_pipeline(pass, if stage == 0 || kind == EDGE_PASS { held.trace } else if kind == GLEAM_PASS { held.gleam } else if kind == SETTLE_PASS { held.settle } else { held.post })
         Gpu.set_bind(pass, 0, held.binds[kind], 0, 0)
         if kind == SETTLE_PASS {
@@ -282,7 +297,7 @@ priv fn release(mut t: Tracer) needs { Gpu } {
     for slot in [t.params, t.boxes, t.nodes, t.accum, t.out, t.readback, t.tilts, t.lamps, t.guides, t.filtered, t.cells, t.stored] {
         if slot.handle != 0 { Gpu.release_buffer(slot.handle) }
     }
-    for held in [t.plain, t.shaped] {
+    for held in [t.code, t.spare] {
         for layout in [held.trace_layout, held.post_layout, held.gleam_layout, held.settle_layout] {
             if layout != 0 { Gpu.release_layout(layout) }
         }
@@ -315,35 +330,45 @@ pub fn Tracer.load(mut t: Tracer, tree: hemaform.RayIndex) needs { Gpu } fails {
     t.frame = 0
     t.look = 0
     t.fresh = true
-    t.full = tree.shaped()
-    if program(t).trace == 0 {
-        provide { std.mem.Arena } { compile(mut t)? }
-    }
+    grow(mut t, has_leaves(boxes.view_of()))?
     upload(mut t, move boxes, move nodes, move tilts)?
 }
 
 priv fn write_changed(t: Tracer, tree: hemaform.RayIndex, handle: u64, changed: [u32], stride: u64, kind: u32) needs { Gpu } fails { TraceError } {
     let bytes: Vec<u8> = []
-    let start = 0u64
-    for i in 0..changed.len() {
-        let at = changed[i].to_u64()
-        match kind {
-            0 => tree.encode_box(at, mut bytes) catch { std.Malformed {} => fail .Scene },
-            1 => tree.encode_node(at, mut bytes),
-            _ => tree.encode_tilt(at, mut bytes),
+    let i: u64 = 0
+    while i < changed.len() {
+        let start = changed[i].to_u64()
+        let end = start
+        while i + 1 < changed.len() && changed[i + 1].to_u64() <= end + PATCH_GAP {
+            i += 1
+            end = changed[i].to_u64()
         }
-        if i == 0 || changed[i - 1] + 1 != changed[i] { start = at }
-        if i + 1 == changed.len() || changed[i] + 1 != changed[i + 1] {
-            Gpu.write_buffer(t.queue, handle, start * stride, bytes.view_of())
-            bytes.clear()
+        for at in start..=end {
+            match kind {
+                0 => tree.encode_box(at, mut bytes) catch { std.Malformed {} => fail .Scene },
+                1 => tree.encode_node(at, mut bytes),
+                _ => tree.encode_tilt(at, mut bytes),
+            }
         }
+        Gpu.write_buffer(t.queue, handle, start * stride, bytes.view_of())
+        bytes.clear()
+        i += 1
     }
 }
 
 pub fn Tracer.patch(mut t: Tracer, tree: hemaform.RayIndex, patch: hemaform.RayPatch) needs { Gpu } fails { TraceError } {
     let (boxes, nodes, tilts) = tree.counts()
     let fits = boxes * hemaform.RAY_BOX_BYTES <= t.boxes.size && nodes * hemaform.RAY_NODE_BYTES <= t.nodes.size && tilts * hemaform.RAY_TILT_BYTES <= t.tilts.size
-    if patch.rebuilt || !fits || tree.shaped() != t.full {
+    let sprouted = false
+    if !t.leafy {
+        let bytes: Vec<u8> = []
+        for at in patch.boxes {
+            tree.encode_box(at.to_u64(), mut bytes) catch { std.Malformed {} => fail .Scene }
+        }
+        sprouted = has_leaves(bytes.view_of())
+    }
+    if patch.rebuilt || !fits || sprouted {
         t.load(tree)?
         return
     }
@@ -358,14 +383,9 @@ pub fn Tracer.patch(mut t: Tracer, tree: hemaform.RayIndex, patch: hemaform.RayP
 }
 
 pub fn Tracer.warm(mut t: Tracer) needs { Gpu } fails { TraceError } {
-    let held = t.full
-    for shaped in [false, true] {
-        t.full = shaped
-        if program(t).trace == 0 {
-            provide { std.mem.Arena } { compile(mut t)? }
-        }
-    }
-    t.full = held
+    let current = t.leafy
+    grow(mut t, !current)?
+    grow(mut t, current)?
 }
 
 pub fn Tracer.light(mut t: Tracer, lamps: [hemaform.RLamp]) needs { Gpu } fails { TraceError } {
@@ -479,7 +499,7 @@ priv fn trace_frame(mut t: Tracer, scene: hemaform.RenderScene, frame: Frame, fi
     for word in [0u32, if dense { 1u32 } else { 0 }, count.to_u32(), t.lamp_count, frame.x.to_u32(), frame.y.to_u32(), frame.full_width.to_u32(), frame.full_height.to_u32()] { params.push_u32_le(word) }
     for i in 0..12 { params.push_u32_le(t.camera[i].to_bits()) }
     for word in [history, t.sequence, side, prior_side] { params.push_u32_le(word) }
-    if program(t).trace == 0 { fail .Scene }
+    if t.code.trace == 0 { fail .Scene }
     frame_buffers(mut t, width * height, dense)?
     bind(mut t)?
     let forget = cached && (t.fresh || t.lit != look)
@@ -493,6 +513,8 @@ priv fn trace_frame(mut t: Tracer, scene: hemaform.RenderScene, frame: Frame, fi
     }
     if !dense {
         run(mut t, width, height, [0u32], false)?
+    } else if cached && history == 1 && first_sample >= CACHE_SETTLED && !forget {
+        run(mut t, width, height, [0u32, 1, 5, 6, 7], false)?
     } else if cached {
         run(mut t, width, height, [0u32, 8, 9, 1, 5, 6, 7], forget)?
         t.fresh = false

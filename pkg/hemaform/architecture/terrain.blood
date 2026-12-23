@@ -1,0 +1,1593 @@
+namespace hemaform
+
+pub const TERRAIN_HOST: u64 = 4000000000
+
+pub const TERRAIN_SIDE: u64 = 400
+
+priv const TERRAIN_TILE: u64 = 16
+
+priv const TERRAIN_HEIGHT: i64 = 1000000
+
+priv const TERRAIN_DEPTH: i64 = 3000
+
+pub const GROUND_GRASS: u8 = 0
+pub const GROUND_GRAVEL: u8 = 1
+pub const GROUND_PAVING: u8 = 2
+pub const GROUND_SOIL: u8 = 3
+pub const GROUND_WATER: u8 = 4
+
+@derive(std.Json, Copy, Eq)
+pub struct SurveyPoint { x: i64, y: i64, z: i64 }
+
+pub struct ContourLine { z: i64, points: Vec<P2>, closed: bool = false }
+
+@derive(std.Json, Copy, Eq)
+pub struct RetainingEdge { x0: i64, y0: i64, x1: i64, y1: i64, bottom: i64, top: i64 }
+
+@derive(std.Json)
+pub struct Terrain {
+    x: i64,
+    y: i64,
+    step: i64,
+    columns: u64,
+    rows: u64,
+    base: i64,
+    heights: Vec<i64>,
+    @std.Json(omit_empty)
+    paint: Vec<u8> = [],
+    @std.Json(omit_empty)
+    ground: Vec<i64> = [],
+    @std.Json(omit_empty)
+    boundary: Vec<OutlinePoint> = [],
+    @std.Json(omit_empty)
+    retaining: Vec<RetainingEdge> = [],
+    setback: i64 = 0,
+    interval: i64 = 500,
+}
+
+@derive(Copy, Eq)
+pub enum GroundStroke { Raise, Lower, Smooth, Flatten, Paint }
+
+@derive(Copy)
+pub struct GroundBrush { stroke: GroundStroke, x: i64, y: i64, radius: i64, amount: i64 = 250, level: i64 = 0, paint: u8 = 0 }
+
+pub struct GroundPatch { left: u64, low: u64, across: u64, up: u64, heights: Vec<i64>, paint: Vec<u8> }
+
+@derive(Copy)
+pub struct Earthworks { cut: f64 = 0.0, fill: f64 = 0.0, cut_area: f64 = 0.0, fill_area: f64 = 0.0 }
+
+pub fn Terrain.flat(x: i64, y: i64, columns: u64, rows: u64, step: i64, z: i64) -> Terrain fails { BuildingError } {
+    if columns == 0 || rows == 0 || columns > TERRAIN_SIDE || rows > TERRAIN_SIDE || step < 100 || step > 20000 { fail .Dimensions }
+    if x.abs() > 1000000000 || y.abs() > 1000000000 || z.abs() > TERRAIN_HEIGHT { fail .Dimensions }
+    Terrain { x, y, step, columns, rows, base: z - TERRAIN_DEPTH, heights: [z for _ in 0..(columns + 1) * (rows + 1)] }
+}
+
+pub fn Terrain.check(t: Terrain) -> () fails { BuildingError } {
+    if t.columns == 0 || t.rows == 0 || t.columns > TERRAIN_SIDE || t.rows > TERRAIN_SIDE || t.step < 100 || t.step > 20000 { fail .Dimensions }
+    if t.x.abs() > 1000000000 || t.y.abs() > 1000000000 || t.base.abs() > 2 * TERRAIN_HEIGHT { fail .Dimensions }
+    if t.heights.len() != (t.columns + 1) * (t.rows + 1) || t.interval < 10 { fail .Dimensions }
+    if !t.paint.is_empty() && t.paint.len() != t.columns * t.rows { fail .Dimensions }
+    if !t.ground.is_empty() && t.ground.len() != t.heights.len() { fail .Dimensions }
+    for z in t.heights { if z.abs() > TERRAIN_HEIGHT || z <= t.base { fail .Dimensions } }
+    for z in t.ground { if z.abs() > TERRAIN_HEIGHT { fail .Dimensions } }
+}
+
+pub fn Terrain.node(t: Terrain, i: u64, j: u64) -> i64 { t.heights[j * (t.columns + 1) + i] }
+
+pub fn Terrain.material(t: Terrain, i: u64, j: u64) -> u8 {
+    if t.paint.is_empty() { GROUND_GRASS } else { t.paint[j * t.columns + i] }
+}
+
+pub fn Terrain.width(t: Terrain) -> i64 { t.columns.to_i64() * t.step }
+
+pub fn Terrain.depth(t: Terrain) -> i64 { t.rows.to_i64() * t.step }
+
+priv fn terrain_sample(t: Terrain, field: [i64], px: f64, py: f64) -> f64 {
+    let u = std.num.clamp((px - t.x.to_f64()) / t.step.to_f64(), 0.0, t.columns.to_f64())
+    let v = std.num.clamp((py - t.y.to_f64()) / t.step.to_f64(), 0.0, t.rows.to_f64())
+    let i = std.num.min(u.floor().to_u64(), t.columns - 1)
+    let j = std.num.min(v.floor().to_u64(), t.rows - 1)
+    let a = u - i.to_f64()
+    let b = v - j.to_f64()
+    let at = j * (t.columns + 1) + i
+    let sw = field[at].to_f64()
+    let ne = field[at + t.columns + 2].to_f64()
+    if a >= b {
+        let se = field[at + 1].to_f64()
+        sw + (se - sw) * a + (ne - se) * b
+    } else {
+        let nw = field[at + t.columns + 1].to_f64()
+        sw + (ne - nw) * a + (nw - sw) * b
+    }
+}
+
+pub fn Terrain.height_at(t: Terrain, px: f64, py: f64) -> f64 { terrain_sample(t, t.heights.view_of(), px, py) }
+
+pub fn Terrain.ground_at(t: Terrain, px: f64, py: f64) -> f64 {
+    terrain_sample(t, if t.ground.is_empty() { t.heights.view_of() } else { t.ground.view_of() }, px, py)
+}
+
+pub fn Terrain.covers(t: Terrain, px: f64, py: f64) -> bool {
+    px >= t.x.to_f64() && py >= t.y.to_f64() && px <= (t.x + t.width()).to_f64() && py <= (t.y + t.depth()).to_f64()
+}
+
+priv fn terrain_keep_ground(mut t: Terrain) {
+    if t.ground.is_empty() { t.ground = t.heights.clone() }
+}
+
+priv fn terrain_floor(mut t: Terrain) {
+    let lowest = t.base + TERRAIN_DEPTH
+    for z in t.heights { lowest = std.num.min(lowest, z) }
+    if lowest < t.base + 500 { t.base = lowest - TERRAIN_DEPTH }
+}
+
+priv struct Fit { wide: u64, tall: u64, sum: Vec<f64>, count: Vec<f64> }
+
+priv fn fit_coarse(f: Fit) -> Fit {
+    let wide = (f.wide - 1 + 1) / 2 + 1
+    let tall = (f.tall - 1 + 1) / 2 + 1
+    let out = Fit { wide, tall, sum: Vec.filled(wide * tall, 0.0), count: Vec.filled(wide * tall, 0.0) }
+    for j in 0..f.tall {
+        for i in 0..f.wide {
+            let from = j * f.wide + i
+            if f.count[from] == 0.0 { continue }
+            let to = (j + 1) / 2 * wide + (i + 1) / 2
+            out.sum[to] += f.sum[from]
+            out.count[to] += f.count[from]
+        }
+    }
+    out
+}
+
+priv fn fit_solve(f: Fit) -> Vec<f64> {
+    let values: Vec<f64> = Vec.filled(f.wide * f.tall, 0.0)
+    if f.wide > 6 || f.tall > 6 {
+        let small = fit_coarse(f)
+        let rough = fit_solve(small)
+        for j in 0..f.tall {
+            for i in 0..f.wide {
+                let i0 = i / 2
+                let j0 = j / 2
+                let i1 = std.num.min((i + 1) / 2, small.wide - 1)
+                let j1 = std.num.min((j + 1) / 2, small.tall - 1)
+                values[j * f.wide + i] = (rough[j0 * small.wide + i0] + rough[j0 * small.wide + i1]
+                    + rough[j1 * small.wide + i0] + rough[j1 * small.wide + i1]) * 0.25
+            }
+        }
+    }
+    for at in 0..values.len() { if f.count[at] > 0.0 { values[at] = f.sum[at] / f.count[at] } }
+    for _ in 0..80 {
+        for j in 0..f.tall {
+            for i in 0..f.wide {
+                let at = j * f.wide + i
+                if f.count[at] > 0.0 { continue }
+                let total: f64 = 0.0
+                let near: f64 = 0.0
+                if i > 0 { total += values[at - 1]; near += 1.0 }
+                if i + 1 < f.wide { total += values[at + 1]; near += 1.0 }
+                if j > 0 { total += values[at - f.wide]; near += 1.0 }
+                if j + 1 < f.tall { total += values[at + f.wide]; near += 1.0 }
+                values[at] += 1.6 * (total / near - values[at])
+            }
+        }
+    }
+    values
+}
+
+priv fn terrain_plane(points: [SurveyPoint], mx: f64, my: f64) -> Slope {
+    let n = points.len().to_f64()
+    let mz: f64 = 0.0
+    for p in points { mz += p.z.to_f64() / n }
+    let xx: f64 = 0.0
+    let xy: f64 = 0.0
+    let yy: f64 = 0.0
+    let xz: f64 = 0.0
+    let yz: f64 = 0.0
+    for p in points {
+        let dx = p.x.to_f64() - mx
+        let dy = p.y.to_f64() - my
+        let dz = p.z.to_f64() - mz
+        xx += dx * dx
+        xy += dx * dy
+        yy += dy * dy
+        xz += dx * dz
+        yz += dy * dz
+    }
+    let det = xx * yy - xy * xy
+    if det > 0.000001 * (xx * yy + 1.0) {
+        return Slope { a: (xz * yy - yz * xy) / det, b: (yz * xx - xz * xy) / det, c: mz }
+    }
+    if xx + yy < 1.0 { return flat_slope(mz) }
+    Slope { a: (xz + yz * 0.0) / (xx + yy), b: yz / (xx + yy), c: mz }
+}
+
+pub fn Terrain.from_points(points: [SurveyPoint], step: i64, margin: i64) -> Terrain fails { BuildingError } {
+    if points.is_empty() || step < 100 || step > 20000 || margin < 0 || margin > 1000000 { fail .Dimensions }
+    let west = points[0].x
+    let south = points[0].y
+    let east = west
+    let north = south
+    for p in points {
+        if p.x.abs() > 1000000000 || p.y.abs() > 1000000000 || p.z.abs() > TERRAIN_HEIGHT { fail .Dimensions }
+        west = std.num.min(west, p.x)
+        south = std.num.min(south, p.y)
+        east = std.num.max(east, p.x)
+        north = std.num.max(north, p.y)
+    }
+    let x = terrain_snap_down(west - margin, step)
+    let y = terrain_snap_down(south - margin, step)
+    let columns = std.num.max((east + margin - x + step - 1) / step, 1).to_u64()
+    let rows = std.num.max((north + margin - y + step - 1) / step, 1).to_u64()
+    let t = Terrain.flat(x, y, columns, rows, step, 0)?
+    let mx = (west + east).to_f64() * 0.5
+    let my = (south + north).to_f64() * 0.5
+    let plane = terrain_plane(points, mx, my)
+    let wide = columns + 1
+    let tall = rows + 1
+    let fit = Fit { wide, tall, sum: Vec.filled(wide * tall, 0.0), count: Vec.filled(wide * tall, 0.0) }
+    for p in points {
+        let i = std.num.min(((p.x - x + step / 2) / step).to_u64(), columns)
+        let j = std.num.min(((p.y - y + step / 2) / step).to_u64(), rows)
+        let at = j * wide + i
+        fit.sum[at] += p.z.to_f64() - (plane.a * (p.x.to_f64() - mx) + plane.b * (p.y.to_f64() - my) + plane.c)
+        fit.count[at] += 1.0
+    }
+    let rest = fit_solve(fit)
+    let lowest: i64 = TERRAIN_HEIGHT
+    for j in 0..tall {
+        for i in 0..wide {
+            let px = (x + i.to_i64() * step).to_f64() - mx
+            let py = (y + j.to_i64() * step).to_f64() - my
+            let z = std.num.clamp((plane.a * px + plane.b * py + plane.c + rest[j * wide + i]).round().to_i64(), -TERRAIN_HEIGHT, TERRAIN_HEIGHT)
+            t.heights[j * wide + i] = z
+            lowest = std.num.min(lowest, z)
+        }
+    }
+    t.base = lowest - TERRAIN_DEPTH
+    t
+}
+
+priv fn terrain_snap_down(value: i64, step: i64) -> i64 {
+    let rest = value % step
+    if rest < 0 { value - rest - step } else { value - rest }
+}
+
+pub fn terrain_line_points(line: [SurveyPoint], spacing: i64, mut out: Vec<SurveyPoint>) {
+    for k in 0..line.len() {
+        let a = line[k]
+        out.push(a)
+        if k + 1 == line.len() { break }
+        let b = line[k + 1]
+        let dx = (b.x - a.x).to_f64()
+        let dy = (b.y - a.y).to_f64()
+        let count = std.num.min(((dx * dx + dy * dy).sqrt() / spacing.to_f64()).ceil().to_u64(), 4000u64)
+        for n in 1..std.num.max(count, 1u64) {
+            let f = n.to_f64() / count.to_f64()
+            out.push(SurveyPoint { x: a.x + (dx * f).round().to_i64(), y: a.y + (dy * f).round().to_i64(), z: a.z + ((b.z - a.z).to_f64() * f).round().to_i64() })
+        }
+    }
+}
+
+priv fn terrain_number(text: str, unit: f64) -> Option<i64> {
+    let value = std.num.parse_f64(text.trim()) catch { std.Malformed {} => return .None }
+    let scaled = value * unit
+    if !(scaled.abs() <= 1000000000.0) { return .None }
+    .Some(scaled.round().to_i64())
+}
+
+pub fn terrain_csv(text: str, unit: f64) -> Vec<SurveyPoint> fails { BuildingError } {
+    let out: Vec<SurveyPoint> = []
+    let first = true
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let cells: Vec<str> = []
+        for cell in line.split(if line.contains(";") { ";" } else { "," }) { cells.push(cell.trim().clone()) }
+        let header = first
+        first = false
+        if cells.len() < 3 { fail .Dimensions }
+        let n = cells.len()
+        let x = terrain_number(cells[n - 3], unit)
+        let y = terrain_number(cells[n - 2], unit)
+        let z = terrain_number(cells[n - 1], unit)
+        if x is .Some(px) && y is .Some(py) && z is .Some(pz) {
+            if out.len() >= 200000 { fail .Dimensions }
+            out.push(SurveyPoint { x: px, y: py, z: pz })
+        } else if !header { fail .Dimensions }
+    }
+    if out.is_empty() { fail .Dimensions }
+    out
+}
+
+priv struct DxfRead { out: Vec<SurveyPoint> = [], line: Vec<SurveyPoint> = [], kind: str = "", elevation: i64 = 0, closed: bool = false, x: i64 = 0, y: i64 = 0, z: i64 = 0 }
+
+priv fn dxf_flush(mut r: DxfRead, spacing: i64) {
+    if r.closed && r.line.len() > 2 { r.line.push(r.line[0]) }
+    terrain_line_points(r.line.view_of(), spacing, mut r.out)
+    r.line.truncate(0)
+    r.closed = false
+}
+
+pub fn terrain_dxf_contours(text: str, spacing: i64) -> Vec<SurveyPoint> fails { BuildingError } {
+    let lines: Vec<str> = []
+    for raw in text.split("\n") { lines.push(raw.trim().clone()) }
+    let unit: f64 = 1000.0
+    for k in 0..lines.len() {
+        if lines[k] == "$$INSUNITS" && k + 2 < lines.len() && lines[k + 2] == "4" { unit = 1.0 }
+    }
+    let r = DxfRead {}
+    let k: u64 = 0
+    while k + 1 < lines.len() {
+        let code = lines[k].clone()
+        let value = lines[k + 1].clone()
+        k += 2
+        if code == "0" {
+            if r.kind == "VERTEX" { r.line.push(SurveyPoint { x: r.x, y: r.y, z: if r.z != 0 { r.z } else { r.elevation } }) }
+            if value == "LWPOLYLINE" || value == "POLYLINE" || (value != "VERTEX" && (r.kind == "LWPOLYLINE" || r.kind == "SEQEND" || r.kind == "VERTEX")) {
+                dxf_flush(mut r, spacing)
+                r.elevation = 0
+            }
+            r.kind = value.clone()
+            r.z = 0
+        } else if code == "70" && (r.kind == "LWPOLYLINE" || r.kind == "POLYLINE") {
+            r.closed = value == "1" || value == "9" || value == "129" || value == "137"
+        } else if r.kind == "LWPOLYLINE" || r.kind == "POLYLINE" || r.kind == "VERTEX" {
+            if code == "38" || (code == "30" && r.kind == "POLYLINE") {
+                let .Some(z) = terrain_number(value, unit) else { fail .Dimensions }
+                r.elevation = z
+                for p in mut r.line { p.z = z }
+            } else if code == "10" && r.kind != "POLYLINE" {
+                let .Some(x) = terrain_number(value, unit) else { fail .Dimensions }
+                r.x = x
+            } else if code == "20" && r.kind != "POLYLINE" {
+                let .Some(y) = terrain_number(value, unit) else { fail .Dimensions }
+                r.y = y
+                if r.kind == "LWPOLYLINE" { r.line.push(SurveyPoint { x: r.x, y, z: r.elevation }) }
+            } else if code == "30" && r.kind == "VERTEX" {
+                let .Some(z) = terrain_number(value, unit) else { fail .Dimensions }
+                r.z = z
+            }
+        }
+        if r.out.len() > 200000 { fail .Dimensions }
+    }
+    dxf_flush(mut r, spacing)
+    if r.out.is_empty() { fail .Dimensions }
+    r.out.clone()
+}
+
+priv fn terrain_key(key: str) -> str {
+    let out = ""
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if c < 128 { std.text.push_ascii(mut out, if c >= 65 && c <= 90 { c + 32 } else { c }) }
+    }
+    out
+}
+
+pub fn terrain_asc(text: str, unit: f64) -> Terrain fails { BuildingError } {
+    let columns: u64 = 0
+    let rows: u64 = 0
+    let west: f64 = 0.0
+    let south: f64 = 0.0
+    let cell: f64 = 0.0
+    let missing = "-9999"
+    let centred = false
+    let values: Vec<i64> = []
+    let gaps: Vec<bool> = []
+    for raw in text.split("\n") {
+        let words: Vec<str> = []
+        for word in raw.trim().split(" ") { if !word.trim().is_empty() { words.push(word.trim().clone()) } }
+        if words.is_empty() { continue }
+        let key = words[0].clone()
+        let named = key.starts_with("n") || key.starts_with("N") || key.starts_with("x") || key.starts_with("X")
+            || key.starts_with("y") || key.starts_with("Y") || key.starts_with("c") || key.starts_with("C")
+        if named && words.len() == 2 {
+            let lower = terrain_key(key)
+            if lower == "nodata_value" { missing = words[1].clone(); continue }
+            let value = std.num.parse_f64(words[1]) catch { std.Malformed {} => fail .Dimensions }
+            if lower == "ncols" { columns = value.to_u64() }
+            else if lower == "nrows" { rows = value.to_u64() }
+            else if lower == "cellsize" { cell = value }
+            else if lower == "xllcorner" { west = value }
+            else if lower == "yllcorner" { south = value }
+            else if lower == "xllcenter" { west = value; centred = true }
+            else if lower == "yllcenter" { south = value; centred = true }
+            continue
+        }
+        for word in words {
+            if word == missing {
+                gaps.push(true)
+                values.push(0)
+            } else {
+                let .Some(z) = terrain_number(word, unit) else { fail .Dimensions }
+                gaps.push(false)
+                values.push(z)
+            }
+            if values.len() > (TERRAIN_SIDE + 1) * (TERRAIN_SIDE + 1) { fail .Dimensions }
+        }
+    }
+    if columns < 2 || rows < 2 || values.len() != columns * rows || !(cell > 0.0) { fail .Dimensions }
+    let step = (cell * unit).round().to_i64()
+    let shift: f64 = if centred { 0.0 } else { cell * 0.5 }
+    let t = Terrain.flat(((west + shift) * unit).round().to_i64(), ((south + shift) * unit).round().to_i64(), columns - 1, rows - 1, step, 0)?
+    let lowest: i64 = TERRAIN_HEIGHT
+    for k in 0..values.len() { if !gaps[k] { lowest = std.num.min(lowest, values[k]) } }
+    for j in 0..rows {
+        for i in 0..columns {
+            let from = (rows - 1 - j) * columns + i
+            let z = if gaps[from] { lowest } else { values[from] }
+            if z.abs() > TERRAIN_HEIGHT { fail .Dimensions }
+            t.heights[j * columns + i] = z
+        }
+    }
+    t.base = lowest - TERRAIN_DEPTH
+    t
+}
+
+pub fn Terrain.stroke(mut t: Terrain, brush: GroundBrush) -> Option<GroundPatch> {
+    if brush.radius <= 0 || brush.radius > 100000 { return .None }
+    let low_i = std.num.clamp((brush.x - brush.radius - t.x) / t.step, 0, t.columns.to_i64()).to_u64()
+    let low_j = std.num.clamp((brush.y - brush.radius - t.y) / t.step, 0, t.rows.to_i64()).to_u64()
+    let high_i = std.num.clamp((brush.x + brush.radius - t.x) / t.step + 1, 0, t.columns.to_i64()).to_u64()
+    let high_j = std.num.clamp((brush.y + brush.radius - t.y) / t.step + 1, 0, t.rows.to_i64()).to_u64()
+    let patch = GroundPatch { left: low_i, low: low_j, across: high_i - low_i + 1, up: high_j - low_j + 1, heights: [], paint: [] }
+    let radius = brush.radius.to_f64()
+    let wide = t.columns + 1
+    let changed = false
+    if brush.stroke == .Paint {
+        if t.paint.is_empty() && brush.paint == GROUND_GRASS { return .None }
+        if t.paint.is_empty() { t.paint = Vec.filled(t.columns * t.rows, GROUND_GRASS) }
+        for j in low_j..std.num.min(high_j + 1, t.rows) {
+            for i in low_i..std.num.min(high_i + 1, t.columns) {
+                let dx = (t.x + i.to_i64() * t.step + t.step / 2 - brush.x).to_f64()
+                let dy = (t.y + j.to_i64() * t.step + t.step / 2 - brush.y).to_f64()
+                if dx * dx + dy * dy > radius * radius || t.paint[j * t.columns + i] == brush.paint { continue }
+                if !changed {
+                    patch.paint = terrain_window_paint(t, patch)
+                    changed = true
+                }
+                t.paint[j * t.columns + i] = brush.paint
+            }
+        }
+        if !changed { return .None }
+        return .Some(move patch)
+    }
+    let before: Vec<i64> = Vec.with_capacity(patch.across * patch.up)
+    for j in low_j..=high_j { for i in low_i..=high_i { before.push(t.heights[j * wide + i]) } }
+    terrain_keep_ground(mut t)
+    for j in low_j..=high_j {
+        for i in low_i..=high_i {
+            let dx = (t.x + i.to_i64() * t.step - brush.x).to_f64()
+            let dy = (t.y + j.to_i64() * t.step - brush.y).to_f64()
+            let near = 1.0 - (dx * dx + dy * dy) / (radius * radius)
+            if near <= 0.0 { continue }
+            let weight = near * near
+            let at = j * wide + i
+            let now = t.heights[at]
+            let next = match brush.stroke {
+                .Raise => now + (brush.amount.to_f64() * weight).round().to_i64(),
+                .Lower => now - (brush.amount.to_f64() * weight).round().to_i64(),
+                .Flatten => now + ((brush.level - now).to_f64() * std.num.min(near * 2.0, 1.0)).round().to_i64(),
+                .Smooth => {
+                    let total: i64 = 0
+                    let count: i64 = 0
+                    for dj in 0..3u64 {
+                        for di in 0..3u64 {
+                            let ni = i.to_i64() + di.to_i64() - 1
+                            let nj = j.to_i64() + dj.to_i64() - 1
+                            if ni < 0 || nj < 0 || ni > t.columns.to_i64() || nj > t.rows.to_i64() { continue }
+                            let k = nj.to_u64()
+                            let l = ni.to_u64()
+                            total += if k >= low_j && k <= high_j && l >= low_i && l <= high_i {
+                                before[(k - low_j) * patch.across + l - low_i]
+                            } else { t.heights[k * wide + l] }
+                            count += 1
+                        }
+                    }
+                    now + ((total.to_f64() / count.to_f64() - now.to_f64()) * weight).round().to_i64()
+                },
+                .Paint => now,
+            }
+            let held = std.num.clamp(next, -TERRAIN_HEIGHT, TERRAIN_HEIGHT)
+            if held != now {
+                t.heights[at] = held
+                changed = true
+            }
+        }
+    }
+    if !changed { return .None }
+    patch.heights = move before
+    terrain_floor(mut t)
+    .Some(move patch)
+}
+
+priv fn terrain_window_paint(t: Terrain, patch: GroundPatch) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for j in patch.low..std.num.min(patch.low + patch.up, t.rows) {
+        for i in patch.left..std.num.min(patch.left + patch.across, t.columns) { out.push(t.paint[j * t.columns + i]) }
+    }
+    out
+}
+
+pub fn Terrain.exchange(mut t: Terrain, mut patch: GroundPatch) {
+    let wide = t.columns + 1
+    if !patch.heights.is_empty() {
+        let at: u64 = 0
+        for j in patch.low..patch.low + patch.up {
+            for i in patch.left..patch.left + patch.across {
+                let held = t.heights[j * wide + i]
+                t.heights[j * wide + i] = patch.heights[at]
+                patch.heights[at] = held
+                at += 1
+            }
+        }
+        terrain_floor(mut t)
+    }
+    if !patch.paint.is_empty() {
+        let at: u64 = 0
+        for j in patch.low..std.num.min(patch.low + patch.up, t.rows) {
+            for i in patch.left..std.num.min(patch.left + patch.across, t.columns) {
+                let held = t.paint[j * t.columns + i]
+                t.paint[j * t.columns + i] = patch.paint[at]
+                patch.paint[at] = held
+                at += 1
+            }
+        }
+    }
+}
+
+pub enum GroundChange { Patch { patch: GroundPatch }, Whole { terrain: Option<Terrain> } }
+
+priv fn terrain_same_frame(a: Terrain, b: Terrain) -> bool {
+    if a.x != b.x || a.y != b.y || a.step != b.step || a.columns != b.columns || a.rows != b.rows || a.base != b.base { return false }
+    if a.setback != b.setback || a.interval != b.interval || a.paint.is_empty() != b.paint.is_empty() { return false }
+    if a.boundary.len() != b.boundary.len() || a.retaining.len() != b.retaining.len() { return false }
+    for k in 0..a.boundary.len() { if a.boundary[k] != b.boundary[k] { return false } }
+    for k in 0..a.retaining.len() { if a.retaining[k] != b.retaining[k] { return false } }
+    true
+}
+
+pub fn Terrain.change_from(t: Terrain, before: Terrain) -> Option<GroundChange> {
+    if !terrain_same_frame(t, before) { return .Some(.Whole { terrain: .Some(before.clone()) }) }
+    let wide = t.columns + 1
+    let li = u64.MAX
+    let lj = u64.MAX
+    let hi: u64 = 0
+    let hj: u64 = 0
+    for j in 0..t.rows + 1 {
+        for i in 0..wide {
+            let at = j * wide + i
+            let painted = i < t.columns && j < t.rows && !t.paint.is_empty() && t.paint[j * t.columns + i] != before.paint[j * t.columns + i]
+            if t.heights[at] == before.heights[at] && !painted { continue }
+            li = std.num.min(li, i)
+            lj = std.num.min(lj, j)
+            hi = std.num.max(hi, i)
+            hj = std.num.max(hj, j)
+        }
+    }
+    if li == u64.MAX { return .None }
+    let patch = GroundPatch { left: li, low: lj, across: hi - li + 1, up: hj - lj + 1, heights: [], paint: [] }
+    for j in lj..=hj { for i in li..=hi { patch.heights.push(before.heights[j * wide + i]) } }
+    if !before.paint.is_empty() { patch.paint = terrain_window_paint(before, patch) }
+    .Some(.Patch { patch: move patch })
+}
+
+pub fn Building.swap_ground(mut b: Building, move change: GroundChange) -> GroundChange {
+    match move change {
+        .Patch { patch } => {
+            if move b.terrain.take() is .Some(t) {
+                t.exchange(mut patch)
+                b.terrain = .Some(move t)
+            }
+            .Patch { patch: move patch }
+        },
+        .Whole { terrain } => {
+            let held = b.terrain.take()
+            b.terrain = move terrain
+            .Whole { terrain: move held }
+        },
+    }
+}
+
+priv fn ring_distance(ring: [P2], p: P2) -> f64 {
+    let best: f64 = 1.0e30
+    for k in 0..ring.len() { best = best.min(segment_reach(ring[k], ring[(k + 1) % ring.len()], p).0) }
+    best
+}
+
+priv fn segment_reach(a: P2, b: P2, p: P2) -> (f64, f64) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let long = dx * dx + dy * dy
+    let f = if long > 0.0 { std.num.clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / long, 0.0, 1.0) } else { 0.0 }
+    let ox = p.x - a.x - dx * f
+    let oy = p.y - a.y - dy * f
+    ((ox * ox + oy * oy).sqrt(), f)
+}
+
+pub fn Terrain.pad(mut t: Terrain, ring: [P2], level: i64, batter: i64) -> () fails { BuildingError } {
+    if ring.len() < 3 || level.abs() > TERRAIN_HEIGHT || batter < 0 || batter > 20000 { fail .Dimensions }
+    terrain_keep_ground(mut t)
+    let wide = t.columns + 1
+    let target = level.to_f64()
+    let edges: Vec<RetainingEdge> = []
+    if batter == 0 {
+        for k in 0..ring.len() {
+            let a = ring[k]
+            let b = ring[(k + 1) % ring.len()]
+            let dx = b.x - a.x
+            let dy = b.y - a.y
+            let long = (dx * dx + dy * dy).sqrt()
+            let parts = std.num.max((long / (t.step.to_f64() * 2.0)).ceil().to_u64(), 1u64)
+            for n in 0..parts {
+                let f = n.to_f64() / parts.to_f64()
+                let g = (n + 1).to_f64() / parts.to_f64()
+                let mid = (f + g) * 0.5
+                let outside = t.height_at(a.x + dx * mid + dy / long * t.step.to_f64(), a.y + dy * mid - dx / long * t.step.to_f64())
+                if (outside - target).abs() < 100.0 { continue }
+                edges.push(RetainingEdge {
+                    x0: (a.x + dx * f).round().to_i64(), y0: (a.y + dy * f).round().to_i64(),
+                    x1: (a.x + dx * g).round().to_i64(), y1: (a.y + dy * g).round().to_i64(),
+                    bottom: std.num.min(outside, target).round().to_i64() - 300, top: std.num.max(outside, target).round().to_i64() + 100,
+                })
+            }
+        }
+    }
+    for j in 0..t.rows + 1 {
+        for i in 0..wide {
+            let p = P2 { x: (t.x + i.to_i64() * t.step).to_f64(), y: (t.y + j.to_i64() * t.step).to_f64() }
+            let at = j * wide + i
+            let away = ring_distance(ring, p)
+            if ring_contains(ring, p) || away < 1.0 {
+                t.heights[at] = level
+            } else if batter > 0 {
+                let rise = away * 1000.0 / batter.to_f64()
+                t.heights[at] = std.num.clamp(t.heights[at].to_f64(), target - rise, target + rise).round().to_i64()
+            }
+        }
+    }
+    for edge in edges { t.retaining.push(edge) }
+    terrain_floor(mut t)
+}
+
+priv fn retain_along(t: Terrain, a: P2, b: P2, reach: f64, mut out: Vec<RetainingEdge>) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let long = (dx * dx + dy * dy).sqrt()
+    if long < 1.0 { return }
+    let parts = std.num.clamp((long / (t.step.to_f64() * 2.0)).ceil().to_u64(), 1u64, 500u64)
+    let ox = -dy / long * reach
+    let oy = dx / long * reach
+    for n in 0..parts {
+        let f = n.to_f64() / parts.to_f64()
+        let g = (n + 1).to_f64() / parts.to_f64()
+        let mid = (f + g) * 0.5
+        let left = t.height_at(a.x + dx * mid + ox, a.y + dy * mid + oy)
+        let right = t.height_at(a.x + dx * mid - ox, a.y + dy * mid - oy)
+        if (left - right).abs() < 250.0 { continue }
+        out.push(RetainingEdge {
+            x0: (a.x + dx * f).round().to_i64(), y0: (a.y + dy * f).round().to_i64(),
+            x1: (a.x + dx * g).round().to_i64(), y1: (a.y + dy * g).round().to_i64(),
+            bottom: left.min(right).round().to_i64() - 300, top: left.max(right).round().to_i64() + 100,
+        })
+    }
+}
+
+pub fn Terrain.retain_boundary(mut t: Terrain) -> () fails { BuildingError } {
+    let n = t.boundary.len()
+    if n < 3 { fail .Dimensions }
+    let edges: Vec<RetainingEdge> = []
+    for k in 0..n {
+        let p = t.boundary[k]
+        let q = t.boundary[(k + 1) % n]
+        retain_along(t, P2 { x: p.x.to_f64(), y: p.y.to_f64() }, P2 { x: q.x.to_f64(), y: q.y.to_f64() }, t.step.to_f64(), mut edges)
+    }
+    for edge in edges { t.retaining.push(edge) }
+}
+
+pub fn Terrain.lay_path(mut t: Terrain, line: [P2], width: i64, paint: u8, retained: bool = false) -> () fails { BuildingError } {
+    if line.len() < 2 || line.len() > 1000 || width < 300 || width > 30000 || paint > GROUND_WATER { fail .Dimensions }
+    terrain_keep_ground(mut t)
+    if t.paint.is_empty() { t.paint = Vec.filled(t.columns * t.rows, GROUND_GRASS) }
+    let levels: Vec<f64> = [t.height_at(p.x, p.y) for p in line]
+    let half = width.to_f64() * 0.5
+    let flat = half + t.step.to_f64() * 0.5
+    let wide = t.columns + 1
+    for j in 0..t.rows + 1 {
+        for i in 0..wide {
+            let p = P2 { x: (t.x + i.to_i64() * t.step).to_f64(), y: (t.y + j.to_i64() * t.step).to_f64() }
+            let best: f64 = 1.0e30
+            let level: f64 = 0.0
+            for k in 0..line.len() - 1 {
+                let (away, f) = segment_reach(line[k], line[k + 1], p)
+                if away < best {
+                    best = away
+                    level = levels[k] + (levels[k + 1] - levels[k]) * f
+                }
+            }
+            let at = j * wide + i
+            let rise = std.num.max(best - flat, 0.0) / 1.5
+            if best < flat + (if retained { 0.0 } else { 6000.0 }) {
+                t.heights[at] = std.num.clamp(t.heights[at].to_f64(), level - rise, level + rise).round().to_i64()
+            }
+            if i < t.columns && j < t.rows {
+                let c = P2 { x: p.x + t.step.to_f64() * 0.5, y: p.y + t.step.to_f64() * 0.5 }
+                for k in 0..line.len() - 1 {
+                    if segment_reach(line[k], line[k + 1], c).0 <= half {
+                        t.paint[j * t.columns + i] = paint
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if retained {
+        let edges: Vec<RetainingEdge> = []
+        for k in 0..line.len() - 1 {
+            let dx = line[k + 1].x - line[k].x
+            let dy = line[k + 1].y - line[k].y
+            let long = (dx * dx + dy * dy).sqrt()
+            if long < 1.0 { continue }
+            for side in [-1.0f64, 1.0] {
+                let ox = -dy / long * (flat + 150.0) * side
+                let oy = dx / long * (flat + 150.0) * side
+                retain_along(t, P2 { x: line[k].x + ox, y: line[k].y + oy }, P2 { x: line[k + 1].x + ox, y: line[k + 1].y + oy }, t.step.to_f64(), mut edges)
+            }
+        }
+        for edge in edges { t.retaining.push(edge) }
+    }
+    terrain_floor(mut t)
+}
+
+priv fn earth_above(a: f64, b: f64, c: f64) -> f64 {
+    let total = (a + b + c) / 3.0
+    let up = (if a > 0.0 { 1u64 } else { 0 }) + (if b > 0.0 { 1u64 } else { 0 }) + (if c > 0.0 { 1u64 } else { 0 })
+    if up == 3 { return total }
+    if up == 0 { return 0.0 }
+    let (lone, p, q) = if (a > 0.0) == (up == 1) { (a, b, c) } else if (b > 0.0) == (up == 1) { (b, c, a) } else { (c, a, b) }
+    let corner = lone * lone * lone / (3.0 * (lone - p) * (lone - q))
+    if up == 1 { corner } else { total - corner }
+}
+
+pub fn Terrain.earthworks(t: Terrain) -> Earthworks {
+    let out = Earthworks {}
+    if t.ground.is_empty() { return out }
+    let wide = t.columns + 1
+    let half = t.step.to_f64() * t.step.to_f64() * 0.5
+    for j in 0..t.rows {
+        for i in 0..t.columns {
+            let at = j * wide + i
+            let sw = (t.heights[at] - t.ground[at]).to_f64()
+            let se = (t.heights[at + 1] - t.ground[at + 1]).to_f64()
+            let ne = (t.heights[at + wide + 1] - t.ground[at + wide + 1]).to_f64()
+            let nw = (t.heights[at + wide] - t.ground[at + wide]).to_f64()
+            if sw == 0.0 && se == 0.0 && ne == 0.0 && nw == 0.0 { continue }
+            for corner in [(sw, se, ne), (sw, ne, nw)] {
+                let (a, b, c) = corner
+                let fill = earth_above(a, b, c)
+                let cut = earth_above(-a, -b, -c)
+                out.fill += fill * half
+                out.cut += cut * half
+                let size = a.abs() + b.abs() + c.abs()
+                if size > 0.0 {
+                    out.fill_area += half * (if fill > 0.0 && cut > 0.0 { fill / (fill + cut) } else if fill > 0.0 { 1.0 } else { 0.0 })
+                    out.cut_area += half * (if fill > 0.0 && cut > 0.0 { cut / (fill + cut) } else if cut > 0.0 { 1.0 } else { 0.0 })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn terrain_metres(value: f64) -> str {
+    let hundredths = (value * 100.0).round().to_i64()
+    let size = hundredths.abs()
+    "${if hundredths < 0 { "-" } else { "" }}${size / 100}.${size % 100 / 10}${size % 10}"
+}
+
+pub fn Terrain.volumes_csv(t: Terrain) -> str {
+    let e = t.earthworks()
+    let out = "item,area_m2,volume_m3\n"
+    out.push("cut,${terrain_metres(e.cut_area / 1000000.0)},${terrain_metres(e.cut / 1000000000.0)}\n")
+    out.push("fill,${terrain_metres(e.fill_area / 1000000.0)},${terrain_metres(e.fill / 1000000000.0)}\n")
+    out.push("net fill,,${terrain_metres((e.fill - e.cut) / 1000000000.0)}\n")
+    out.push("site,${terrain_metres(t.width().to_f64() * t.depth().to_f64() / 1000000.0)},\n")
+    if !t.retaining.is_empty() {
+        let long: f64 = 0.0
+        let face: f64 = 0.0
+        for e in t.retaining {
+            let dx = (e.x1 - e.x0).to_f64()
+            let dy = (e.y1 - e.y0).to_f64()
+            let run = (dx * dx + dy * dy).sqrt()
+            long += run
+            face += run * (e.top - e.bottom).to_f64()
+        }
+        out.push("retaining wall ${terrain_metres(long / 1000.0)} m long,${terrain_metres(face / 1000000.0)},${terrain_metres(face * 300.0 / 1000000000.0)}\n")
+    }
+    if t.boundary.len() > 2 {
+        out.push("plot,${terrain_metres(ring_area_twice(t.boundary.view_of()).to_f64() / 2000000.0)},\n")
+        let inner = setback_ring(t.boundary.view_of(), t.setback)
+        if t.setback > 0 && inner.len() > 2 { out.push("buildable,${terrain_metres(base_area(inner.view_of()).abs() / 1000000.0)},\n") }
+    }
+    out
+}
+
+pub fn setback_ring(boundary: [OutlinePoint], distance: i64) -> Vec<P2> {
+    let n = boundary.len()
+    if n < 3 || distance < 0 { return [] }
+    let ring: Vec<P2> = [P2 { x: p.x.to_f64(), y: p.y.to_f64() } for p in boundary]
+    let turn: f64 = if base_area_signed(ring.view_of()) >= 0.0 { 1.0 } else { -1.0 }
+    let d = distance.to_f64()
+    let out: Vec<P2> = []
+    for i in 0..n {
+        let a = ring[(i + n - 1) % n]
+        let b = ring[i]
+        let c = ring[(i + 1) % n]
+        let ux = b.x - a.x
+        let uy = b.y - a.y
+        let vx = c.x - b.x
+        let vy = c.y - b.y
+        let ul = (ux * ux + uy * uy).sqrt()
+        let vl = (vx * vx + vy * vy).sqrt()
+        if ul < 1.0 || vl < 1.0 { return [] }
+        let mx = -uy / ul * turn
+        let my = ux / ul * turn
+        let nx = -vy / vl * turn
+        let ny = vx / vl * turn
+        let lean = 1.0 + mx * nx + my * ny
+        if lean < 0.05 { return [] }
+        out.push(P2 { x: b.x + (mx + nx) * d / lean, y: b.y + (my + ny) * d / lean })
+    }
+    for i in 0..n {
+        let a = out[i]
+        let b = out[(i + 1) % n]
+        if (b.x - a.x) * (ring[(i + 1) % n].x - ring[i].x) + (b.y - a.y) * (ring[(i + 1) % n].y - ring[i].y) <= 0.0 { return [] }
+    }
+    out
+}
+
+priv fn base_area_signed(ring: [P2]) -> f64 {
+    let twice: f64 = 0.0
+    for i in 0..ring.len() {
+        let p = ring[i]
+        let q = ring[(i + 1) % ring.len()]
+        twice += p.x * q.y - p.y * q.x
+    }
+    twice * 0.5
+}
+
+priv struct ContourWeb { slot: Map<u64, u64>, points: Vec<P2>, links: Vec<[u64; 2]> }
+
+priv fn contour_cross(mut web: ContourWeb, key: u64, a: P2, za: i64, b: P2, zb: i64, level: i64) -> u64 {
+    if web.slot.lookup(key) is .Some(found) { return found }
+    let f = (level.to_f64() - 0.25 - za.to_f64()) / (zb - za).to_f64()
+    let at = web.points.len()
+    web.slot.insert(key, at)
+    web.points.push(P2 { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f })
+    web.links.push([u64.MAX, u64.MAX])
+    at
+}
+
+priv fn contour_link(mut web: ContourWeb, a: u64, b: u64) {
+    web.links[a][if web.links[a][0] == u64.MAX { 0u64 } else { 1 }] = b
+    web.links[b][if web.links[b][0] == u64.MAX { 0u64 } else { 1 }] = a
+}
+
+priv fn contour_walk(web: ContourWeb, mut seen: [bool], start: u64, level: i64, mut out: Vec<ContourLine>) {
+    let line = ContourLine { z: level, points: [] }
+    let at = start
+    while true {
+        seen[at] = true
+        line.points.push(web.points[at])
+        let next = u64.MAX
+        for k in web.links[at] { if k != u64.MAX && !seen[k] { next = k; break } }
+        if next == u64.MAX { break }
+        at = next
+    }
+    if line.points.len() > 2 && (web.links[at][0] == start || web.links[at][1] == start) { line.closed = true }
+    if line.points.len() > 1 { out.push(move line) }
+}
+
+pub fn Terrain.contours(t: Terrain, interval: i64) -> Vec<ContourLine> {
+    let out: Vec<ContourLine> = []
+    if interval < 10 { return out }
+    let lowest: i64 = TERRAIN_HEIGHT
+    let highest: i64 = -TERRAIN_HEIGHT
+    for z in t.heights {
+        lowest = std.num.min(lowest, z)
+        highest = std.num.max(highest, z)
+    }
+    let level = terrain_snap_down(lowest, interval) + interval
+    let guard: u64 = 0
+    let wide = t.columns + 1
+    while level <= highest && guard < 400 {
+        guard += 1
+        let web = ContourWeb { slot: Map.new(), points: [], links: [] }
+        for j in 0..t.rows {
+            for i in 0..t.columns {
+                let at = j * wide + i
+                let sw = t.heights[at]
+                let se = t.heights[at + 1]
+                let ne = t.heights[at + wide + 1]
+                let nw = t.heights[at + wide]
+                let low = std.num.min(std.num.min(sw, se), std.num.min(ne, nw))
+                let high = std.num.max(std.num.max(sw, se), std.num.max(ne, nw))
+                if level <= low || level > high { continue }
+                let x0 = (t.x + i.to_i64() * t.step).to_f64()
+                let y0 = (t.y + j.to_i64() * t.step).to_f64()
+                let x1 = x0 + t.step.to_f64()
+                let y1 = y0 + t.step.to_f64()
+                for half in 0..2u64 {
+                    let points: [P2] = if half == 0 { [P2 { x: x0, y: y0 }, P2 { x: x1, y: y0 }, P2 { x: x1, y: y1 }] } else { [P2 { x: x0, y: y0 }, P2 { x: x1, y: y1 }, P2 { x: x0, y: y1 }] }
+                    let heights: [i64] = if half == 0 { [sw, se, ne] } else { [sw, ne, nw] }
+                    let keys: [u64] = if half == 0 { [at * 3, (at + 1) * 3 + 1, at * 3 + 2] } else { [at * 3 + 2, (at + wide) * 3, at * 3 + 1] }
+                    let held: Option<u64> = .None
+                    for e in 0..3u64 {
+                        let f = (e + 1) % 3
+                        if (heights[e] < level) == (heights[f] < level) { continue }
+                        let forward = keys[e] != at * 3 + 2 && (e == 2 || (half == 1 && e == 1))
+                        let found = if forward { contour_cross(mut web, keys[e], points[f], heights[f], points[e], heights[e], level) }
+                            else { contour_cross(mut web, keys[e], points[e], heights[e], points[f], heights[f], level) }
+                        if held is .Some(other) { contour_link(mut web, other, found) }
+                        held = .Some(found)
+                    }
+                }
+            }
+        }
+        let seen: Vec<bool> = Vec.filled(web.points.len(), false)
+        for k in 0..web.points.len() {
+            if web.links[k][1] == u64.MAX && !seen[k] { contour_walk(web, mut seen, k, level, mut out) }
+        }
+        for k in 0..web.points.len() { if !seen[k] { contour_walk(web, mut seen, k, level, mut out) } }
+        level += interval
+    }
+    out
+}
+
+pub fn Terrain.profile(t: Terrain, a: P2, b: P2) -> Vec<(f64, f64)> {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let long = (dx * dx + dy * dy).sqrt()
+    let out: Vec<(f64, f64)> = []
+    if long < 1.0 { return out }
+    let count = std.num.clamp((long / t.step.to_f64() * 2.0).ceil().to_u64(), 1u64, 1600u64)
+    for n in 0..count + 1 {
+        let f = n.to_f64() / count.to_f64()
+        let px = a.x + dx * f
+        let py = a.y + dy * f
+        if t.covers(px, py) { out.push((long * f, t.height_at(px, py))) }
+    }
+    out
+}
+
+pub fn Terrain.dxf(t: Terrain) -> str {
+    let out = "0\nSECTION\n2\nHEADER\n9\n$$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+    for line in t.contours(t.interval) {
+        out.push("0\nLWPOLYLINE\n8\nCONTOURS\n90\n${line.points.len()}\n70\n${if line.closed { "1" } else { "0" }}\n38\n${line.z}\n")
+        for p in line.points { out.push("10\n${p.x.round().to_i64()}\n20\n${p.y.round().to_i64()}\n") }
+    }
+    if t.boundary.len() > 2 {
+        out.push("0\nLWPOLYLINE\n8\nPLOT\n90\n${t.boundary.len()}\n70\n1\n")
+        for p in t.boundary { out.push("10\n${p.x}\n20\n${p.y}\n") }
+        let inner = setback_ring(t.boundary.view_of(), t.setback)
+        if t.setback > 0 && inner.len() > 2 {
+            out.push("0\nLWPOLYLINE\n8\nSETBACK\n90\n${inner.len()}\n70\n1\n")
+            for p in inner { out.push("10\n${p.x.round().to_i64()}\n20\n${p.y.round().to_i64()}\n") }
+        }
+    }
+    out.push("0\nENDSEC\n0\nEOF\n")
+    out
+}
+
+priv fn ground_finish(material: u8, steep: bool) -> Finish {
+    match material {
+        1 => .Gravel,
+        2 => .Paving,
+        3 => .Soil,
+        4 => .Water,
+        _ => if steep { .Soil } else { .Grass },
+    }
+}
+
+priv struct GroundMesh { boxes: Vec<RBox>, tilts: Vec<RTilt> }
+
+priv fn ground_gradient(t: Terrain, i: u64, j: u64, a: f64, b: f64) -> (f64, f64) {
+    let wide = t.columns + 1
+    let at = j * wide + i
+    let west = if i > 0 { at - 1 } else { at }
+    let east = if i < t.columns { at + 1 } else { at }
+    let south = if j > 0 { at - wide } else { at }
+    let north = if j < t.rows { at + wide } else { at }
+    let gx = (t.heights[east] - t.heights[west]).to_f64() / ((east - west).to_i64() * t.step).to_f64()
+    let gy = (t.heights[north] - t.heights[south]).to_f64() / (((north - south) / wide).to_i64() * t.step).to_f64()
+    if (gx - a).abs() > 0.35 || (gy - b).abs() > 0.35 { return (a, b) }
+    (gx, gy)
+}
+
+priv fn ground_soft(mut out: GroundMesh, host: u64, ring: [P2], high: Slope, low: f64, surface: Finish, gradients: [(f64, f64)], nodes: [P2]) {
+    let lx = ring[0].x
+    let ly = ring[0].y
+    let hx = lx
+    let hy = ly
+    let hz = high.at(ring[0])
+    for p in ring {
+        lx = lx.min(p.x)
+        ly = ly.min(p.y)
+        hx = hx.max(p.x)
+        hy = hy.max(p.y)
+        hz = hz.max(high.at(p))
+    }
+    if hz - low < 0.001 { return }
+    let lo = R3 { x: (lx - TILT_PAD).to_f32(), y: (ly - TILT_PAD).to_f32(), z: (low - TILT_PAD).to_f32() }
+    let hi = R3 { x: (hx + TILT_PAD).to_f32(), y: (hy + TILT_PAD).to_f32(), z: (hz + TILT_PAD).to_f32() }
+    let planes = [[0.0f32; 4]; 10]
+    let count: u64 = 0
+    for i in 0..ring.len() {
+        let p = ring[i]
+        let q = ring[(i + 1) % ring.len()]
+        let dx = q.x - p.x
+        let dy = q.y - p.y
+        let length = (dx * dx + dy * dy).sqrt()
+        let nx = dy / length
+        let ny = -dx / length
+        planes[count] = [nx.to_f32(), ny.to_f32(), 0.0, (nx * (p.x - lo.x.to_f64()) + ny * (p.y - lo.y.to_f64()) + TILT_SLACK).to_f32()]
+        count += 1
+    }
+    planes[count] = tilt_slope(lo, flat_slope(low), -1.0)
+    planes[count + 1] = tilt_slope(lo, high, 1.0)
+    let origin = nodes[0]
+    let second = nodes[1]
+    let third = nodes[nodes.len() - 1]
+    let ux = second.x - origin.x
+    let uy = second.y - origin.y
+    let vx = third.x - origin.x
+    let vy = third.y - origin.y
+    let det = ux * vy - uy * vx
+    if det.abs() < 1.0 { return }
+    for axis in 0..2u64 {
+        let g0 = if axis == 0 { gradients[0].0 } else { gradients[0].1 }
+        let d1 = (if axis == 0 { gradients[1].0 } else { gradients[1].1 }) - g0
+        let d2 = (if axis == 0 { gradients[gradients.len() - 1].0 } else { gradients[gradients.len() - 1].1 }) - g0
+        let a = (d1 * vy - d2 * uy) / det
+        let b = (d2 * ux - d1 * vx) / det
+        let c = g0 + a * (lo.x.to_f64() - origin.x) + b * (lo.y.to_f64() - origin.y)
+        planes[8 + axis] = [a.to_f32(), b.to_f32(), c.to_f32(), 0.0]
+    }
+    out.tilts.push(RTilt { count: (count + 2).to_u32(), soft: 1, planes })
+    out.boxes.push(RBox { lo, hi, surface, host, tilt: out.tilts.len().to_u32() })
+}
+
+priv fn ground_face(t: Terrain, mut out: GroundMesh, host: u64, ring: [P2], nodes: [(u64, u64)], za: f64, a: f64, b: f64, material: u8, smooth: bool) {
+    if smooth {
+        let gradients: Vec<(f64, f64)> = []
+        let turned = false
+        for node in nodes {
+            let (i, j) = node
+            let found = ground_gradient(t, i, j, a, b)
+            if (found.0 - a).abs() > 0.02 || (found.1 - b).abs() > 0.02 { turned = true }
+            gradients.push(found)
+        }
+        if turned {
+            let origin = ring[0]
+            let high = Slope { a, b, c: za - a * origin.x - b * origin.y }
+            let corners: Vec<P2> = [P2 { x: (t.x + node.0.to_i64() * t.step).to_f64(), y: (t.y + node.1.to_i64() * t.step).to_f64() } for node in nodes]
+            ground_soft(mut out, host, ring, high, t.base.to_f64(), ground_finish(material, a * a + b * b > 0.7), gradients.view_of(), corners.view_of())
+            return
+        }
+    }
+    ground_prism(t, mut out, host, ring, za, a, b, material)
+}
+
+priv fn ground_prism(t: Terrain, mut out: GroundMesh, host: u64, ring: [P2], za: f64, a: f64, b: f64, material: u8) {
+    let origin = ring[0]
+    let high = Slope { a, b, c: za - a * origin.x - b * origin.y }
+    let steep = a * a + b * b > 0.7
+    let solid = Solid { host, base: [], low: flat_slope(t.base.to_f64()), high }
+    tilt_prism(mut out.boxes, mut out.tilts, ring, solid, ground_finish(material, steep))
+}
+
+priv fn ground_block(t: Terrain, mut out: GroundMesh, host: u64, i: u64, j: u64, w: u64, h: u64, tolerance: f64) {
+    let wide = t.columns + 1
+    let at = j * wide + i
+    let sw = t.heights[at].to_f64()
+    let se = t.heights[at + w].to_f64()
+    let nw = t.heights[at + h * wide].to_f64()
+    let ne = t.heights[at + h * wide + w].to_f64()
+    let step = t.step.to_f64()
+    let x0 = (t.x + i.to_i64() * t.step).to_f64()
+    let y0 = (t.y + j.to_i64() * t.step).to_f64()
+    let x1 = x0 + w.to_f64() * step
+    let y1 = y0 + h.to_f64() * step
+    let material = t.material(i, j)
+    let flat = (se + nw - sw - ne).abs() <= tolerance
+    if flat && !t.paint.is_empty() {
+        for dj in 0..h { for di in 0..w { if t.paint[(j + dj) * t.columns + i + di] != material { flat = false } } }
+    }
+    if flat {
+        let across = (se - sw) / w.to_f64()
+        let up = (nw - sw) / h.to_f64()
+        for dj in 0..h + 1 {
+            for di in 0..w + 1 {
+                if (t.heights[at + dj * wide + di].to_f64() - sw - across * di.to_f64() - up * dj.to_f64()).abs() > tolerance { flat = false }
+            }
+        }
+        if flat {
+            ground_face(t, mut out, host, [P2 { x: x0, y: y0 }, P2 { x: x1, y: y0 }, P2 { x: x1, y: y1 }, P2 { x: x0, y: y1 }],
+                [(i, j), (i + w, j), (i, j + h)], sw, across / step, up / step, material, w <= 2 && h <= 2)
+            return
+        }
+    }
+    if w == 1 && h == 1 {
+        ground_face(t, mut out, host, [P2 { x: x0, y: y0 }, P2 { x: x1, y: y0 }, P2 { x: x1, y: y1 }],
+            [(i, j), (i + 1, j), (i + 1, j + 1)], sw, (se - sw) / step, (ne - se) / step, material, true)
+        ground_face(t, mut out, host, [P2 { x: x0, y: y0 }, P2 { x: x1, y: y1 }, P2 { x: x0, y: y1 }],
+            [(i, j), (i + 1, j + 1), (i, j + 1)], sw, (ne - nw) / step, (nw - sw) / step, material, true)
+        return
+    }
+    let left = if w > 1 { w / 2 } else { w }
+    let low = if h > 1 { h / 2 } else { h }
+    ground_block(t, mut out, host, i, j, left, low, tolerance)
+    if w > left { ground_block(t, mut out, host, i + left, j, w - left, low, tolerance) }
+    if h > low { ground_block(t, mut out, host, i, j + low, left, h - low, tolerance) }
+    if w > left && h > low { ground_block(t, mut out, host, i + left, j + low, w - left, h - low, tolerance) }
+}
+
+pub fn Terrain.prisms(t: Terrain, lx: f64, ly: f64, hx: f64, hy: f64, mut boxes: Vec<RBox>, mut tilts: Vec<RTilt>) {
+    let out = GroundMesh { boxes: std.mem.replace(mut boxes, []), tilts: std.mem.replace(mut tilts, []) }
+    let across = (t.columns + TERRAIN_TILE - 1) / TERRAIN_TILE
+    let up = (t.rows + TERRAIN_TILE - 1) / TERRAIN_TILE
+    for tj in 0..up {
+        for ti in 0..across {
+            let i = ti * TERRAIN_TILE
+            let j = tj * TERRAIN_TILE
+            let w = std.num.min(TERRAIN_TILE, t.columns - i)
+            let h = std.num.min(TERRAIN_TILE, t.rows - j)
+            let cx = (t.x + (i + w / 2).to_i64() * t.step).to_f64()
+            let cy = (t.y + (j + h / 2).to_i64() * t.step).to_f64()
+            let dx = (lx - cx).max(0.0).max(cx - hx)
+            let dy = (ly - cy).max(0.0).max(cy - hy)
+            let away = (dx * dx + dy * dy).sqrt()
+            let tolerance = 5.0 + (away - 20000.0).max(0.0) * 0.008
+            ground_block(t, mut out, TERRAIN_HOST + tj * across + ti, i, j, w, h, tolerance)
+        }
+    }
+    for k in 0..t.retaining.len() {
+        let e = t.retaining[k]
+        let dx = (e.x1 - e.x0).to_f64()
+        let dy = (e.y1 - e.y0).to_f64()
+        let long = (dx * dx + dy * dy).sqrt()
+        if long < 1.0 || e.top <= e.bottom { continue }
+        let ox = -dy / long * 150.0
+        let oy = dx / long * 150.0
+        let a = P2 { x: e.x0.to_f64(), y: e.y0.to_f64() }
+        let b = P2 { x: e.x1.to_f64(), y: e.y1.to_f64() }
+        let ring: [P2] = [P2 { x: a.x - ox, y: a.y - oy }, P2 { x: b.x - ox, y: b.y - oy }, P2 { x: b.x + ox, y: b.y + oy }, P2 { x: a.x + ox, y: a.y + oy }]
+        let solid = Solid { host: TERRAIN_HOST + 100000, base: [], low: flat_slope(e.bottom.to_f64()), high: flat_slope(e.top.to_f64()) }
+        tilt_prism(mut out.boxes, mut out.tilts, ring, solid, .Stone)
+    }
+    boxes = std.mem.replace(mut out.boxes, [])
+    tilts = std.mem.replace(mut out.tilts, [])
+}
+
+priv fn ground_level(b: Building) -> Option<Level> {
+    let ground: Option<Level> = .None
+    for level in b.levels {
+        if ground is .Some(held) && level.elevation >= held.elevation { continue }
+        ground = .Some(level)
+    }
+    ground
+}
+
+priv fn ground_slabs(b: Building, level: u64) -> Vec<(Vec<P2>, i64)> {
+    let out: Vec<(Vec<P2>, i64)> = []
+    for p in b.plates {
+        if p.level != level || p.roof { continue }
+        let cursor: u64 = 0
+        out.push((b.ring_of(.Plate(p), mut cursor), p.thickness))
+    }
+    if b.outlines is .Some(plates) {
+        for p in plates {
+            if p.level != level || p.roof { continue }
+            let cursor: u64 = 0
+            out.push((b.ring_of(.Outline(p.clone()), mut cursor), p.thickness))
+        }
+    }
+    out
+}
+
+pub fn Building.on_ground(b: Building, item: Item) -> bool {
+    let .Some(t) = b.terrain else { return false }
+    if !t.covers(item.x.to_f64(), item.y.to_f64()) { return false }
+    let .Some(level) = ground_level(b) else { return false }
+    if item.level != level.id { return false }
+    let at = P2 { x: item.x.to_f64(), y: item.y.to_f64() }
+    for p in b.plates {
+        if p.level == level.id && !p.roof && at.x >= p.x.to_f64() && at.y >= p.y.to_f64() && at.x <= (p.x + p.width).to_f64() && at.y <= (p.y + p.depth).to_f64() { return false }
+    }
+    if b.outlines is .Some(plates) {
+        for p in plates {
+            if p.level != level.id || p.roof { continue }
+            let cursor: u64 = 0
+            if ring_contains(b.ring_of(.Outline(p.clone()), mut cursor).view_of(), at) { return false }
+        }
+    }
+    true
+}
+
+pub fn Building.item_base(b: Building, item: Item, elevation: i64) -> i64 {
+    if item.fixed is .Some(true) || !b.on_ground(item) { return elevation }
+    let .Some(t) = b.terrain else { return elevation }
+    t.height_at(item.x.to_f64(), item.y.to_f64()).round().to_i64()
+}
+
+priv struct Footing { ax: f64, ay: f64, bx: f64, by: f64, thickness: f64, bottom: f64, top: f64, ground: f64 }
+
+priv fn footing_run(t: Terrain, a: P2, b: P2, thickness: f64, top: f64, mut out: Vec<Footing>) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let long = (dx * dx + dy * dy).sqrt()
+    if long < 1.0 { return }
+    let parts = std.num.clamp((long / t.step.to_f64()).ceil().to_u64(), 1u64, 2000u64)
+    for n in 0..parts {
+        let f = n.to_f64() / parts.to_f64()
+        let g = (n + 1).to_f64() / parts.to_f64()
+        let from = t.height_at(a.x + dx * f, a.y + dy * f)
+        let to = t.height_at(a.x + dx * g, a.y + dy * g)
+        if from.min(to) >= top - 50.0 { continue }
+        out.push(Footing {
+            ax: a.x + dx * f, ay: a.y + dy * f, bx: a.x + dx * g, by: a.y + dy * g,
+            thickness, bottom: from.min(to) - 200.0, top, ground: std.num.clamp((from + to) * 0.5, from.min(to), top),
+        })
+    }
+}
+
+priv fn building_footings(b: Building) -> Vec<Footing> {
+    let out: Vec<Footing> = []
+    let .Some(t) = b.terrain else { return out }
+    let .Some(level) = ground_level(b) else { return out }
+    let slabs = ground_slabs(b, level.id)
+    for slab in slabs {
+        let ring = slab.0.view_of()
+        let turn: f64 = if base_area_signed(ring) >= 0.0 { 1.0 } else { -1.0 }
+        for k in 0..ring.len() {
+            let p = ring[k]
+            let q = ring[(k + 1) % ring.len()]
+            let dx = q.x - p.x
+            let dy = q.y - p.y
+            let long = (dx * dx + dy * dy).sqrt()
+            if long < 1.0 { continue }
+            let ox = -dy / long * 100.0 * turn
+            let oy = dx / long * 100.0 * turn
+            footing_run(t, P2 { x: p.x + ox, y: p.y + oy }, P2 { x: q.x + ox, y: q.y + oy }, 200.0, (level.elevation - slab.1).to_f64(), mut out)
+        }
+    }
+    let runs: Vec<(P2, P2, f64)> = []
+    for w in b.walls {
+        if w.level != level.id { continue }
+        let half = w.thickness.to_f64() * 0.5
+        let from = P2 { x: w.x.to_f64() + if w.vertical { half } else { 0.0 }, y: w.y.to_f64() + if w.vertical { 0.0 } else { half } }
+        let to = P2 { x: from.x + if w.vertical { 0.0 } else { w.span.to_f64() }, y: from.y + if w.vertical { w.span.to_f64() } else { 0.0 } }
+        runs.push((from, to, w.thickness.to_f64()))
+    }
+    if b.angled is .Some(walls) {
+        for w in walls { if w.level == level.id { runs.push((P2 { x: w.x.to_f64(), y: w.y.to_f64() }, P2 { x: w.x2.to_f64(), y: w.y2.to_f64() }, w.thickness.to_f64())) } }
+    }
+    for run in runs {
+        let mid = P2 { x: (run.0.x + run.1.x) * 0.5, y: (run.0.y + run.1.y) * 0.5 }
+        let carried = false
+        for slab in slabs { if ring_contains(slab.0.view_of(), mid) { carried = true; break } }
+        if !carried { footing_run(t, run.0, run.1, run.2, level.elevation.to_f64(), mut out) }
+    }
+    if b.members is .Some(parts) {
+        for m in parts {
+            if m.level != level.id || m.kind != "column" || m.z > 0 { continue }
+            let y = (m.y + m.dy / 2).to_f64()
+            footing_run(t, P2 { x: m.x.to_f64(), y }, P2 { x: (m.x + m.dx).to_f64(), y }, m.dy.to_f64(), level.elevation.to_f64(), mut out)
+        }
+    }
+    out
+}
+
+priv fn ground_strip(t: Terrain, mut out: GroundMesh, a: P2, b: P2, thickness: f64, low: f64, high: f64, host: u64) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let long = (dx * dx + dy * dy).sqrt()
+    if long < 1.0 || high <= low { return }
+    let ox = -dy / long * thickness * 0.5
+    let oy = dx / long * thickness * 0.5
+    let ring: [P2] = [P2 { x: a.x - ox, y: a.y - oy }, P2 { x: b.x - ox, y: b.y - oy }, P2 { x: b.x + ox, y: b.y + oy }, P2 { x: a.x + ox, y: a.y + oy }]
+    let solid = Solid { host, base: [], low: flat_slope(low), high: flat_slope(high) }
+    tilt_prism(mut out.boxes, mut out.tilts, ring, solid, .Stone)
+}
+
+pub fn Building.site_csv(b: Building) -> str {
+    let .Some(t) = b.terrain else { return "" }
+    let out = t.volumes_csv()
+    let area: f64 = 0.0
+    let volume: f64 = 0.0
+    for f in building_footings(b) {
+        let dx = f.bx - f.ax
+        let dy = f.by - f.ay
+        let long = (dx * dx + dy * dy).sqrt()
+        area += long * (f.top - f.ground)
+        volume += long * (f.top - f.ground) * f.thickness
+    }
+    if volume > 0.0 { out.push("plinth above ground,${terrain_metres(area / 1000000.0)},${terrain_metres(volume / 1000000000.0)}\n") }
+    out
+}
+
+pub struct SiteMark { from: P2, to: P2, major: bool }
+
+pub struct SiteWord { at: P2, text: str }
+
+pub struct SiteDrawing { marks: Vec<SiteMark> = [], words: Vec<SiteWord> = [] }
+
+priv fn site_clip(a: P2, b: P2, low: P2, high: P2) -> Option<(P2, P2)> {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let near: f64 = 0.0
+    let far: f64 = 1.0
+    for edge in [(-dx, a.x - low.x), (dx, high.x - a.x), (-dy, a.y - low.y), (dy, high.y - a.y)] {
+        let (rate, gap) = edge
+        if rate == 0.0 {
+            if gap < 0.0 { return .None }
+            continue
+        }
+        let at = gap / rate
+        if rate < 0.0 { near = near.max(at) } else { far = far.min(at) }
+    }
+    if near > far { return .None }
+    .Some((P2 { x: a.x + dx * near, y: a.y + dy * near }, P2 { x: a.x + dx * far, y: a.y + dy * far }))
+}
+
+pub fn Building.site_drawing(b: Building, level: u64, margin: f64 = 9000.0) -> SiteDrawing {
+    let out = SiteDrawing {}
+    let .Some(t) = b.terrain else { return out }
+    if !(ground_level(b) is .Some(found) && found.id == level) { return out }
+    let low = P2 { x: t.x.to_f64(), y: t.y.to_f64() }
+    let high = P2 { x: (t.x + t.width()).to_f64(), y: (t.y + t.depth()).to_f64() }
+    if terrain_footing(b) is .Some((ring, _)) {
+        low = P2 { x: low.x.max(ring[0].x - margin), y: low.y.max(ring[0].y - margin) }
+        high = P2 { x: high.x.min(ring[2].x + margin), y: high.y.min(ring[2].y + margin) }
+    }
+    if low.x >= high.x || low.y >= high.y { return out }
+    for line in t.contours(t.interval) {
+        let major = line.z % (t.interval * 5) == 0
+        let labelled = false
+        let count = line.points.len() + if line.closed { 1u64 } else { 0 }
+        for k in 1..count {
+            if site_clip(line.points[k - 1], line.points[k % line.points.len()], low, high) is .Some((from, to)) {
+                out.marks.push(SiteMark { from, to, major })
+                if !labelled {
+                    out.words.push(SiteWord { at: from, text: terrain_metres(line.z.to_f64() / 1000.0) })
+                    labelled = true
+                }
+            }
+        }
+    }
+    let n = t.boundary.len()
+    for k in 0..n {
+        let p = t.boundary[k]
+        let q = t.boundary[(k + 1) % n]
+        if site_clip(P2 { x: p.x.to_f64(), y: p.y.to_f64() }, P2 { x: q.x.to_f64(), y: q.y.to_f64() }, low, high) is .Some((from, to)) {
+            out.marks.push(SiteMark { from, to, major: true })
+        }
+    }
+    let y = (terrain_snap_down(low.y.round().to_i64(), 5000) + 5000).to_f64()
+    while y < high.y {
+        let x = (terrain_snap_down(low.x.round().to_i64(), 5000) + 5000).to_f64()
+        while x < high.x {
+            if terrain_footing(b) is .Some((ring, _)) && ring_contains(ring.view_of(), P2 { x, y }) {
+                x += 5000.0
+                continue
+            }
+            let height = t.height_at(x, y) / 1000.0
+            out.marks.push(SiteMark { from: P2 { x: x - 100.0, y }, to: P2 { x: x + 100.0, y }, major: false })
+            out.marks.push(SiteMark { from: P2 { x, y: y - 100.0 }, to: P2 { x, y: y + 100.0 }, major: false })
+            out.words.push(SiteWord { at: P2 { x: x + 150.0, y: y + 150.0 }, text: "${if height >= 0.0 { "+" } else { "" }}${terrain_metres(height)}" })
+            x += 5000.0
+        }
+        y += 5000.0
+    }
+    out
+}
+
+pub fn Building.terrain_prisms(b: Building, mut boxes: Vec<RBox>, mut tilts: Vec<RTilt>) {
+    let .Some(t) = b.terrain else { return }
+    let lx: f64 = 1.0e30
+    let ly: f64 = 1.0e30
+    let hx: f64 = -1.0e30
+    let hy: f64 = -1.0e30
+    for w in b.walls {
+        lx = lx.min(w.x.to_f64())
+        ly = ly.min(w.y.to_f64())
+        hx = hx.max(w.x.to_f64())
+        hy = hy.max(w.y.to_f64())
+    }
+    for p in b.plates {
+        lx = lx.min(p.x.to_f64())
+        ly = ly.min(p.y.to_f64())
+        hx = hx.max((p.x + p.width).to_f64())
+        hy = hy.max((p.y + p.depth).to_f64())
+    }
+    if lx > hx {
+        lx = (t.x + t.width() / 2).to_f64()
+        ly = (t.y + t.depth() / 2).to_f64()
+        hx = lx
+        hy = ly
+    }
+    t.prisms(lx, ly, hx, hy, mut boxes, mut tilts)
+    let out = GroundMesh { boxes: std.mem.replace(mut boxes, []), tilts: std.mem.replace(mut tilts, []) }
+    for f in building_footings(b) {
+        ground_strip(t, mut out, P2 { x: f.ax, y: f.ay }, P2 { x: f.bx, y: f.by }, f.thickness, f.bottom, f.top, TERRAIN_HOST + 100001)
+    }
+    boxes = std.mem.replace(mut out.boxes, [])
+    tilts = std.mem.replace(mut out.tilts, [])
+}
+
+pub fn Terrain.triangles(t: Terrain) -> (Vec<[i64; 3]>, Vec<[u64; 3]>) {
+    let points: Vec<[i64; 3]> = []
+    let faces: Vec<[u64; 3]> = []
+    let wide = t.columns + 1
+    for j in 0..t.rows + 1 {
+        for i in 0..wide { points.push([t.x + i.to_i64() * t.step, t.y + j.to_i64() * t.step, t.heights[j * wide + i]]) }
+    }
+    for j in 0..t.rows {
+        for i in 0..t.columns {
+            let at = j * wide + i
+            faces.push([at, at + 1, at + wide + 1])
+            faces.push([at, at + wide + 1, at + wide])
+        }
+    }
+    (move points, move faces)
+}
+
+priv fn terrain_footing(b: Building) -> Option<(Vec<P2>, i64)> {
+    let ground: Option<Level> = .None
+    for level in b.levels {
+        if ground is .Some(held) && level.elevation >= held.elevation { continue }
+        ground = .Some(level)
+    }
+    let .Some(level) = ground else { return .None }
+    let lx = i64.MAX
+    let ly = i64.MAX
+    let hx = i64.MIN
+    let hy = i64.MIN
+    let thick: i64 = 0
+    for placed in b.placed() {
+        if !(placed.element.level() is .Some(id) && id == level.id) { continue }
+        match placed.element {
+            .Wall(_) | .Angled(_) | .Plate(_) | .Outline(_) => {},
+            _ => continue,
+        }
+        if placed.element is .Plate(p) && !p.roof { thick = std.num.max(thick, p.thickness) }
+        if placed.element is .Outline(p) && !p.roof { thick = std.num.max(thick, p.thickness) }
+        let cursor: u64 = 0
+        for p in b.ring_of(placed.element, mut cursor) {
+            lx = std.num.min(lx, p.x.floor().to_i64())
+            ly = std.num.min(ly, p.y.floor().to_i64())
+            hx = std.num.max(hx, p.x.ceil().to_i64())
+            hy = std.num.max(hy, p.y.ceil().to_i64())
+        }
+    }
+    if lx > hx { return .None }
+    let m: f64 = 1000.0
+    let ring: Vec<P2> = [
+        P2 { x: lx.to_f64() - m, y: ly.to_f64() - m }, P2 { x: hx.to_f64() + m, y: ly.to_f64() - m },
+        P2 { x: hx.to_f64() + m, y: hy.to_f64() + m }, P2 { x: lx.to_f64() - m, y: hy.to_f64() + m },
+    ]
+    .Some((move ring, level.elevation - thick))
+}
+
+pub fn Building.ground_centre(b: Building) -> (i64, i64, i64) {
+    let .Some((ring, level)) = terrain_footing(b) else { return (0, 0, 0) }
+    (((ring[0].x + ring[2].x) * 0.5).round().to_i64(), ((ring[0].y + ring[2].y) * 0.5).round().to_i64(), level)
+}
+
+pub fn Building.new_site(b: Building, side: i64) -> Terrain fails { BuildingError } {
+    if side < 1000 || side > TERRAIN_SIDE.to_i64() * 1000 { fail .Dimensions }
+    let (x, y, z) = b.ground_centre()
+    Terrain.flat(terrain_snap_down(x - side / 2, 1000), terrain_snap_down(y - side / 2, 1000), (side / 1000).to_u64(), (side / 1000).to_u64(), 1000, z)?
+}
+
+pub fn Building.settle_survey(b: Building, mut points: Vec<SurveyPoint>) -> Option<(i64, i64, i64)> {
+    if points.is_empty() { return .None }
+    let west = points[0].x
+    let east = west
+    let south = points[0].y
+    let north = south
+    for p in points {
+        west = std.num.min(west, p.x)
+        east = std.num.max(east, p.x)
+        south = std.num.min(south, p.y)
+        north = std.num.max(north, p.y)
+    }
+    let (cx, cy, level) = b.ground_centre()
+    let dx = (west + east) / 2 - cx
+    let dy = (south + north) / 2 - cy
+    if dx.abs() < 1000000 && dy.abs() < 1000000 { return .None }
+    let nearest: i64 = i64.MAX
+    let dz: i64 = 0
+    for p in points {
+        let away = std.num.max((p.x - dx - cx).abs(), (p.y - dy - cy).abs())
+        if away < nearest {
+            nearest = away
+            dz = p.z - level
+        }
+    }
+    for p in mut points {
+        p.x -= dx
+        p.y -= dy
+        p.z -= dz
+    }
+    .Some((dx, dy, dz))
+}
+
+pub fn Building.building_pad(b: Building, batter: i64) -> Terrain fails { BuildingError } {
+    let .Some(held) = b.terrain else { fail .Dimensions }
+    let .Some((ring, level)) = terrain_footing(b) else { fail .Dimensions }
+    let t = held.clone()
+    t.pad(ring.view_of(), level, batter)?
+    t
+}
+
+priv fn glb_terrain(mut scene: GlbScene, t: Terrain) {
+    if scene.node_count > 0 {
+        scene.nodes.push(",")
+        scene.meshes.push(",")
+    }
+    scene.nodes.push("{\"name\":\"terrain\",\"mesh\":${scene.node_count}}")
+    scene.meshes.push("{\"name\":\"terrain\",\"primitives\":[")
+    let first = true
+    let wide = t.columns + 1
+    for material in [GROUND_GRASS, GROUND_GRAVEL, GROUND_PAVING, GROUND_SOIL, GROUND_WATER] {
+        let mesh = GlbMesh { positions: [], normals: [], indices: [] }
+        for j in 0..t.rows {
+            for i in 0..t.columns {
+                if t.material(i, j) != material { continue }
+                let at = j * wide + i
+                let x0 = (t.x + i.to_i64() * t.step).to_f64()
+                let y0 = (t.y + j.to_i64() * t.step).to_f64()
+                let x1 = x0 + t.step.to_f64()
+                let y1 = y0 + t.step.to_f64()
+                let step = t.step.to_f64()
+                let sw = t.heights[at].to_f64()
+                let se = t.heights[at + 1].to_f64()
+                let ne = t.heights[at + wide + 1].to_f64()
+                let nw = t.heights[at + wide].to_f64()
+                glb_face(mut mesh, [[x0, y0, sw], [x1, y0, se], [x1, y1, ne]], [(sw - se) / step, (se - ne) / step, 1.0])
+                glb_face(mut mesh, [[x0, y0, sw], [x1, y1, ne], [x0, y1, nw]], [(nw - ne) / step, (sw - nw) / step, 1.0])
+            }
+        }
+        if mesh.indices.is_empty() { continue }
+        if !first { scene.meshes.push(",") }
+        first = false
+        let position = scene.accessor_count
+        glb_mesh(mut scene, mesh)
+        glb_primitive(mut scene, position, ground_finish(material, false))
+    }
+    scene.meshes.push("]}")
+    scene.node_count += 1
+}
+
+priv fn svg_site(mut svg: str, site: SiteDrawing, stroke: i64, size: i64) {
+    for major in [false, true] {
+        let d = ""
+        for m in site.marks {
+            if m.major != major { continue }
+            d.push("M${m.from.x.round().to_i64()} ${-m.from.y.round().to_i64()}L${m.to.x.round().to_i64()} ${-m.to.y.round().to_i64()}")
+        }
+        if !d.is_empty() { svg.push("<path fill=\"none\" stroke=\"#8d7b55\" stroke-width=\"${if major { stroke * 2 } else { stroke }}\" d=\"$d\"/>") }
+    }
+    for w in site.words {
+        svg.push("<text x=\"${w.at.x.round().to_i64()}\" y=\"${-w.at.y.round().to_i64()}\" font-size=\"${size / 2}\" fill=\"#6d5f41\" stroke=\"none\">${w.text}</text>")
+    }
+}
+
+priv fn pdf_site(mut s: str, site: SiteDrawing, scale: i64) {
+    if site.marks.is_empty() { return }
+    s.push("q 0.55 0.48 0.33 RG 0.42 0.36 0.23 rg [] 0 d\n")
+    for m in site.marks { s.push("${m.from.x.round().to_i64()} ${m.from.y.round().to_i64()} m ${m.to.x.round().to_i64()} ${m.to.y.round().to_i64()} l S\n") }
+    for w in site.words { s.push("BT /B ${3 * scale} Tf ${w.at.x.round().to_i64()} ${w.at.y.round().to_i64()} Td (${w.text}) Tj ET\n") }
+    s.push("Q\n")
+}

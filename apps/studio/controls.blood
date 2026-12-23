@@ -1,0 +1,978 @@
+namespace studio
+
+priv const KEYS_WAIT_NS: i64 = 1_500_000_000
+priv const KEYS_SHORT_NS: i64 = 650_000_000
+priv const RECORD_NS: i64 = 900_000_000
+priv const ORBIT_RATE: f32 = 0.008
+priv const DRAG_ZOOM_RATE: f32 = 0.005
+priv const KEYS_FILE: str = "keys.json"
+
+@derive(Copy, Eq)
+pub enum MouseStyle { Hemaform, Revit, Archicad, Sketchup, Blender, FreecadCad, FreecadTouchpad, FreecadGesture, Rhino, Trackpad }
+
+priv const MOUSE_STYLES: [MouseStyle; 10] = [.Hemaform, .Revit, .Archicad, .Sketchup, .Blender, .FreecadCad, .FreecadTouchpad, .FreecadGesture, .Rhino, .Trackpad]
+
+@derive(Copy, Eq)
+pub enum Pivot { Model, Selection, Cursor }
+
+@derive(Copy, Eq)
+pub enum MouseButton { Left, Middle, Right, Wheel }
+
+@derive(Copy, Eq)
+pub enum Intent { Orbit, Pan, Zoom, Select, Context, None }
+
+@derive(Copy, Eq)
+pub struct Mouse {
+    style: MouseStyle = .Hemaform,
+    zoom_to_cursor: bool = true,
+    invert_zoom: bool = false,
+    pivot: Pivot = .Model,
+    sensitivity: i64 = 100,
+    turntable: bool = true,
+}
+
+@derive(Copy, Eq)
+pub enum TypingField { Note, Browser, Chat, Library, Palette, Export, Sheet, Weather, Files, Controls, Project }
+
+@derive(Copy, Eq)
+pub struct Clash { action: u64, other: u64, chord: u64 }
+
+pub struct Keys {
+    scheme: KeyScheme = .Hemaform,
+    mouse: Mouse = Mouse {},
+    custom: Vec<Custom> = [],
+    bound: Vec<Bound> = keys_default(),
+    pending: u64 = 0,
+    serial: u64 = 0,
+    typing: Option<TypingField> = .None,
+    page: bool = false,
+    sheet: bool = false,
+    filter: str = "",
+    recording: Option<u64> = .None,
+    recorded: u64 = 0,
+    clash: Option<Clash> = .None,
+    path: str = "",
+    notice: str = "",
+}
+
+pub enum KeysEvent {
+    Stroke { stroke: u32 },
+    Expire { serial: u64 },
+    Typing { field: TypingField, on: bool },
+    Scheme { scheme: KeyScheme },
+    Mouse { mouse: Mouse },
+    Page { open: bool },
+    Sheet { open: bool },
+    Filter { text: str },
+    Record { action: u64 },
+    Captured { stroke: u32 },
+    StopRecording,
+    Swap,
+    Replace,
+    Dismiss,
+    Reset { action: u64 },
+    ResetAll,
+    Path { text: str },
+    Export,
+    Import,
+    Print,
+}
+
+@derive(std.Json)
+priv struct KeyEntry { id: str, keys: Vec<str> }
+
+@derive(std.Json)
+priv struct KeyFile {
+    keys: str = "Hemaform",
+    mouse: str = "Hemaform",
+    zoom_to_cursor: bool = true,
+    invert_zoom: bool = false,
+    pivot: str = "Model",
+    sensitivity: i64 = 100,
+    turntable: bool = true,
+    bindings: Vec<KeyEntry> = [],
+}
+
+priv fn mouse_style_name(style: MouseStyle) -> str {
+    match style {
+        .Hemaform => "Hemaform",
+        .Revit => "Revit",
+        .Archicad => "Archicad",
+        .Sketchup => "SketchUp",
+        .Blender => "Blender",
+        .FreecadCad => "FreeCAD CAD",
+        .FreecadTouchpad => "FreeCAD pad",
+        .FreecadGesture => "FreeCAD gesture",
+        .Rhino => "Rhino",
+        .Trackpad => "Laptop trackpad",
+    }
+}
+
+priv fn mouse_style_hint(style: MouseStyle) -> str {
+    match style {
+        .Hemaform => "Middle orbit, Shift+middle pan, Ctrl+middle zoom",
+        .Revit => "Middle pan, Shift+middle orbit, Ctrl+middle zoom",
+        .Archicad => "Middle pan, Shift+middle orbit",
+        .Sketchup => "Middle orbit, Shift+middle pan",
+        .Blender => "Middle orbit, Shift+middle pan, Ctrl+middle zoom",
+        .FreecadCad => "Middle pan, Shift+right orbit, Ctrl+right pan, Ctrl+Shift+right zoom",
+        .FreecadTouchpad => "Alt+drag orbit, Shift+drag pan, middle pan",
+        .FreecadGesture => "Left drag orbit, right drag pan, wheel zoom",
+        .Rhino => "Right drag orbit, Shift+right pan, Ctrl+right zoom",
+        .Trackpad => "Scroll pan, Alt+scroll orbit, Ctrl+scroll zoom, Alt+drag orbit, Shift+drag pan",
+    }
+}
+
+priv fn pivot_name(pivot: Pivot) -> str {
+    match pivot { .Model => "Model", .Selection => "Selection", .Cursor => "Cursor" }
+}
+
+priv fn mouse_button(button: ui.Button) -> MouseButton {
+    match button { .Left => .Left, .Middle => .Middle, .Right => .Right }
+}
+
+priv fn mouse_intent(style: MouseStyle, mode: Mode, button: MouseButton, mods: ui.Mods) -> Intent {
+    let shift = mods.shift
+    let ctrl = mods.cmd || mods.ctrl
+    let alt = mods.opt
+    let intent: Intent = match button {
+        .Wheel => if style != .Trackpad || ctrl { .Zoom } else if alt || shift { .Orbit } else { .Pan },
+        .Left => match style {
+            .FreecadTouchpad | .Trackpad => if alt { .Orbit } else if shift { .Pan } else { .Select },
+            _ => .Select,
+        },
+        .Middle => match style {
+            .Hemaform => if ctrl { .Zoom } else if shift { .Pan } else { .Orbit },
+            .Revit => if ctrl { .Zoom } else if shift { .Orbit } else { .Pan },
+            .Archicad | .Trackpad => if shift { .Orbit } else { .Pan },
+            .Sketchup => if shift { .Pan } else { .Orbit },
+            .Blender => if ctrl { .Zoom } else if shift { .Pan } else { .Orbit },
+            .FreecadCad | .FreecadTouchpad | .FreecadGesture | .Rhino => .Pan,
+        },
+        .Right => match style {
+            .FreecadCad => if ctrl && shift { .Zoom } else if shift { .Orbit } else if ctrl { .Pan } else { .Context },
+            .FreecadGesture => .Pan,
+            .Rhino => if ctrl { .Zoom } else if shift { .Pan } else { .Orbit },
+            _ => .Context,
+        },
+    }
+    if mode != .Orbit && intent == .Orbit { return .Pan }
+    intent
+}
+
+priv fn wheel_factor(mouse: Mouse, dy: f32) -> f32 {
+    let step = 1.0 + 0.111111 * mouse.sensitivity.to_f32() / 100.0
+    if (dy > 0.0) != mouse.invert_zoom { 1.0 / step } else { step }
+}
+
+priv fn pivot_center(s: Studio, ids: [u64]) -> Option<SculptPoint> {
+    let low = spot(f64.MAX, f64.MAX, f64.MAX)
+    let high = spot(f64.MIN, f64.MIN, f64.MIN)
+    for solid in s.solids {
+        if !has_id(ids, solid.host) { continue }
+        let r = solid.bounds()
+        low = spot(low.x.min(r.lx), low.y.min(r.ly), low.z.min(r.lz))
+        high = spot(high.x.max(r.hx), high.y.max(r.hy), high.z.max(r.hz))
+    }
+    for block in s.blocks {
+        if !has_id(ids, block.host) { continue }
+        low = spot(low.x.min(block.x.to_f64()), low.y.min(block.y.to_f64()), low.z.min(block.z.to_f64()))
+        high = spot(high.x.max((block.x + block.dx).to_f64()), high.y.max((block.y + block.dy).to_f64()), high.z.max((block.z + block.dz).to_f64()))
+    }
+    if low.x > high.x { return .None }
+    .Some(spot_scale(spot_add(low, high), 0.5))
+}
+
+priv fn pivot_point(s: Studio, cam: Camera, w: f32, h: f32, x: f32, y: f32) -> Option<[f64; 3]> {
+    if cam.mode != .Orbit { return .None }
+    let found = match s.keys.mouse.pivot {
+        .Model => return .None,
+        .Selection => pivot_center(s, selection(s).view_of()),
+        .Cursor => {
+            let id = browser_pick(s, cam, w, h, x, y)
+            if id == 0 { return .None }
+            pivot_center(s, [id])
+        },
+    }
+    let .Some(p) = found else { return .None }
+    .Some([p.x, p.y, p.z])
+}
+
+priv fn pivot_screen(s: Studio, cam: Camera, nav: PhotoNav, p: [f64; 3], w: f32, h: f32) -> Option<ui.canvas.Pt> {
+    if s.image.is_none() {
+        let view = orbit_view(s.blocks.view_of(), s.solids.view_of(), cam, w, h)
+        return .Some(orbit_project(view, p[0].to_f32(), p[1].to_f32(), p[2].to_f32()))
+    }
+    let scene = default_scene(s.blocks.view_of(), s.solids.view_of())
+    photo_pose(mut scene, nav)
+    let .Some(rig) = sculpt_rig(scene, w, h) else { return .None }
+    sculpt_screen(rig, spot(p[0], p[1], p[2]))
+}
+
+priv fn navigate(mut s: Studio, side: bool, intent: Intent, dx: f32, dy: f32, x: f32, y: f32, w: f32, h: f32, pivot: Option<[f64; 3]>) {
+    let mouse = s.keys.mouse
+    let rate = mouse.sensitivity.to_f32() / 100.0
+    let cam = pane_camera(s, side)
+    let photo = cam.mode == .Orbit && !s.image.is_none()
+    match intent {
+        .Orbit => {
+            let before = cam
+            let nav = s.photo_nav
+            if photo {
+                s.photo_nav.turn += dx * PHOTO_TURN_RATE * rate
+                s.photo_nav.rise = std.num.clamp(s.photo_nav.rise + dy * PHOTO_RISE_RATE * rate, if mouse.turntable { -0.4 } else { -1.2 }, 1.2)
+            } else {
+                cam.yaw += dx * ORBIT_RATE * rate
+                cam.pitch = std.num.clamp(cam.pitch + dy * ORBIT_RATE * rate, if mouse.turntable { 0.03 } else { -1.55 }, 1.55)
+            }
+            if pivot is .Some(p) && pivot_screen(s, before, nav, p, w, h) is .Some(was) && pivot_screen(s, cam, s.photo_nav, p, w, h) is .Some(now) {
+                if photo {
+                    let span = std.num.max(1.0, w) * s.photo_nav.zoom
+                    s.photo_nav.pan_x += (now.x - was.x) / span
+                    s.photo_nav.pan_y += (was.y - now.y) / span
+                } else {
+                    cam.pan_x += was.x - now.x
+                    cam.pan_y += was.y - now.y
+                }
+            }
+        },
+        .Pan => if photo {
+            let span = std.num.max(1.0, w) * s.photo_nav.zoom
+            s.photo_nav.pan_x -= dx / span
+            s.photo_nav.pan_y += dy / span
+        } else {
+            cam.pan_x += dx
+            cam.pan_y += dy
+        },
+        .Zoom => {
+            let drag = if mouse.invert_zoom { dy } else { -dy }
+            let factor = std.num.clamp(1.0 + drag * DRAG_ZOOM_RATE * rate, 0.5, 1.5)
+            if photo { photo_zoom(mut s.photo_nav, factor) }
+            else if mouse.zoom_to_cursor { zoom_at(mut cam, factor, x - w * 0.5, y - h * 0.5) }
+            else { zoom_at(mut cam, factor, 0.0, 0.0) }
+        },
+        .Select | .Context | .None => return,
+    }
+    if !photo { steer(mut s, side, cam) }
+}
+
+priv fn sweep(mut s: Studio, side: bool, phase: u64, x: f32, y: f32, w: f32, h: f32, intent: Intent) {
+    if phase == 0 {
+        focus(mut s, side)
+        let pivot: Option<[f64; 3]> = .None
+        if intent == .Orbit { pivot = pivot_point(s, pane_camera(s, side), w, h, x, y) }
+        s.sweep = .Some(Sweep { side, x, y, intent, start_x: x, start_y: y, pivot })
+        return
+    }
+    let .Some(last) = s.sweep else { return }
+    if phase == 2 { s.sweep = .None; s.photo_nav.dragging = false; return }
+    let moved = last.moved || (x - last.start_x).abs() + (y - last.start_y).abs() > 3.0
+    s.sweep = .Some(Sweep { x, y, moved, ..last })
+    if !moved { return }
+    let dx = x - if last.moved { last.x } else { last.start_x }
+    let dy = y - if last.moved { last.y } else { last.start_y }
+    let (ax, ay) = if last.intent == .Zoom { (last.start_x, last.start_y) } else { (x, y) }
+    navigate(mut s, last.side, last.intent, dx, dy, ax, ay, w, h, last.pivot)
+}
+
+priv fn shortcut(s: Studio, id: str) -> str {
+    let .Some(action) = action_index(id) else { return "" }
+    table_label(s.keys.bound.view_of(), action)
+}
+
+priv fn keys_field(mut v: ui.View<Msg>, field: TypingField) {
+    v.on_input { move e =>
+        match move e.kind {
+            .Focus => .Send(Msg.Keys { event: .Typing { field, on: true } }),
+            .Blur => .Send(Msg.Keys { event: .Typing { field, on: false } }),
+            _ => .Pass,
+        }
+    }
+}
+
+priv fn typing_shown(s: Studio, field: TypingField) -> bool {
+    match field {
+        .Chat => s.panel && s.dock == .Chat,
+        .Library => s.panel && s.dock == .Library,
+        .Weather => s.panel && s.dock == .Weather,
+        .Browser => s.editing == "browser",
+        .Note => s.editing == "note",
+        .Sheet => s.editing == "sheet-name",
+        .Palette => s.palette.open,
+        .Export => s.exports.open,
+        .Files => files_modal(s) || files_home(s),
+        .Controls => s.keys.page,
+        .Project => (s.panel && s.dock == .Project) || s.params.table,
+    }
+}
+
+priv fn keys_settle(mut s: Studio, pointed: bool) {
+    if pointed { s.keys.pending = 0 }
+    if s.keys.typing is .Some(field) && !typing_shown(s, field) { s.keys.typing = .None }
+}
+
+priv fn keys_modal(s: Studio) -> bool { s.keys.page || s.keys.sheet }
+
+priv fn keymap_msg(s: Studio, action: u64) -> Option<Msg> {
+    match PALETTE_COMMANDS[action].action {
+        .LevelUp => .Some(.LevelStep { up: true }),
+        .LevelDown => .Some(.LevelStep { up: false }),
+        .Cancel => .Some(.Escape),
+        .Roofs => .Some(if library_rotates(s) { .LibraryEvent { event: .Rotate } } else { .Roof }),
+        .ClosePolygon | .Revert | .Reload | .ChatSend | .ChatStop | .ChatPreview | .ChatDismiss
+        | .PaneFocus | .PaneFit | .PaneOrbit | .PanePlan | .PaneSection
+        | .CutBack | .CutForward | .TurnLeft | .TurnRight => if palette_ready(s, action) { .Some(palette_msg(s, action)) } else { .None },
+        _ => .Some(palette_msg(s, action)),
+    }
+}
+
+priv fn keys_bind_stroke(mut v: ui.View<Msg>, stroke: u32, move msg: Msg) {
+    for variant in stroke_variants(stroke) { v.key(variant.0, variant.1, msg.clone()) }
+}
+
+priv fn keys_bind_action(s: Studio, mut v: ui.View<Msg>, id: str, move msg: Msg) {
+    let .Some(action) = action_index(id) else { return }
+    for b in s.keys.bound {
+        if b.action != action || chord_len(b.chord) != 1 { continue }
+        let stroke = chord_stroke(b.chord, 0)
+        if s.keys.typing is .Some(_) && stroke & (MOD_CTRL | MOD_ALT) == 0 { continue }
+        keys_bind_stroke(mut v, stroke, msg.clone())
+    }
+}
+
+priv fn keys_bind(s: Studio, mut v: ui.View<Msg>) {
+    let table = s.keys.bound.view_of()
+    let digits_taken = draws(s.tool)
+    let waiting = s.keys.pending != 0
+    let prefixes: Vec<u32> = []
+    for b in table {
+        if chord_len(b.chord) > 1 && !prefixes.contains(chord_stroke(b.chord, 0)) { prefixes.push(chord_stroke(b.chord, 0)) }
+    }
+    let seen: Vec<u32> = []
+    if waiting {
+        for stroke in [STROKE_ESCAPE, STROKE_ENTER, STROKE_SPACE] {
+            seen.push(stroke)
+            keys_bind_stroke(mut v, stroke, .Keys { event: .Stroke { stroke } })
+        }
+        for b in table {
+            for i in 0..chord_len(b.chord) {
+                let stroke = chord_stroke(b.chord, i)
+                if seen.contains(stroke) { continue }
+                seen.push(stroke)
+                keys_bind_stroke(mut v, stroke, .Keys { event: .Stroke { stroke } })
+            }
+        }
+        return
+    }
+    for b in table {
+        let stroke = chord_stroke(b.chord, 0)
+        if digits_taken && stroke_is_digit(stroke) { continue }
+        if seen.contains(stroke) { continue }
+        if prefixes.contains(stroke) {
+            keys_bind_stroke(mut v, stroke, .Keys { event: .Stroke { stroke } })
+        } else {
+            let .Some(msg) = keymap_msg(s, b.action) else { continue }
+            keys_bind_stroke(mut v, stroke, move msg)
+        }
+        seen.push(stroke)
+    }
+}
+
+priv fn keys_run(mut s: Studio, chord: u64, mut cmds: ui.Cmds<Msg>) -> bool {
+    let .Some(action) = table_find(s.keys.bound.view_of(), chord) else { return false }
+    if keymap_msg(s, action) is .Some(msg) { cmds.send(msg) }
+    true
+}
+
+priv fn keys_stroke(mut s: Studio, stroke: u32, mut cmds: ui.Cmds<Msg>) {
+    let pending = s.keys.pending
+    if pending != 0 && stroke == STROKE_ESCAPE {
+        s.keys.pending = 0
+        return
+    }
+    if pending != 0 && (stroke == STROKE_ENTER || stroke == STROKE_SPACE) {
+        s.keys.pending = 0
+        if keys_run(mut s, pending, mut cmds) { return }
+    }
+    let next = chord_push(s.keys.pending, stroke)
+    let exact = table_find(s.keys.bound.view_of(), next).is_some()
+    if table_continues(s.keys.bound.view_of(), next) {
+        s.keys.pending = next
+        s.keys.serial += 1
+        let wait = if exact { KEYS_SHORT_NS } else { KEYS_WAIT_NS }
+        cmds.after(std.time.Duration { ns: wait }, Msg.Keys { event: .Expire { serial: s.keys.serial } })
+        return
+    }
+    let had = s.keys.pending
+    s.keys.pending = 0
+    if exact {
+        let _ = keys_run(mut s, next, mut cmds)
+    } else if had != 0 {
+        let ran = keys_run(mut s, had, mut cmds)
+        let first = table_find(s.keys.bound.view_of(), stroke.to_u64()).is_some() || table_continues(s.keys.bound.view_of(), stroke.to_u64())
+        if first { keys_stroke(mut s, stroke, mut cmds) }
+        else if !ran { s.notice = "No shortcut ${chord_text(next, true)}" }
+    }
+}
+
+priv fn keys_index(custom: [Custom], id: str) -> Option<u64> {
+    for i in 0..custom.len() { if custom[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn keys_rebuild(mut s: Studio) {
+    s.keys.bound = keys_table(s.keys.scheme, s.keys.custom.view_of())
+    s.keys.pending = 0
+}
+
+priv fn keys_put(mut s: Studio, action: u64, move chords: Vec<u64>) {
+    let id = PALETTE_COMMANDS[action].id
+    if keys_index(s.keys.custom.view_of(), id) is .Some(i) { s.keys.custom[i].chords = move chords }
+    else { s.keys.custom.push(Custom { id: id.clone(), chords: move chords }) }
+    keys_rebuild(mut s)
+}
+
+priv fn keys_without(s: Studio, action: u64, chord: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for held in table_chords(s.keys.bound.view_of(), action) { if held != chord { out.push(held) } }
+    out
+}
+
+priv fn keys_finish_recording(mut s: Studio) {
+    let .Some(action) = s.keys.recording else { return }
+    let chord = s.keys.recorded
+    if chord == 0 { return }
+    s.keys.recording = .None
+    s.keys.recorded = 0
+    if table_holder(s.keys.bound.view_of(), chord, action) is .Some(other) {
+        s.keys.clash = .Some(Clash { action, other, chord })
+        s.keys.notice = "${chord_text(chord, true)} is already used by ${PALETTE_COMMANDS[other].title}"
+        return
+    }
+    keys_put(mut s, action, [chord])
+    s.keys.notice = "${PALETTE_COMMANDS[action].title} is now ${chord_text(chord, true)}"
+}
+
+priv fn keys_capture(mut s: Studio, stroke: u32, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env } {
+    if s.keys.recording is .None || stroke == 0 { return }
+    if s.keys.recorded == 0 && stroke == STROKE_ESCAPE {
+        s.keys.recording = .None
+        s.keys.notice = ""
+        return
+    }
+    if s.keys.recorded != 0 && stroke == STROKE_ENTER {
+        keys_finish_recording(mut s)
+        keys_save(mut s)
+        return
+    }
+    s.keys.recorded = chord_push(s.keys.recorded, stroke)
+    let code = stroke & 255
+    let typed = stroke == code && (stroke_is_letter(code) || stroke_is_digit(code))
+    if !typed || chord_len(s.keys.recorded) >= CHORD_STROKES {
+        keys_finish_recording(mut s)
+        keys_save(mut s)
+        return
+    }
+    s.keys.serial += 1
+    s.keys.notice = "${chord_text(s.keys.recorded, true)} … type more letters or wait"
+    cmds.after(std.time.Duration { ns: RECORD_NS }, Msg.Keys { event: .Expire { serial: s.keys.serial } })
+}
+
+priv fn keys_file(s: Studio) -> KeyFile {
+    let mouse = s.keys.mouse
+    let bindings: Vec<KeyEntry> = []
+    for c in s.keys.custom {
+        let keys: Vec<str> = []
+        for chord in c.chords { keys.push(chord_text(chord, false)) }
+        bindings.push(KeyEntry { id: c.id.clone(), keys: move keys })
+    }
+    KeyFile {
+        keys: scheme_name(s.keys.scheme),
+        mouse: mouse_style_name(mouse.style),
+        zoom_to_cursor: mouse.zoom_to_cursor,
+        invert_zoom: mouse.invert_zoom,
+        pivot: pivot_name(mouse.pivot),
+        sensitivity: mouse.sensitivity,
+        turntable: mouse.turntable,
+        bindings: move bindings,
+    }
+}
+
+priv fn keys_adopt(mut s: Studio, file: KeyFile) {
+    let scheme: KeyScheme = .Hemaform
+    for item in KEY_SCHEMES { if scheme_name(item) == file.keys { scheme = item } }
+    let style: MouseStyle = .Hemaform
+    for item in MOUSE_STYLES { if mouse_style_name(item) == file.mouse { style = item } }
+    let pivot: Pivot = if file.pivot == "Selection" { .Selection } else if file.pivot == "Cursor" { .Cursor } else { .Model }
+    let custom: Vec<Custom> = []
+    for entry in file.bindings {
+        if action_index(entry.id) is .None || keys_index(custom.view_of(), entry.id) is .Some(_) { continue }
+        let chords: Vec<u64> = []
+        for text in entry.keys {
+            if chord_parse(text) is .Some(chord) { chords.push(chord) }
+        }
+        custom.push(Custom { id: entry.id.clone(), chords: move chords })
+    }
+    s.keys.scheme = scheme
+    s.keys.mouse = Mouse {
+        style,
+        zoom_to_cursor: file.zoom_to_cursor,
+        invert_zoom: file.invert_zoom,
+        pivot,
+        sensitivity: std.num.clamp(file.sensitivity, 25, 300),
+        turntable: file.turntable,
+    }
+    s.keys.custom = move custom
+    keys_rebuild(mut s)
+}
+
+priv fn keys_read(path: str) -> KeyFile needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<KeyFile>(std.sys.Fs.read_text(path)?)?
+}
+
+priv fn keys_write(path: str, s: Studio) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode_pretty(keys_file(s))
+    text.push("\n")
+    std.sys.Fs.write_durable(path, text, .Stable)?
+}
+
+priv fn keys_save(mut s: Studio) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = preferences_dir() else { return }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        keys_write("$dir/$KEYS_FILE", s)?
+    } catch {
+        std.sys.IoError { .. } => s.keys.notice = "Shortcuts could not be saved",
+    }
+}
+
+priv fn keys_load(mut s: Studio) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = preferences_dir() else { return }
+    let path = "$dir/$KEYS_FILE"
+    try {
+        if !std.sys.Fs.exists(path)? { return }
+        keys_adopt(mut s, keys_read(path)?)
+    } catch {
+        std.json.Bad { .. } | std.Malformed {} => s.notice = "Ignored invalid shortcuts file",
+        std.sys.IoError { .. } => s.notice = "Shortcuts could not be read",
+    }
+}
+
+priv fn keys_home() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home == "" { "." } else { home }
+}
+
+priv fn keys_escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+priv fn keys_page_html(s: Studio) -> str {
+    let out = "<!doctype html><meta charset=\"utf-8\"><title>Hemaform shortcuts</title><style>body{font:11px sans-serif;columns:3;column-gap:24px;margin:12mm}h1{font-size:16px;column-span:all}h2{font-size:12px;margin:8px 0 2px;break-after:avoid}p{display:flex;justify-content:space-between;margin:0;border-bottom:1px solid #ddd;break-inside:avoid}</style>\n"
+    out.push("<h1>Hemaform shortcuts · ${scheme_name(s.keys.scheme)} keys · ${mouse_style_name(s.keys.mouse.style)} mouse</h1>\n")
+    out.push("<p><span>${mouse_style_hint(s.keys.mouse.style)}</span></p>\n")
+    for group in keys_groups() {
+        out.push("<h2>${keys_escape(group)}</h2>\n")
+        for i in 0..PALETTE_COMMANDS.len() {
+            if PALETTE_COMMANDS[i].group != group { continue }
+            let keys = table_labels(s.keys.bound.view_of(), i)
+            if keys != "" { out.push("<p><span>${keys_escape(PALETTE_COMMANDS[i].title)}</span><b>${keys_escape(keys)}</b></p>\n") }
+        }
+    }
+    out
+}
+
+priv fn keys_update(mut s: Studio, move event: KeysEvent, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env } {
+    match move event {
+        .Stroke { stroke } => keys_stroke(mut s, stroke, mut cmds),
+        .Expire { serial } => {
+            if serial != s.keys.serial { return }
+            if s.keys.recorded != 0 {
+                keys_finish_recording(mut s)
+                keys_save(mut s)
+                return
+            }
+            let pending = s.keys.pending
+            s.keys.pending = 0
+            if pending != 0 { let _ = keys_run(mut s, pending, mut cmds) }
+        },
+        .Typing { field, on } => {
+            if on { s.keys.typing = .Some(field); s.keys.pending = 0 }
+            else if s.keys.typing == .Some(field) { s.keys.typing = .None }
+        },
+        .Scheme { scheme } => {
+            s.keys.scheme = scheme
+            s.keys.clash = .None
+            keys_rebuild(mut s)
+            s.keys.notice = "${scheme_name(scheme)} keys"
+            keys_save(mut s)
+        },
+        .Mouse { mouse } => {
+            s.keys.mouse = mouse
+            keys_save(mut s)
+        },
+        .Page { open } => {
+            s.keys.page = open
+            s.keys.sheet = false
+            s.keys.filter = ""
+            s.keys.recording = .None
+            s.keys.recorded = 0
+            s.keys.clash = .None
+            s.keys.notice = ""
+            s.keys.pending = 0
+            if open && s.keys.path == "" { s.keys.path = "${keys_home()}/hemaform-keys.json" }
+        },
+        .Sheet { open } => {
+            s.keys.sheet = open
+            s.keys.pending = 0
+            s.keys.notice = ""
+        },
+        .Filter { text } => s.keys.filter = move text,
+        .Record { action } => {
+            s.keys.recording = .Some(action)
+            s.keys.recorded = 0
+            s.keys.clash = .None
+            s.keys.notice = "Press the new shortcut for ${PALETTE_COMMANDS[action].title}. Esc cancels"
+        },
+        .Captured { stroke } => keys_capture(mut s, stroke, mut cmds),
+        .StopRecording => {
+            if s.keys.recorded != 0 { keys_finish_recording(mut s); keys_save(mut s) }
+            s.keys.recording = .None
+        },
+        .Replace => {
+            let .Some(clash) = s.keys.clash else { return }
+            keys_put(mut s, clash.other, keys_without(s, clash.other, clash.chord))
+            keys_put(mut s, clash.action, [clash.chord])
+            s.keys.clash = .None
+            s.keys.notice = "${PALETTE_COMMANDS[clash.action].title} took ${chord_text(clash.chord, true)}"
+            keys_save(mut s)
+        },
+        .Swap => {
+            let .Some(clash) = s.keys.clash else { return }
+            let old = table_chords(s.keys.bound.view_of(), clash.action)
+            let theirs = keys_without(s, clash.other, clash.chord)
+            if !old.is_empty() { theirs.push(old[0]) }
+            keys_put(mut s, clash.other, move theirs)
+            keys_put(mut s, clash.action, [clash.chord])
+            s.keys.clash = .None
+            s.keys.notice = "Shortcuts swapped"
+            keys_save(mut s)
+        },
+        .Dismiss => { s.keys.clash = .None; s.keys.notice = "" },
+        .Reset { action } => {
+            if keys_index(s.keys.custom.view_of(), PALETTE_COMMANDS[action].id) is .Some(i) {
+                try { let _ = s.keys.custom.remove(i)? } catch { _ => () }
+                keys_rebuild(mut s)
+                keys_save(mut s)
+            }
+            s.keys.clash = .None
+            s.keys.notice = "${PALETTE_COMMANDS[action].title} reset"
+        },
+        .ResetAll => {
+            s.keys.custom = []
+            s.keys.clash = .None
+            keys_rebuild(mut s)
+            keys_save(mut s)
+            s.keys.notice = "All shortcuts reset to ${scheme_name(s.keys.scheme)}"
+        },
+        .Path { text } => s.keys.path = move text,
+        .Export => {
+            let path = s.keys.path.clone()
+            try {
+                keys_write(path, s)?
+                s.keys.notice = "Exported to $path"
+            } catch {
+                std.sys.IoError { .. } => s.keys.notice = "Cannot write $path",
+            }
+        },
+        .Import => {
+            let path = s.keys.path.clone()
+            try {
+                keys_adopt(mut s, keys_read(path)?)
+                keys_save(mut s)
+                s.keys.notice = "Imported $path"
+            } catch {
+                std.sys.IoError { .. } => s.keys.notice = "Cannot read $path",
+                std.json.Bad { .. } | std.Malformed {} => s.keys.notice = "Not a shortcuts file: $path",
+            }
+        },
+        .Print => {
+            let path = "${keys_home()}/hemaform-shortcuts.html"
+            try {
+                std.sys.Fs.write_durable(path, keys_page_html(s), .Stable)?
+                s.keys.notice = "Saved $path. Open it in a browser to print"
+            } catch {
+                std.sys.IoError { .. } => s.keys.notice = "Cannot write $path",
+            }
+        },
+    }
+}
+
+priv fn keys_groups() -> Vec<str> {
+    let groups: Vec<str> = []
+    for i in 0..PALETTE_COMMANDS.len() {
+        if !groups.contains(PALETTE_COMMANDS[i].group) { groups.push(PALETTE_COMMANDS[i].group.clone()) }
+    }
+    groups
+}
+
+priv fn keys_hint(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let pending = s.keys.pending
+    if pending == 0 { return }
+    let card = menu_card(mut v)
+    let typed = inspector_text(mut v, 15.0, ui.FACE_SEMIBOLD, 0xff6b76)
+    let keys = inspector_text(mut v, 12.0, ui.FACE_TABULAR_MONO, 0xececef)
+    let name = inspector_text(mut v, 12.0, ui.FACE_REGULAR, 0xa1a1ab)
+    let width = 260.0f32
+    v.stack("keys-hint", ui.Box { h: .Fixed { pt: 0.0 } }) { mut v =>
+        v.col("place", ui.Box { w: .Hug, h: .Hug }.with_pad(ui.Insets { left: (w - width) * 0.5, top: std.num.max(HEADER_BAR, h - 260.0), right: 0.0, bottom: 0.0 })) { mut v =>
+            v.col("card", ui.Box { w: .Fixed { pt: width }, gap: 2.0, style: card }.with_pad_all(8.0)) { mut v =>
+                v.text("typed", "${chord_text(pending, true)} …", typed)
+                let shown = 0u64
+                for b in s.keys.bound {
+                    if shown == 8 || !(b.chord == pending || chord_extends(b.chord, pending)) { continue }
+                    v.row_at("next", shown, ui.Box { h: .Fixed { pt: 18.0 }, gap: 10.0, align: .Center }) { mut v =>
+                        v.text_box("keys", chord_text(b.chord, true), .Fixed { pt: 56.0 }, .Hug, keys)
+                        v.text("title", PALETTE_COMMANDS[b.action].title, name)
+                    }
+                    shown += 1
+                }
+            }
+        }
+    }
+}
+
+priv fn keys_scrim(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.6)) })
+}
+
+priv fn keys_choice(mut v: ui.View<Msg>, st: InspectorStyles, key: str, label: str, width: f32, on: bool, move event: KeysEvent) {
+    v.button_box(key, label, .Fixed { pt: width }, .Fixed { pt: 24.0 }, if on { st.segment_on } else { st.segment }, Msg.Keys { event: move event })
+}
+
+priv fn keys_schemes(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, per: u64, width: f32) {
+    let at = 0u64
+    while at < KEY_SCHEMES.len() {
+        v.row_at("schemes", at, ui.Box { gap: 2.0, w: .Hug, h: .Hug }) { mut v =>
+            for i in at..std.num.min(at + per, KEY_SCHEMES.len()) {
+                let scheme = KEY_SCHEMES[i]
+                keys_choice(mut v, st, scheme_name(scheme), scheme_name(scheme), width, s.keys.scheme == scheme, .Scheme { scheme })
+            }
+        }
+        at += per
+    }
+}
+
+priv fn keys_styles(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, per: u64, width: f32) {
+    let at = 0u64
+    while at < MOUSE_STYLES.len() {
+        v.row_at("styles", at, ui.Box { gap: 2.0, w: .Hug, h: .Hug }) { mut v =>
+            for i in at..std.num.min(at + per, MOUSE_STYLES.len()) {
+                let style = MOUSE_STYLES[i]
+                keys_choice(mut v, st, mouse_style_name(style), mouse_style_name(style), width, s.keys.mouse.style == style,
+                    .Mouse { mouse: Mouse { style, ..s.keys.mouse } })
+            }
+        }
+        at += per
+    }
+}
+
+priv fn controls_section(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles) {
+    inspector_eyebrow(mut v, st, "controls", "KEYBOARD")
+    keys_schemes(s, mut v, st, 3, 76.0)
+    inspector_eyebrow(mut v, st, "mouse", "MOUSE")
+    keys_styles(s, mut v, st, 2, 126.0)
+    v.row("controls-actions", ui.Box { h: .Fixed { pt: INSPECTOR_ROW }, gap: 4.0, align: .Center }) { mut v =>
+        v.button_box("page", "All controls…", .Fill, .Fixed { pt: INSPECTOR_STEP }, st.apply, Msg.Keys { event: .Page { open: true } })
+        v.button_box("sheet", "Cheat sheet", .Fixed { pt: 96.0 }, .Fixed { pt: INSPECTOR_STEP }, st.cancel, Msg.Keys { event: .Sheet { open: true } })
+    }
+}
+
+priv fn keys_matches(s: Studio) -> Vec<u64> {
+    let query = s.keys.filter.trim()
+    let out: Vec<u64> = []
+    for i in 0..PALETTE_COMMANDS.len() {
+        if query == "" || palette_rank(PALETTE_COMMANDS[i].title, query) is .Some(_) && palette_rank(PALETTE_COMMANDS[i].title, query) != .Some(3)
+            || table_labels(s.keys.bound.view_of(), i) == query {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv fn keys_recorder(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, action: u64) {
+    let recording = s.keys.recording == .Some(action)
+    let labels = if !recording { table_labels(s.keys.bound.view_of(), action) }
+        else if s.keys.recorded == 0 { "Press keys…" }
+        else { chord_text(s.keys.recorded, true) }
+    let shown = if labels == "" { "—" } else { labels }
+    let box = ui.Box { w: .Fixed { pt: 170.0 }, h: .Fixed { pt: 22.0 }, align: .Center, style: if recording { st.segment_on } else { st.segment }, pad: ui.Insets.xy(8.0, 0.0) }
+    v.row_at("key", action, box) { mut v => v.text("label", shown, st.unit) }
+    v.on_input { move e =>
+        match move e.kind {
+            .Down { button, .. } => if button == .Left { .Send(Msg.Keys { event: .Record { action } }) } else { .Pass },
+            .Key { key, .. } => if recording { .Send(Msg.Keys { event: .Captured { stroke: stroke_of(key, e.mods) } }) } else { .Pass },
+            .Text { text } => {
+                if !recording { return .Pass }
+                for ch in text.chars() {
+                    return .Send(Msg.Keys { event: .Captured { stroke: stroke_of(.Char { ch }, e.mods) } })
+                }
+                .Take
+            },
+            .Blur => if recording { .Send(Msg.Keys { event: .StopRecording }) } else { .Pass },
+            _ => .Pass,
+        }
+    }
+}
+
+priv fn controls_page(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32) {
+    if !s.keys.page { return }
+    let st = inspector_styles(mut v)
+    let card = menu_card(mut v)
+    let title = inspector_text(mut v, 15.0, ui.FACE_SEMIBOLD, 0xececef)
+    let soft = inspector_text(mut v, 12.0, ui.FACE_REGULAR, 0xa1a1ab)
+    let name = inspector_text(mut v, 12.0, ui.FACE_REGULAR, 0xececef)
+    let warn = inspector_text(mut v, 12.0, ui.FACE_SEMIBOLD, 0xff6b76)
+    let width = std.num.min(720.0, w - 32.0)
+    let tall = std.num.max(360.0, h - 48.0)
+    let scrim = keys_scrim(mut v)
+    v.stack("keys-page", ui.Box { h: .Fixed { pt: 0.0 } }) { mut v =>
+        v.stack("scrim", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: scrim }) { mut v =>
+            v.key(.Escape, ui.Mods {}, Msg.Keys { event: .Page { open: false } })
+            v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
+                v.row("middle", ui.Box { w: .Hug }) { mut v =>
+                    v.col("card", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: tall }, gap: 6.0, style: card }.with_pad_all(12.0)) { mut v =>
+            v.describe_dialog()
+            v.row("head", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                v.text_box("title", "Keyboard and mouse", .Fill, .Hug, title)
+                v.button_box("sheet", "Cheat sheet", .Fixed { pt: 96.0 }, .Fixed { pt: 26.0 }, st.cancel, Msg.Keys { event: .Sheet { open: true } })
+                v.button_box("close", "Close", .Fixed { pt: 64.0 }, .Fixed { pt: 26.0 }, st.apply, Msg.Keys { event: .Page { open: false } })
+            }
+            v.text("keys-label", "Keys", soft)
+            keys_schemes(s, mut v, st, 6, 100.0)
+            v.text("mouse-label", "Mouse · ${mouse_style_hint(s.keys.mouse.style)}", soft)
+            keys_styles(s, mut v, st, 5, 130.0)
+            let mouse = s.keys.mouse
+            v.row("options", ui.Box { h: .Fixed { pt: 26.0 }, gap: 4.0, align: .Center }) { mut v =>
+                keys_choice(mut v, st, "cursor", "Zoom to cursor", 128.0, mouse.zoom_to_cursor, .Mouse { mouse: Mouse { zoom_to_cursor: !mouse.zoom_to_cursor, ..mouse } })
+                keys_choice(mut v, st, "invert", "Invert zoom", 108.0, mouse.invert_zoom, .Mouse { mouse: Mouse { invert_zoom: !mouse.invert_zoom, ..mouse } })
+                keys_choice(mut v, st, "turntable", "Turntable", 100.0, mouse.turntable, .Mouse { mouse: Mouse { turntable: !mouse.turntable, ..mouse } })
+                v.text("around", " Orbit around", soft)
+                for pivot in [Pivot.Model, Pivot.Selection, Pivot.Cursor] {
+                    keys_choice(mut v, st, pivot_name(pivot), pivot_name(pivot), 88.0, mouse.pivot == pivot, .Mouse { mouse: Mouse { pivot, ..mouse } })
+                }
+            }
+            v.row("sensitivity", ui.Box { h: .Fixed { pt: 26.0 }, gap: 4.0, align: .Center }) { mut v =>
+                v.text("label", "Sensitivity ", soft)
+                keys_choice(mut v, st, "less", "−", 26.0, false, .Mouse { mouse: Mouse { sensitivity: std.num.max(25, mouse.sensitivity - 25), ..mouse } })
+                v.text_box("value", "${mouse.sensitivity}%", .Fixed { pt: 44.0 }, .Hug, name)
+                keys_choice(mut v, st, "more", "+", 26.0, false, .Mouse { mouse: Mouse { sensitivity: std.num.min(300, mouse.sensitivity + 25), ..mouse } })
+            }
+            inspector_rule(mut v, st, "rule")
+            let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: st.input }
+            v.field("filter", "Search actions or keys", s.keys.filter, spec) { move text => Msg.Keys { event: .Filter { text } } }
+            keys_field(mut v, .Controls)
+            v.row("status", ui.Box { h: .Fixed { pt: 26.0 }, gap: 6.0, align: .Center }) { mut v =>
+                v.text_box("notice", s.keys.notice, .Fill, .Hug, if s.keys.clash is .Some(_) { warn } else { soft })
+                if s.keys.clash is .Some(_) {
+                    keys_choice(mut v, st, "swap", "Swap", 60.0, false, .Swap)
+                    keys_choice(mut v, st, "replace", "Replace", 72.0, false, .Replace)
+                    keys_choice(mut v, st, "dismiss", "Cancel", 64.0, false, .Dismiss)
+                }
+            }
+            let found = keys_matches(s)
+            v.scroll("actions", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+                for i in found {
+                    v.row_at("action", i, ui.Box { h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
+                        v.text_box("title", PALETTE_COMMANDS[i].title, .Fill, .Hug, name)
+                        let other = keys_shared(s, i)
+                        if other != "" { v.text("clash", "also $other", warn) }
+                        keys_recorder(s, mut v, st, i)
+                        v.button_box("reset", "Reset", .Fixed { pt: 52.0 }, .Fixed { pt: 22.0 }, st.segment, Msg.Keys { event: .Reset { action: i } })
+                    }
+                }
+            }
+            v.row("files", ui.Box { h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center }) { mut v =>
+                v.field("path", "Shortcuts file", s.keys.path, spec) { move text => Msg.Keys { event: .Path { text } } }
+                keys_field(mut v, .Controls)
+                keys_choice(mut v, st, "import", "Import", 64.0, false, .Import)
+                keys_choice(mut v, st, "export", "Export", 64.0, false, .Export)
+                keys_choice(mut v, st, "reset-all", "Reset all", 96.0, false, .ResetAll)
+            }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn keys_shared(s: Studio, action: u64) -> str {
+    for b in s.keys.bound {
+        if b.action != action { continue }
+        if table_holder(s.keys.bound.view_of(), b.chord, action) is .Some(other) { return PALETTE_COMMANDS[other].title.clone() }
+    }
+    ""
+}
+
+priv fn cheat_sheet(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32) {
+    if !s.keys.sheet { return }
+    let st = inspector_styles(mut v)
+    let paper = inspector_fill(mut v, 0xf4f4f1, 6.0)
+    let title = inspector_text(mut v, 16.0, ui.FACE_SEMIBOLD, 0x111114)
+    let head = inspector_text(mut v, 12.0, ui.FACE_SEMIBOLD, 0x9f1020)
+    let ink = inspector_text(mut v, 11.0, ui.FACE_REGULAR, 0x222226)
+    let keys = inspector_text(mut v, 11.0, ui.FACE_TABULAR_MONO, 0x000000)
+    let width = std.num.min(1040.0, w - 32.0)
+    let tall = std.num.max(360.0, h - 48.0)
+    let columns = std.num.clamp(width / 250.0, 1.0, 4.0).to_u64()
+    let lines: Vec<(str, u64)> = []
+    for group in keys_groups() {
+        let first = true
+        for i in 0..PALETTE_COMMANDS.len() {
+            if PALETTE_COMMANDS[i].group != group || table_label(s.keys.bound.view_of(), i) == "" { continue }
+            if first { lines.push((group.clone(), PALETTE_COMMANDS.len())); first = false }
+            lines.push(("", i))
+        }
+    }
+    let rows = (lines.len() + columns - 1) / columns
+    let scrim = keys_scrim(mut v)
+    v.stack("cheat-sheet", ui.Box { h: .Fixed { pt: 0.0 } }) { mut v =>
+        v.stack("scrim", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: scrim }) { mut v =>
+            v.key(.Escape, ui.Mods {}, Msg.Keys { event: .Sheet { open: false } })
+            v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
+                v.row("middle", ui.Box { w: .Hug }) { mut v =>
+                    v.col("card", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: tall }, gap: 6.0, style: paper }.with_pad_all(16.0)) { mut v =>
+            v.describe_dialog()
+            keys_bind_action(s, mut v, "help.shortcuts", Msg.Keys { event: .Sheet { open: false } })
+            v.row("head", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                v.text_box("title", "Shortcuts · ${scheme_name(s.keys.scheme)} keys · ${mouse_style_name(s.keys.mouse.style)} mouse", .Fill, .Hug, title)
+                v.button_box("print", "Save printable page", .Fixed { pt: 140.0 }, .Fixed { pt: 26.0 }, st.cancel, Msg.Keys { event: .Print })
+                v.button_box("close", "Close", .Fixed { pt: 64.0 }, .Fixed { pt: 26.0 }, st.apply, Msg.Keys { event: .Sheet { open: false } })
+            }
+            v.text("mouse", mouse_style_hint(s.keys.mouse.style), ink)
+            if s.keys.notice != "" { v.text("notice", s.keys.notice, head) }
+            v.scroll("columns", ui.Box { h: .Fill }) { mut v =>
+                v.row("row", ui.Box { gap: 20.0, h: .Hug }) { mut v =>
+                    for column in 0..columns {
+                        v.col_at("column", column, ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                            for row in column * rows..std.num.min(lines.len(), (column + 1) * rows) {
+                                let (group, i) = (lines[row].0.clone(), lines[row].1)
+                                v.row_at("line", row, ui.Box { h: .Fixed { pt: 17.0 }, gap: 6.0, align: .Center }) { mut v =>
+                                    if i == PALETTE_COMMANDS.len() {
+                                        v.text("group", group, head)
+                                    } else {
+                                        v.text_box("title", PALETTE_COMMANDS[i].title, .Fill, .Hug, ink)
+                                        v.text("keys", table_labels(s.keys.bound.view_of(), i), keys)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+                    }
+                }
+            }
+        }
+    }
+}

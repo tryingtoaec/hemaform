@@ -60,19 +60,8 @@ priv fn model_outline_kind(plate: hemaform.OutlinePlate) -> str {
     if plate.roof { "roof" } else { "slab" }
 }
 
-priv fn model_outline_area(plate: hemaform.OutlinePlate) -> i64 {
-    let twice: i64 = 0
-    let count = plate.points.len()
-    for i in 0..count {
-        let p = plate.points[i]
-        let q = plate.points[(i + 1) % count]
-        twice += p.x * q.y - p.y * q.x
-    }
-    if twice < 0 { -twice / 2 } else { twice / 2 }
-}
-
 priv fn model_outline_line(plate: hemaform.OutlinePlate) -> str {
-    let text = "outline ${model_outline_kind(plate)} ${plate.id}: level ${plate.level}, thickness ${plate.thickness}, area ${model_outline_area(plate)} mm2, points"
+    let text = "outline ${model_outline_kind(plate)} ${plate.id}: level ${plate.level}, thickness ${plate.thickness}, area ${hemaform.ring_area_twice(plate.points.view_of()) / 2} mm2, points"
     for i in 0..plate.points.len() {
         text.push(" $i:${plate.points[i].x},${plate.points[i].y}")
     }
@@ -360,25 +349,6 @@ priv fn design_empty() -> hemaform.Building {
     hemaform.Building { version: 2, revision: 0, levels: [], walls: [], openings: [], plates: [] }
 }
 
-priv fn design_copy(b: hemaform.Building) -> hemaform.Building {
-    hemaform.Building {
-        version: b.version,
-        revision: b.revision,
-        levels: b.levels.clone(),
-        walls: b.walls.clone(),
-        openings: b.openings.clone(),
-        plates: b.plates.clone(),
-        stairs: b.stairs.clone(),
-        members: b.members.clone(),
-        finishes: b.finishes.clone(),
-        angled: b.angled.clone(),
-        pitched: b.pitched.clone(),
-        outlines: b.outlines.clone(),
-        objects: b.objects.clone(),
-        notes: b.notes.clone(),
-    }
-}
-
 priv fn design_valid(b: hemaform.Building) fails { hemaform.BuildingError } {
     if b.blocks()?.len() == 0 && !b.has_solids() { fail .Dimensions }
 }
@@ -386,7 +356,8 @@ priv fn design_valid(b: hemaform.Building) fails { hemaform.BuildingError } {
 priv fn design_mutates(name: str) -> bool {
     match name {
         "create" | "delete" | "create_room_layout" | "furnish_room" | "set_roof" | "add_stair"
-        | "copy_level" | "set_finish" | "set_look" => true,
+        | "copy_level" | "set_finish" | "set_look" | "set_parameter" | "drive_field" | "add_relation" | "add_rule" | "variant"
+        | "create_site" | "import_survey" | "grade_pad" | "add_path" => true,
         _ => false,
     }
 }
@@ -404,6 +375,12 @@ priv fn design_change(mut d: Design, name: str, arguments: str) -> str fails {
         "copy_level" => design_copy_level(mut d.model, arguments)?,
         "set_finish" => design_finish(mut d.model, arguments)?,
         "set_look" => design_look(mut d.look, arguments)?,
+        "set_parameter" => parameter_set(mut d.model, arguments)?,
+        "drive_field" => parameter_drive(mut d.model, arguments)?,
+        "add_relation" => parameter_relation(mut d.model, arguments)?,
+        "add_rule" => parameter_rule(mut d.model, arguments)?,
+        "variant" => parameter_variant(mut d.model, arguments)?,
+        "create_site" | "import_survey" | "grade_pad" | "add_path" => site_tool(mut d.model, name, arguments)?,
         _ => fail refuse("Error: unknown tool $name."),
     }
 }
@@ -411,31 +388,48 @@ priv fn design_change(mut d: Design, name: str, arguments: str) -> str fails {
 priv fn design_attempt(d: Design, name: str, arguments: str) -> (str, Option<Design>) fails {
     std.json.Bad, Refusal, hemaform.BuildingError, std.Overflow,
 } {
-    let next = Design { model: design_copy(d.model), look: d.look.clone() }
+    let next = Design { model: d.model.clone(), look: d.look.clone() }
     let report = design_change(mut next, name, arguments)?
-    if name != "set_look" { design_valid(next.model)? }
+    if name != "set_look" {
+        parameter_follow(mut next.model)
+        design_valid(next.model)?
+    }
     if std.json.decode<DryRun>(arguments)?.dry_run { return ("$report\nDry run: nothing changed.", .None) }
     (move report, .Some(move next))
 }
 
-priv fn design_run(d: Design, name: str, arguments: str) -> (str, Option<Design>, bool) {
-    let (report, next) = try { design_attempt(d, name, arguments)? } catch {
-        Refusal { message } => return (message.clone(), .None, true),
-        std.json.Bad { field, expected, .. } => {
-            let at = field ?? "?"
-            return ("Error: invalid arguments, field $at: expected $expected.", .None, true)
-        },
-        hemaform.BuildingError.Collision => return ("Refused: elements overlap. Check adjoining walls, slabs, roofs, stairs and members. Angled walls join only at identical endpoints; walls under a pitched roof stay inside its overhang line. A stair room needs the same position on both floors.", .None, true),
-        hemaform.BuildingError.Opening => return ("Refused: opening does not fit its wall. Check span and level height.", .None, true),
-        hemaform.BuildingError.UnknownField => return ("Refused: unknown element, field, member kind, object kind or roof kind.", .None, true),
-        hemaform.BuildingError.Duplicate => return ("Refused: repeated or zero id, or repeated element and field.", .None, true),
-        hemaform.BuildingError.Dimensions => return ("Refused: invalid size or position, batch length outside 1 to 64, or empty model. A roof slope needs 100 mm of run, a hip roof a ridge side at least as long as the other, an outline 3 to 64 points without self-crossing.", .None, true),
-        hemaform.BuildingError.MissingLevel => return ("Refused: unknown level, or a level that still has elements.", .None, true),
-        hemaform.BuildingError.MissingWall => return ("Refused: opening host is not a wall.", .None, true),
-        hemaform.BuildingError.Version | hemaform.BuildingError.Conflict => return ("Refused: unsupported model version.", .None, true),
-        std.Overflow {} => return ("Refused: number out of range.", .None, true),
+priv fn refusal_text(e: hemaform.BuildingError) -> str {
+    match e {
+        .Collision => "Refused: elements overlap. Check adjoining walls, slabs, roofs, stairs and members. Angled walls join only at identical endpoints; walls under a pitched roof stay inside its overhang line. A stair room needs the same position on both floors.",
+        .Opening => "Refused: opening does not fit its wall. Check span and level height.",
+        .UnknownField => "Refused: unknown element, field, member kind, object kind or roof kind.",
+        .Duplicate => "Refused: repeated or zero id, or repeated element and field.",
+        .Dimensions => "Refused: invalid size or position, batch length outside 1 to 64, or empty model. A roof slope needs 100 mm of run, a hip roof a ridge side at least as long as the other, an outline 3 to 64 points without self-crossing.",
+        .MissingLevel => "Refused: unknown level, or a level that still has elements.",
+        .MissingWall => "Refused: opening host is not a wall.",
+        .Version | .Conflict => "Refused: unsupported model version.",
     }
-    (move report, move next, false)
+}
+
+priv fn design_run(d: Design, name: str, arguments: str) -> (str, Option<Design>, bool) {
+    let done = try {
+        try { design_attempt(d, name, arguments)? } catch {
+            Refusal { message } => return (message.clone(), .None, true),
+            std.json.Bad { field, expected, .. } => {
+                let at = field ?? "?"
+                return ("Error: invalid arguments, field $at: expected $expected.", .None, true)
+            },
+            std.Overflow {} => return ("Refused: number out of range.", .None, true),
+            _ => ?,
+        }
+    }
+    match move done {
+        .Ok(made) => {
+            let (report, next) = move made
+            (move report, move next, false)
+        },
+        .Err(e) => (refusal_text(e), .None, true),
+    }
 }
 
 priv fn design_stamped(
@@ -471,39 +465,10 @@ priv fn design_element<T: std.Json>(text: str, key: str) -> T fails { Refusal } 
     }
 }
 
-priv fn design_last_id(b: hemaform.Building) -> u64 {
-    let highest: u64 = 0
-    for l in b.levels { highest = std.num.max(highest, l.id) }
-    for w in b.walls { highest = std.num.max(highest, w.id) }
-    for o in b.openings { highest = std.num.max(highest, o.id) }
-    for p in b.plates { highest = std.num.max(highest, p.id) }
-    if b.stairs is .Some(stairs) {
-        for s in stairs { highest = std.num.max(highest, s.id) }
-    }
-    if b.members is .Some(parts) {
-        for m in parts { highest = std.num.max(highest, m.id) }
-    }
-    if b.angled is .Some(walls) {
-        for w in walls { highest = std.num.max(highest, w.id) }
-    }
-    if b.pitched is .Some(roofs) {
-        for r in roofs { highest = std.num.max(highest, r.id) }
-    }
-    if b.outlines is .Some(plates) {
-        for o in plates { highest = std.num.max(highest, o.id) }
-    }
-    if b.objects is .Some(items) {
-        for i in items { highest = std.num.max(highest, i.id) }
-    }
-    if b.notes is .Some(notes) {
-        for n in notes { highest = std.num.max(highest, n.id) }
-    }
-    highest
-}
-
-priv fn design_highest_id(b: hemaform.Building, arguments: std.json.Value) -> u64 {
-    let highest = design_last_id(b)
+priv fn design_highest_id(last: u64, arguments: std.json.Value, notes: bool) -> u64 {
+    let highest = last
     for key in DESIGN_KEYS {
+        if (key == "notes") != notes { continue }
         let .Some(list) = arguments.get_view(key) else { continue }
         let .List { items } = list else { continue }
         for i in 0..items.len() {
@@ -514,7 +479,7 @@ priv fn design_highest_id(b: hemaform.Building, arguments: std.json.Value) -> u6
     highest
 }
 
-priv fn design_create(mut b: hemaform.Building, arguments: str) -> str fails { std.json.Bad, Refusal, std.Overflow } {
+priv fn design_create(mut b: hemaform.Building, arguments: str) -> str fails { std.json.Bad, Refusal, hemaform.BuildingError, std.Overflow } {
     let request = std.json.decode<std.json.Value>(arguments)?
     if request is .Object { keys, .. } {
         for i in 0..keys.len() {
@@ -524,7 +489,8 @@ priv fn design_create(mut b: hemaform.Building, arguments: str) -> str fails { s
             }
         }
     }
-    let next = design_highest_id(b, request)
+    let next = design_highest_id(b.next_id()? - 1, request, false)
+    let note_next = design_highest_id(b.next_note_id() - 1, request, true)
     let report = ""
     for text in design_stamped(request, "levels", mut next, mut report)? {
         b.levels.push(design_element<hemaform.Level>(text, "levels")?)
@@ -563,7 +529,7 @@ priv fn design_create(mut b: hemaform.Building, arguments: str) -> str fails { s
         parts.push(design_element<hemaform.Member>(text, "members")?)
         b.members = .Some(move parts)
     }
-    for text in design_stamped(request, "notes", mut next, mut report)? {
+    for text in design_stamped(request, "notes", mut note_next, mut report)? {
         let notes: Vec<hemaform.Note> = b.notes.take().unwrap_or([])
         notes.push(design_element<hemaform.Note>(text, "notes")?)
         b.notes = .Some(move notes)
@@ -587,67 +553,24 @@ priv fn design_delete(mut b: hemaform.Building, arguments: str) -> str fails { s
     let request = std.json.decode<Deletion>(arguments)?
     if request.ids.is_empty() { fail refuse("Error: nothing to delete.") }
     let known: Set<u64> = Set.new()
-    for l in b.levels { known.insert(l.id) }
-    for w in b.walls { known.insert(w.id) }
-    for o in b.openings { known.insert(o.id) }
-    for p in b.plates { known.insert(p.id) }
-    if b.stairs is .Some(stairs) {
-        for s in stairs { known.insert(s.id) }
-    }
-    if b.members is .Some(parts) {
-        for m in parts { known.insert(m.id) }
-    }
-    if b.angled is .Some(walls) {
-        for w in walls { known.insert(w.id) }
-    }
-    if b.pitched is .Some(roofs) {
-        for r in roofs { known.insert(r.id) }
-    }
-    if b.outlines is .Some(plates) {
-        for o in plates { known.insert(o.id) }
-    }
-    if b.objects is .Some(items) {
-        for i in items { known.insert(i.id) }
-    }
+    for level in b.levels { known.insert(level.id) }
+    for p in b.placed() { known.insert(p.element.id()) }
     if b.notes is .Some(notes) {
         for n in notes { known.insert(n.id) }
     }
     let gone: Set<u64> = Set.new()
-    let report = ""
+    let doomed: Vec<u64> = []
     for id in request.ids {
         if !known.contains(id) { fail refuse("Error: no element has id $id. Nothing was deleted.") }
-        if gone.insert(id) { report.push(" $id") }
+        if gone.insert(id) { doomed.push(id) }
     }
     for o in b.openings {
-        if gone.contains(o.host) && gone.insert(o.id) { report.push(" ${o.id}") }
+        if gone.contains(o.host) && gone.insert(o.id) { doomed.push(o.id) }
     }
-    b.levels.retain { l => !gone.contains(l.id) }
-    b.walls.retain { w => !gone.contains(w.id) }
-    b.openings.retain { o => !gone.contains(o.id) }
-    b.plates.retain { p => !gone.contains(p.id) }
-    if move b.stairs.take() is .Some(flights) {
-        flights.retain { s => !gone.contains(s.id) }
-        if !flights.is_empty() { b.stairs = .Some(move flights) }
-    }
-    if move b.members.take() is .Some(parts) {
-        parts.retain { m => !gone.contains(m.id) }
-        if !parts.is_empty() { b.members = .Some(move parts) }
-    }
-    if move b.angled.take() is .Some(walls) {
-        walls.retain { w => !gone.contains(w.id) }
-        if !walls.is_empty() { b.angled = .Some(move walls) }
-    }
-    if move b.pitched.take() is .Some(roofs) {
-        roofs.retain { r => !gone.contains(r.id) }
-        if !roofs.is_empty() { b.pitched = .Some(move roofs) }
-    }
-    if move b.outlines.take() is .Some(plates) {
-        plates.retain { o => !gone.contains(o.id) }
-        if !plates.is_empty() { b.outlines = .Some(move plates) }
-    }
-    if move b.objects.take() is .Some(items) {
-        items.retain { i => !gone.contains(i.id) }
-        if !items.is_empty() { b.objects = .Some(move items) }
+    let report = ""
+    for id in doomed {
+        report.push(" $id")
+        b.take(id)
     }
     if move b.notes.take() is .Some(notes) {
         notes.retain { n => !gone.contains(n.id) }
@@ -656,6 +579,10 @@ priv fn design_delete(mut b: hemaform.Building, arguments: str) -> str fails { s
     if move b.finishes.take() is .Some(finishes) {
         finishes.retain { f => !gone.contains(f.host) }
         if !finishes.is_empty() { b.finishes = .Some(move finishes) }
+    }
+    if move b.names.take() is .Some(names) {
+        names.retain { n => !gone.contains(n.host) }
+        if !names.is_empty() { b.names = .Some(move names) }
     }
     "Deleted$report."
 }
@@ -824,7 +751,7 @@ priv fn design_roof(mut b: hemaform.Building, mut next: u64, level: u64, kind: s
     }
 }
 
-priv fn design_layout(mut b: hemaform.Building, arguments: str) -> str fails { std.json.Bad, Refusal } {
+priv fn design_layout(mut b: hemaform.Building, arguments: str) -> str fails { std.json.Bad, Refusal, hemaform.BuildingError } {
     let spec = std.json.decode<HouseSpec>(arguments)?
     if spec.rows.is_empty() || spec.rows.len() > 8 { fail refuse("Error: give 1 to 8 rows of rooms, south to north.") }
     let total: f64 = 0.0
@@ -838,7 +765,7 @@ priv fn design_layout(mut b: hemaform.Building, arguments: str) -> str fails { s
     if spec.height < 2300 || spec.height > 5000 || spec.x < -50000 || spec.x > 50000 || spec.y < -50000 || spec.y > 50000 {
         fail refuse("Error: height is 2300 to 5000 mm and x, y stay within 50000.")
     }
-    let next = design_last_id(b)
+    let next = b.next_id()? - 1
     let x = spec.x
     let y = spec.y
     let width = spec.width ?? std.num.max(4000i64, round_to((total * 1.4).sqrt(), 100) + 2 * HOUSE_OUTER)
@@ -1098,18 +1025,6 @@ priv fn design_square_metres(area: i64) -> str {
     "${tenths / 10}.${tenths % 10}"
 }
 
-priv fn design_inside(outline: [Vec<hemaform.P2>], x: f64, y: f64) -> bool {
-    let inside = false
-    for ring in outline {
-        for i in 0..ring.len() {
-            let a = ring[i]
-            let c = ring[(i + 1) % ring.len()]
-            if (a.y <= y) != (c.y <= y) && a.x + (c.x - a.x) * (y - a.y) / (c.y - a.y) > x { inside = !inside }
-        }
-    }
-    inside
-}
-
 priv fn design_extent(outline: [Vec<hemaform.P2>]) -> Rect {
     let lx: f64 = 1.0e18
     let ly: f64 = 1.0e18
@@ -1139,7 +1054,7 @@ priv fn design_rooms(b: hemaform.Building) -> RoomMap {
             if b.notes is .Some(notes) {
                 for n in notes {
                     if n.level != level.id || n.kind != "room" { continue }
-                    if !design_inside(found_room.outline.view_of(), n.points[0].x.to_f64(), n.points[0].y.to_f64()) { continue }
+                    if !hemaform.rings_contain(found_room.outline.view_of(), hemaform.P2 { x: n.points[0].x.to_f64(), y: n.points[0].y.to_f64() }) { continue }
                     if !name.is_empty() { name.push(" + ") }
                     name.push(n.text ?? "")
                     id = n.id
@@ -1155,7 +1070,7 @@ priv fn design_rooms(b: hemaform.Building) -> RoomMap {
 
 priv fn design_room_at(map: RoomMap, level: u64, x: f64, y: f64) -> Option<u64> {
     for i in 0..map.regions.len() {
-        if map.levels[i] == level && design_inside(map.regions[i].outline.view_of(), x, y) { return .Some(i) }
+        if map.levels[i] == level && hemaform.rings_contain(map.regions[i].outline.view_of(), hemaform.P2 { x, y }) { return .Some(i) }
     }
     .None
 }
@@ -1276,11 +1191,11 @@ priv fn design_open(mut item: hemaform.Item, room: Rect, zones: Zones) -> bool {
     false
 }
 
-priv fn design_furnish(mut b: hemaform.Building, arguments: str) -> str fails { std.json.Bad, Refusal } {
+priv fn design_furnish(mut b: hemaform.Building, arguments: str) -> str fails { std.json.Bad, Refusal, hemaform.BuildingError } {
     let request = std.json.decode<FurnishArguments>(arguments)?
     let wanted = std.text.ascii_lower_str(request.room)
     let map = design_rooms(b)
-    let next = design_last_id(b)
+    let next = b.next_id()? - 1
     let items: Vec<hemaform.Item> = b.objects.take().unwrap_or([])
     let report = ""
     let matched = false
@@ -1378,11 +1293,11 @@ priv fn design_top_level(b: hemaform.Building) -> u64 fails { Refusal } {
     level.id
 }
 
-priv fn design_set_roof(mut b: hemaform.Building, arguments: str) -> str fails { std.json.Bad, Refusal } {
+priv fn design_set_roof(mut b: hemaform.Building, arguments: str) -> str fails { std.json.Bad, Refusal, hemaform.BuildingError } {
     let request = std.json.decode<RoofArguments>(arguments)?
     let level = request.level ?? design_top_level(b)?
     if request.overhang < 0 || request.overhang > 2000 { fail refuse("Error: overhang is 0 to 2000 mm.") }
-    let next = design_last_id(b)
+    let next = b.next_id()? - 1
     design_roof(mut b, mut next, level, request.kind, request.rise, request.overhang)?
     "Level $level now has a ${request.kind} roof."
 }
@@ -1390,7 +1305,7 @@ priv fn design_set_roof(mut b: hemaform.Building, arguments: str) -> str fails {
 @derive(std.Json)
 priv struct StairArguments { level: u64, room: str, upper: Option<u64> = .None }
 
-priv fn design_stair(mut b: hemaform.Building, arguments: str) -> str fails { std.json.Bad, Refusal } {
+priv fn design_stair(mut b: hemaform.Building, arguments: str) -> str fails { std.json.Bad, Refusal, hemaform.BuildingError } {
     let request = std.json.decode<StairArguments>(arguments)?
     let lower = design_level(b, request.level)?
     let upper: hemaform.Level = if request.upper is .Some(id) { design_level(b, id)? } else {
@@ -1417,7 +1332,7 @@ priv fn design_stair(mut b: hemaform.Building, arguments: str) -> str fails { st
     let flight = risers / 2 - 1
     let going = std.num.min(270i64, (r.y1 - r.y0 - 900 - width) / flight)
     if going < 240 { fail refuse("Error: ${request.room} must be at least ${900 + width + 240 * flight} mm deep for this stair.") }
-    let next = design_last_id(b) + 1
+    let next = b.next_id()?
     let stair = hemaform.Stair { id: next, level: lower.id, upper: upper.id, x: r.x0 + 10, y: r.y1 - (flight * going + width) - 10, width, going, risers }
     let stairs: Vec<hemaform.Stair> = b.stairs.take().unwrap_or([])
     stairs.push(stair)
@@ -1428,14 +1343,14 @@ priv fn design_stair(mut b: hemaform.Building, arguments: str) -> str fails { st
 @derive(std.Json)
 priv struct CopyArguments { level: u64 }
 
-priv fn design_copy_level(mut b: hemaform.Building, arguments: str) -> str fails { std.json.Bad, Refusal } {
+priv fn design_copy_level(mut b: hemaform.Building, arguments: str) -> str fails { std.json.Bad, Refusal, hemaform.BuildingError } {
     let source = design_level(b, std.json.decode<CopyArguments>(arguments)?.level)?
     let elevation = source.elevation + source.height + HOUSE_SLAB
     for level in b.levels {
         if level.elevation > source.elevation { fail refuse("Error: only the top level can be copied upwards.") }
     }
     let .Some(around) = design_bounds(b, source.id) else { fail refuse("Error: level ${source.id} has no walls to copy.") }
-    let next = design_last_id(b) + 1
+    let next = b.next_id()?
     let made = next
     b.levels.push(hemaform.Level { id: made, elevation, height: source.height })
     let hosts: Map<u64, u64> = Map.new()
@@ -1535,7 +1450,7 @@ priv struct FinishArguments { hosts: Vec<u64>, finish: str }
 priv fn design_finish(mut b: hemaform.Building, arguments: str) -> str fails { std.json.Bad, Refusal } {
     let request = std.json.decode<FinishArguments>(arguments)?
     if !hemaform.finish_known(request.finish) {
-        fail refuse("Error: finishes are plaster, stone, wood, metal, glass, concrete, grass, water, light, tile, foliage, fabric, ceramic.")
+        fail refuse("Error: finishes are plaster, stone, wood, metal, glass, concrete, grass, water, light, tile, foliage, fabric, ceramic, travertine, marble, onyx, chrome, gravel, soil, paving, opal, carpet, velvet.")
     }
     if request.hosts.is_empty() { fail refuse("Error: hosts needs element ids.") }
     for id in request.hosts {
@@ -1763,39 +1678,12 @@ priv fn design_point(x: f64, y: f64, z: f64) -> hemaform.RenderPoint {
 priv fn design_below(b: hemaform.Building, level: u64) -> hemaform.Building {
     let top: Option<i64> = .None
     for l in b.levels { if l.id == level { top = .Some(l.elevation) } }
-    let cut = design_copy(b)
+    let cut = b.clone()
     let .Some(limit) = top else { return cut }
     let gone: Set<u64> = Set.new()
     for l in b.levels { if l.elevation > limit { gone.insert(l.id) } }
-    let hosts: Set<u64> = Set.new()
-    for w in b.walls { if gone.contains(w.level) { hosts.insert(w.id) } }
-    if b.angled is .Some(walls) { for w in walls { if gone.contains(w.level) { hosts.insert(w.id) } } }
-    cut.walls.retain { w => !gone.contains(w.level) }
-    cut.openings.retain { a => !hosts.contains(a.host) }
-    cut.plates.retain { p => !gone.contains(p.level) }
-    if move cut.angled.take() is .Some(walls) {
-        walls.retain { w => !gone.contains(w.level) }
-        cut.angled = .Some(move walls)
-    }
-    if move cut.pitched.take() is .Some(roofs) {
-        roofs.retain { r => !gone.contains(r.level) }
-        cut.pitched = .Some(move roofs)
-    }
-    if move cut.outlines.take() is .Some(plates) {
-        plates.retain { p => !gone.contains(p.level) }
-        cut.outlines = .Some(move plates)
-    }
-    if move cut.objects.take() is .Some(items) {
-        items.retain { i => !gone.contains(i.level) }
-        cut.objects = .Some(move items)
-    }
-    if move cut.stairs.take() is .Some(stairs) {
-        stairs.retain { t => !gone.contains(t.level) }
-        cut.stairs = .Some(move stairs)
-    }
-    if move cut.notes.take() is .Some(notes) {
-        notes.retain { n => !gone.contains(n.level) }
-        cut.notes = .Some(move notes)
+    for p in b.placed() {
+        if p.element.level() is .Some(at) && gone.contains(at) { cut.take(p.element.id()) }
     }
     cut
 }
@@ -1835,7 +1723,7 @@ priv fn design_render(b: hemaform.Building, mut scene: hemaform.RenderScene, req
     scene.lens = std.num.clamp(back * 36 / std.num.max(1000i64, span), 10, 200).to_u64()
     scene.parallel = .Some(true)
     let tall = (wide * 9 + 8) / 16
-    let shown = if request.level is .Some(level) { design_below(b, level) } else { design_copy(b) }
+    let shown = if request.level is .Some(level) { design_below(b, level) } else { b.clone() }
     let tree = hemaform.prepare_view(shown, scene, false)?
     let pixels = hemaform.draw_view(tree, scene, wide, tall, 4, false, 0)?
     let rgb: Vec<u8> = Vec.with_capacity(wide * tall * 3)

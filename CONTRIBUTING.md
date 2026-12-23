@@ -105,7 +105,9 @@ For a local preview without a key, use `./hemaform propose house.json '{"changes
 | 8 | Sheet layout | A, E, J, Y | Array, offset, trim, split wall |
 | F, Home | Fit, reset the camera | L, H | Room name, dimension |
 
-Ctrl+K searches every command.
+Ctrl+K searches every command. `?` or F1 shows the shortcut sheet.
+
+Settings has keyboard presets (Hemaform, Revit, Archicad, AutoCAD, SketchUp, Blender) and mouse presets (those CAD styles, FreeCAD, Rhino and a laptop trackpad), chosen separately. All controls records new shortcuts, warns about conflicts, and imports or exports them as JSON. The choice is kept in `keys.json` beside `studio.json`. Letter shortcuts follow the key position, so they also work with a Russian, Ukrainian or Greek layout. The table above shows the Hemaform preset.
 
 - Walls follow their centreline and chain until Escape or a click on the first point. Type a length such as `5000`, `3.5m`, `11'6"` or `4200<30` and press Enter. F8 frees walls from the axes.
 - Double-click inside closed walls with Slab or Roof to cover the whole outline.

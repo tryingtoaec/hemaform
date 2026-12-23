@@ -1,0 +1,529 @@
+namespace studio
+
+@derive(Copy, Eq)
+pub enum GroundTool { Raise, Lower, Smooth, Flatten, Paint, Path, Plot }
+
+pub enum GroundAct {
+    Open,
+    Close,
+    Pick { tool: GroundTool },
+    Radius { mm: i64 },
+    Paint { material: u8 },
+    Width { mm: i64 },
+    NewSite { side: i64 },
+    Pad { batter: i64 },
+    Finish,
+    Setback { mm: i64 },
+    Retain,
+    Lock,
+    Hover { side: bool, x: f32, y: f32, w: f32, h: f32 },
+    Leave,
+}
+
+pub struct Ground {
+    open: bool = false,
+    tool: GroundTool = .Raise,
+    radius: i64 = 4000,
+    paint: u8 = 1,
+    width: i64 = 1500,
+    line: Vec<hemaform.P2> = [],
+    hover: Option<hemaform.P2> = .None,
+    before: Option<hemaform.Terrain> = .None,
+    stamp: Option<hemaform.P2> = .None,
+    level: i64 = 0,
+    retain: bool = false,
+    lines: Vec<hemaform.ContourLine> = [],
+    drawn: u64 = u64.MAX,
+}
+
+priv fn ground_brushes(tool: GroundTool) -> bool { tool != .Path && tool != .Plot }
+
+priv fn ground_commit(mut s: Studio, before: Option<hemaform.Terrain>, notice: str) {
+    let change: Option<hemaform.GroundChange> = if s.building.terrain is .Some(now) {
+        if before is .Some(held) { now.change_from(held) } else { .Some(.Whole { terrain: .None }) }
+    } else { .None }
+    let .Some(made) = move change else { return }
+    record(mut s, .Ground { change: move made })
+    s.notice = notice.clone()
+}
+
+priv fn ground_replace(mut s: Studio, move next: hemaform.Terrain, notice: str) -> () fails { hemaform.BuildingError } {
+    next.check()?
+    let before = s.building.terrain.take()
+    s.building.terrain = .Some(move next)
+    ground_commit(mut s, before, notice)
+}
+
+priv fn ground_update(mut s: Studio, act: GroundAct) -> () fails { hemaform.BuildingError } {
+    match act {
+        .Open => {
+            clear_input(mut s)
+            activate(mut s, .Navigate)
+            s.ground.open = true
+            if s.cam.mode != .Plan && s.cam.mode != .Orbit { show_mode(mut s, .Plan) }
+            s.notice = if s.building.terrain is .None { "Start a site: pick a size or import a survey" } else { "Drag to shape the ground" }
+        },
+        .Close => {
+            s.ground.open = false
+            s.ground.line.truncate(0)
+            s.ground.hover = .None
+            s.notice = "Ready"
+        },
+        .Pick { tool } => {
+            s.ground.tool = tool
+            s.ground.line.truncate(0)
+            s.notice = if tool == .Path { "Click the path points, then Lay" } else if tool == .Plot { "Click the plot corners, then Close plot" } else { "Drag to shape the ground" }
+        },
+        .Radius { mm } => s.ground.radius = std.num.clamp(mm, 1000, 30000),
+        .Paint { material } => {
+            s.ground.paint = material
+            if s.ground.tool != .Path { s.ground.tool = .Paint }
+        },
+        .Width { mm } => s.ground.width = std.num.clamp(mm, 600, 12000),
+        .NewSite { side } => {
+            let next = s.building.new_site(side)?
+            ground_replace(mut s, move next, "Flat site ${side / 1000} × ${side / 1000} m")?
+        },
+        .Pad { batter } => {
+            let next = s.building.building_pad(batter)?
+            let e = next.earthworks()
+            ground_replace(mut s, move next, "Pad · cut ${hemaform.terrain_metres(e.cut / 1000000000.0)} m³ · fill ${hemaform.terrain_metres(e.fill / 1000000000.0)} m³")?
+        },
+        .Finish => {
+            let .Some(held) = s.building.terrain else { return }
+            let next = held.clone()
+            if s.ground.tool == .Plot {
+                if s.ground.line.len() < 3 { s.notice = "A plot needs three corners"; return }
+                next.boundary = [hemaform.OutlinePoint { x: p.x.round().to_i64(), y: p.y.round().to_i64() } for p in s.ground.line]
+                let area = hemaform.ring_area_twice(next.boundary.view_of()).to_f64() / 2000000.0
+                ground_replace(mut s, move next, "Plot ${hemaform.terrain_metres(area)} m²")?
+            } else {
+                next.lay_path(s.ground.line.view_of(), s.ground.width, s.ground.paint, s.ground.retain)?
+                ground_replace(mut s, move next, "Path laid")?
+            }
+            s.ground.line.truncate(0)
+        },
+        .Setback { mm } => {
+            let .Some(held) = s.building.terrain else { return }
+            let next = held.clone()
+            next.setback = std.num.clamp(mm, 0, 100000)
+            ground_replace(mut s, move next, "Setback ${mm / 1000} m")?
+        },
+        .Retain => {
+            if s.ground.tool != .Plot { s.ground.retain = !s.ground.retain; return }
+            let .Some(held) = s.building.terrain else { return }
+            if held.boundary.len() < 3 { s.notice = "Close the plot first"; return }
+            let next = held.clone()
+            next.retaining.truncate(0)
+            next.retain_boundary()?
+            let count = next.retaining.len()
+            ground_replace(mut s, move next, if count == 0 { "The boundary has no step to retain" } else { "Retaining walls on the boundary" })?
+        },
+        .Lock => ground_lock(mut s),
+        .Hover { side, x, y, w, h } => s.ground.hover = ground_point(s, side, x, y, w, h),
+        .Leave => s.ground.hover = .None,
+    }
+}
+
+priv fn ground_survey(name: str) -> bool {
+    files_lower_ends(name, ".csv") || files_lower_ends(name, ".dxf") || files_lower_ends(name, ".asc")
+}
+
+priv fn ground_file(mut s: Studio, path: str) -> () needs { std.sys.Fs } {
+    let name = files_base(path)
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { files_fail(mut s, "Cannot read $name"); return },
+        std.Malformed {} => { files_fail(mut s, "Cannot import $name: the file is not valid UTF-8"); return },
+    }
+    try {
+        let notice = "Imported $name"
+        let next = if files_lower_ends(name, ".asc") {
+            hemaform.terrain_asc(text, 1000.0)?
+        } else {
+            let points = if files_lower_ends(name, ".csv") { hemaform.terrain_csv(text, 1000.0)? } else { hemaform.terrain_dxf_contours(text, 1000)? }
+            if s.building.settle_survey(mut points) is .Some((dx, dy, dz)) {
+                notice = "Imported $name, moved by ${dx / 1000}, ${dy / 1000}, ${dz / 1000} m"
+            }
+            hemaform.Terrain.from_points(points.view_of(), 1000, 0)?
+        }
+        ground_replace(mut s, move next, notice)?
+        s.ground.open = true
+        if s.cam.mode != .Plan && s.cam.mode != .Orbit { show_mode(mut s, .Plan) }
+    } catch { _ => files_fail(mut s, "No survey points in $name, or the site is larger than 400 × 400 m") }
+}
+
+priv fn ground_lock(mut s: Studio) {
+    let before = s.building.objects.clone()
+    let at: Option<u64> = .None
+    if s.building.objects is .Some(items) {
+        for i in 0..items.len() { if items[i].id == s.cam.selected { at = .Some(i) } }
+    }
+    let .Some(index) = at else { s.notice = "Select an object standing on the ground"; return }
+    let .Some(items) = before else { return }
+    let item = items[index].clone()
+    let .Some(level) = sheet_level(s.building, item.level) else { return }
+    let elevation = level.elevation
+    if item.fixed is .Some(true) {
+        item.fixed = .None
+        item.z = if hemaform.item_spec(item.kind) is .Some(spec) { spec.lift } else { 0 }
+        s.notice = "Follows the ground"
+    } else {
+        if !s.building.on_ground(item) { s.notice = "Select an object standing on the ground"; return }
+        item.z = s.building.item_base(item, elevation) + item.z - elevation
+        item.fixed = .Some(true)
+        s.notice = "Height locked"
+    }
+    if move s.building.objects.take() is .Some(held) {
+        held[index] = move item
+        s.building.objects = .Some(move held)
+    }
+    let notice = s.notice.clone()
+    record(mut s, .Objects { before: move before, after: s.building.objects.clone() })
+    s.notice = move notice
+}
+
+priv fn ground_refresh(mut s: Studio) {
+    if s.ground.drawn == s.epoch { return }
+    s.ground.lines = if s.building.terrain is .Some(t) { t.contours(t.interval) } else { [] }
+    s.ground.drawn = s.epoch
+}
+
+priv fn ground_hit(t: hemaform.Terrain, origin: SculptPoint, dir: SculptPoint) -> Option<hemaform.P2> {
+    let size = (dir.x * dir.x + dir.y * dir.y + dir.z * dir.z).sqrt()
+    if size <= 0.0 { return .None }
+    let dx = dir.x / size
+    let dy = dir.y / size
+    let dz = dir.z / size
+    let near: f64 = 0.0
+    let far: f64 = 2000000.0
+    for axis in [(origin.x, dx, t.x.to_f64(), (t.x + t.width()).to_f64()), (origin.y, dy, t.y.to_f64(), (t.y + t.depth()).to_f64())] {
+        let (from, rate, low, high) = axis
+        if rate.abs() < 0.000000001 {
+            if from < low || from > high { return .None }
+            continue
+        }
+        let a = (low - from) / rate
+        let b = (high - from) / rate
+        near = near.max(a.min(b))
+        far = far.min(a.max(b))
+    }
+    if far <= near { return .None }
+    let stride = t.step.to_f64() * 0.5
+    let at = near
+    let above = at
+    let count: u64 = 0
+    while at <= far && count < 4000 {
+        if origin.z + dz * at <= t.height_at(origin.x + dx * at, origin.y + dy * at) {
+            let low = above
+            let high = at
+            for _ in 0..16 {
+                let mid = (low + high) * 0.5
+                if origin.z + dz * mid <= t.height_at(origin.x + dx * mid, origin.y + dy * mid) { high = mid } else { low = mid }
+            }
+            return .Some(hemaform.P2 { x: origin.x + dx * high, y: origin.y + dy * high })
+        }
+        above = at
+        at += stride
+        count += 1
+    }
+    .None
+}
+
+priv fn ground_point(s: Studio, side: bool, x: f32, y: f32, w: f32, h: f32) -> Option<hemaform.P2> {
+    let cam = pane_camera(s, side)
+    let .Some(t) = s.building.terrain else { return .None }
+    if cam.mode == .Plan {
+        let .Some(point) = sheet_point(s.building, s.blocks.view_of(), s.solids.view_of(), cam, w, h, x, y, 1) else { return .None }
+        let p = hemaform.P2 { x: point.u.to_f64(), y: point.v.to_f64() }
+        return if t.covers(p.x, p.y) { .Some(p) } else { .None }
+    }
+    if cam.mode != .Orbit { return .None }
+    let .Some(scene) = s.lens_scene else { return .None }
+    let .Some(rig) = sculpt_rig(scene, w, h) else { return .None }
+    let (origin, dir) = sculpt_ray(rig, x, y)
+    ground_hit(t, origin, dir)
+}
+
+priv fn ground_stamp(mut s: Studio, p: hemaform.P2) {
+    let stroke: hemaform.GroundStroke = match s.ground.tool {
+        .Lower => .Lower,
+        .Smooth => .Smooth,
+        .Flatten => .Flatten,
+        .Paint => .Paint,
+        _ => .Raise,
+    }
+    let brush = hemaform.GroundBrush {
+        stroke, x: p.x.round().to_i64(), y: p.y.round().to_i64(), radius: s.ground.radius,
+        amount: s.ground.radius / 16, level: s.ground.level, paint: s.ground.paint,
+    }
+    if move s.building.terrain.take() is .Some(t) {
+        if t.stroke(brush) is .Some(_) { s.epoch += 1 }
+        s.building.terrain = .Some(move t)
+    }
+    s.ground.stamp = .Some(p)
+}
+
+priv fn ground_drag(mut s: Studio, side: bool, event: ui.DragEvent) -> bool {
+    let mode = pane_camera(s, side).mode
+    if !s.ground.open || s.tool != .Navigate || s.building.terrain is .None || (mode != .Plan && mode != .Orbit) { return false }
+    let r = event.rect
+    let x = event.x - r.x
+    let y = event.y - r.y
+    if !ground_brushes(s.ground.tool) {
+        if event.kind is .End && event.dx * event.dx + event.dy * event.dy < 16.0 {
+            if ground_point(s, side, x, y, r.w, r.h) is .Some(p) { s.ground.line.push(p) }
+            return true
+        }
+        return mode == .Plan
+    }
+    match event.kind {
+        .Start => {
+            let .Some(p) = ground_point(s, side, x, y, r.w, r.h) else { return false }
+            s.ground.before = s.building.terrain.clone()
+            if s.building.terrain is .Some(t) { s.ground.level = t.height_at(p.x, p.y).round().to_i64() }
+            ground_stamp(mut s, p)
+            true
+        },
+        .Move => {
+            if s.ground.before is .None { return false }
+            if ground_point(s, side, x, y, r.w, r.h) is .Some(p) {
+                s.ground.hover = .Some(p)
+                let gap = s.ground.radius.to_f64() * 0.25
+                if s.ground.stamp is .Some(q) && (p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y) >= gap * gap { ground_stamp(mut s, p) }
+            }
+            true
+        },
+        .End => {
+            let slot = s.ground.before.take()
+            let .Some(before) = move slot else { return false }
+            ground_commit(mut s, .Some(move before), "Ground shaped")
+            s.ground.stamp = .None
+            true
+        },
+        .Cancel => {
+            let slot = s.ground.before.take()
+            let .Some(before) = move slot else { return false }
+            s.building.terrain = .Some(move before)
+            s.epoch += 1
+            s.ground.stamp = .None
+            true
+        },
+    }
+}
+
+priv fn brush_outline(centre: hemaform.P2, radius: f64) -> Vec<hemaform.P2> {
+    let out: Vec<hemaform.P2> = []
+    for k in 0..48u64 {
+        let turn = k.to_f64() * 6.283185307179586 / 48.0
+        out.push(hemaform.P2 { x: centre.x + turn.cos() * radius, y: centre.y + turn.sin() * radius })
+    }
+    out
+}
+
+priv fn ground_mark(f: SheetFit, p: hemaform.P2) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(f.x + (p.x.to_f32() - f.mid_u) * f.scale, f.y - (p.y.to_f32() - f.mid_v) * f.scale)
+}
+
+priv fn ground_plan(s: Studio, t: hemaform.Terrain, f: SheetFit, size: ui.Size, mut marks: Vec<SheetMark>, mut words: Vec<SheetWord>) {
+    let fine = ui.canvas.StrokeStyle { width: 0.8, ink: ui.Color.from_rgb(0x8d7b55, 0.75) }
+    let index = ui.canvas.StrokeStyle { width: 1.6, ink: ui.Color.from_rgb(0xb59a63, 0.95) }
+    let labels: u64 = 0
+    let fresh: Vec<hemaform.ContourLine> = if s.ground.drawn == s.epoch { [] } else { t.contours(t.interval) }
+    let lines = if s.ground.drawn == s.epoch { s.ground.lines.view_of() } else { fresh.view_of() }
+    for line in lines {
+        let major = line.z % (t.interval * 5) == 0
+        let st = if major { index } else { fine }
+        let held = ground_mark(f, line.points[0])
+        for k in 1..line.points.len() {
+            let next = ground_mark(f, line.points[k])
+            let dx = next.x - held.x
+            let dy = next.y - held.y
+            if dx * dx + dy * dy < 9.0 && k + 1 < line.points.len() { continue }
+            marks.push(.Line { from: held, to: next, st })
+            held = next
+        }
+        if line.closed { marks.push(.Line { from: held, to: ground_mark(f, line.points[0]), st }) }
+        if line.points.len() > 6 && labels < 80 {
+            let middle = line.points.len() / 2
+            let found: Option<ui.canvas.Pt> = .None
+            let away = line.points.len()
+            for k in 0..line.points.len() {
+                let gap = if k > middle { k - middle } else { middle - k }
+                if gap >= away { continue }
+                let at = ground_mark(f, line.points[k])
+                if at.x > 24.0 && at.y > 12.0 && at.x < size.w - 24.0 && at.y < size.h - 12.0 {
+                    found = .Some(at)
+                    away = gap
+                }
+            }
+            if found is .Some(at) {
+                words.push(SheetWord { x: at.x, y: at.y, text: hemaform.terrain_metres(line.z.to_f64() / 1000.0), size: 10.0, face: ui.FACE_TABULAR_MONO, ink: ui.Color.from_rgb(0xd9c08a, 1.0) })
+                labels += 1
+            }
+        }
+    }
+    let edge = ui.canvas.StrokeStyle { width: 1.0, ink: sheet_muted() }
+    let corners: [ui.canvas.Pt; 4] = [
+        ground_mark(f, hemaform.P2 { x: t.x.to_f64(), y: t.y.to_f64() }), ground_mark(f, hemaform.P2 { x: (t.x + t.width()).to_f64(), y: t.y.to_f64() }),
+        ground_mark(f, hemaform.P2 { x: (t.x + t.width()).to_f64(), y: (t.y + t.depth()).to_f64() }), ground_mark(f, hemaform.P2 { x: t.x.to_f64(), y: (t.y + t.depth()).to_f64() }),
+    ]
+    sheet_ring(mut marks, corners, edge)
+    if t.boundary.len() > 2 {
+        let plot: Vec<ui.canvas.Pt> = [ground_mark(f, hemaform.P2 { x: p.x.to_f64(), y: p.y.to_f64() }) for p in t.boundary]
+        sheet_ring(mut marks, plot.view_of(), ui.canvas.StrokeStyle { width: 2.0, ink: sheet_ivory(), caps: ui.CAP_DASH, dash_period: 14.0, dash_duty: 0.7 })
+        let area = hemaform.ring_area_twice(t.boundary.view_of()).to_f64() / 2000000.0
+        words.push(SheetWord { x: plot[0].x, y: plot[0].y - 10.0, text: "Plot ${hemaform.terrain_metres(area)} m²", size: 11.0, face: ui.FACE_SEMIBOLD, ink: sheet_ivory() })
+        let inner = hemaform.setback_ring(t.boundary.view_of(), t.setback)
+        if t.setback > 0 && inner.len() > 2 {
+            let line: Vec<ui.canvas.Pt> = [ground_mark(f, p) for p in inner]
+            sheet_ring(mut marks, line.view_of(), ui.canvas.StrokeStyle { width: 1.0, ink: sheet_red(), caps: ui.CAP_DASH, dash_period: 8.0, dash_duty: 0.5 })
+        }
+    }
+}
+
+priv fn ground_upright(s: Studio, t: hemaform.Terrain, cam: Camera, size: ui.Size, mut marks: Vec<SheetMark>) {
+    let .Some(f) = upright_fit(s.building, s.blocks.view_of(), s.solids.view_of(), cam, size.w, size.h) else { return }
+    let side = upright_side(cam)
+    let axis = upright_axis(side)
+    let sign = upright_sign(side)
+    let count = if axis == 0 { t.columns } else { t.rows }
+    let across = if axis == 0 { t.rows } else { t.columns }
+    let origin = if axis == 0 { t.x } else { t.y }
+    let previous: Option<ui.canvas.Pt> = .None
+    let st = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(0xb59a63, 1.0) }
+    let hatch = ui.canvas.StrokeStyle { width: 0.8, ink: ui.Color.from_rgb(0x8d7b55, 0.6) }
+    for i in 0..count + 1 {
+        let along = (origin + i.to_i64() * t.step).to_f64()
+        let z: f64 = -1.0e30
+        if cam.mode == .Section {
+            z = if axis == 0 { t.height_at(along, cam.cut.to_f64()) } else { t.height_at(cam.cut.to_f64(), along) }
+        } else {
+            for j in 0..across + 1 {
+                let node = if axis == 0 { t.node(i, j) } else { t.node(j, i) }
+                z = z.max(node.to_f64())
+            }
+        }
+        let at = ui.canvas.Pt.new(f.x + (sign * along.to_f32() - f.mid_u) * f.scale, f.y - (z.to_f32() - f.mid_v) * f.scale)
+        if previous is .Some(from) { marks.push(.Line { from, to: at, st }) }
+        if cam.mode == .Section { marks.push(.Line { from: at, to: ui.canvas.Pt.new(at.x - 8.0, at.y + 12.0), st: hatch }) }
+        previous = .Some(at)
+    }
+}
+
+priv fn ground_space(s: Studio, t: hemaform.Terrain, size: ui.Size, mut marks: Vec<SheetMark>) {
+    if !s.ground.open || s.image.is_none() { return }
+    let .Some(scene) = s.lens_scene else { return }
+    let .Some(rig) = sculpt_rig(scene, size.w, size.h) else { return }
+    if s.ground.hover is .Some(centre) {
+        let radius = if ground_brushes(s.ground.tool) { s.ground.radius.to_f64() } else { 250.0 }
+        ground_drape(t, rig, brush_outline(centre, radius).view_of(), true, ui.canvas.StrokeStyle { width: 1.5, ink: sheet_red() }, mut marks)
+    }
+    ground_drape(t, rig, s.ground.line.view_of(), false, ui.canvas.StrokeStyle { width: 2.0, ink: sheet_red() }, mut marks)
+    if t.boundary.len() > 2 {
+        let plot: Vec<hemaform.P2> = [hemaform.P2 { x: p.x.to_f64(), y: p.y.to_f64() } for p in t.boundary]
+        ground_drape(t, rig, plot.view_of(), true, ui.canvas.StrokeStyle { width: 1.5, ink: sheet_ivory() }, mut marks)
+    }
+}
+
+priv fn ground_drape(t: hemaform.Terrain, rig: SculptRig, ring: [hemaform.P2], closed: bool, st: ui.canvas.StrokeStyle, mut marks: Vec<SheetMark>) {
+    if ring.len() < 2 { return }
+    let last = if closed { ring.len() } else { ring.len() - 1 }
+    for k in 0..last {
+        let a = ring[k]
+        let b = ring[(k + 1) % ring.len()]
+        let long = ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).sqrt()
+        let parts = std.num.clamp((long / 1000.0).ceil().to_u64(), 1u64, 200u64)
+        let previous: Option<ui.canvas.Pt> = .None
+        for n in 0..parts + 1 {
+            let f = n.to_f64() / parts.to_f64()
+            let x = a.x + (b.x - a.x) * f
+            let y = a.y + (b.y - a.y) * f
+            let at = sculpt_screen(rig, SculptPoint { x, y, z: t.height_at(x, y) + 30.0 })
+            if previous is .Some(from) && at is .Some(to) { marks.push(.Line { from, to, st }) }
+            previous = at
+        }
+    }
+}
+
+priv fn ground_overlay(s: Studio, mut v: ui.View<Msg>, side: bool, size: ui.Size) {
+    let .Some(t) = s.building.terrain else { return }
+    let cam = pane_camera(s, side)
+    let marks: Vec<SheetMark> = []
+    let words: Vec<SheetWord> = []
+    match cam.mode {
+        .Plan => {
+            let lowest = i64.MAX
+            let ground: u64 = 0
+            for level in s.building.levels {
+                if level.elevation < lowest { lowest = level.elevation; ground = level.id }
+            }
+            if cam.level != ground { return }
+            let .Some(f) = sheet_fit(s.building, s.blocks.view_of(), s.solids.view_of(), cam, size.w, size.h) else { return }
+            ground_plan(s, t, f, size, mut marks, mut words)
+            if s.ground.open {
+                if s.ground.hover is .Some(centre) && ground_brushes(s.ground.tool) {
+                    let ring = sheet_poly(f, brush_outline(centre, s.ground.radius.to_f64()).view_of())
+                    sheet_ring(mut marks, ring.view_of(), ui.canvas.StrokeStyle { width: 1.5, ink: sheet_red() })
+                }
+                for k in 1..std.num.max(s.ground.line.len(), 1u64) {
+                    marks.push(.Line { from: ground_mark(f, s.ground.line[k - 1]), to: ground_mark(f, s.ground.line[k]), st: ui.canvas.StrokeStyle { width: 2.0, ink: sheet_red() } })
+                }
+            }
+        },
+        .Section | .Elevation => ground_upright(s, t, cam, size, mut marks),
+        .Orbit => ground_space(s, t, size, mut marks),
+        .Layout => {},
+    }
+    if marks.is_empty() && words.is_empty() { return }
+    if cam.sheet_paper && cam.mode != .Orbit {
+        for i in 0..marks.len() { marks[i] = sheet_paper_mark(marks[i]) }
+        for word in mut words { word.ink = sheet_papered(word.ink) }
+    }
+    let all = marks.view_of()
+    v.stack("ground", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v => sheet_present(mut v, size, all, words.view_of()) }
+}
+
+priv fn ground_options(s: Studio, mut v: ui.View<Msg>) {
+    let title = inspector_text(mut v, 12.0, ui.FACE_SEMIBOLD, 0xff6b76)
+    v.text("ground-title", "Site ", title)
+    if s.building.terrain is .None {
+        for side in [40000i64, 100000, 200000] { tool(mut v, "site$side", "${side / 1000} m", 60.0, false, .Ground(.NewSite { side })) }
+        tool(mut v, "site-import", "Import survey", 116.0, false, .FileEvent(.Import))
+        tool(mut v, "ground-close", "Done", 56.0, false, .Ground(.Close))
+        return
+    }
+    let kinds: [(str, GroundTool, f32)] = [("Raise", .Raise, 60.0), ("Lower", .Lower, 62.0), ("Smooth", .Smooth, 74.0), ("Level", .Flatten, 58.0), ("Paint", .Paint, 58.0), ("Path", .Path, 54.0), ("Plot", .Plot, 50.0)]
+    for entry in kinds {
+        let (name, kind, width) = entry
+        tool(mut v, name, name, width, s.ground.tool == kind, .Ground(.Pick { tool: kind }))
+    }
+    shell_rule(mut v, "ground-rule", true)
+    if s.ground.tool == .Paint || s.ground.tool == .Path {
+        let coats: [(str, u8, f32)] = [("Grass", 0, 60.0), ("Gravel", 1, 64.0), ("Paving", 2, 66.0), ("Soil", 3, 48.0), ("Water", 4, 60.0)]
+        for entry in coats {
+            let (name, material, width) = entry
+            tool(mut v, name, name, width, s.ground.paint == material, .Ground(.Paint { material }))
+        }
+        shell_rule(mut v, "coat-rule", true)
+    }
+    if s.ground.tool == .Path {
+        for mm in [1500i64, 3000] { tool(mut v, "wide$mm", "${mm / 1000}.${mm % 1000 / 100} m", 56.0, s.ground.width == mm, .Ground(.Width { mm })) }
+        tool(mut v, "retained", "Retained", 80.0, s.ground.retain, .Ground(.Retain))
+        tool(mut v, "lay", "Lay", 46.0, false, .Ground(.Finish))
+    } else if s.ground.tool == .Plot {
+        tool(mut v, "close-plot", "Close plot", 92.0, false, .Ground(.Finish))
+        tool(mut v, "wall-plot", "Walls", 56.0, false, .Ground(.Retain))
+        for mm in [0i64, 3000, 5000] { tool(mut v, "back$mm", "${mm / 1000} m", 46.0, s.building.terrain is .Some(t) && t.setback == mm, .Ground(.Setback { mm })) }
+    } else {
+        tool(mut v, "smaller", "−", 24.0, false, .Ground(.Radius { mm: s.ground.radius - 1000 }))
+        let text = inspector_text(mut v, 12.0, ui.FACE_TABULAR_MONO, 0xececef)
+        v.text("radius", "${s.ground.radius / 1000}m", text)
+        tool(mut v, "larger", "+", 24.0, false, .Ground(.Radius { mm: s.ground.radius + 1000 }))
+    }
+    shell_rule(mut v, "pad-rule", true)
+    tool(mut v, "pad", "Pad", 48.0, false, .Ground(.Pad { batter: 1500 }))
+    tool(mut v, "retain", "Retained pad", 106.0, false, .Ground(.Pad { batter: 0 }))
+    tool(mut v, "lock", "Lock", 48.0, false, .Ground(.Lock))
+    tool(mut v, "ground-import", "Import", 66.0, false, .FileEvent(.Import))
+    tool(mut v, "ground-close", "Done", 56.0, false, .Ground(.Close))
+}

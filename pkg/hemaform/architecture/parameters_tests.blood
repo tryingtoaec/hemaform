@@ -1,0 +1,214 @@
+namespace hemaform
+
+priv fn param_house() -> Building fails { std.json.Bad } {
+    std.json.decode<Building>("""
+{"version":2,"revision":0,
+ "levels":[{"id":1,"elevation":0,"height":2700}],
+ "walls":[{"id":10,"level":1,"x":0,"y":0,"vertical":false,"span":9000,"thickness":200},
+          {"id":11,"level":1,"x":0,"y":5800,"vertical":false,"span":9000,"thickness":200},
+          {"id":12,"level":1,"x":0,"y":200,"vertical":true,"span":5600,"thickness":200},
+          {"id":13,"level":1,"x":8800,"y":200,"vertical":true,"span":5600,"thickness":200}],
+ "openings":[{"id":20,"host":10,"offset":1000,"width":900,"sill":0,"height":2100},
+             {"id":21,"host":11,"offset":3900,"width":1200,"sill":900,"height":1200}],
+ "plates":[{"id":30,"level":1,"roof":false,"x":0,"y":0,"width":9000,"depth":6000,"thickness":200},
+           {"id":31,"level":1,"roof":true,"x":0,"y":0,"width":9000,"depth":6000,"thickness":250}],
+ "notes":[{"id":1000000000001,"level":1,"kind":"dimension","offset":-600,
+           "points":[{"x":0,"y":0,"host":10,"corner":0},{"x":9000,"y":0,"host":10,"corner":1}]},
+          {"id":1000000000002,"level":1,"kind":"room","text":"Living","points":[{"x":4500,"y":3000}]}]}
+""")?
+}
+
+priv fn param_item(name: str, text: str) -> Parameter { Parameter { name: name.clone(), kind: "length", text: text.clone() } }
+
+priv fn param_bound(id: u64, field: str, text: str) -> FieldBinding { FieldBinding { id, field: field.clone(), text: text.clone() } }
+
+priv fn param_sample() -> Parametric {
+    Parametric {
+        parameters: [param_item("width", "9 m"), param_item("wall", "200"), param_item("glazing", "width / 7.5")],
+        bindings: [
+            param_bound(10, "span", "width"),
+            param_bound(11, "span", "#10.span"),
+            param_bound(13, "x", "width - wall"),
+            param_bound(30, "width", "width"),
+            param_bound(31, "width", "#30.width"),
+            param_bound(21, "width", "glazing"),
+        ],
+        relations: [Relation { kind: "centre", items: [21] }],
+    }
+}
+
+priv fn param_of(b: Building, id: u64, field: str) -> i64 {
+    b.field_value(FieldRef { id, field: field.clone() }) ?? -1
+}
+
+priv fn param_dimension(b: Building) -> i64 {
+    let .Some(notes) = b.notes else { return -1 }
+    dimension_runs(b, notes[0].clone())[0].value
+}
+
+priv fn param_check_house(b: Building, width: i64) fails { BuildingError } {
+    assert param_of(b, 10, "span") == width && param_of(b, 11, "span") == width
+    assert param_of(b, 13, "x") == width - 200
+    assert param_of(b, 30, "width") == width && param_of(b, 31, "width") == width
+    assert param_of(b, 21, "width") == (width * 2 + 7) / 15
+    assert param_of(b, 21, "offset") == (width - param_of(b, 21, "width")) / 2
+    assert param_of(b, 20, "offset") == 1000
+    assert param_dimension(b) == width
+    let _ = b.geometry()?
+    assert room_regions(b, 1)[0].area == (width - 400) * 5600
+}
+
+test "a house follows its width from 9 to 12 metres and back" {
+    let b = param_house()?
+    let first = b.retable(param_sample())?
+    assert first.writes.is_empty()
+    param_check_house(b, 9000)?
+    let next = b.table()
+    next.parameters[0].text = "12000"
+    let edit = b.retable(next)?
+    assert edit.writes.len() == 7
+    param_check_house(b, 12000)?
+    let back = b.table()
+    back.parameters[0].text = "9 m"
+    let _ = b.retable(back)?
+    param_check_house(b, 9000)?
+}
+
+test "only dependents of a change are evaluated again" {
+    let b = param_house()?
+    let _ = b.retable(param_sample())?
+    let d = Driver.build(b.table(), b)
+    let whole = d.computed
+    let next = b.table()
+    next.parameters[1].text = "300"
+    let edit = d.retable(mut b, next)?
+    assert edit.computed > 0 && edit.computed < whole / 2
+    assert param_of(b, 13, "x") == 8700 && param_of(b, 10, "span") == 9000
+}
+
+test "a cycle is refused with its path and nothing changes" {
+    let b = param_house()?
+    let _ = b.retable(param_sample())?
+    let before = std.json.encode(b)
+    let next = b.table()
+    next.parameters[0].text = "#30.width + 1"
+    let done = try b.retable(next)
+    let .Err(.Invalid { message }) = done else { assert false; return }
+    assert message.contains("cycle: ") && message.contains("width") && message.contains("slab30.width")
+    assert std.json.encode(b) == before
+}
+
+test "expressions reject unit mixups, unknown names and junk" {
+    let b = param_house()?
+    let d = Driver.build(param_sample(), b)
+    assert d.formula(b, "width / 4")? == .Distance(Length { um: 2250000 })
+    assert d.formula(b, "max(width, 2 * #10.span) - 1.5m")? == .Distance(Length { um: 16500000 })
+    assert d.formula(b, "floor(width / 2m)")? == .Number(4000000)
+    assert d.formula(b, "if(width > 8000, 45deg, 0)")? == .Angle(4500)
+    assert d.formula(b, "#10.right - #10.left")? == .Distance(Length { um: 9000000 })
+    assert (try d.formula(b, "width + 45deg")) is .Err(_)
+    assert (try d.formula(b, "nothing * 2")) is .Err(_)
+    assert (try d.formula(b, "width / (wall - 200)")) is .Err(_)
+    assert (try param_parse("width +")) is .Err(_)
+    assert (try param_parse("((((((((((((((((((((((((((((((1))))))))))))))))))))))))))))))")) is .Err(_)
+}
+
+test "readable names are stored as ids and shown again" {
+    let b = param_house()?
+    b.names = .Some([ElementName { host: 10, name: "South wall" }])
+    let stored = param_canonical(b, "south_wall.span - window21.width")?
+    assert stored == "#10.span - #21.width"
+    assert param_display(b, stored) == "south_wall.span - window21.width"
+    assert (try param_canonical(b, "door21.width")) is .Err(_)
+    assert param_renamed("width + #10.width + slab_width", "width", "span") == "span + #10.width + slab_width"
+}
+
+test "relations space, mirror and align elements" {
+    let b = param_house()?
+    b.objects = .Some([item_new(item_spec("armchair") ?? { assert false; return }, id, 1, x, 3000, 0) for (id, x) in [(40u64, 1000i64), (41, 1500), (42, 2000), (43, 7000)]])
+    let _ = b.retable(Parametric { relations: [
+        Relation { kind: "equal", items: [40, 41, 42, 43] },
+    ] })?
+    assert param_of(b, 41, "x") == 3000 && param_of(b, 42, "x") == 5000
+    let _ = b.retable(Parametric { relations: [
+        Relation { kind: "mirror", items: [41, 40], value: "4500" },
+        Relation { kind: "align", items: [42, 30], value: "right" },
+        Relation { kind: "distance", items: [43, 41], value: "250" },
+    ] })?
+    assert param_of(b, 41, "x") == 8000
+    let width = param_of(b, 42, "width")
+    assert param_of(b, 42, "x") == 9000 - width / 2
+    assert param_of(b, 43, "x") == 8000 + width / 2 + 250 + width / 2
+}
+
+test "a table round trips and an empty one leaves the file alone" {
+    let b = param_house()?
+    let plain = std.json.encode(b)
+    let _ = b.retable(Parametric {})?
+    assert std.json.encode(b) == plain
+    let _ = b.retable(param_sample())?
+    let text = std.json.encode(b)
+    let loaded = std.json.decode<Building>(text)?
+    assert std.json.encode(loaded) == text
+    assert loaded.table() == param_sample()
+}
+
+test "incremental results equal a full evaluation after random edits" {
+    let b = param_house()?
+    let _ = b.retable(param_sample())?
+    let d = Driver.build(b.table(), b)
+    let seed: u64 = 7
+    let free: [(u64, str); 4] = [(10u64, "thickness"), (20, "offset"), (30, "depth"), (12, "span")]
+    let names: [str; 3] = ["width", "wall", "glazing"]
+    for step in 0..300u64 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let pick = (seed / 65536) % 7
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let amount = ((seed / 65536) % 4000).to_i64()
+        let table = b.table()
+        if pick < 4 {
+            let (id, field) = free[pick]
+            assert b.put_field(FieldRef { id, field: field.clone() }, 200 + amount)
+        } else {
+            let k = pick - 4
+            table.parameters[k].text = match k {
+                0 => "${8000 + amount}",
+                1 => "${100 + amount / 20}",
+                _ => if step % 2 == 0 { "width / ${4 + amount % 7}" } else { "min(width, ${900 + amount}) + wall" },
+            }
+            assert table.parameters[k].name == names[k]
+        }
+        let oracle = b.clone()
+        oracle.set_parametric(table.clone())
+        let full = Driver.build(table.clone(), oracle)
+        let _ = full.apply(mut oracle)
+        d.follow(b, table)
+        let _ = d.apply(mut b)
+        b.set_parametric(table.clone())
+        assert std.json.encode(b) == std.json.encode(oracle)
+    }
+}
+
+test "deleting an element prunes what drove it" {
+    let b = param_house()?
+    let _ = b.retable(param_sample())?
+    assert b.table().pruned(b) is .None
+    let _ = b.take(21)
+    let .Some(next) = b.table().pruned(b) else { assert false; return }
+    assert next.bindings.len() == 5 && next.relations.is_empty()
+}
+
+test "a thousand driven fields settle together" {
+    let walls: Vec<Partition> = [Partition { id: 10 + i, level: 1, x: 0, y: i.to_i64() * 400, vertical: false, span: 4000, thickness: 200 } for i in 0..1000u64]
+    let b = Building { version: 2, revision: 0, levels: [Level { id: 1, elevation: 0, height: 2700 }], walls, openings: [], plates: [] }
+    let table = Parametric {
+        parameters: [param_item("width", "4000")],
+        bindings: [param_bound(10 + i, "span", if i == 0 { "width" } else { "#${9 + i}.span + 1" }) for i in 0..1000u64],
+    }
+    let _ = b.retable(table.clone())?
+    assert b.walls[999].span == 4999
+    table.parameters[0].text = "5000"
+    let d = Driver.build(b.table(), b)
+    let edit = d.retable(mut b, table)?
+    assert edit.writes.len() == 1000 && b.walls[999].span == 5999
+}

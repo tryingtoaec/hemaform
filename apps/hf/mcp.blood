@@ -11,6 +11,10 @@ priv const MCP_TOOLS: str = """
 {"name":"create","description":"Add elements atomically, whole mm. id is optional; set it to host a new opening on a new wall. levels{elevation,height} walls{level,x,y,vertical,span,thickness} openings{host,offset,width,sill,height; sill 0 is a door} plates{level,roof,x,y,width,depth,thickness} stairs{level,upper,x,y,width,going,risers} members{level,kind,x,y,z,dx,dy,dz; kind footing|column|beam|guard|parapet|finish|flashing|deck|basin|insulation|lintel}. angled{level,x,y,x2,y2,thickness}: wall on any centreline; walls sharing an endpoint are mitred automatically; openings may host on it, offset from x,y. pitched{level,kind gable|hip|shed,x,y,width,depth,angle,thickness,rise,overhang,gable,along_y}: sits on top of its level's walls; the plan includes the overhang, so wall outer faces stay that far inside; rise is wall top to ridge underside; angle in 0.01 deg about x,y; ridge along width, or depth if along_y; gable = end wall thickness or 0. outlines{level,roof,points[{x,y}],thickness}: polygon slab or roof","inputSchema":{"type":"object","properties":{"revision":{"type":"integer"},"levels":{"type":"array","items":{"type":"object"}},"walls":{"type":"array","items":{"type":"object"}},"angled":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"level":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"},"x2":{"type":"integer"},"y2":{"type":"integer"},"thickness":{"type":"integer"}},"required":["level","x","y","x2","y2","thickness"]}},"pitched":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"level":{"type":"integer"},"kind":{"type":"string","enum":["gable","hip","shed"]},"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer"},"depth":{"type":"integer"},"angle":{"type":"integer"},"thickness":{"type":"integer"},"rise":{"type":"integer"},"overhang":{"type":"integer"},"gable":{"type":"integer"},"along_y":{"type":"boolean"}},"required":["level","kind","x","y","width","depth","angle","thickness","rise","overhang","gable","along_y"]}},"outlines":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"level":{"type":"integer"},"roof":{"type":"boolean"},"points":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"]}},"thickness":{"type":"integer"}},"required":["level","roof","points","thickness"]}},"openings":{"type":"array","items":{"type":"object"}},"plates":{"type":"array","items":{"type":"object"}},"stairs":{"type":"array","items":{"type":"object"}},"members":{"type":"array","items":{"type":"object"}}},"required":["revision"]}},
 {"name":"delete","description":"Delete elements by id atomically. A wall takes its openings with it","inputSchema":{"type":"object","properties":{"revision":{"type":"integer"},"ids":{"type":"array","items":{"type":"integer"}}},"required":["revision","ids"]}},
 {"name":"rooms","description":"Enclosed rooms as CSV with area and perimeter","inputSchema":{"type":"object"}},
+{"name":"create_site","description":"Flat project site centred on the building, width in mm (up to 400000). Replaces any site","inputSchema":{"type":"object","properties":{"revision":{"type":"integer"},"width":{"type":"integer"}},"required":["revision"]}},
+{"name":"import_survey","description":"Site from survey data passed as text. format csv (x,y,z in metres), dxf (contour polylines) or asc grid","inputSchema":{"type":"object","properties":{"revision":{"type":"integer"},"format":{"type":"string"},"text":{"type":"string"}},"required":["revision","format","text"]}},
+{"name":"grade_pad","description":"Level a pad under the building. side_slope is horizontal per vertical x1000 (1500 is 1:1.5), 0 builds retaining walls. Returns cut and fill","inputSchema":{"type":"object","properties":{"revision":{"type":"integer"},"side_slope":{"type":"integer"}},"required":["revision"]}},
+{"name":"add_path","description":"Path or driveway on the site along points in mm; surface gravel, paving or soil; retaining adds walls at its sides","inputSchema":{"type":"object","properties":{"revision":{"type":"integer"},"points":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"]}},"width":{"type":"integer"},"surface":{"type":"string"},"retaining":{"type":"boolean"}},"required":["revision","points"]}},
 {"name":"schedule","description":"Door and window schedule as CSV","inputSchema":{"type":"object"}}
 ]}
 """
@@ -68,14 +72,17 @@ priv fn mcp_apply(b: hemaform.Building, arguments: str) -> McpAnswer fails { std
     mcp_current(b, batch.revision)?
     let McpBatch { changes, .. } = move batch
     let count = changes.len()
+    parameter_guard(b, changes.view_of())?
     let next = hemaform.evaluate_proposal(b, hemaform.Proposal { changes: move changes })?
+    parameter_follow(mut next)
+    let _ = next.geometry()?
     let document = mcp_document(mut next)?
     McpAnswer { text: "Applied $count changes. Revision is now ${next.revision}.", write: .Some(move document) }
 }
 
 priv fn mcp_design(b: hemaform.Building, name: str, arguments: str) -> McpAnswer fails { std.json.Bad, Refusal, std.Overflow } {
     mcp_current(b, std.json.decode<McpRevision>(arguments)?.revision)?
-    let design = Design { model: design_copy(b) }
+    let design = Design { model: b.clone() }
     let (report, next, failed) = design_run(design, name, arguments)
     if failed { fail refuse(report) }
     let .Some(changed) = move next else { return McpAnswer { text: move report } }
@@ -94,6 +101,8 @@ priv fn mcp_tool(source: Option<str>, name: str, arguments: str) -> McpAnswer fa
     }
     if design_mutates(name) { return mcp_design(b, name, arguments)? }
     if name == "check_design" { return McpAnswer { text: design_check(b) } }
+    if name == "parameters" { return McpAnswer { text: parameter_list(b) } }
+    if name == "check_rules" { return McpAnswer { text: parameter_check(b) } }
     if name == "summary" { return McpAnswer { text: model_summary(b) } }
     if name == "render_view" {
         let view = std.json.decode<RenderArguments>(arguments)?
@@ -109,7 +118,9 @@ priv fn mcp_tool(source: Option<str>, name: str, arguments: str) -> McpAnswer fa
             text
         },
         "preview" => {
-            let diff = hemaform.describe(b, std.json.decode<hemaform.Proposal>(arguments)?)?
+            let proposal = std.json.decode<hemaform.Proposal>(arguments)?
+            parameter_guard(b, proposal.changes.view_of())?
+            let diff = hemaform.describe(b, proposal)?
             "Valid at revision ${b.revision}. Not saved.\n$diff"
         },
         "apply" => return mcp_apply(b, arguments)?,
@@ -120,21 +131,20 @@ priv fn mcp_tool(source: Option<str>, name: str, arguments: str) -> McpAnswer fa
 }
 
 priv fn mcp_call(source: Option<str>, id: str, name: str, arguments: str) -> McpOutcome {
-    let answer = try { mcp_tool(source, name, arguments)? } catch {
-        Refusal { message } => return McpOutcome { response: mcp_text(id, message, true) },
-        std.json.Bad { field, expected, .. } => {
-            let at = field ?? "?"
-            return McpOutcome { response: mcp_text(id, "Error: invalid arguments, field $at: expected $expected.", true) }
-        },
-        hemaform.BuildingError.Collision => return McpOutcome { response: mcp_text(id, "Refused: elements overlap. Check adjoining walls, slabs, roofs, stairs and members. Angled walls join only at identical endpoints; walls under a pitched roof stay inside its overhang line.", true) },
-        hemaform.BuildingError.Opening => return McpOutcome { response: mcp_text(id, "Refused: opening does not fit its wall. Check span and level height.", true) },
-        hemaform.BuildingError.UnknownField => return McpOutcome { response: mcp_text(id, "Refused: unknown element, field, member kind or roof kind.", true) },
-        hemaform.BuildingError.Duplicate => return McpOutcome { response: mcp_text(id, "Refused: repeated or zero id, or repeated element and field.", true) },
-        hemaform.BuildingError.Dimensions => return McpOutcome { response: mcp_text(id, "Refused: invalid size or position, batch length outside 1 to 64, or empty model. A roof slope needs 100 mm of run, a hip roof a ridge side at least as long as the other, an outline 3 to 64 points without self-crossing.", true) },
-        hemaform.BuildingError.MissingLevel => return McpOutcome { response: mcp_text(id, "Refused: unknown level, or a level that still has elements.", true) },
-        hemaform.BuildingError.MissingWall => return McpOutcome { response: mcp_text(id, "Refused: opening host is not a wall.", true) },
-        hemaform.BuildingError.Version | hemaform.BuildingError.Conflict => return McpOutcome { response: mcp_text(id, "Refused: unsupported model version.", true) },
-        std.Overflow {} => return McpOutcome { response: mcp_text(id, "Refused: number out of range.", true) },
+    let done = try {
+        try { mcp_tool(source, name, arguments)? } catch {
+            Refusal { message } => return McpOutcome { response: mcp_text(id, message, true) },
+            std.json.Bad { field, expected, .. } => {
+                let at = field ?? "?"
+                return McpOutcome { response: mcp_text(id, "Error: invalid arguments, field $at: expected $expected.", true) }
+            },
+            std.Overflow {} => return McpOutcome { response: mcp_text(id, "Refused: number out of range.", true) },
+            _ => ?,
+        }
+    }
+    let answer = match move done {
+        .Ok(found) => move found,
+        .Err(e) => return McpOutcome { response: mcp_text(id, refusal_text(e), true) },
     }
     let McpAnswer { text, write, look, view } = move answer
     McpOutcome { response: mcp_text(id, text, false), write: move write, look: move look, view: move view, id: id.clone() }
@@ -193,7 +203,8 @@ priv fn mcp_handle(source: Option<str>, line: str) -> McpOutcome {
     match name {
         "summary" | "inspect" | "preview" | "apply" | "create" | "delete" | "rooms" | "schedule" | "check_design"
         | "render_view" | "create_room_layout" | "furnish_room" | "set_roof" | "add_stair" | "copy_level" | "set_finish"
-        | "set_look" => mcp_call(source, id, name, arguments),
+        | "set_look" | "parameters" | "check_rules" | "set_parameter" | "drive_field" | "add_relation" | "add_rule" | "variant"
+        | "create_site" | "import_survey" | "grade_pad" | "add_path" => mcp_call(source, id, name, arguments),
         _ => McpOutcome { response: mcp_error(id, -32602, "Unknown tool: $name") },
     }
 }

@@ -1,0 +1,431 @@
+namespace trace
+
+priv fn filter_shader() -> str {
+    "
+fn cell_size(depth: f32) -> f32 {
+    let foot = select(depth * params.eye.w, params.forward.w, params.right.w != 0.0);
+    return exp2(ceil(log2(clamp(foot * 9.0, 24.0, 4096.0))));
+}
+fn tangent(p: vec3f, n: vec3f) -> vec2f {
+    let a = abs(n);
+    if a.z >= a.x && a.z >= a.y { return p.xy; }
+    if a.x >= a.y { return p.yz; }
+    return p.xz;
+}
+fn cell_key(at: vec2i, p: vec3f, n: vec3f, size: f32) -> vec2u {
+    let facing = vec3u(vec3i(round(n * 31.0)) + vec3i(31));
+    let layer_of = u32(i32(floor(dot(p, n) * 0.25)));
+    var h = u32(at.x) * 0x8da6b343u ^ u32(at.y) * 0xd8163841u ^ layer_of * 0xcb1ab31fu;
+    h ^= (facing.x | (facing.y << 6u) | (facing.z << 12u) | (u32(size) << 18u)) * 0x165667b1u;
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    var mark = u32(at.y) * 0x9e3779b1u ^ u32(at.x) * 0x85ebca77u ^ layer_of * 0xc2b2ae3du ^ (facing.x + facing.y * 64u + facing.z * 4096u + u32(size) * 262144u) * 0x27d4eb2fu;
+    mark = (mark ^ (mark >> 15u)) * 0x2c1b3c6du;
+    return vec2u(h ^ (h >> 16u), (mark ^ (mark >> 13u)) | 1u);
+}
+fn cell_find(key: vec2u) -> u32 {
+    for (var k = 0u; k < 8u; k += 1u) {
+        let slot = (key.x + k) & (SLOTS - 1u);
+        if atomicLoad(&cells[slot * 6u]) == key.y { return slot; }
+    }
+    return NONE;
+}
+fn cell_claim(key: vec2u) -> u32 {
+    let held = cell_find(key);
+    if held != NONE { return held; }
+    for (var k = 0u; k < 8u; k += 1u) {
+        let slot = (key.x + k) & (SLOTS - 1u);
+        let won = atomicCompareExchangeWeak(&cells[slot * 6u], 0u, key.y);
+        if won.exchanged || won.old_value == key.y { return slot; }
+    }
+    return NONE;
+}
+fn cell_read(p: vec3f, n: vec3f, depth: f32) -> vec3f {
+    let size = cell_size(depth);
+    let fine = cell_blend(p, n, size);
+    if fine.w > 2048.0 { return fine.xyz; }
+    let coarse = cell_blend(p, n, size * 4.0);
+    if coarse.w <= 0.0 { return select(open_sky(n) * 0.25, fine.xyz, fine.w > 0.0); }
+    return mix(coarse.xyz, fine.xyz, fine.w / (fine.w + 96.0));
+}
+fn cell_blend(p: vec3f, n: vec3f, size: f32) -> vec4f {
+    let q = tangent(p, n) / size - vec2f(0.5);
+    let base = vec2i(floor(q));
+    let f = q - floor(q);
+    var sum = vec3f(0.0);
+    var total = 0.0;
+    var seen = 0.0;
+    for (var k = 0u; k < 4u; k += 1u) {
+        let corner = vec2u(k & 1u, k >> 1u);
+        let slot = cell_find(cell_key(base + vec2i(corner), p, n, size));
+        if slot == NONE { continue; }
+        atomicStore(&cells[slot * 6u + 5u], params.cache.z);
+        let held = stored[slot];
+        if held.w <= 0.0 { continue; }
+        let part = select(1.0 - f.x, f.x, corner.x == 1u) * select(1.0 - f.y, f.y, corner.y == 1u) + 0.001;
+        let w = part * min(held.w, 64.0);
+        sum += held.xyz * w;
+        total += w;
+        seen += part * held.w;
+    }
+    if total <= 0.0 { return vec4f(0.0); }
+    return vec4f(sum / total, seen);
+}
+fn layer() -> u32 { return params.width * params.height; }
+fn dense() -> bool { return params.denoise != 0u; }
+fn pack_normal(n: vec3f) -> u32 {
+    let a = n / (abs(n.x) + abs(n.y) + abs(n.z) + 0.000001);
+    var o = a.xy;
+    if a.z < 0.0 { o = (vec2f(1.0) - abs(a.yx)) * vec2f(sign_of(a.x), sign_of(a.y)); }
+    return pack2x16snorm(o);
+}
+fn open_normal(bits: u32) -> vec3f {
+    let o = unpack2x16snorm(bits);
+    var n = vec3f(o, 1.0 - abs(o.x) - abs(o.y));
+    if n.z < 0.0 { n = vec3f((vec2f(1.0) - abs(n.yx)) * vec2f(sign_of(n.x), sign_of(n.y)), n.z); }
+    return normalize(n);
+}
+fn geo(side: u32, pixel: u32) -> vec4u { return bitcast<vec4u>(filtered[side * layer() + pixel]); }
+fn light_at(side: u32, pixel: u32, kind: u32) -> vec4f {
+    return guides[(side * 2u + kind) * layer() + pixel];
+}
+fn previous_at(point: vec3f, direction: vec3f, sky: bool) -> vec2f {
+    var v = point - params.prior_eye.xyz;
+    if sky { v = direction; }
+    let size = vec2f(params.full);
+    var at: vec2f;
+    if params.right.w != 0.0 {
+        let ahead = normalize(params.prior_forward.xyz);
+        let up = cross(params.prior_right.xyz, ahead);
+        let span = params.prior_forward.w;
+        at = vec2f(dot(v, params.prior_right.xyz), dot(v, up)) / span;
+    } else {
+        let flat_forward = params.prior_forward.xy;
+        let t = dot(v.xy, flat_forward) / dot(flat_forward, flat_forward);
+        if t <= 0.0 { return vec2f(-10000.0); }
+        at = vec2f(dot(v.xy, params.prior_right.xy) / dot(params.prior_right.xy, params.prior_right.xy), v.z - t * params.prior_forward.z) / (t * params.prior_eye.w);
+    }
+    return vec2f(at.x + size.x * 0.5, size.y * 0.5 - at.y) - vec2f(params.tile) - vec2f(0.5, 0.0);
+}
+fn reproject(side: u32, view: View, direction: vec3f) -> array<vec4f, 2> {
+    var result = array<vec4f, 2>(vec4f(0.0), vec4f(0.0));
+    if view.key == 0u { return result; }
+    let where_ = previous_at(view.point, direction, false);
+    let base = floor(where_);
+    let f = where_ - base;
+    var total = 0.0;
+    let expected = length(view.point - params.prior_eye.xyz);
+    for (var k = 0u; k < 4u; k += 1u) {
+        let q = vec2i(base) + vec2i(i32(k & 1u), i32(k >> 1u));
+        if q.x < 0 || q.y < 0 || q.x >= i32(params.width) || q.y >= i32(params.height) { continue; }
+        let pixel = u32(q.y) * params.width + u32(q.x);
+        let other = geo(side, pixel);
+        if other.z != view.key || dot(open_normal(other.x), view.normal) < 0.9 { continue; }
+        if params.right.w == 0.0 && abs(bitcast<f32>(other.y) - expected) > expected * 0.012 + 30.0 { continue; }
+        let w = select(1.0 - f.x, f.x, (k & 1u) == 1u) * select(1.0 - f.y, f.y, k >= 2u) + 0.00001;
+        result[0] += light_at(side, pixel, 0u) * w;
+        result[1] += light_at(side, pixel, 1u) * w;
+        total += w;
+    }
+    if total < 0.02 { return array<vec4f, 2>(vec4f(0.0), vec4f(0.0)); }
+    result[0] /= total;
+    result[1] /= total;
+    return result;
+}
+fn blend(old: vec4f, sum: vec3f, added: f32, limit: f32) -> vec4f {
+    let held = min(old.w, limit);
+    let n = held + added;
+    if n <= 0.0 { return vec4f(0.0); }
+    return vec4f((old.xyz * held + sum) / n, n);
+}
+fn gather(x: i32, y: i32, stage: u32) {
+    let w = i32(params.width);
+    let h = i32(params.height);
+    let pixel = u32(y * w + x);
+    let side = params.history.z;
+    let size = layer();
+    let mine = geo(side, pixel);
+    var sun = vec4f(0.0);
+    var bounce: vec4f;
+    if stage == 1u {
+        sun = light_at(side, pixel, 0u);
+        bounce = light_at(side, pixel, 1u);
+    } else if stage == 3u {
+        bounce = accum[2u * size + pixel];
+    } else {
+        bounce = filtered[3u * size + pixel];
+    }
+    var sun_sum = vec3f(0.0);
+    var sun_total = 0.0;
+    var sum = vec3f(0.0);
+    var total = 0.0;
+    var samples = 0.0;
+    if mine.z != 0u {
+        let normal = open_normal(mine.x);
+        let depth = bitcast<f32>(mine.y);
+        let step = i32(1u << (stage - 1u));
+        var span = 2;
+        if stage > 1u { span = 1; }
+        let tone = luminance(bounce.xyz);
+        let spread = (tone * 2.0 + 0.08) / sqrt(max(1.0, bounce.w * 0.25));
+        let here = surface_point(x, y, depth);
+        let flatness = depth * 0.003 + 4.0;
+        let lit_tone = luminance(sun.xyz);
+        let lit_spread = (lit_tone + 0.05) * 3.0 / sqrt(max(0.0001, (sun.w - 3.0) * 0.25));
+        var reach = 0.0;
+        if stage == 1u && params.cache.x != 0u {
+            for (var k = 0; k < 9; k += 1) {
+                let q = clamp(vec2i(x, y) + vec2i(k % 3 - 1, k / 3 - 1) * 2, vec2i(0), vec2i(w - 1, h - 1));
+                reach = max(reach, accum[3u * size + u32(q.y * w + q.x)].w);
+            }
+        }
+        for (var j = -span; j <= span; j += 1) {
+            for (var i = -span; i <= span; i += 1) {
+                let qx = x + i * step;
+                let qy = y + j * step;
+                if qx < 0 || qy < 0 || qx >= w || qy >= h { continue; }
+                let q = u32(qy * w + qx);
+                let other = geo(side, q);
+                if other.z == 0u { continue; }
+                let facing = dot(normal, open_normal(other.x));
+                if facing < 0.8 { continue; }
+                let gap = abs(dot(surface_point(qx, qy, bitcast<f32>(other.y)) - here, normal)) / flatness;
+                var shape = 1.0;
+                if stage == 1u {
+                    if abs(i) == 2 { shape *= 0.5; }
+                    if abs(j) == 2 { shape *= 0.5; }
+                } else {
+                    shape = f32((2 - abs(i)) * (2 - abs(j))) * 0.25;
+                }
+                var weight = shape * pow(max(0.0, facing), 24.0) * exp(-gap);
+                if stage == 1u {
+                    let s = light_at(side, q, 0u);
+                    if s.w > 0.0 && other.w == mine.w {
+                        var near = weight;
+                        if params.cache.x != 0u { near *= exp(-2.0 * max(0.0, length(vec2f(f32(i), f32(j))) - 0.75 - reach)); }
+                        if sun.w > 3.0 { near *= 0.15 + exp(-abs(luminance(s.xyz) - lit_tone) / lit_spread); }
+                        sun_sum += s.xyz * near;
+                        sun_total += near;
+                    }
+                }
+                if params.cache.x != 0u { continue; }
+                var other_bounce: vec4f;
+                if stage == 1u { other_bounce = light_at(side, q, 1u); } else if stage == 3u { other_bounce = accum[2u * size + q]; } else { other_bounce = filtered[3u * size + q]; }
+                if other_bounce.w <= 0.0 { continue; }
+                if stage > 1u && bounce.w > 0.0 { weight *= exp(-abs(luminance(other_bounce.xyz) - tone) / spread); }
+                sum += other_bounce.xyz * weight;
+                total += weight;
+                samples = max(samples, other_bounce.w);
+            }
+        }
+    }
+    var merged = bounce;
+    if total > 0.0 { merged = vec4f(sum / total, select(bounce.w, samples, bounce.w <= 0.0)); }
+    if stage == 1u {
+        var lit = sun.xyz;
+        if sun_total > 0.0 { lit = mix(lit, sun_sum / sun_total, clamp((128.0 - sun.w) / 112.0, 0.0, 1.0)); }
+        filtered[2u * size + pixel] = vec4f(lit, sun.w);
+        filtered[3u * size + pixel] = merged;
+    } else if stage == 3u {
+        filtered[3u * size + pixel] = merged;
+    } else {
+        accum[2u * size + pixel] = merged;
+    }
+}
+fn surface_point(x: i32, y: i32, depth: f32) -> vec3f {
+    let at = vec2f(f32(x), f32(y)) + vec2f(params.tile);
+    let ray = primary(at.x - f32(params.full.x) * 0.5, f32(params.full.y) * 0.5 - at.y, 0.5, 0.5, vec2f(0.0));
+    return ray[0] + ray[1] * depth;
+}
+fn compose(pixel: u32) {
+    let size = layer();
+    let side = params.history.z;
+    let spec = accum[pixel];
+    let count = max(1.0, spec.w);
+    let base = accum[size + pixel].xyz / count;
+    let raw = light_at(side, pixel, 1u);
+    let trust = clamp((1024.0 - raw.w) / 768.0, 0.0, 1.0);
+    var bounce = mix(raw.xyz, accum[2u * size + pixel].xyz, trust);
+    var ambient = vec3f(0.0);
+    if params.cache.x != 0u {
+        let g = geo(side, pixel);
+        bounce = vec3f(0.0);
+        if g.z != 0u && dot(base, base) > 0.0 {
+            let n = open_normal(g.x);
+            let depth = bitcast<f32>(g.y);
+            bounce = cell_read(surface_point(i32(pixel % params.width), i32(pixel / params.width), depth) + n * 0.4, n, depth);
+        }
+        ambient = base * bounce;
+    }
+    var color = spec.xyz / count + base * (filtered[2u * size + pixel].xyz + bounce);
+    if params.fast != 0u && raw.w > 0.0 {
+        guides[(side * 2u + 1u) * size + pixel] = vec4f(accum[2u * size + pixel].xyz, max(raw.w, 8.0));
+    }
+    let edge = jagged(i32(pixel % params.width), i32(pixel / params.width));
+    if edge && spec.w >= 4.0 {
+        color = mix(color, accum[3u * size + pixel].xyz / count + ambient, clamp((count - 16.0) / 48.0, 0.0, 1.0));
+    }
+    filtered[2u * size + pixel] = vec4f(color, 1.0);
+    filtered[3u * size + pixel] = vec4f(0.0, 0.0, 0.0, select(0.0, 1.0, edge && params.count < 8u));
+}
+fn color_at(x: i32, y: i32) -> vec3f {
+    let q = vec2i(clamp(x, 0, i32(params.width) - 1), clamp(y, 0, i32(params.height) - 1));
+    return filtered[2u * layer() + u32(q.y) * params.width + u32(q.x)].xyz;
+}
+fn jagged(x: i32, y: i32) -> bool {
+    let side = params.history.z;
+    let mine = geo(side, u32(y) * params.width + u32(x));
+    let depth = bitcast<f32>(mine.y);
+    for (var k = 0; k < 4; k += 1) {
+        let q = vec2i(x, y) + vec2i(select(0, select(-1, 1, k == 1), k < 2), select(0, select(-1, 1, k == 3), k >= 2));
+        if q.x < 0 || q.y < 0 || q.x >= i32(params.width) || q.y >= i32(params.height) { continue; }
+        let other = geo(side, u32(q.y) * params.width + u32(q.x));
+        if other.w != mine.w || other.z != mine.z { return true; }
+        if mine.z != 0u && (dot(open_normal(mine.x), open_normal(other.x)) < 0.85 || abs(bitcast<f32>(other.y) - depth) > depth * 0.03) { return true; }
+    }
+    return false;
+}
+fn covering(x: i32, y: i32, view: View, fallback: vec3f) -> vec3f {
+    let side = params.history.z;
+    var best = 1.0e30;
+    var color = fallback;
+    for (var j = -1; j <= 1; j += 1) {
+        for (var i = -1; i <= 1; i += 1) {
+            let q = vec2i(x + i, y + j);
+            if q.x < 0 || q.y < 0 || q.x >= i32(params.width) || q.y >= i32(params.height) { continue; }
+            let other = geo(side, u32(q.y) * params.width + u32(q.x));
+            if other.w != view.face { continue; }
+            var score = f32(abs(i) + abs(j));
+            if view.face != 0u && (view.face & 15u) != GLASS + 1u {
+                score += (1.0 - dot(open_normal(other.x), view.normal)) * 40.0 + abs(bitcast<f32>(other.y) - view.depth) / (view.depth * 0.01 + 5.0);
+            }
+            if score < best { best = score; color = color_at(q.x, q.y); }
+        }
+    }
+    return color;
+}
+fn present(x: i32, y: i32, color: vec3f) {
+    let w = i32(params.width);
+    var shown = color;
+    if params.camera.y > 0.0 {
+        let radius = f32(params.full.x) * 0.022;
+        var bloom = vec3f(0.0);
+        let turn = hash2(x, y) * 6.2831853;
+        let stride = select(1, 2, params.fast != 0u);
+        for (var i = 1; i <= 20; i += stride) {
+            let r = sqrt(f32(i) / 20.0) * radius;
+            let a = f32(i) * 2.3999632 + turn;
+            let c = color_at(x + i32(cos(a) * r), y + i32(sin(a) * r));
+            let bright = luminance(c) * params.solar.w;
+            bloom += c * (f32(stride) * params.solar.w * (max(bright - 1.9, 0.0) / max(bright, 0.01)));
+        }
+        shown += bloom * (params.camera.y * 0.032 / max(0.05, params.solar.w));
+    }
+    pixels[u32(y * w + x)] = display(shown, vec2f(f32(x), f32(y)) + vec2f(params.tile));
+}
+fn border(px: i32, py: i32, x: f32, y: f32, own: vec3f) -> vec3f {
+    var near: array<u32, 9>;
+    var count = 0u;
+    for (var k = 0; k < 9; k += 1) {
+        let q = vec2i(px + k % 3 - 1, py + k / 3 - 1);
+        if q.x < 0 || q.y < 0 || q.x >= i32(params.width) || q.y >= i32(params.height) { continue; }
+        let id = u32(accum[layer() + u32(q.y) * params.width + u32(q.x)].w);
+        if id == 0u { continue; }
+        var seen = false;
+        for (var j = 0u; j < count; j += 1u) { if near[j] == id { seen = true; } }
+        if !seen { near[count] = id; count += 1u; }
+    }
+    var covered = vec3f(0.0);
+    for (var s = 0u; s < 4u; s += 1u) {
+        let ray = primary(x, y, 0.125 + 0.25 * f32(s), fract(0.375 + 0.25 * f32(s * 3u)), vec2f(0.0));
+        let inverse = vec3f(inverse_of(ray[1].x), inverse_of(ray[1].y), inverse_of(ray[1].z));
+        var view = View(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), -1.0, 0u, 0u, 0u);
+        var best = 1.0e30;
+        var found = 0u;
+        var face = 0u;
+        for (var j = 0u; j < count; j += 1u) {
+            let c = probe_part(near[j] - 1u, ray[0], ray[1], inverse);
+            if c.distance >= 0.05 && (c.distance < best || (c.distance == best && parts[near[j] - 1u].host < parts[found - 1u].host)) { best = c.distance; found = near[j]; face = c.face; }
+        }
+        if found != 0u {
+            let shape = parts[found - 1u];
+            view.face = ((shape.surface & 255u) | (shape.host << 4u)) + 1u;
+            view.depth = best;
+            view.normal = part_normal(found - 1u, face, ray[0], ray[1], inverse, best);
+        }
+        covered += covering(px, py, view, own);
+    }
+    return covered * 0.25;
+}
+@compute @workgroup_size(8, 8)
+fn gleam(@builtin(global_invocation_id) id: vec3u) {
+    var spot = id.xy;
+    if params.cache.y == 0u {
+        let turn_of = (params.cache.z * 7u) & 15u;
+        spot = id.xy * 4u + vec2u(turn_of & 3u, turn_of >> 2u);
+    }
+    if spot.x >= params.width || spot.y >= params.height { return; }
+    let pixel = spot.y * params.width + spot.x;
+    let g = geo(params.history.z, pixel);
+    if g.z == 0u { return; }
+    let n = open_normal(g.x);
+    let depth = bitcast<f32>(g.y);
+    let at = spot + params.tile;
+    let ray = primary(f32(at.x) - f32(params.full.x) * 0.5, f32(params.full.y) * 0.5 - f32(at.y), 0.5, 0.5, vec2f(0.0));
+    let p = ray[0] + ray[1] * max(0.0, depth - 0.3) + n * 0.4;
+    let size = cell_size(depth);
+    let slot = cell_claim(cell_key(vec2i(floor(tangent(p, n) / size)), p, n, size));
+    let wide = cell_claim(cell_key(vec2i(floor(tangent(p, n) / (size * 4.0))), p, n, size * 4.0));
+    var held = 0.0;
+    if slot != NONE {
+        atomicStore(&cells[slot * 6u + 5u], params.cache.z);
+        held = stored[slot].w;
+    }
+    let turn = hash2(i32(pixel), i32(params.cache.z));
+    if held > select(512.0, 64.0, params.fast != 0u) && turn > 0.25 { return; }
+    if held > 2048.0 && turn > 0.02 { return; }
+    var light = indirect(p, n, at, params.cache.z + u32(hash2(i32(at.x), i32(at.y)) * 1024.0));
+    let peak = max(light.x, max(light.y, light.z));
+    if peak > 12.0 { light *= 12.0 / peak; }
+    let scaled = vec3u(light * 256.0 + vec3f(0.5));
+    cell_add(slot, scaled);
+    cell_add(wide, scaled);
+}
+fn cell_add(slot: u32, scaled: vec3u) {
+    if slot == NONE { return; }
+    atomicStore(&cells[slot * 6u + 5u], params.cache.z);
+    atomicAdd(&cells[slot * 6u + 1u], scaled.x);
+    atomicAdd(&cells[slot * 6u + 2u], scaled.y);
+    atomicAdd(&cells[slot * 6u + 3u], scaled.z);
+    atomicAdd(&cells[slot * 6u + 4u], 1u);
+}
+@compute @workgroup_size(64)
+fn settle(@builtin(global_invocation_id) id: vec3u) {
+    let slot = id.x;
+    if atomicLoad(&cells[slot * 6u]) == 0u { return; }
+    let n = atomicLoad(&cells[slot * 6u + 4u]);
+    if n != 0u {
+        let sum = vec3f(f32(atomicLoad(&cells[slot * 6u + 1u])), f32(atomicLoad(&cells[slot * 6u + 2u])), f32(atomicLoad(&cells[slot * 6u + 3u]))) / 256.0;
+        let old = stored[slot];
+        let total = old.w + f32(n);
+        stored[slot] = vec4f((old.xyz * old.w + sum) / total, min(total, 4096.0));
+        for (var k = 1u; k <= 4u; k += 1u) { atomicStore(&cells[slot * 6u + k], 0u); }
+    } else if params.cache.z - atomicLoad(&cells[slot * 6u + 5u]) > 600u {
+        atomicStore(&cells[slot * 6u], 0u);
+        stored[slot] = vec4f(0.0);
+    }
+}
+@compute @workgroup_size(8, 8)
+fn post(@builtin(global_invocation_id) id: vec3u) {
+    if id.x >= params.width || id.y >= params.height { return; }
+    let stage = params.stage;
+    if stage >= 1u && stage <= 4u { gather(i32(id.x), i32(id.y), stage); return; }
+    let pixel = id.y * params.width + id.x;
+    if stage == 5u { compose(pixel); return; }
+    let smoothed = filtered[3u * layer() + pixel];
+    var color = filtered[2u * layer() + pixel].xyz;
+    if smoothed.w > 0.5 { color = smoothed.xyz; }
+    present(i32(id.x), i32(id.y), color);
+}
+"
+}
