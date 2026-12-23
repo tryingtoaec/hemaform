@@ -119,6 +119,18 @@ Files exported by Hemaform come back unchanged. For other files, import keeps wh
 
 Studio opens IFC files over 50 MB, or any IFC as `./studio model.ifc reference`, in a read-only reference view with 3D, plan, section and picking. It draws pipes, ducts and BREP geometry, never writes the source file and caches the tessellated model under `$XDG_CACHE_HOME/hemaform/ifc`. `./hemaform reference model.ifc` prints load and frame times with everything it could not draw; `./hemaform reference bench` checks them against budgets on a generated 300 MB file.
 
+### Check reference coverage before comparing speed
+
+Run `./hemaform reference FILE.ifc` to see which products appeared and which representations were skipped. This measures the read-only viewer, not editable import. Orbit is the mean of 24 views at 1280 × 720. One Linux release run on a Ryzen 5 9600X, in milliseconds:
+
+| Public model | Products shown | Load | Orbit | Plan | Section |
+|---|---:|---:|---:|---:|---:|
+| [buildingSMART Simple Scene](https://github.com/buildingSMART/Sample-Test-Files/blob/HEAD/IFC%204.0.2.1%20%28IFC%204%20ADD2%20TC1%29/Simple-Scene/Building-Architecture.ifc) | 12/12 | 1 | 1 | <1 | 2 |
+| [Duplex Architecture](https://github.com/youshengCode/IfcSampleFiles/blob/HEAD/Ifc2x3_Duplex_Architecture.ifc) | 215/215 | 22 | 11 | 5 | 7 |
+| [FZK House](https://github.com/opensourceBIM/TestFiles/blob/HEAD/TestData/data/AC11-FZK-Haus-IFC.ifc) | 111/113 | 56 | 10 | 12 | 13 |
+
+A full product count does not mean an exact reconstruction. For instance, Duplex reports all 215 products but lists 21 spaces and 50 openings separately under `gap`.
+
 ## Connect an agent
 
 `./hemaform mcp house.json` serves the model over MCP on stdio with five tools: `read`, `run`, `render`, `check` and `export`. An agent changes the model by sending a program to `run`, which is atomic and answers with what changed and the rule findings it added; `preview` writes nothing. An edit that adds a required finding from the project's rules is refused unless it passes `waive` with the reason, which is saved in the model. The language is also the resource `hemaform://language`. Pass `revision` to have a write refused if the file has changed.
@@ -130,6 +142,8 @@ Studio opens IFC files over 50 MB, or any IFC as `./studio model.ifc reference`,
 ## Program the model
 
 The same programs run from the command line. Without `--apply` they only show what would change.
+
+On an empty project, `house bedrooms=2 area=90; upper` makes a starting design with two connected floors. The area is per floor. On an existing single-storey plan, `expand 25` grows **both** plan dimensions by 25%, not the floor area. Run it before `upper`. On a building with a return stair, `upper` repeats the top floor, continues the stair and lifts the roof. These examples run through `hemaform run`, MCP or AI chat.
 
 ```sh
 ./hemaform run house.json -e 'set windows("bed") width+=200'
@@ -245,14 +259,15 @@ Settings has keyboard presets (Hemaform, Revit, Archicad, AutoCAD, SketchUp, Ble
 - R turns a stair, F mirrors it and Tab changes its shape. A hole cut for a stair moves, resizes, copies and goes away with it. Tab also changes the door type.
 - With Push and pull, drag a wall face to move the wall. Joined walls, slabs and roofs follow. Hold Ctrl to change its thickness. Digits set the distance while dragging.
 - Drag with the middle button to orbit in 3D and pan in 2D. Right-click for actions. Shift+click adds to the selection.
-- The side panels hold properties and the model tree, furniture, time and weather, AI chat and settings.
+- The side panels hold properties and the model tree, furniture, time and weather, and settings.
+- **AI** opens a prompt at the bottom of the canvas. It shows the latest reply. **Expand** opens the project conversation, programs, suggestions and key settings. **Collapse** keeps your draft.
 - Ctrl+E exports PDF, DXF, SVG, IFC, GLB, OBJ, CSV and a PNG of the 3D view.
 
 On Linux, right-click and middle drag need [blood#299](https://github.com/anomalyco/blood/pull/299). Until it is released, use the Edit menu and P to pan.
 
 Studio traces the 3D view on the GPU through wgpu and draws Shaded, Hidden line, Wireframe and X-ray there too. A short measurement at first launch picks Full, Balanced or Light quality, and machines without a usable GPU get a shaded CPU view with sun shadows and edges. Settings overrides the choice. Set `HEMAFORM_WATCHDOG=report.txt` to record every action that takes longer than 50 ms. `HEMAFORM_WALK=1 blood test apps/studio/walk_tests.blood --release --timeout=600` fails if a palette command does. It reads camera, finishes and weather from `NAME.scene.json` beside the model. It reloads the model when another program changes it, unless you have unsaved edits.
 
-AI chat runs `hemaform ask` from the same directory as Studio. Each message reads the key again. For follow-ups, Studio sends up to three previous requests from the current project and whether you accepted them. Opening a different project resets this context. The chat shows the number of API responses and their combined wait time, including transport. Choose **Show program** to inspect the changes, even after accepting them.
+AI chat runs `hemaform ask` from the same directory as Studio. Each message reads the key again. Studio sends a model summary, the active level, selection details and up to three previous requests from this project with their acceptance status. Opening a different project resets this context. Chat shows the number of API responses, combined wait time including transport, and input and output tokens when reported by the provider. Choose **Show program** to inspect the changes, even after accepting them.
 
 Studio can show intermediate changes while DeepSeek continues working. Stop removes the temporary preview. When the assistant declares a target floor count, Hemaform checks for walls, slabs and stairs between storeys. Review the final proposal on the canvas, then accept or dismiss it.
 

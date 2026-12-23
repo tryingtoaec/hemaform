@@ -7,6 +7,8 @@ pub struct ChatExchange {
     reply: str = "",
     replies: u64 = 0,
     remote_ms: u64 = 0,
+    input_tokens: u64 = 0,
+    output_tokens: u64 = 0,
     accepted: bool = false,
     program: str = "",
     expanded: bool = false,
@@ -38,6 +40,7 @@ pub struct Chat {
     draft: str = "",
     notice: str = "",
     log: Vec<ChatExchange> = [],
+    expanded: bool = false,
     first: u64 = 0,
     busy: bool = false,
     offer: Option<ChatOffer> = .None,
@@ -58,6 +61,7 @@ pub enum ChatEvent {
     Type { text: str },
     Suggest { text: str },
     Inspect { index: u64 },
+    ToggleHistory,
     ShowUpper,
     Send,
     Cancel,
@@ -89,94 +93,113 @@ priv fn chat_show_upper(mut s: Studio) {
     floor_go(mut s, level)
 }
 
-priv fn chat_panel(s: Studio, mut v: ui.View<Msg>) {
+priv fn chat_area(s: Studio, w: f32, h: f32) -> Patch {
+    let margin = if s.chrome.look.tools_below { EDGE_GAP } else { dock_wide(s, h) + 2.0 * EDGE_GAP }
+    let width = std.num.min(680.0, w - 2.0 * margin)
+    let bottom = h - STATUS_PILL - 2.0 * EDGE_GAP - toolbox_low(s) - if s.chrome.history.open { SHOT_H + 40.0 } else { 0.0 }
+    let extra = if s.chat.notice.is_empty() { 0.0f32 } else { 24.0 }
+    let tall = if s.chat.key.open { 258.0f32 } else if s.chat.expanded { 460.0 }
+        else if s.chat.busy { 82.0 } else if s.chat.offer.is_some() { 132.0 + extra } else { 96.0 + extra }
+    let height = std.num.min(tall, bottom - TOP_BAND)
+    Patch { x: (w - width) * 0.5, y: bottom - height, w: width, h: height }
+}
+
+priv fn chat_exchange(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, index: u64) {
+    let entry = s.chat.log.view_of()[index]
+    let latest = index + 1 == s.chat.log.len()
+    if s.chat.expanded {
+        v.text("prompt", entry.prompt, st.label)
+    }
+    if entry.reply.is_empty() && latest && s.chat.busy {
+        let pending = if chat_shown(s) { "Preview on canvas · refining…" }
+            else if s.chat.step == "read" { "Reading the model…" }
+            else if s.chat.step == "run" { "Checking changes…" }
+            else { "Waiting for DeepSeek…" }
+        v.text("pending", pending, st.context)
+        return
+    }
+    v.text("reply", entry.reply, st.context)
+    if !s.chat.expanded { return }
+    if latest && s.chat.offer is .Some(offer) { v.text("diff", offer.diff, st.meta) }
+    v.row("details", ui.Box { h: .Fixed(INSPECTOR_STEP), gap: 6.0, align: .Center }) { mut v =>
+        if entry.replies > 0 {
+            let ms = entry.remote_ms
+            let delay = if ms < 1000 { "$ms ms" } else { "${ms / 1000}.${ms / 100 % 10} s" }
+            let calls = if entry.replies == 1 { "1 response" } else { "${entry.replies} responses" }
+            let tokens = if entry.input_tokens > 0 { " · Tokens: ${entry.input_tokens} in / ${entry.output_tokens} out" } else { "" }
+            v.text_box("usage", "$calls · $delay via API$tokens", .Fill, .Hug, st.unit)
+        }
+        if !entry.program.is_empty() {
+            let title = if entry.expanded { "Hide program" } else { "Show program" }
+            v.button_box("show", title, .Fixed(108.0), .Fixed(INSPECTOR_STEP), st.cancel, .ChatEvent(.Inspect { index }))
+        }
+    }
+    if entry.expanded { v.text("code", entry.program, st.meta) }
+}
+
+priv fn chat_panel(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32) {
     let st = inspector_styles(mut v)
-    let panel = inspector_fill(mut v, PAINT_PANEL, 0.0)
-    let box = ui.Box { style: panel, w: .Fixed { pt: panel_inner(s, v.width()) }, h: .Fill, gap: 10.0 }
-    v.col("chat", box.with_pad_all(INSPECTOR_PAD)) { mut v =>
-        if s.chat.key.open { chat_key_panel(s.chat.key, mut v, st); return }
-        v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            inspector_eyebrow(mut v, st, "eyebrow", "ASSISTANT")
-            v.button_box("key", "DeepSeek key", .Fixed { pt: 112.0 }, .Fixed { pt: INSPECTOR_STEP }, st.stepper, Msg.ChatEvent { event: .KeyOpen })
-        }
-        v.text("about", "DeepSeek sees model details and up to three previous requests from this project.", st.context)
-        v.scroll("log", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
-            let count = s.chat.log.len()
-            for i in 0..count {
-                let index = count - 1 - i
-                let exchange = s.chat.log.view_of()[index]
-                v.col_ix(index, ui.Box { gap: 4.0 }) { mut v =>
-                    v.text("you", "YOU", st.unit)
-                    v.text("prompt", exchange.prompt, st.label)
-                    v.text("model", "ASSISTANT", st.unit)
-                    let waiting = exchange.reply == "" && i == 0 && s.chat.busy
-                    let pending = if chat_shown(s) { "Preview on canvas · refining…" }
-                        else if s.chat.step == "read" { "Reading the model…" }
-                        else if s.chat.step == "run" { "Checking changes…" }
-                        else { "Waiting for DeepSeek…" }
-                    v.text("reply", if waiting { pending } else { exchange.reply.clone() }, st.context)
-                    if exchange.replies > 0 {
-                        let ms = exchange.remote_ms
-                        let delay = if ms < 1000 { "$ms ms" } else { "${ms / 1000}.${ms / 100 % 10} s" }
-                        let calls = if exchange.replies == 1 { "1 response" } else { "${exchange.replies} responses" }
-                        v.text("time", "$calls · $delay via API", st.unit)
+    let area = chat_area(s, w, h)
+    v.stack("assistant", coach_place(area.x, area.y)) { mut v =>
+        let style = theme_float(mut v)
+        v.col("chat", ui.Box { style, w: .Fixed(area.w), h: .Fixed(area.h), gap: 6.0 }.with_pad_all(10.0)) { mut v =>
+            if s.chat.key.open { chat_key_panel(s.chat.key, mut v, st); return }
+            let count = s.chat.log.len() - s.chat.first
+            v.row("answer", ui.Box { h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                let log = if s.chat.expanded { "history" } else { "latest${s.chat.log.len()}" }
+                v.scroll(log, ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+                    if count == 0 {
+                        v.text("about", "DeepSeek sees model details, your selection and up to three previous requests from this project.", st.context)
                     }
-                    if !exchange.program.is_empty() {
-                        let title = if exchange.expanded { "Hide program" } else { "Show program" }
-                        v.button_box("show", title, .Fill, .Fixed { pt: INSPECTOR_STEP }, st.cancel, Msg.ChatEvent { event: .Inspect { index } })
-                        if exchange.expanded { v.text("code", exchange.program, st.meta) }
+                    let visible = if s.chat.expanded { count } else { std.num.min(count, 1u64) }
+                    for i in 0..visible {
+                        let index = s.chat.log.len() - 1 - i
+                        v.col_ix(index, ui.Box { gap: 4.0 }) { mut v => chat_exchange(s, mut v, st, index) }
+                    }
+                }
+                if !s.chat.expanded && count > 0 && !s.chat.busy && s.chat.offer.is_none() && chat_upper(s.doc.building) is .Some(level) {
+                    v.button_box("upper", "View ${s.doc.building.level_title(level)} plan", .Fixed(138.0), .Fixed(INSPECTOR_STEP), st.stepper, .ChatEvent(.ShowUpper))
+                }
+            }
+            if s.chat.offer is .Some(offer) {
+                v.row("decide", ui.Box { h: .Fixed(INSPECTOR_ROW), gap: 6.0, align: .Center }) { mut v =>
+                    if s.chat.expanded && !offer.design.code.is_empty() {
+                        v.button_box("keep", "Keep as procedure", .Fill, .Fixed(INSPECTOR_ROW), st.stepper, .ChatEvent(.Keep))
+                    }
+                    v.button_box("dismiss", "Dismiss", .Fill, .Fixed(INSPECTOR_ROW), st.cancel, .ChatEvent(.Dismiss))
+                    if chat_shown(s) {
+                        v.button_box("accept", "Accept", .Fill, .Fixed(INSPECTOR_ROW), st.apply, .ChatEvent(.Accept))
+                    } else {
+                        v.button_box("preview", "Show", .Fill, .Fixed(INSPECTOR_ROW), st.apply, .ChatEvent(.Preview))
                     }
                 }
             }
-        }
-        if s.chat.offer is .Some(offer) {
-            inspector_rule(mut v, st, "rule")
-            inspector_eyebrow(mut v, st, "proposed", "PROPOSED CHANGES")
-            v.scroll("diff", ui.Box { h: .Fixed { pt: 96.0 } }) { mut v =>
-                v.text("text", offer.diff, st.meta)
-            }
-            let shown = chat_shown(s)
-            v.row("decide", ui.Box { h: .Fixed { pt: INSPECTOR_ROW }, gap: 4.0, align: .Center }) { mut v =>
-                v.button_box("dismiss", "Dismiss", .Fill, .Fixed { pt: INSPECTOR_ROW }, st.cancel, Msg.ChatEvent { event: .Dismiss })
-                if shown {
-                    v.button_box("accept", "Accept", .Fill, .Fixed { pt: INSPECTOR_ROW }, st.apply, Msg.ChatEvent { event: .Accept })
-                } else {
-                    v.button_box("preview", "Show", .Fill, .Fixed { pt: INSPECTOR_ROW }, st.apply, Msg.ChatEvent { event: .Preview })
-                }
-            }
-            if !offer.design.code.is_empty() {
-                v.button_box("keep", "Keep as procedure", .Fill, .Fixed { pt: INSPECTOR_ROW }, st.stepper, Msg.ChatEvent { event: .Keep })
-            }
-        }
-        if s.chat.notice != "" { v.text("notice", s.chat.notice, st.picked_meta) }
-        if !s.chat.busy && s.chat.offer is .None {
-            v.col("ideas", ui.Box { gap: 4.0 }) { mut v =>
+            if !s.chat.notice.is_empty() { v.text("notice", s.chat.notice, st.picked_meta) }
+            if s.chat.expanded && !s.chat.busy && s.chat.offer.is_none() {
                 let b = s.doc.building
-                if chat_upper(b) is .Some(level) {
-                    v.button_box("upper", "View ${b.level_title(level)} plan", .Fill, .Fixed { pt: INSPECTOR_STEP }, st.stepper,
-                        Msg.ChatEvent { event: .ShowUpper })
-                }
                 let ideas: [str; 2] = if b.walls.is_empty() {
                     ["Two bedroom house, 90 m2", "Two storeys with stairs, 90 m2 each"]
                 } else if b.levels.len() == 1 {
                     ["Make this home 25% wider and deeper", "Add a second floor with stairs"]
                 } else { ["Add one more floor with stairs", "Show me the room areas by floor"] }
-                for i in 0..ideas.len() {
-                    let idea = ideas[i]
-                    v.col_ix(i, ui.Box {}) { mut v =>
-                        v.button_box("idea", idea, .Fill, .Fixed { pt: INSPECTOR_STEP }, st.cancel,
-                            Msg.ChatEvent { event: .Suggest { text: idea.clone() } })
+                v.row("ideas", ui.Box { h: .Fixed(INSPECTOR_STEP), gap: 4.0 }) { mut v =>
+                    for i in 0..ideas.len() {
+                        let idea = ideas[i]
+                        v.col_ix(i, ui.Box { w: .Fill }) { mut v =>
+                            v.button_box("idea", idea, .Fill, .Fixed(INSPECTOR_STEP), st.cancel, .ChatEvent(.Suggest { text: idea.clone() }))
+                        }
                     }
                 }
             }
-        }
-        v.row("compose", ui.Box { h: .Fixed { pt: INSPECTOR_ROW }, gap: 4.0, align: .Center }) { mut v =>
-            let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: INSPECTOR_STEP }, style: st.input }
-            v.field("input", "Message", s.chat.draft, spec) { move text => Msg.ChatEvent { event: .Type { text } } }
-            keys_field(mut v, .Chat)
-            v.on_key(.Enter, ui.Mods {}, Msg.ChatEvent { event: .Send })
-            v.button_box("send", if s.chat.busy { "Stop" } else { "Send" }, .Fixed { pt: 56.0 },
-                .Fixed { pt: INSPECTOR_STEP }, st.apply, Msg.ChatEvent { event: if s.chat.busy { .Cancel } else { .Send } })
+            v.row("compose", ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
+                v.button_box("toggle", if s.chat.expanded { "Collapse" } else { "Expand" }, .Fixed(72.0), .Fixed(32.0), st.stepper, .ChatEvent(.ToggleHistory))
+                let spec = ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: st.input }
+                v.field("input", "Message", s.chat.draft, spec) { move text => Msg.ChatEvent { event: .Type { text } } }
+                keys_field(mut v, .Chat)
+                v.on_key(.Enter, ui.Mods {}, Msg.ChatEvent { event: .Send })
+                if count == 0 || s.chat.expanded { v.button_box("key", "DeepSeek key", .Fixed(100.0), .Fixed(32.0), st.cancel, .ChatEvent(.KeyOpen)) }
+                v.button_box("send", if s.chat.busy { "Stop" } else { "Send" }, .Fixed(64.0), .Fixed(32.0), st.apply, Msg.ChatEvent { event: if s.chat.busy { .Cancel } else { .Send } })
+            }
         }
     }
 }
@@ -189,7 +212,10 @@ priv fn chat_update(mut s: Studio, move event: ChatEvent, mut cmds: ui.Cmds<Msg>
         .KeySave => chat_key_store(mut s, mut job, false),
         .KeyRemove => chat_key_store(mut s, mut job, true),
         .Type { text } => s.chat.draft = move text,
-        .Inspect { index } => if index < s.chat.log.len() { s.chat.log[index].expanded = !s.chat.log[index].expanded },
+        .ToggleHistory => s.chat.expanded = !s.chat.expanded,
+        .Inspect { index } => if index < s.chat.log.len() {
+            s.chat.log[index].expanded = !s.chat.log[index].expanded
+        },
         .ShowUpper => chat_show_upper(mut s),
         .Suggest { text } => {
             s.chat.draft = move text
@@ -237,7 +263,8 @@ priv fn chat_send(mut s: Studio, mut cmds: ui.Cmds<Msg>, mut job: ChatJob) needs
     let target = chat_source(mut s)
     if target == "" { return }
     job.err = std.bytes.Bytes.new()
-    try { chat_launch(mut job, target, chat_request_text(s.chat, prompt))? } catch {
+    let request = hemaform.AssistantRequest { prompt: chat_request_text(s.chat, prompt), selected: selection(s), level: s.cam.level }
+    try { chat_launch(mut job, target, std.json.encode(request))? } catch {
         std.sys.IoError { .. } | std.NotFound {} => {
             chat_clean(mut s)
             s.chat.notice = "Could not start hemaform. Build it next to the studio binary."
@@ -250,6 +277,7 @@ priv fn chat_send(mut s: Studio, mut cmds: ui.Cmds<Msg>, mut job: ChatJob) needs
     s.chat.step = ""
     s.chat.notice = ""
     s.chat.draft = ""
+    s.chat.expanded = false
     s.chat.log.push(ChatExchange { prompt: move prompt })
     chat_wait(mut cmds)
 }
@@ -358,12 +386,23 @@ priv fn chat_retract(mut s: Studio) {
     s.chat.shown = 0
 }
 
-priv fn chat_timing(mut chat: Chat, text: str) {
-    if chat.log.is_empty() { return }
-    let ms = std.num.parse_u64(text) ?? return
+priv fn chat_metric(mut chat: Chat, line: str) -> bool {
+    if chat.log.is_empty() { return false }
     let last = chat.log.len() - 1
-    chat.log[last].remote_ms += ms
-    chat.log[last].replies += 1
+    if line.starts_with("remote ") {
+        let ms = std.num.parse_u64(line[7..line.len()]) ?? return false
+        chat.log[last].remote_ms += ms
+        chat.log[last].replies += 1
+        return true
+    }
+    if !line.starts_with("tokens ") { return false }
+    let parts = line.split(" ")
+    if parts.len() != 3 { return false }
+    let sent = std.num.parse_u64(parts[1]) ?? return false
+    let received = std.num.parse_u64(parts[2]) ?? return false
+    chat.log[last].input_tokens += sent
+    chat.log[last].output_tokens += received
+    true
 }
 
 priv fn chat_progress(mut s: Studio, mut buffer: std.bytes.Bytes) needs { std.sys.Fs } {
@@ -375,8 +414,7 @@ priv fn chat_progress(mut s: Studio, mut buffer: std.bytes.Bytes) needs { std.sy
         if i < start + 2 || bytes[start] != '>' || bytes[start + 1] != ' ' { break }
         let line = std.text.from_utf8_slice(bytes[start + 2..i]) catch { std.Malformed {} => "" }
         if line.starts_with("preview ") { latest = line[8..line.len()].clone() }
-        else if line.starts_with("remote ") { chat_timing(mut s.chat, line[7..line.len()]) }
-        else { s.chat.step = move line }
+        else if !chat_metric(mut s.chat, line) { s.chat.step = move line }
         start = i + 1
     }
     if start == bytes.len() { buffer.clear() }
@@ -402,8 +440,7 @@ priv fn chat_reply(mut s: Studio, move reply: str) {
 
 priv fn chat_answer(mut chat: Chat, stderr: str) -> str {
     for line in stderr.split("\n") {
-        if line.starts_with("> remote ") { chat_timing(mut chat, line[9..line.len()]); continue }
-        if line.starts_with("> ") { continue }
+        if line.starts_with("> ") { let _ = chat_metric(mut chat, line[2..line.len()]); continue }
         if line.trim().is_empty() { continue }
         return std.json.decode<str>(line) ?? line.trim()
     }
@@ -497,7 +534,7 @@ priv fn chat_preview(mut s: Studio) needs { std.sys.Fs } {
     s.chat.shown = s.doc.epoch
     chat_frame(mut s)
     s.notices.text = "Assistant proposal"
-    s.chat.notice = "Shown on the canvas. Nothing is saved."
+    s.chat.notice = ""
 }
 
 priv fn chat_air(mut s: Studio, air: hemaform.RenderAtmosphere) {
@@ -537,7 +574,8 @@ priv fn chat_accept(mut s: Studio) {
         s.chat.log[last].accepted = true
     }
     s.chat.offer = .None
-    s.chat.notice = "Accepted. Save when ready; Undo reverts it."
+    s.chat.notice = ""
+    s.chat.expanded = false
 }
 
 priv fn chat_frame(mut s: Studio) {
