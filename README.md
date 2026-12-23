@@ -1,6 +1,6 @@
 <img src="assets/hemaform.png" alt="Hemaform" width="378">
 
-An open source BIM program for modelling buildings, drawing plans and rendering.
+Parametric CAD and BIM where people, scripts and agents edit the same model.
 
 YES I KNOW THIS IS VERY BAD YET JUST LET THE CLANKER COOK
 
