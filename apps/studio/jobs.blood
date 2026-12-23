@@ -16,7 +16,9 @@ pub enum Work {
     Views { model: hemaform.Building, blocks: Vec<hemaform.Block>, solids: Vec<hemaform.Solid>, views: Vec<WantedView> },
     Sheets { model: hemaform.Building, blocks: Vec<hemaform.Block>, solids: Vec<hemaform.Solid>, cut: i64 },
     Index { model: hemaform.Building, blocks: Vec<hemaform.Block>, solids: Vec<hemaform.Solid>, scene: hemaform.RenderScene, roofs: bool },
+    Light { model: hemaform.LightModel, scene: hemaform.RenderScene, width: u64, height: u64, chosen: u64, style: hemaform.LightStyle, smooth: bool, sketch: bool, sunning: bool, paper: bool, hidden: Vec<u64> },
     Autosave { pending: str, revision: u64, snapshot: FileSnapshot, model: hemaform.Building },
+    Layout { dir: str, path: str, entry: Option<SavedProject>, named: Vec<SavedLayout> },
     Drawings { model: hemaform.Building, blocks: Vec<hemaform.Block>, cut: i64 },
     Print { print: Print },
     Stage { model: hemaform.Building, blocks: Vec<hemaform.Block>, solids: Vec<hemaform.Solid>, scene: hemaform.RenderScene, roofs: bool, width: u64, height: u64 },
@@ -44,7 +46,9 @@ pub enum Done {
     Presented { presented: Presented },
     Sheets { sheets: Vec<hemaform.Sheet> },
     Index { tree: Option<hemaform.RayIndex>, roofs: bool },
+    Light { painted: LitReady },
     Autosaved { pending: str, revision: u64, written: bool },
+    Stored { written: bool },
     Drawn { drawn: Drawn },
     Printing { sheet: u64, count: u64 },
     Printed { drawn: Drawn, count: u64, target: str },
@@ -63,10 +67,13 @@ pub struct Jobs {
     next: u64 = 0,
     floor: u64 = 0,
     index: Option<IndexReady> = .None,
+    lit: Option<LitReady> = .None,
     received: u64 = 0,
 }
 
 pub struct IndexReady { revision: u64, roofs: bool, tree: Option<hemaform.RayIndex> }
+
+pub struct LitReady { revision: u64, model: hemaform.LightModel, rgba: Vec<u8>, behind: Vec<u8>, width: u64, height: u64, sketch: bool, ms: f32 }
 
 priv fn jobs_submit(mut jobs: Jobs, key: str, revision: u64, move work: Work) {
     jobs.next += 1
@@ -80,6 +87,8 @@ priv fn jobs_pending(jobs: Jobs, key: str, revision: u64) -> bool {
     jobs.asked.lookup(key.clone()) == .Some(revision)
 }
 
+priv fn jobs_waiting(jobs: Jobs, key: str) -> bool { jobs.asked.contains(key.clone()) }
+
 priv fn jobs_cancel(mut jobs: Jobs, key: str) {
     jobs.live.remove(key.clone())
     jobs.asked.remove(key.clone())
@@ -88,9 +97,10 @@ priv fn jobs_cancel(mut jobs: Jobs, key: str) {
 
 priv fn jobs_reset(mut jobs: Jobs) {
     jobs.floor = jobs.next
-    jobs.queue.clear()
+    jobs.queue.retain { j => j.work is .Layout { .. } }
     jobs.live = Map.new()
     jobs.asked = Map.new()
+    jobs.lit = .None
 }
 
 priv fn jobs_busy(jobs: Jobs) -> bool { !jobs.asked.is_empty() }
@@ -143,6 +153,12 @@ priv fn jobs_send(mut jobs: Jobs, inbox: std.sync.Channel<Job>, press: std.sync.
     }
 }
 
+priv fn jobs_flush(mut jobs: Jobs, inbox: std.sync.Channel<Job>) {
+    for job in move jobs_take(mut jobs) {
+        if job.work is .Layout { .. } { let _ = inbox.send(move job) }
+    }
+}
+
 priv fn jobs_stale(mut waiting: Vec<Job>, inbox: std.sync.Channel<Job>, key: str) -> bool {
     loop {
         let .Ok(job) = inbox.try_recv() else { break }
@@ -153,7 +169,7 @@ priv fn jobs_stale(mut waiting: Vec<Job>, inbox: std.sync.Channel<Job>, key: str
     false
 }
 
-priv fn jobs_worker(inbox: std.sync.Channel<Job>, outbox: std.sync.Channel<JobResult>) needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn jobs_worker(inbox: std.sync.Channel<Job>, outbox: std.sync.Channel<JobResult>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let waiting: Vec<Job> = []
     loop {
         if waiting.is_empty() {
@@ -185,6 +201,10 @@ priv fn jobs_worker(inbox: std.sync.Channel<Job>, outbox: std.sync.Channel<JobRe
                 let built: Option<hemaform.RayIndex> = try { .Some(hemaform.prepare_solids(model, blocks.view_of(), solids.view_of(), scene, roofs)?) } catch { std.Malformed {} => .None }
                 let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Index { tree: move built, roofs } })
             },
+            .Layout { dir, path, entry, named } => {
+                let written = layout_store_write(dir, path, move entry, move named)
+                let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Stored { written } })
+            },
             .Autosave { pending, revision: saved, snapshot, model } => {
                 let written = files_write_snapshot(pending, move snapshot, model)
                 let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Autosaved { pending: move pending, revision: saved, written } })
@@ -210,6 +230,20 @@ priv fn jobs_worker(inbox: std.sync.Channel<Job>, outbox: std.sync.Channel<JobRe
                 }
                 let text = if failed is .None { hemaform.pages_pdf(pages.view_of(), print.across, print.down, print.rgb.view_of()) } else { "" }
                 let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Printed { drawn: Drawn { text: move text, error: failed }, count, target: print.target.clone() } })
+            },
+            .Light { model, scene, width, height, chosen, style, smooth, sketch, sunning, paper, hidden } => {
+                let painter = model
+                let began = std.sys.Clock.now()
+                let behind: Vec<u8> = []
+                let rgba: Vec<u8> = painter.draw(scene, width, height, chosen, style, smooth, .None, 0.0, sunning && hidden.is_empty()) catch { std.Malformed {} => [] }
+                if !hidden.is_empty() {
+                    painter.hide(hidden.view_of())
+                    behind = painter.draw(scene, width, height, chosen, style, smooth) catch { std.Malformed {} => [] }
+                    painter.hide([])
+                } else if paper { photo_invert(mut rgba) }
+                let ms = std.num.max(1.0, (std.sys.Clock.now() - began).to_f32() * 0.000001)
+                let painted = LitReady { revision, model: move painter, rgba: move rgba, behind: move behind, width, height, sketch, ms }
+                let _ = outbox.send(JobResult { key: key.clone(), revision, ticket, done: .Light { painted: move painted } })
             },
             .Stage { model, blocks, solids, scene, roofs, width, height } => {
                 let light = stage_build(model, blocks.view_of(), solids.view_of(), scene, roofs, width, height)

@@ -64,6 +64,12 @@ Keep the project key stable across revisions and distinct across projects. The o
 
 The file contains storeys, typed walls, slabs, roofs, stairs and furniture, quantities, hosted openings and named spaces. A property set carries the Hemaform model so the file can be opened again without loss.
 
+## Room uses
+
+A room has a use besides its name: bedroom, living room, kitchen, corridor and so on. Hemaform reads it from the name in English or Spanish ("Bedroom 2", "Dormitorio") until you choose one in the room's card or write `room "Sala" 2000,2000 use=study`. IFC files carry it as a classification reference on each space, and files from other tools are read back the same way.
+
+The codes are from the Spaces/locations table of [Uniclass](https://uniclass.thenbs.com/), © NBS, [CC BY-ND 4.0](https://creativecommons.org/licenses/by-nd/4.0/). The list is in `pkg/hemaform/architecture/room_use.blood`. Uniclass was chosen because its licence allows use in any product without fees and it covers dwellings room by room; IFC itself defines no room uses and OmniClass is licensed commercially.
+
 ## Exchange and schedules
 
 ```sh
@@ -184,7 +190,7 @@ Ctrl+K searches every command. `?` or F1 shows the shortcut sheet.
 Settings has keyboard presets (Hemaform, Revit, Archicad, AutoCAD, SketchUp, Blender) and mouse presets (those CAD styles, FreeCAD, Rhino and a laptop trackpad), chosen separately. All controls records new shortcuts, warns about conflicts, and imports or exports them as JSON. The choice is kept in `keys.json` beside `studio.json`. Letter shortcuts follow the key position, so they also work with a Russian, Ukrainian or Greek layout. The table above shows the Hemaform preset.
 
 - Switching between 3D, plan, section and elevation animates the camera and the cut into the drawing. "Animate view changes" turns it off; a GTK setting `gtk-enable-animations=false` does too.
-- Cut: drag from an edge of the 3D view, or press Shift+K and drag anywhere. Sideways cuts a wall plane, downwards a floor. The dot moves it; the bar opens it as a section or plan, or marks the section on the plan.
+- Cut: press Cut or Shift+K, then drag across the 3D view, starting anywhere or at an edge. Sideways cuts a wall plane, downwards a floor. The dot moves it; the bar opens it as a section or plan, or marks the section on the plan.
 - Hold Shift+X over the 3D view to see through what is in front of the pointer. The wheel looks deeper and a click picks inside.
 - Drag the sun button, or press Shift+S and move: sideways changes the hour, up and down the date. Escape puts it back.
 - The floor stack at the bottom left previews a floor on hover, goes there on click, reorders heights by dragging, isolates on Shift+click and copies a floor upwards.
@@ -205,7 +211,7 @@ Settings has keyboard presets (Hemaform, Revit, Archicad, AutoCAD, SketchUp, Ble
 
 On Linux, right-click and middle drag need [blood#299](https://github.com/anomalyco/blood/pull/299). Until it is released, use the Edit menu and P to pan.
 
-Studio traces the 3D view on the GPU through wgpu. A short measurement at first launch picks Full, Balanced or Light quality, and machines without a usable GPU get a shaded CPU view with sun shadows and edges. Settings overrides the choice. Set `HEMAFORM_WATCHDOG=report.txt` to record every action that takes longer than 50 ms. `HEMAFORM_WALK=1 blood test apps/studio/walk_tests.blood --release --timeout=600` fails if a palette command does. It reads camera, finishes and weather from `NAME.scene.json` beside the model. It reloads the model when another program changes it, unless you have unsaved edits.
+Studio traces the 3D view on the GPU through wgpu and draws Shaded, Hidden line, Wireframe and X-ray there too. A short measurement at first launch picks Full, Balanced or Light quality, and machines without a usable GPU get a shaded CPU view with sun shadows and edges. Settings overrides the choice. Set `HEMAFORM_WATCHDOG=report.txt` to record every action that takes longer than 50 ms. `HEMAFORM_WALK=1 blood test apps/studio/walk_tests.blood --release --timeout=600` fails if a palette command does. It reads camera, finishes and weather from `NAME.scene.json` beside the model. It reloads the model when another program changes it, unless you have unsaved edits.
 
 AI chat runs `hemaform ask` from the same directory as Studio. Set `DEEPSEEK_API_KEY` before launch. Each message starts a separate request against the saved model. The proposal shows on the canvas: accept it, discard it, or keep its program as a procedure.
 

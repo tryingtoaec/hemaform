@@ -1,6 +1,6 @@
 namespace hemaform
 
-priv const LIT_SHADOW_SIDE: u64 = 1536
+pub const LIT_SHADOW_SIDE: u64 = 1536
 priv const LIT_FAR: f32 = 10000000.0
 priv const LIT_GROUP: u64 = 64
 priv const LIT_FINEST: u64 = 3800000
@@ -26,6 +26,7 @@ pub struct LightModel {
     spare: Vec<u8> = [],
     work: LitWork = LitWork {},
     sunward: Option<RefCamera> = .None,
+    reach: Option<(R3, R3)> = .None,
     dramatic: bool = false,
 }
 
@@ -191,8 +192,15 @@ priv fn lit_hour(weather: str, height: f32) -> LitMood {
     stops[4].1
 }
 
-priv fn lit_sun_camera(model: LightModel, sun: R3, close: bool) -> RefCamera {
-    let (lo, hi) = if close { lit_built(model) } else { model.solid.bounds() }
+priv fn lit_reach_of(mut model: LightModel) -> (R3, R3) {
+    if model.reach is .Some(found) { return found }
+    let found = model.solid.bounds()
+    model.reach = .Some(found)
+    found
+}
+
+priv fn lit_sun_camera(mut model: LightModel, sun: R3, close: bool) -> RefCamera {
+    let (lo, hi) = if close { lit_built(model) } else { lit_reach_of(mut model) }
     let center = r_scale(r_add(lo, hi), 0.5)
     let size = r_add(hi, r_scale(lo, -1.0))
     let radius = std.num.max((size.x * size.x + size.y * size.y + size.z * size.z).sqrt() * 0.5, 1000.0) * if close { 2.2 } else { 1.0 }
@@ -405,12 +413,14 @@ priv fn lit_drawn_lines(mut m: LightModel) needs { std.tasks.Tasks } {
     }
 }
 
-pub fn LightModel.draw(mut m: LightModel, scene: RenderScene, width: u64, height: u64, chosen: u64, style: LightStyle, smooth: bool, aim: Option<RefCamera> = .None, fade: f32 = 0.0, dramatic: bool = false) -> Vec<u8> needs { std.tasks.Tasks } fails { std.Malformed } {
-    check_frame(width, height)?
-    let grain: u64 = if smooth && (style == .Shaded || width * height <= LIT_FINEST) { 2 } else { 1 }
-    let w = width * grain
-    let h = height * grain
-    let level = lit_camera(scene, w)?
+priv struct LitAim { camera: RefCamera, mood: LitMood, lift: f32, grid: Option<f32>, fade: u32, reference: f32 }
+
+priv fn lit_grain(style: LightStyle, width: u64, height: u64, smooth: bool) -> u64 {
+    if smooth && (style == .Shaded || width * height <= LIT_FINEST) { 2 } else { 1 }
+}
+
+priv fn lit_aim(m: LightModel, scene: RenderScene, width: u64, height: u64, aim: Option<RefCamera>, fade: f32, dramatic: bool) -> LitAim fails { std.Malformed } {
+    let level = lit_camera(scene, width)?
     let camera = aim ?? level
     camera.sun = level.sun
     let air = render_sky(scene.atmosphere, camera.sun)?
@@ -419,9 +429,24 @@ pub fn LightModel.draw(mut m: LightModel, scene: RenderScene, width: u64, height
     let lit = if dramatic { lit_hour(weather, air.solar.z) } else { lit_mood(weather, air.solar.z) }
     let dim = (std.num.clamp(fade, 0.0, 1.0) * 256.0).to_u64().to_u32()
     let mood = LitMood { zenith: lit_blend(lit.zenith, LIT_PAGE, dim), horizon: lit_blend(lit.horizon, LIT_PAGE, dim), ground: lit_blend(lit.ground, LIT_PAGE, dim), ..lit }
+    let flat = (camera.forward.x * camera.forward.x + camera.forward.y * camera.forward.y).sqrt()
+    let lift = if scene.tilt is .Some(true) && !camera.ortho { 0.05 - camera.forward.z / flat * camera.focal / height.to_f32() } else { 0.0 }
+    let (lo, hi) = lit_built(m)
+    let toward = r_add(r_scale(r_add(lo, hi), 0.5), r_scale(camera.eye, -1.0))
+    let reference = std.f32.max(r_dot(toward, r_unit(camera.forward)), 1000.0)
+    let grid: Option<f32> = if scene.tilt is .Some(true) && !camera.ortho { m.grid } else { .None }
+    LitAim { camera, mood, lift, grid, fade: dim, reference }
+}
+
+pub fn LightModel.draw(mut m: LightModel, scene: RenderScene, width: u64, height: u64, chosen: u64, style: LightStyle, smooth: bool, aim: Option<RefCamera> = .None, fade: f32 = 0.0, dramatic: bool = false) -> Vec<u8> needs { std.tasks.Tasks } fails { std.Malformed } {
+    check_frame(width, height)?
+    let grain = lit_grain(style, width, height, smooth)
+    let w = width * grain
+    let h = height * grain
+    let LitAim { camera, mood, lift, grid, fade: dim, reference } = lit_aim(m, scene, w, h, aim, fade, dramatic)?
     let shot_sun = camera.sun
     if m.map.is_empty() || m.sunward is .None || m.dramatic != dramatic || m.sun.x != shot_sun.x || m.sun.y != shot_sun.y || m.sun.z != shot_sun.z {
-        let fresh = lit_sun_camera(m, shot_sun, dramatic)
+        let fresh = lit_sun_camera(mut m, shot_sun, dramatic)
         if m.clip is .Some(c) { fresh.clip = .Some([c.n.x, c.n.y, c.n.z, c.d]) }
         ref_draw(m.solid, fresh, LIT_SHADOW_SIDE, LIT_SHADOW_SIDE, mut m.map, 0.3, .None)
         m.sun = shot_sun
@@ -433,18 +458,13 @@ pub fn LightModel.draw(mut m: LightModel, scene: RenderScene, width: u64, height
     ref_draw(m.solid, camera, w, h, mut m.seen, 0.5, .None, m.hidden.view_of())
     if m.glass.places.is_empty() { m.through.clear() }
     else { ref_draw(m.glass, camera, w, h, mut m.through, 0.5, .None, m.hidden.view_of()) }
-    let flat = (camera.forward.x * camera.forward.x + camera.forward.y * camera.forward.y).sqrt()
-    let lift = if scene.tilt is .Some(true) && !camera.ortho { 0.05 - camera.forward.z / flat * camera.focal / h.to_f32() } else { 0.0 }
-    let shot = LitShot { camera, sunward, width: w, height: h, chosen: chosen.to_u32(), style, mood, soft: smooth && style == .Shaded, lift, grid: if scene.tilt is .Some(true) && !camera.ortho { m.grid } else { .None }, fade: dim, dramatic }
+    let shot = LitShot { camera, sunward, width: w, height: h, chosen: chosen.to_u32(), style, mood, soft: smooth && style == .Shaded, lift, grid, fade: dim, dramatic }
     let LitWork { pixels: large, edges, counts, ink, strokes } = std.mem.replace(mut m.work, LitWork {})
     let shown = std.mem.replace(mut m.spare, [])
     if shown.len() != width * height * 4 { shown = Vec.filled(width * height * 4, 255u8) }
     let pixels = if grain == 1 { std.mem.replace(mut shown, []) } else { std.mem.replace(mut large, []) }
     if pixels.len() != w * h * 4 { pixels = Vec.filled(w * h * 4, 255u8) }
     let stride = w * 4
-    let (lo, hi) = lit_built(m)
-    let toward = r_add(r_scale(r_add(lo, hi), 0.5), r_scale(camera.eye, -1.0))
-    let reference = std.f32.max(r_dot(toward, r_unit(camera.forward)), 1000.0)
     let thin = style == .Hidden || style == .Xray
     if thin {
         if edges.len() != w * h { edges = Vec.filled(w * h, 0u8) }
