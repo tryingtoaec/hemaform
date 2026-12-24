@@ -22,6 +22,7 @@ The first release, for Linux on x86-64.
 - A new level over closed walls, from Add level or the stair tool, gets its floor slab between the storeys, with the stairwell open.
 - Copy floor up fills the empty storey above, such as the one the stair tool made, instead of pushing it higher.
 - The furniture list stays put while you pick and place pieces; the selected piece's card sits under it.
+- A rectangle's size can be typed as 10000x8000 as well as width, Tab, depth.
 - A pitched roof picked on wall centrelines or room faces starts at the outer faces, and walls that reach into the roof are cut under it. Changing the eaves moves the roof edge and keeps it on the walls.
 - The facade finish runs past upper floor edges in 3D, elevation and section; only open slab edges keep their trim. Skirting stays inside rooms. Downpipes follow the walls down to the ground.
 - Edit in plan, section, elevation or 3D: drag handles, push and pull faces, type exact lengths, or type commands in English or Spanish.
@@ -47,7 +48,7 @@ The first release, for Linux on x86-64.
 - A cut or floor peek in the rendered view stays photoreal: sun, sky and lamps light the opened rooms, cut solids show flat poché by material and cut ground an earth strip. A floor cut names the storey it opens.
 - Light the rendered view from a physically based sky with real sun, sky and lamp units. Exposure and white balance follow the hour, the weather and whether you stand indoors, never what is in the frame, so the picture holds while you orbit and each view keeps its own.
 - Leaves let the sky through and shadows keep their detail, so backlit trees and lawns stay readable without brightening the sunny side.
-- Shade at noon reads mid grey, night views keep the shapes of unlit walls, lamps cast soft pools without clipping walls, and Golden hour lights the side you are looking at with a warmer, slightly darker exposure and long shadows over a glowing lawn. Sunsets expose a stop darker than day, Clay is a neutral white model, and Top and other parallel views stay outside tall buildings.
+- Shade at noon reads mid grey, night views keep the shapes of unlit walls, lamps cast soft pools without clipping walls, and Golden hour lights the side you are looking at with a warmer, slightly darker exposure and long shadows over a glowing lawn. Sunsets expose a stop darker than day, Clay is a neutral white model, and Top and other parallel views stay outside tall buildings. Right-dragging never opens a menu, the plan-to-3D transition fades softly into the rendered picture and the sun chip shows the time of the light preset.
 
 ### Construction
 
