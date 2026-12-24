@@ -32,9 +32,9 @@ priv const ON_DONE: u32 = 28
 priv const ON_STOPPED: u32 = 29
 priv const ON_SAID: u32 = 30
 priv const ON_FAILED: u32 = 31
+priv const ON_STAMP: u32 = 32
+priv const ON_UNSENT: u32 = 33
 priv const PACE: u64 = 300
-priv const LOST: str = "Not saving"
-priv const NEVER: u64 = 18446744073709551615
 
 priv const KEYS: [(str, i32); 12] = [
     ("Tab", 9), ("Enter", 13), ("Escape", 27), (" ", 32), ("Backspace", 127), ("ArrowUp", 63232), ("ArrowDown", 63233),
@@ -57,9 +57,6 @@ priv struct Tab {
     waiting: bool = false,
     saving: bool = false,
     shelf: str,
-    stamp: str = "",
-    synced: str = "",
-    kept: u64 = 0,
 }
 
 priv fn after(promise: u32, token: u32, failed: u32) needs { page.Web } {
@@ -135,26 +132,19 @@ priv fn write_code(mut t: Tab) needs { page.Web } {
 
 priv fn save(mut t: Tab) needs { page.Web } {
     t.saving = false
-    if t.s.doc.revision == t.kept { return }
-    t.kept = t.s.doc.revision
-    let text = t.s.doc.save()
-    if t.stamp != "" {
-        after(page.call(page.WINDOW, "fetch", "[\"file?since=${t.stamp}\",{\"method\":\"POST\",\"body\":${page.quoted(text)}}]"), ON_SAVED, ON_LOST)
+    let .Some(text) = t.s.to_save() else { return }
+    if t.s.file != "" {
+        after(page.call(page.WINDOW, "fetch", "[\"file?since=${t.s.link.stamp}\",{\"method\":\"POST\",\"body\":${page.quoted(text)}}]"), ON_SAVED, ON_UNSENT)
         return
     }
     let store = page.get(page.WINDOW, "localStorage")
     page.run(store, "setItem", "[${page.quoted(t.shelf)},${page.quoted(text)}]")
     page.drop(store)
+    t.s.saved("")
 }
 
 priv fn hear_file(mut t: Tab, body: str) needs { page.Web } {
-    if news_in(body) is .Some(news) {
-        t.s.file = news.file.clone()
-        t.s.receive(t.synced, news.text)
-        if t.s.outside == "" { t.synced = news.text.clone() }
-        t.stamp = news.stamp.clone()
-        t.kept = if t.s.doc.save() == t.synced { t.s.doc.revision } else { NEVER }
-    }
+    if news_in(body) is .Some(news) { t.s.heard(news.stamp, news.file, news.text) }
     later(ON_ASK, PACE)
 }
 
@@ -195,12 +185,7 @@ priv fn start(news: Option<News>) needs { page.Web, ui.WindowHost } {
         solids: app.Scene.new(), gpu: Gpu.open(device, format), host, canvas, paper, scale: scale.to_f64(), shelf: move shelf,
     }
     if news is .Some(n) {
-        t.s.file = n.file.clone()
-        t.stamp = n.stamp.clone()
-        t.synced = n.text.clone()
-        let whole = try model.Doc.load(n.text)
-        if whole is .Err(fault) { t.s.outside = "${n.file}, line ${fault.line}: ${fault.text}" }
-        else if t.s.doc.save() != t.synced { t.kept = NEVER }
+        t.s.heard(n.stamp, n.file, n.text)
         later(ON_ASK, PACE)
         after(page.call(page.WINDOW, "fetch", "[\"ask\"]"), ON_AGENT, ON_AGENT)
     }
@@ -234,7 +219,7 @@ priv fn key(mut t: Tab, event: u32) needs { page.Web, ui.WindowHost } {
         if t.s.key(name, mods) { page.run(event, "preventDefault", "[]") }
         return
     }
-    if name == "Enter" { if t.s.typing != "" { t.s.settle() } else { t.s.on(if t.s.request != "" && t.s.command == "" { .Send } else { .Run }) } }
+    if name == "Enter" { t.s.enter() }
     if name == "Escape" { let _ = t.s.key(name, mods) }
     if mods.command && std.text.ascii_lower_str(name) == "v" { return }
     let held = bits(mods) | (if page.flag(event, "repeat") { ui.engine.MOD_REPEAT } else { 0u32 })
@@ -276,21 +261,26 @@ priv fn heard(mut t: Tab, token: u32, event: u32) needs { page.Web, ui.WindowHos
         ON_FRAME => { t.asked = false; frame(mut t) },
         ON_TIMER => t.waiting = false,
         ON_SAVE => { save(mut t); return },
-        ON_ASK => { after(page.call(page.WINDOW, "fetch", "[\"file?since=${t.stamp}\"]"), ON_NEWS, ON_LOST); return },
+        ON_ASK => { after(page.call(page.WINDOW, "fetch", "[\"file?since=${t.s.link.stamp}\"]"), ON_NEWS, ON_LOST); return },
         ON_NEWS => {
-            if t.s.outside.starts_with(LOST) { t.s.outside = "" }
-            if page.number(event, "status") == 200.0 { after(page.call(event, "text", "[]"), ON_READ, ON_LOST) } else { later(ON_ASK, PACE) }
+            let status = page.number(event, "status")
+            if status == 200.0 { after(page.call(event, "text", "[]"), ON_READ, ON_LOST) }
+            else {
+                if status == 204.0 { t.s.reach() } else { t.s.lose() }
+                later(ON_ASK, PACE)
+            }
         },
         ON_READ => hear_file(mut t, page.text(event, "")),
         ON_SAVED => {
-            if page.number(event, "status") != 200.0 { t.kept = NEVER }
+            if page.number(event, "status") == 200.0 { after(page.call(event, "text", "[]"), ON_STAMP, ON_UNSENT) }
             return
         },
         ON_LOST => {
-            t.s.outside = "$LOST, ${t.s.file} is no longer being followed"
-            t.kept = NEVER
+            t.s.lose()
             later(ON_ASK, PACE * 5)
         },
+        ON_STAMP => t.s.saved(page.text(event, "")),
+        ON_UNSENT => t.s.lose(),
         ON_AGENT => t.s.helped = page.number(event, "status") == 200.0,
         ON_DONE => { after(page.call(event, "text", "[]"), if page.number(event, "status") == 200.0 { ON_SAID } else { ON_FAILED }, ON_STOPPED); return },
         ON_SAID => t.s.answered(page.text(event, ""), true),
@@ -344,9 +334,9 @@ priv fn heard(mut t: Tab, token: u32, event: u32) needs { page.Web, ui.WindowHos
         page.drop(board)
         t.s.clip = ""
     }
-    if (t.shelf != "" || t.stamp != "" && !t.s.outside.starts_with(LOST)) && !t.saving && t.s.doc.revision != t.kept {
+    if (t.shelf != "" || t.s.file != "") && !t.saving && t.s.unsaved() {
         t.saving = true
-        page.run(page.WINDOW, "setTimeout", "[{\"%\":$ON_SAVE},${if t.stamp == "" { 600u64 } else { 200 }}]")
+        page.run(page.WINDOW, "setTimeout", "[{\"%\":$ON_SAVE},${if t.s.file == "" { 600u64 } else { 200 }}]")
     }
     if t.asked || token == ON_FRAME && !t.scene.wants_frame_now() && !t.s.travels() {
         if !t.asked && !t.waiting && t.scene.next_deadline_ns() is .Some(due) {
