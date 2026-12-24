@@ -355,6 +355,21 @@ The saved `Building` also holds sheets, procedures, work records and chosen rule
 
 `apps/studio` keeps `main.blood` and `state.blood` at the top, then `app` (process, remote control, packaging), `commands` (palette, keys, menus, help), `ui` (chrome and widgets), `document` (edits, history, selection), `tools`, `direct` (handles and push and pull), `views`, `render`, `panels` and `files`.
 
+## Add a command
+
+Every command is one row in `COMMANDS` (`apps/studio/commands/registry.blood`). The menus, the search palette, the command line, keyboard shortcuts and their settings, the shortcut sheet, the toolbox, toolbar buttons, the right-click menu and tooltips all read that row.
+
+```
+Command { id: "build.ramp", title: "Ramp", keys: "Shift+P", group: "Build", does: .Send { msg: .Activate(.Extra { kit: .Ramp }) }, icon: .Some(.Ramp), help: "Draw a ramp from low to high" },
+```
+
+- `id` is `area.name` and never changes: saved shortcuts refer to it. `title` is the menu and search text. `group` is the menu that lists it.
+- `does: .Send` carries a fixed message. Only a message that depends on the current state needs a `Computed` variant with its arm in `command_computed`.
+- `when` greys the command out when it cannot run; add a `When` variant with its arm in `command_ready` if none fits.
+- `keys` is the Hemaform preset. Other presets override by `id` in `commands/keymap.blood`.
+- `icon`, `help`, `find` (extra search words), `button` (shorter label on buttons) and `word` (label under a toolbox icon) are optional. `context: true` adds it to the right-click menu.
+- To place it in the toolbox add its id to `TOOLBOX` (`commands/toolbox.blood`). A button elsewhere is `command_button(s, mut v, key, id, active, ready)`, and a selection action that runs it is `command_act`. Never repeat a title, icon or shortcut, and never match on a title.
+
 ## Studio state
 
 `Studio` in `apps/studio/state.blood` is a set of owned modules. `main.blood` routes each message to one of them. A change to the building is recorded with `commit` and a live preview calls `touch`, both in `document.blood`.
