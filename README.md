@@ -48,7 +48,8 @@ A line outside a piece places it. The saved file is this same text.
 ## Build
 
 ```sh
-blood test --engine vm
+blood test model
+blood test --engine vm app
 blood build web --release --opt z --target wasm32-unknown-unknown --emit cdylib -o dist/hemaform.wasm
 ```
 
