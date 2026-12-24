@@ -1,4 +1,4 @@
-namespace hemaform
+namespace web
 
 priv const KEPT: str = "hemaform.2"
 priv const TRIES: f64 = 12.0
@@ -26,10 +26,11 @@ priv const KEYS: [(str, i32); 12] = [
 ]
 
 priv struct Tab {
-    s: App,
-    scene: ui.Scene<Msg>,
+    s: app.State,
+    scene: ui.Scene<app.Msg>,
     shell: ui.Window,
-    stage: Stage,
+    solids: app.Scene,
+    gpu: Gpu,
     host: u64,
     canvas: u32,
     scale: f64,
@@ -51,27 +52,28 @@ priv fn says(text: str) needs { page.Web } {
     page.drop(body)
 }
 
-priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+priv fn on(mut s: app.State, move msg: app.Msg, move cmds: ui.Cmds<app.Msg>) -> ui.Cmds<app.Msg> {
     s.on(move msg)
     cmds
 }
 
 priv fn route(mut t: Tab, kind: u32, mods: u32, a: i32, b: i32) needs { page.Web, ui.WindowHost } {
     let event = ui.engine.HostEvent { kind, mods, a, b, t_ns: (page.Web.now() * 1000000.0).to_u64() }
-    let _ = t.shell.route_event_with(event, mut t.scene, mut t.s, draw, on)
+    let _ = t.shell.route_event_with(event, mut t.scene, mut t.s, app.draw, on)
 }
 
 priv fn frame(mut t: Tab) needs { page.Web, ui.WindowHost } {
     route(mut t, ui.engine.EV_TICK, 0, 0, 0)
-    t.stage.refresh(mut t.s.doc)
+    let batches = t.solids.refresh(mut t.s.doc)
+    t.gpu.load(batches, t.solids.used)
     t.scene.invalidate()
-    let kind = t.scene.step_host_with(t.s, mut t.shell, draw)
+    let kind = t.scene.step_host_with(t.s, mut t.shell, app.draw)
     let bytes = t.scene.slab.v.decl.bytes.view_of()
     let _ = t.shell.flush(bytes, kind, t.scene.wants_frame_now())
     let eyes = t.s.eyes()
     let .Some(painter) = std.hot.try_box_take<page.Painter>(t.host) else { return }
     let sheet = painter.begin()
-    t.stage.draw(sheet, eyes.view_of(), t.scale, t.s.picked, t.s.hover)
+    t.gpu.draw(sheet, eyes, t.scale, t.s.picked, t.s.hover)
     painter.finish(sheet)
     std.hot.box_put<page.Painter>(t.host, move painter)
     let style = page.get(page.WINDOW, "hfCanvas.style")
@@ -112,13 +114,12 @@ priv fn start(device: u32) needs { page.Web, ui.WindowHost } {
     let context = page.call(canvas, "getContext", "[\"webgpu\"]")
     let (width, height, scale) = measured(canvas)
     let painter = page.Painter.open(device, context, (width * scale).round().to_u32(), (height * scale).round().to_u32(), scale)
+    let format = painter.target.clone()
     let host = std.hot.box_new<page.Painter>(move painter)
     let (doc, lasting) = opened()
-    let s = App { doc: move doc, width: width.to_f64(), height: height.to_f64() }
-    if s.doc.count > 0 { s.fit(); s.tool = .Select }
     let t = Tab {
-        s: move s, scene: ui.Scene.open<Msg>(1024, width, height), shell: ui.Window.adopt(host, .Light, .Standard {}),
-        stage: Stage.open(device), host, canvas, scale: scale.to_f64(), lasting,
+        s: app.State.open(move doc, model.V2 { x: width.to_f64(), y: height.to_f64() }), scene: ui.Scene.open<app.Msg>(1024, width, height), shell: ui.Window.adopt(host, .Light, .Standard {}),
+        solids: app.Scene.new(), gpu: Gpu.open(device, format), host, canvas, scale: scale.to_f64(), lasting,
     }
     page.put(page.WINDOW, "hfTab", page.quoted("${std.hot.box_new<Tab>(move t)}"))
     for (name, token) in [("pointermove", ON_MOVE), ("pointerdown", ON_DOWN), ("pointerup", ON_UP), ("wheel", ON_WHEEL), ("contextmenu", ON_QUIET)] { hears(canvas, name, token) }
@@ -131,65 +132,57 @@ priv fn hears(on: u32, name: str, token: u32) needs { page.Web } {
     page.run(on, "addEventListener", "[\"$name\",{\"%\":$token},{\"passive\":false}]")
 }
 
-priv fn mods_of(event: u32) -> u32 needs { page.Web } {
-    let command = page.flag(event, "ctrlKey") || page.flag(event, "metaKey")
-    (if command { 1u32 } else { 0 }) | (if page.flag(event, "shiftKey") { 2u32 } else { 0 }) | (if page.flag(event, "altKey") { 4u32 } else { 0 })
+priv fn mods_of(event: u32) -> app.Mods needs { page.Web } {
+    app.Mods { command: page.flag(event, "ctrlKey") || page.flag(event, "metaKey"), shift: page.flag(event, "shiftKey") }
 }
+
+priv fn bits(mods: app.Mods) -> u32 { (if mods.command { 1u32 } else { 0 }) | (if mods.shift { 2u32 } else { 0 }) }
+
+priv fn spot_of(event: u32) -> model.V2 needs { page.Web } { model.V2 { x: page.number(event, "offsetX"), y: page.number(event, "offsetY") } }
 
 priv fn key(mut t: Tab, event: u32) needs { page.Web, ui.WindowHost } {
     if page.flag(event, "isComposing") { return }
     let name = page.text(event, "key")
     let mods = mods_of(event)
-    let command = (mods & 1) != 0
-    if t.scene.focused() == ui.Id.none() || t.s.typing is .Some(_) && (name == "Escape" || name == "Enter") {
-        if name == "Enter" && t.s.typing is .Some(_) { t.s.settle() }
-        else if t.s.key(name, command, (mods & 2) != 0) {
-            page.run(event, "preventDefault", "[]")
-            if t.s.tool == .Wall { again(mut t) }
-        }
-        if t.scene.focused() == ui.Id.none() { return }
+    if t.scene.focused() == ui.Id.none() {
+        if t.s.key(name, mods) { page.run(event, "preventDefault", "[]") }
+        return
     }
-    if command && (name == "v" || name == "V") { return }
-    let repeat = if page.flag(event, "repeat") { ui.engine.MOD_REPEAT } else { 0u32 }
+    if name == "Enter" { t.s.settle() }
+    if name == "Escape" { let _ = t.s.key(name, mods) }
+    if mods.command && std.text.ascii_lower_str(name) == "v" { return }
+    let held = bits(mods) | (if page.flag(event, "repeat") { ui.engine.MOD_REPEAT } else { 0u32 })
     for (known, code) in KEYS {
         if known != name { continue }
         page.run(event, "preventDefault", "[]")
-        route(mut t, ui.engine.EV_KEY, mods | repeat, code, 0)
+        route(mut t, ui.engine.EV_KEY, held, code, 0)
         return
     }
-    let scalars = [c for c in name.chars()]
-    if scalars.len() != 1 { return }
+    let letters = [c for c in name.chars()]
+    if letters.len() != 1 { return }
     page.run(event, "preventDefault", "[]")
-    let scalar: u32 = scalars[0]
-    if command { route(mut t, ui.engine.EV_KEY, mods | repeat, (if scalar >= 65 && scalar <= 90 { scalar + 32 } else { scalar }).to_i32(), 0) }
-    else { route(mut t, ui.engine.EV_TEXT, mods | repeat, 0, scalar.to_i32()) }
-}
-
-priv fn again(mut t: Tab) needs { page.Web } {
-    if t.s.from is .None { return }
-    t.s.follow(page.number(page.WINDOW, "hfX"), page.number(page.WINDOW, "hfY"))
+    let letter: u32 = letters[0]
+    if !mods.command { route(mut t, ui.engine.EV_TEXT, held, 0, letter.to_i32()) }
+    else { route(mut t, ui.engine.EV_KEY, held, (if letter >= 65 && letter <= 90 { letter + 32 } else { letter }).to_i32(), 0) }
 }
 
 priv fn pointer(mut t: Tab, token: u32, event: u32) needs { page.Web, ui.WindowHost } {
-    let x = page.number(event, "offsetX")
-    let y = page.number(event, "offsetY")
-    page.put(page.WINDOW, "hfX", "$x")
-    page.put(page.WINDOW, "hfY", "$y")
+    let at = spot_of(event)
     let button = std.f64.max(page.number(event, "button"), 0.0).to_u32()
     let mods = mods_of(event)
-    let outside = y < BAR
+    let outside = at.y < app.BAR
     if token == ON_DOWN {
         page.run(t.canvas, "setPointerCapture", "[${page.number(event, "pointerId").to_i64()}]")
         page.run(t.canvas, "focus", "[]")
     }
     if button == 0 {
         let kind = if token == ON_MOVE { ui.engine.EV_MOVE } else if token == ON_DOWN { ui.engine.EV_DOWN } else { ui.engine.EV_UP }
-        route(mut t, kind, mods, (x * 16.0).round().to_i64().to_i32(), (y * 16.0).round().to_i64().to_i32())
+        route(mut t, kind, bits(mods), (at.x * 16.0).round().to_i64().to_i32(), (at.y * 16.0).round().to_i64().to_i32())
     }
-    if token == ON_DOWN { if !outside { t.s.press(x, y, button, (mods & 2) != 0) } }
+    if token == ON_DOWN { if !outside { t.s.press(at, button, mods) } }
     else if token == ON_UP { t.s.lift() }
-    else if outside && t.s.grab is .None { t.s.hover = 0; if t.s.from is .None { t.s.aim = .None } }
-    else { t.s.follow(x, y) }
+    else if outside && t.s.grab is .None { t.s.leave() }
+    else { t.s.follow(at) }
 }
 
 priv fn heard(mut t: Tab, token: u32, event: u32) needs { page.Web, ui.WindowHost } {
@@ -204,9 +197,9 @@ priv fn heard(mut t: Tab, token: u32, event: u32) needs { page.Web, ui.WindowHos
             let across = page.number(event, "deltaX") * unit
             let down = page.number(event, "deltaY") * unit
             let mods = mods_of(event)
-            let pinch = (mods & 1) != 0
+            let pinch = mods.command
             let notch = across == 0.0 && down.abs() >= 80.0
-            t.s.wheel(page.number(event, "offsetX"), page.number(event, "offsetY"), across, if pinch && !notch { down * 6.0 } else { down }, pinch || notch, (mods & 2) != 0)
+            t.s.scroll(spot_of(event), model.V2 { x: across, y: if pinch && !notch { down * 6.0 } else { down } }, pinch || notch, mods)
         },
         ON_KEY => key(mut t, event),
         ON_BLUR => route(mut t, ui.engine.EV_BLUR, 0, 0, 0),
@@ -225,8 +218,7 @@ priv fn heard(mut t: Tab, token: u32, event: u32) needs { page.Web, ui.WindowHos
                 painter.resize((width * scale).round().to_u32(), (height * scale).round().to_u32(), scale)
                 std.hot.box_put<page.Painter>(t.host, move painter)
             }
-            t.s.width = width.to_f64()
-            t.s.height = height.to_f64()
+            t.s.size = model.V2 { x: width.to_f64(), y: height.to_f64() }
             t.scale = scale.to_f64()
             route(mut t, ui.engine.EV_RESIZE, 0, (width * 16.0).to_i32(), (height * 16.0).to_i32())
         },

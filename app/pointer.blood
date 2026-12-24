@@ -1,0 +1,178 @@
+namespace app
+
+priv const GRIP: f64 = 11.0
+priv const SNAP: f64 = 12.0
+priv const STILL: f64 = 3.0
+
+priv fn step_for(reach: f64) -> i64 { if reach > 900.0 { 500 } else if reach > 60.0 { 100 } else if reach > 12.0 { 50 } else { 10 } }
+
+fn grip(e: Eye, w: model.Wall, end: model.Point) -> model.V3 { v3(end.x.to_f64(), end.y.to_f64(), if e.flat { 0.0 } else { (w.base + w.tall).to_f64() }) }
+
+pub fn State.press(mut s: State, at: model.V2, button: u32, mods: Mods) {
+    s.settle()
+    s.pointer = at
+    s.pressed = at
+    s.dragging = false
+    let .Some(e) = s.eye_at(at) else { return }
+    if button == 0 && s.tool == .Wall {
+        s.trace(at)
+        s.place()
+        return
+    }
+    s.grab = if button == 0 { s.take(e, at) } else { .None }
+    if s.grab is .None { s.grab = if e.flat || mods.shift { .Pan { solid: !e.flat, last: at } } else { .Turn { last: at } } }
+}
+
+pub fn State.follow(mut s: State, at: model.V2) {
+    s.pointer = at
+    match s.grab {
+        .None => if s.tool == .Wall { s.trace(at) } else { s.hover = s.under(at).0 },
+        .Pan { solid, last } => {
+            s.pan(solid, at.less(last))
+            s.grab = .Pan { solid, last: at }
+        },
+        .Turn { last } => {
+            s.turn(at.less(last))
+            s.grab = .Turn { last: at }
+        },
+        .Wall { id, from, level } => if s.moving(at) { s.slide(at, id, from, level) },
+        .End { id, at: end, level } => if s.moving(at) { s.pull(at, id, end, level) },
+    }
+}
+
+pub fn State.lift(mut s: State) {
+    if s.grab is .Wall { .. } || s.grab is .End { .. } {
+        s.doc.keep()
+        s.aim = .None
+    }
+    s.grab = .None
+}
+
+pub fn State.leave(mut s: State) {
+    if !(s.grab is .None) { return }
+    s.hover = 0
+    if s.from is .None { s.aim = .None }
+}
+
+priv fn State.moving(mut s: State, at: model.V2) -> bool {
+    s.dragging = s.dragging || at.less(s.pressed).size() > STILL
+    s.dragging
+}
+
+priv fn State.take(mut s: State, e: Eye, at: model.V2) -> Grab {
+    if s.doc.wall(s.picked) is .Some(w) {
+        for end in [w.a, w.b] {
+            let p = grip(e, w, end)
+            if e.shows(p) is .Some(spot) && spot.less(at).size() < GRIP { return .End { id: s.picked, at: end, level: p.z } }
+        }
+    }
+    let (id, level) = s.under(at)
+    s.picked = id
+    s.hover = id
+    if id != 0 && e.ground(at, level) is .Some(from) { .Wall { id, from, level } } else { .None }
+}
+
+priv fn State.under(s: State, at: model.V2) -> (u64, f64) {
+    let .Some(e) = s.eye_at(at) else { return (0, 0.0) }
+    let (from, way) = e.ray(at)
+    if e.flat { return (s.doc.under(v2(from.x, from.y), e.size_of(4.0, from)), 0.0) }
+    if s.doc.strike(from, way) is .Some(hit) { (hit.id, from.z + way.z * hit.far) } else { (0, 0.0) }
+}
+
+priv fn State.seek(s: State, at: model.V2, level: f64, from: Option<model.Point>) -> Option<model.Aim> {
+    let .Some(e) = s.eye_at(at) else { return .None }
+    let .Some(p) = e.ground(at, level) else { return .None }
+    let reach = e.size_of(SNAP, v3(p.x, p.y, level))
+    .Some(s.doc.aim(p, model.Seek { from, start: s.start, reach, step: step_for(reach) }))
+}
+
+fn State.trace(mut s: State, at: model.V2) {
+    s.doc.cancel()
+    s.aim_level = 0.0
+    s.aim = s.seek(at, 0.0, s.from)
+    let .Some(aim) = s.aim else { return }
+    let .Some(from) = s.from else { return }
+    let way = aim.at.flat().less(from.flat())
+    if way.size() < 1.0 { return }
+    if millimetres(s.typed) is .Some(mm) {
+        aim = model.Aim { at: from.flat().along(way.unit(), mm).point(), hold: .Line, guide: .Some(from) }
+        s.aim = .Some(aim)
+    }
+    let w = model.Wall { a: from, b: aim.at, thick: s.thick, tall: s.tall }
+    if w.length() >= model.SHORTEST { s.doc.attempt(s.doc.add(w)) }
+}
+
+fn State.place(mut s: State) {
+    let .Some(aim) = s.aim else { return }
+    if s.from is .None {
+        s.from = .Some(aim.at)
+        s.start = .Some(aim.at)
+        return
+    }
+    if !s.doc.trying() { return }
+    let closed = s.start == .Some(aim.at) || aim.hold == .End || aim.hold == .Wall
+    s.doc.keep()
+    s.typed = ""
+    s.from = if closed { .None } else { .Some(aim.at) }
+    if closed { s.start = .None }
+}
+
+priv fn State.slide(mut s: State, at: model.V2, id: u64, from: model.V2, level: f64) {
+    s.doc.cancel()
+    let .Some(e) = s.eye_at(at) else { return }
+    let .Some(p) = e.ground(at, level) else { return }
+    let .Some(w) = s.doc.wall(id) else { return }
+    let step = step_for(e.size_of(SNAP, v3(p.x, p.y, level))).to_f64()
+    let normal = w.dir().left()
+    let held = w.a.flat().dot(normal)
+    let by = ((held + p.less(from).dot(normal)) / step).round() * step - held
+    if by.abs() >= 1.0 && s.doc.slide(id, by) is .Some(change) { s.doc.attempt(move change) }
+}
+
+priv fn State.pull(mut s: State, at: model.V2, id: u64, end: model.Point, level: f64) {
+    s.doc.cancel()
+    s.aim_level = level
+    let .Some(w) = s.doc.wall(id) else { return }
+    s.aim = s.seek(at, level, .Some(if w.a == end { w.b } else { w.a }))
+    if s.aim is .Some(aim) && aim.at != end && s.doc.pull(end, aim.at) is .Some(change) { s.doc.attempt(move change) }
+}
+
+pub fn State.key(mut s: State, name: str, mods: Mods) -> bool {
+    let key = std.text.ascii_lower_str(name)
+    if mods.command {
+        match key {
+            "z" => s.on(if mods.shift { .Redo } else { .Undo }),
+            "y" => s.on(.Redo),
+            _ => return false,
+        }
+        return true
+    }
+    if s.from is .Some(_) && s.type_length(key) { return true }
+    match key {
+        "escape" => s.escape(),
+        "v" => s.on(.Tool(.Select)),
+        "w" => s.on(.Tool(.Wall)),
+        "1" => s.on(.Sight(.Plan)),
+        "2" => s.on(.Sight(.Both)),
+        "3" => s.on(.Sight(.Solid)),
+        "f" => s.on(.Fit),
+        "delete" | "backspace" => s.on(.Drop),
+        _ => return false,
+    }
+    true
+}
+
+priv fn State.type_length(mut s: State, key: str) -> bool {
+    if key == "enter" { s.place() }
+    else if key == "backspace" && !s.typed.is_empty() { s.typed = "${s.typed[0..s.typed.len() - 1]}" }
+    else if key.len() == 1 && (key.byte(0) >= '0' && key.byte(0) <= '9' || key == "." || key == ",") { s.typed.push(key) }
+    else { return false }
+    if s.from is .Some(_) { s.trace(s.pointer) }
+    true
+}
+
+priv fn State.escape(mut s: State) {
+    if s.typing is .Some(_) || s.doc.trying() || s.from is .Some(_) { s.abandon() }
+    else if s.tool == .Wall { s.on(.Tool(.Select)) }
+    else { s.picked = 0 }
+}

@@ -3,8 +3,8 @@
 A small building modeller for the browser, written in Blood.
 
 - `model` holds the building. One list of elements, one way to change it: an `Edit`. Drawing, typing, undo and files all go through it. A change marks only the elements it touches.
-- `app` draws it. Plan and 3D are two cameras over the same geometry, and only the changed walls are sent to the graphics card.
-- `app/page` is the browser: a generic bridge, text and the interface painter.
+- `app` is the program: tools, cameras, interface, geometry for the graphics card and the shader. It knows nothing about where it runs. Plan and 3D are two cameras over the same geometry.
+- `web` puts it in a browser: events, WebGPU calls and text. A native window is another folder next to it, over the same `app`.
 
 ## Rules
 
@@ -15,8 +15,8 @@ A small building modeller for the browser, written in Blood.
 ## Build
 
 ```sh
-blood test model
-blood build app --release --opt z --target wasm32-unknown-unknown --emit cdylib -o dist/hemaform.wasm
+blood test --engine vm
+blood build web --release --opt z --target wasm32-unknown-unknown --emit cdylib -o dist/hemaform.wasm
 ```
 
-Serve `app/page/index.html`, `app/page/boot.js` and the module as raw deflate, named `hemaform.wasm.deflate`.
+Serve `web/page/index.html`, `web/page/boot.js` and the module as raw deflate, named `hemaform.wasm.deflate`.
