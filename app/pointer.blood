@@ -4,17 +4,39 @@ priv const GRIP: f64 = 11.0
 priv const SNAP: f64 = 12.0
 priv const STILL: f64 = 3.0
 
-priv fn step_for(reach: f64) -> i64 { if reach > 900.0 { 500 } else if reach > 60.0 { 100 } else if reach > 12.0 { 50 } else { 10 } }
+priv fn step_for(reach: f64) -> f64 { if reach > 900.0 { 500.0 } else if reach > 60.0 { 100.0 } else if reach > 12.0 { 50.0 } else { 10.0 } }
 
-fn grip(e: Eye, w: model.Wall, end: model.Point) -> model.V3 { v3(end.x.to_f64(), end.y.to_f64(), if e.flat { 0.0 } else { (w.base + w.tall).to_f64() }) }
+@derive(Copy, Eq)
+pub enum Way { Span, Ring, Spot, Seat, Lost }
+
+pub fn State.way(s: State) -> Way {
+    let .Some(at) = s.doc.code.piece(s.tool) else { return .Lost }
+    let points: u64 = 0
+    for p in s.doc.code.pieces[at].params {
+        match p.need { .Foot | .Face => return .Seat, .Ring => return .Ring, .Point => points += 1, _ => {} }
+    }
+    if points >= 2 { .Span } else if points == 1 { .Spot } else { .Lost }
+}
+
+priv fn State.asks(s: State, wanted: |model.Need| -> bool) -> Vec<str> {
+    let .Some(at) = s.doc.code.piece(s.tool) else { return [] }
+    [p.name.clone() for p in s.doc.code.pieces[at].params if wanted(p.need)]
+}
+
+fn State.top_of(s: State, e: Eye, id: u64) -> f64 {
+    if e.flat { return 0.0 }
+    if s.doc.made_of(id) is .Some(made) { made.high.z } else { 0.0 }
+}
 
 pub fn State.press(mut s: State, at: model.V2, button: u32, mods: Mods) {
     s.settle()
     s.pointer = at
     s.pressed = at
     s.dragging = false
+    s.plan_goal = .None
+    s.orbit_goal = .None
     let .Some(e) = s.eye_at(at) else { return }
-    if button == 0 && s.tool == .Wall {
+    if button == 0 && s.tool != "" {
         s.trace(at)
         s.place()
         return
@@ -26,7 +48,7 @@ pub fn State.press(mut s: State, at: model.V2, button: u32, mods: Mods) {
 pub fn State.follow(mut s: State, at: model.V2) {
     s.pointer = at
     match s.grab {
-        .None => if s.tool == .Wall { s.trace(at) } else { s.hover = s.under(at).0 },
+        .None => if s.tool != "" { s.trace(at) } else { s.hover = if s.strike(at) is .Some(hit) { hit.id } else { 0 } },
         .Pan { solid, last } => {
             s.pan(solid, at.less(last))
             s.grab = .Pan { solid, last: at }
@@ -35,13 +57,15 @@ pub fn State.follow(mut s: State, at: model.V2) {
             s.turn(at.less(last))
             s.grab = .Turn { last: at }
         },
-        .Wall { id, from, level } => if s.moving(at) { s.slide(at, id, from, level) },
-        .End { id, at: end, level } => if s.moving(at) { s.pull(at, id, end, level) },
+        .Span { id, from, level } => if s.moving(at) { s.slide(at, id, from, level) },
+        .Whole { id, from, level } => if s.moving(at) { s.carry(at, id, from, level) },
+        .Seated { id } => if s.moving(at) { s.reseat(at, id) },
+        .End { at: end, other, level } => if s.moving(at) { s.pull(at, end, other, level) },
     }
 }
 
 pub fn State.lift(mut s: State) {
-    if s.grab is .Wall { .. } || s.grab is .End { .. } {
+    if !(s.grab is .None) && !(s.grab is .Pan { .. }) && !(s.grab is .Turn { .. }) {
         s.doc.keep()
         s.aim = .None
     }
@@ -51,7 +75,10 @@ pub fn State.lift(mut s: State) {
 pub fn State.leave(mut s: State) {
     if !(s.grab is .None) { return }
     s.hover = 0
-    if s.from is .None { s.aim = .None }
+    if s.drawn.is_empty() {
+        s.aim = .None
+        if s.typing == "" { s.doc.cancel() }
+    }
 }
 
 priv fn State.moving(mut s: State, at: model.V2) -> bool {
@@ -59,82 +86,200 @@ priv fn State.moving(mut s: State, at: model.V2) -> bool {
     s.dragging
 }
 
+fn State.strike(s: State, at: model.V2) -> Option<model.Strike> {
+    let .Some(e) = s.eye_at(at) else { return .None }
+    let (from, way) = e.ray(at)
+    if !e.flat { return s.doc.strike(from, way) }
+    let reach = e.size_of(4.0, from)
+    for (x, y) in [(0.0f64, 0.0f64), (reach, 0.0), (-reach, 0.0), (0.0, reach), (0.0, -reach)] {
+        if s.doc.strike(v3(from.x + x, from.y + y, model.CUT), way) is .Some(hit) { return .Some(hit) }
+    }
+    .None
+}
+
 priv fn State.take(mut s: State, e: Eye, at: model.V2) -> Grab {
-    if s.doc.wall(s.picked) is .Some(w) {
-        for end in [w.a, w.b] {
-            let p = grip(e, w, end)
-            if e.shows(p) is .Some(spot) && spot.less(at).size() < GRIP { return .End { id: s.picked, at: end, level: p.z } }
+    if s.picked != 0 {
+        let level = s.top_of(e, s.picked)
+        for end in s.doc.handles(s.picked) {
+            if e.shows(end.high(level)) is .Some(spot) && spot.less(at).size() < GRIP {
+                let other: Option<model.V2> = if s.doc.span(s.picked) is .Some(span) { .Some(if span.a.near(end) { span.b } else { span.a }) } else { .None }
+                return .End { at: end, other, level }
+            }
         }
     }
-    let (id, level) = s.under(at)
-    s.picked = id
-    s.hover = id
-    if id != 0 && e.ground(at, level) is .Some(from) { .Wall { id, from, level } } else { .None }
-}
-
-priv fn State.under(s: State, at: model.V2) -> (u64, f64) {
-    let .Some(e) = s.eye_at(at) else { return (0, 0.0) }
+    let .Some(hit) = s.strike(at) else { s.picked = 0; s.hover = 0; return .None }
+    s.picked = hit.id
+    s.hover = hit.id
+    if s.doc.element(hit.id).host() is .Some(_) { return .Seated { id: hit.id } }
     let (from, way) = e.ray(at)
-    if e.flat { return (s.doc.under(v2(from.x, from.y), e.size_of(4.0, from)), 0.0) }
-    if s.doc.strike(from, way) is .Some(hit) { (hit.id, from.z + way.z * hit.far) } else { (0, 0.0) }
+    let level = if e.flat { 0.0 } else { from.z + way.z * hit.far }
+    let .Some(p) = e.ground(at, level) else { return .None }
+    if s.doc.span(hit.id) is .Some(_) { .Span { id: hit.id, from: p, level } } else { .Whole { id: hit.id, from: p, level } }
 }
 
-priv fn State.seek(s: State, at: model.V2, level: f64, from: Option<model.Point>) -> Option<model.Aim> {
+priv fn State.seek(s: State, at: model.V2, level: f64, from: Option<model.V2>, start: Option<model.V2>) -> Option<model.Aim> {
     let .Some(e) = s.eye_at(at) else { return .None }
     let .Some(p) = e.ground(at, level) else { return .None }
-    let reach = e.size_of(SNAP, v3(p.x, p.y, level))
-    .Some(s.doc.aim(p, model.Seek { from, start: s.start, reach, step: step_for(reach) }))
+    let reach = e.size_of(SNAP, p.high(level))
+    .Some(s.doc.aim(p, model.Seek { from, start, reach, step: step_for(reach) }))
+}
+
+priv fn State.seat_under(s: State, at: model.V2, skip: u64) -> Option<model.Seat> {
+    let .Some(e) = s.eye_at(at) else { return .None }
+    let (from, way) = e.ray(at)
+    if !e.flat {
+        let .Some(hit) = s.doc.strike(from, way) else { return .None }
+        return s.doc.seat_at(hit, from.along(way, hit.far))
+    }
+    let p = model.V2 { x: from.x, y: from.y }
+    let best = e.size_of(SNAP, from)
+    let found: Option<model.Seat> = .None
+    for id in s.doc.around(p, best + 500.0) {
+        let .Some(span) = s.doc.span(id) else { continue }
+        let gap = p.gap(span.a, span.b) - span.half
+        if id == skip || gap >= best || span.half <= 0.0 { continue }
+        best = gap
+        found = .Some(model.Seat { host: id, side: if p.less(span.a).cross(span.dir()) >= 0.0 { 0 } else { s.doc.far_side(id) }, u: p.less(span.a).dot(span.dir()), v: 0.0 })
+    }
+    found
+}
+
+priv fn State.seated(s: State, move element: model.Element, seat: model.Seat, name: str) -> model.Element {
+    let foot = s.doc.need_of(element.kind, name) == .Some(.Foot)
+    let u = (seat.u / 50.0).round() * 50.0
+    let wide = if s.doc.span(seat.host) is .Some(span) { span.length() } else { 1.0e9 }
+    element.with(name, .Seat(model.Seat { u: std.num.clamp(u, 0.0, wide), v: if foot { 0.0 } else { (seat.v / 50.0).round() * 50.0 }, ..seat }))
 }
 
 fn State.trace(mut s: State, at: model.V2) {
     s.doc.cancel()
     s.aim_level = 0.0
-    s.aim = s.seek(at, 0.0, s.from)
+    let way = s.way()
+    if way == .Seat {
+        s.aim = .None
+        let names = s.asks({ need => need == .Foot || need == .Face })
+        if s.seat_under(at, 0) is .Some(seat) { s.doc.attempt(s.doc.add(s.seated(s.draft(), seat, names[0]))) }
+        return
+    }
+    let from: Option<model.V2> = if s.drawn.is_empty() { .None } else { .Some(s.drawn[s.drawn.len() - 1]) }
+    let start: Option<model.V2> = if s.drawn.is_empty() { .None } else { .Some(s.drawn[0]) }
+    s.aim = s.seek(at, 0.0, from, start)
     let .Some(aim) = s.aim else { return }
-    let .Some(from) = s.from else { return }
-    let way = aim.at.flat().less(from.flat())
-    if way.size() < 1.0 { return }
-    if millimetres(s.typed) is .Some(mm) {
-        aim = model.Aim { at: from.flat().along(way.unit(), mm).point(), hold: .Line, guide: .Some(from) }
+    if from is .Some(last) && start is .Some(first) {
+        if way == .Ring && s.drawn.len() > 2 && s.eye_at(at) is .Some(e) && e.shows(first.high(0.0)) is .Some(spot) && spot.less(at).size() < SNAP { aim = model.Aim { at: first, hold: .End } }
+        if millimetres(s.typed) is .Some(mm) && aim.at.less(last).size() > 1.0 { aim = model.Aim { at: last.along(aim.at.less(last).unit(), mm).round(), hold: .Line, guide: .Some(last) } }
         s.aim = .Some(aim)
     }
-    let w = model.Wall { a: from, b: aim.at, thick: s.thick, tall: s.tall }
-    if w.length() >= model.SHORTEST { s.doc.attempt(s.doc.add(w)) }
+    if s.shape(aim.at) is .Some(element) { s.doc.attempt(s.doc.add(move element)) }
+}
+
+priv fn State.shape(s: State, to: model.V2) -> Option<model.Element> {
+    match s.way() {
+        .Span => {
+            if s.drawn.is_empty() || to.less(s.drawn[s.drawn.len() - 1]).size() < model.SHORTEST { return .None }
+            let names = s.asks({ need => need == .Point })
+            .Some(s.draft().with(names[0], s.drawn[s.drawn.len() - 1].value()).with(names[1], to.value()))
+        },
+        .Ring => {
+            let ring = [p.value() for p in s.drawn]
+            if s.drawn.is_empty() || !to.near(s.drawn[0]) && !to.near(s.drawn[s.drawn.len() - 1]) { ring.push(to.value()) }
+            if ring.len() < 3 { return .None }
+            .Some(s.draft().with(s.asks({ need => need == .Ring })[0], .List(move ring)))
+        },
+        .Spot => .Some(s.draft().with(s.asks({ need => need == .Point })[0], to.value())),
+        .Seat | .Lost => .None,
+    }
 }
 
 fn State.place(mut s: State) {
+    let way = s.way()
+    if way == .Seat || way == .Spot {
+        s.doc.keep()
+        return
+    }
     let .Some(aim) = s.aim else { return }
-    if s.from is .None {
-        s.from = .Some(aim.at)
-        s.start = .Some(aim.at)
+    if s.drawn.is_empty() { s.drawn = [aim.at]; return }
+    s.typed = ""
+    if way == .Ring {
+        if aim.at.near(s.drawn[0]) { s.finish(); return }
+        s.doc.cancel()
+        if !aim.at.near(s.drawn[s.drawn.len() - 1]) { s.drawn.push(aim.at) }
         return
     }
     if !s.doc.trying() { return }
-    let closed = s.start == .Some(aim.at) || aim.hold == .End || aim.hold == .Wall
+    let closed = s.drawn[0].near(aim.at) || aim.hold == .End || aim.hold == .Body
     s.doc.keep()
-    s.typed = ""
-    s.from = if closed { .None } else { .Some(aim.at) }
-    if closed { s.start = .None }
+    if closed { s.drawn = [] } else { s.drawn = [s.drawn[0], aim.at] }
+}
+
+fn State.finish(mut s: State) {
+    if s.way() == .Ring && s.drawn.len() > 2 {
+        s.doc.cancel()
+        let last = s.drawn[s.drawn.len() - 1]
+        if s.shape(last) is .Some(element) { s.doc.apply(s.doc.add(move element)) }
+    }
+    s.abandon()
+}
+
+priv fn State.ground_step(s: State, at: model.V2, level: f64) -> Option<(model.V2, f64)> {
+    let .Some(e) = s.eye_at(at) else { return .None }
+    let .Some(p) = e.ground(at, level) else { return .None }
+    .Some((p, step_for(e.size_of(SNAP, p.high(level)))))
 }
 
 priv fn State.slide(mut s: State, at: model.V2, id: u64, from: model.V2, level: f64) {
     s.doc.cancel()
-    let .Some(e) = s.eye_at(at) else { return }
-    let .Some(p) = e.ground(at, level) else { return }
-    let .Some(w) = s.doc.wall(id) else { return }
-    let step = step_for(e.size_of(SNAP, v3(p.x, p.y, level))).to_f64()
-    let normal = w.dir().left()
-    let held = w.a.flat().dot(normal)
+    let .Some((p, step)) = s.ground_step(at, level) else { return }
+    let .Some(span) = s.doc.span(id) else { return }
+    let normal = span.dir().left()
+    let held = span.a.dot(normal)
     let by = ((held + p.less(from).dot(normal)) / step).round() * step - held
     if by.abs() >= 1.0 && s.doc.slide(id, by) is .Some(change) { s.doc.attempt(move change) }
 }
 
-priv fn State.pull(mut s: State, at: model.V2, id: u64, end: model.Point, level: f64) {
+priv fn State.carry(mut s: State, at: model.V2, id: u64, from: model.V2, level: f64) {
+    s.doc.cancel()
+    let .Some((p, step)) = s.ground_step(at, level) else { return }
+    let by = p.less(from)
+    s.doc.attempt(s.doc.shift(id, v2((by.x / step).round() * step, (by.y / step).round() * step)))
+}
+
+priv fn State.reseat(mut s: State, at: model.V2, id: u64) {
+    s.doc.cancel()
+    let element = s.doc.element(id)
+    let .Some(old) = element.host() else { return }
+    let .Some(seat) = s.seat_under(at, id) else { return }
+    for g in element.values {
+        if !(g.value is .Seat(_)) { continue }
+        s.doc.attempt(s.doc.set(id, g.name, .Seat(old)))
+        let next = s.seated(element.clone(), seat, g.name)
+        s.doc.attempt(s.doc.set(id, g.name, next.get(g.name) ?? .Seat(old)))
+        return
+    }
+}
+
+priv fn State.pull(mut s: State, at: model.V2, end: model.V2, other: Option<model.V2>, level: f64) {
     s.doc.cancel()
     s.aim_level = level
-    let .Some(w) = s.doc.wall(id) else { return }
-    s.aim = s.seek(at, level, .Some(if w.a == end { w.b } else { w.a }))
-    if s.aim is .Some(aim) && aim.at != end && s.doc.pull(end, aim.at) is .Some(change) { s.doc.attempt(move change) }
+    s.aim = s.seek(at, level, other, .None)
+    if s.aim is .Some(aim) && !aim.at.near(end) && s.doc.pull(end, aim.at) is .Some(change) { s.doc.attempt(move change) }
+}
+
+pub fn State.shortcut(s: State, piece: u64) -> str {
+    let used = "vfcn123"
+    for i in 0..=piece {
+        if i >= s.doc.code.pieces.len() { return "" }
+        let name = std.text.ascii_lower_str(s.doc.code.pieces[i].name)
+        let mine = ""
+        for at in 0..name.len() {
+            let letter = name.byte(at)
+            if mine != "" || letter < 'a' || letter > 'z' || used.contains("${name[at..at + 1]}") { continue }
+            mine = "${name[at..at + 1]}"
+        }
+        used.push(mine)
+        if i == piece { return mine }
+    }
+    ""
 }
 
 pub fn State.key(mut s: State, name: str, mods: Mods) -> bool {
@@ -147,32 +292,37 @@ pub fn State.key(mut s: State, name: str, mods: Mods) -> bool {
         }
         return true
     }
-    if s.from is .Some(_) && s.type_length(key) { return true }
+    if !s.drawn.is_empty() && s.type_length(key) { return true }
     match key {
         "escape" => s.escape(),
-        "v" => s.on(.Tool(.Select)),
-        "w" => s.on(.Tool(.Wall)),
+        "v" => { if s.tool != "" { s.on(.Tool("")) } },
         "1" => s.on(.Sight(.Plan)),
         "2" => s.on(.Sight(.Both)),
         "3" => s.on(.Sight(.Solid)),
         "f" => s.on(.Fit),
+        "c" => s.on(.Code),
         "delete" | "backspace" => s.on(.Drop),
-        _ => return false,
+        _ => {
+            for i in 0..s.doc.code.pieces.len() {
+                if key != "" && s.shortcut(i) == key { s.on(.Tool(s.doc.code.pieces[i].name.clone())); return true }
+            }
+            return false
+        },
     }
     true
 }
 
 priv fn State.type_length(mut s: State, key: str) -> bool {
-    if key == "enter" { s.place() }
+    if key == "enter" { if s.typed == "" && s.way() == .Ring { s.finish(); return true } else { s.place() } }
     else if key == "backspace" && !s.typed.is_empty() { s.typed = "${s.typed[0..s.typed.len() - 1]}" }
     else if key.len() == 1 && (key.byte(0) >= '0' && key.byte(0) <= '9' || key == "." || key == ",") { s.typed.push(key) }
     else { return false }
-    if s.from is .Some(_) { s.trace(s.pointer) }
+    if !s.drawn.is_empty() { s.trace(s.pointer) }
     true
 }
 
 priv fn State.escape(mut s: State) {
-    if s.typing is .Some(_) || s.doc.trying() || s.from is .Some(_) { s.abandon() }
-    else if s.tool == .Wall { s.on(.Tool(.Select)) }
+    if s.typing != "" || !s.drawn.is_empty() { s.abandon() }
+    else if s.tool != "" { s.on(.Tool("")) }
     else { s.picked = 0 }
 }
