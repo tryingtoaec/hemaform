@@ -2,8 +2,12 @@ namespace model
 
 priv const STEPS: u64 = 400000
 priv const CELLS: u64 = 20000
-priv const NO_COLOR: u32 = 0
+pub const NO_MATERIAL: u64 = 18446744073709551615
+priv const BARE: Paint = Paint { color: 0, material: NO_MATERIAL }
 pub const PLASTER: u32 = 0xF2EEE4FF
+
+@derive(Copy, Eq)
+pub struct Paint { pub color: u32, pub material: u64 }
 
 @derive(Copy)
 pub struct Seat { pub host: u64, pub side: u64, pub u: f64, pub v: f64 }
@@ -19,6 +23,7 @@ pub enum Value {
     Flag(bool),
     Text(str),
     Color(u32),
+    Material(str),
     Point(V3),
     List(Vec<Value>),
     Band { ring: Vec<V2>, at: V2, dir: V2 },
@@ -33,8 +38,14 @@ pub struct Element { pub kind: str, pub values: Vec<Given> }
 
 pub struct Placed { pub id: u64, pub element: Element }
 
+@derive(Copy)
+pub struct Extra { pub body: u64, pub material: u64, pub amount: f64 }
+
 pub struct Made {
     pub solid: Solid = Solid {},
+    pub shell: Vec<Body> = [],
+    pub extras: Vec<Extra> = [],
+    pub whole: Vec<f64> = [],
     pub open: Vec<Cell> = [],
     pub band: f64 = 0.0,
     pub fault: Option<Fault> = .None,
@@ -48,6 +59,8 @@ priv struct Run {
     names: Vec<Given> = [],
     base: u64 = 0,
     solid: Solid = Solid {},
+    extras: Vec<Extra> = [],
+    detailed: bool = false,
     open: Vec<Cell> = [],
     band: f64 = 0.0,
     steps: u64 = 0,
@@ -65,18 +78,18 @@ fn seat_frame(d: Doc, seat: Seat) -> Option<(Frame, f64)> {
     let deep: f64 = 0.0
     let inward = side.out.times(-1.0)
     let probe = at.along(up, 1.0)
-    for body in made.solid.bodies {
+    for body in (if made.shell.is_empty() { made.solid.bodies.view_of() } else { made.shell.view_of() }) {
         for c in body.cells { if c.struck(probe, inward) is .Some(found) && found.1 > deep && found.0 < 1.0 { deep = found.1 } }
     }
     .Some((Frame { at, x: up.cross(side.out), y: up, z: side.out }, deep))
 }
 
-pub fn evaluate(d: Doc, id: u64) -> Made {
-    let r = Run { id, frame: Frame.world() }
+pub fn evaluate(d: Doc, id: u64, detailed: bool) -> Made {
+    let r = Run { id, frame: Frame.world(), detailed }
     let fault: Option<Fault> = .None
     try { play(d, mut r, id)? } catch { Fault { line, text } => { fault = .Some(Fault { line, text }) } }
-    let Run { solid, open, band, .. } = move r
-    let made = Made { solid: move solid, open: move open, band, fault: move fault }
+    let Run { solid, extras, open, band, .. } = move r
+    let made = Made { solid: move solid, extras: move extras, open: move open, band, fault: move fault }
     bound(mut made)
     move made
 }
@@ -158,37 +171,69 @@ priv fn statement(d: Doc, mut r: Run, code: Code, node: u64) fails { Fault } {
         },
         .Add { solid, color } => {
             let made = solid_of(eval(d, mut r, code, solid)?, line)?
-            let tone = NO_COLOR
-            if color is .Some(at) { tone = match eval(d, mut r, code, at)? { .Color(c) => c, _ => fail Fault { line, text: "in needs a colour, like #d8c7a3" } } }
-            join(mut r.solid, move made, tone)
+            let paint = if color is .Some(at) { paint_of(d, eval(d, mut r, code, at)?, line)? } else { BARE }
+            join(mut r.solid, move made, paint)
         },
         .Cut(solid) => {
             let tool = cells_of(solid_of(eval(d, mut r, code, solid)?, line)?)
             for body in mut r.solid.bodies { body.cells = without(body.cells, tool) }
+        },
+        .Along { from, to, body } => {
+            let a = eval(d, mut r, code, from)?
+            let b = eval(d, mut r, code, to)?
+            let .Point(p) = a else { fail Fault { line, text: "along goes from one point to another" } }
+            let .Point(q) = b else { fail Fault { line, text: "along goes from one point to another" } }
+            let outer = r.frame
+            r.frame = outer.along(p, q)
+            statements(d, mut r, code, body)?
+            r.frame = outer
+        },
+        .Use { amount, material } => {
+            let much = number(d, mut r, code, amount)?
+            let paint = paint_of(d, eval(d, mut r, code, material)?, line)?
+            if paint.material == NO_MATERIAL { fail Fault { line, text: "use needs a material, not a colour" } }
+            r.extras.push(Extra { body: r.solid.bodies.len(), material: paint.material, amount: much })
         },
         .Open(solid) => r.open.append_move(cells_of(solid_of(eval(d, mut r, code, solid)?, line)?)),
         .Call { name, .. } => {
             let made = eval(d, mut r, code, node)?
             if r.placing { return }
             if d.code.piece(name) is .None { fail Fault { line, text: "$name gives a value: use it with add, cut or let" } }
-            join(mut r.solid, solid_of(move made, line)?, NO_COLOR)
+            join(mut r.solid, solid_of(move made, line)?, BARE)
         },
         _ => fail Fault { line, text: "this line does nothing" },
     }
 }
 
-priv fn join(mut into: Solid, move more: Solid, color: u32) {
+priv fn paint_of(d: Doc, move v: Value, line: u32) -> Paint fails { Fault } {
+    match move v {
+        .Color(color) => Paint { color, material: NO_MATERIAL },
+        .Material(name) => {
+            let .Some(at) = d.code.material(name) else { fail Fault { line, text: "there is no material called $name" } }
+            Paint { color: d.code.materials[at].color, material: at }
+        },
+        _ => fail Fault { line, text: "this needs a material or a colour, like #d8c7a3" },
+    }
+}
+
+priv fn join(mut into: Solid, move more: Solid, paint: Paint) {
     let Solid { bodies, sides } = move more
     for body in move bodies {
-        let tone = if body.color == NO_COLOR { color } else { body.color }
-        into.bodies.push(Body { cells: body.cells.clone(), color: tone })
+        let Body { cells, color, material } = move body
+        let own = Paint { color, material }
+        let used = if own == BARE { paint } else { own }
+        into.bodies.push(Body { cells: move cells, color: used.color, material: used.material })
     }
     into.sides.append_move(move sides)
 }
 
 priv fn cells_of(move s: Solid) -> Vec<Cell> {
     let out: Vec<Cell> = []
-    for body in s.bodies { out.append_move(body.cells.clone()) }
+    let Solid { bodies, .. } = move s
+    for body in move bodies {
+        let Body { cells, .. } = move body
+        out.append_move(move cells)
+    }
     move out
 }
 
@@ -197,7 +242,7 @@ priv fn solid_of(move v: Value, line: u32) -> Solid fails { Fault } {
         .Solid(s) => s,
         .List(items) => {
             let all = Solid {}
-            for item in items { join(mut all, solid_of(item.clone(), line)?, NO_COLOR) }
+            for item in items { join(mut all, solid_of(item.clone(), line)?, BARE) }
             all
         },
         _ => fail Fault { line, text: "this needs a solid: prism, box or another piece" },
@@ -222,8 +267,10 @@ priv fn eval(d: Doc, mut r: Run, code: Code, node: u64) -> Value fails { Fault }
         .Flag(on) => .Flag(on),
         .Element(id) => .Element(id),
         .Name(name) => {
-            let .Some(at) = place_of(r, name) else { fail Fault { line, text: "there is no $name here" } }
-            r.names[at].value.clone()
+            if place_of(r, name) is .Some(at) { return r.names[at].value.clone() }
+            if name == "detailed" { return .Flag(r.detailed) }
+            if d.code.material(name) is .Some(_) { return .Material(name.clone()) }
+            fail Fault { line, text: "there is no $name here" }
         },
         .Tuple(nodes) => {
             let n = numbers(d, mut r, code, nodes)?
@@ -317,7 +364,7 @@ priv fn combined(op: Op, move a: Value, move b: Value, line: u32) -> Value fails
     if (a is .Solid(_) || a is .List(_)) && (b is .Solid(_) || b is .List(_)) {
         let left = solid_of(move a, line)?
         let right = solid_of(move b, line)?
-        if op == .Add { join(mut left, move right, NO_COLOR); return .Solid(move left) }
+        if op == .Add { join(mut left, move right, BARE); return .Solid(move left) }
         if op == .Less || op == .Times {
             let tool = cells_of(move right)
             for body in mut left.bodies { body.cells = if op == .Less { without(body.cells, tool) } else { shared(body.cells, tool) } }
@@ -368,6 +415,7 @@ priv fn fits(need: Need, v: Value) -> bool {
         .Flag => v is .Flag(_),
         .Text => v is .Text(_),
         .Color => v is .Color(_),
+        .Material => v is .Material(_) || v is .Color(_),
     }
 }
 
@@ -410,7 +458,35 @@ priv fn extruded(mut r: Run, shape: Value, low: f64, high: f64, line: u32) -> Va
             out: r.frame.turned(V3 { x: way.y * flip, y: -way.x * flip, z: 0.0 }),
         })
     }
-    .Solid(Solid { bodies: [Body { cells: move cells, color: NO_COLOR }], sides: move sides })
+    .Solid(Solid { bodies: [Body { cells: move cells, color: 0, material: NO_MATERIAL }], sides: move sides })
+}
+
+priv fn round_ring(sides: u64, radius: f64) -> Vec<V2> {
+    let step = 6.283185307179586 / sides.to_f64()
+    let same_area = radius * (step / step.sin()).sqrt()
+    [V2 { x: same_area * (i.to_f64() * step).cos(), y: same_area * (i.to_f64() * step).sin() } for i in 0..sides]
+}
+
+priv fn rod(mut r: Run, stops: Vec<Value>, wide: f64, line: u32) -> Value fails { Fault } {
+    let cells: Vec<Cell> = []
+    for i in 1..stops.len() {
+        let .Point(p) = stops[i - 1] else { fail Fault { line, text: "a rod goes through points" } }
+        let .Point(q) = stops[i] else { fail Fault { line, text: "a rod goes through points" } }
+        let along = r.frame.along(p, q)
+        cells.append_move(prism(round_ring(6, wide * 0.5), 0.0, q.along(p, -1.0).size(), Frame { at: along.at, x: along.y, y: along.z, z: along.x }))
+    }
+    r.cells += cells.len()
+    if r.cells > CELLS { fail Fault { line, text: "this makes too many solids" } }
+    .Solid(Solid { bodies: [Body { cells: move cells, color: 0, material: NO_MATERIAL }] })
+}
+
+priv fn leads(d: Doc, id: u64, p: V2) -> bool {
+    if id == 0 { return true }
+    for other in d.around(p, 1.0) {
+        if other >= id || d.element(other).kind != d.element(id).kind || !d.levels_meet(id, other) { continue }
+        for q in d.handles(other) { if q.near(p) { return false } }
+    }
+    true
 }
 
 priv fn inset(ring: Vec<V2>, by: f64) -> Vec<V2> {
@@ -445,8 +521,7 @@ priv fn built_in(d: Doc, mut r: Run, name: str, v: Vec<Value>, line: u32) -> Val
         "rect" if plain && n.len() == 4 => ring_value([V2 { x: n[0], y: n[1] }, V2 { x: n[0] + n[2], y: n[1] }, V2 { x: n[0] + n[2], y: n[1] + n[3] }, V2 { x: n[0], y: n[1] + n[3] }]),
         "circle" if plain && n.len() == 3 => {
             let ring: Vec<V2> = []
-            for i in 0u64..24 { let turn = i.to_f64() * 0.2617993877991494; ring.push(V2 { x: n[0] + n[2] * turn.cos(), y: n[1] + n[2] * turn.sin() }) }
-            ring_value(ring)
+            ring_value([V2 { x: n[0] + p.x, y: n[1] + p.y } for p in round_ring(24, n[2])])
         },
         "box" if plain && n.len() == 6 => extruded(mut r, ring_value([V2 { x: n[0], y: n[1] }, V2 { x: n[0] + n[3], y: n[1] }, V2 { x: n[0] + n[3], y: n[1] + n[4] }, V2 { x: n[0], y: n[1] + n[4] }]), n[2], n[2] + n[5], line)?,
         "inset" if v.len() == 2 && n.len() == 1 => ring_value(inset(outline(v[0], line)?, n[0])),
@@ -458,6 +533,12 @@ priv fn built_in(d: Doc, mut r: Run, name: str, v: Vec<Value>, line: u32) -> Val
             r.band = n[0]
             band(d, r.id, V2 { x: a.x, y: a.y }, V2 { x: b.x, y: b.y }, n[0])
         },
+        "rod" if v.len() == 2 && n.len() == 1 => {
+            let .List(stops) = v[0] else { fail Fault { line, text: wrong } }
+            rod(mut r, stops, n[0], line)?
+        },
+        "rod" if v.len() == 3 && n.len() == 1 => rod(mut r, [v[0].clone(), v[1].clone()], n[0], line)?,
+        "first" if v.len() == 1 => match v[0] { .Point(p) => .Flag(leads(d, r.id, p.flat())), _ => fail Fault { line, text: wrong } },
         "length" if v.len() == 1 => match v[0] { .Point(p) => .Number(p.size()), _ => fail Fault { line, text: wrong } },
         "unit" if v.len() == 1 => match v[0] { .Point(p) => .Point(p.unit()), _ => fail Fault { line, text: wrong } },
         "count" if v.len() == 1 => match v[0] { .List(items) => .Number(items.len().to_f64()), _ => fail Fault { line, text: wrong } },
@@ -483,16 +564,16 @@ priv fn built_in(d: Doc, mut r: Run, name: str, v: Vec<Value>, line: u32) -> Val
             .Solid(move s)
         },
         "paint" if v.len() == 2 => {
-            let .Color(tone) = v[1] else { fail Fault { line, text: wrong } }
+            let paint = paint_of(d, v[1].clone(), line)?
             let s = solid_of(v[0].clone(), line)?
-            for body in mut s.bodies { body.color = tone }
+            for body in mut s.bodies { body.color = paint.color; body.material = paint.material }
             .Solid(move s)
         },
         "face" if v.len() == 4 && n.len() == 3 => {
             let .Element(host) = v[0] else { fail Fault { line, text: wrong } }
             .Seat(Seat { host, side: std.f64.max(n[0], 0.0).to_u64(), u: n[1], v: n[2] })
         },
-        "min" | "max" | "abs" | "floor" | "ceil" | "round" | "sqrt" | "sin" | "cos" | "tan" | "rect" | "circle" | "box" | "inset" | "prism" | "band" | "length" | "unit" | "count" | "move" | "turn" | "trim" | "paint" | "face" => fail Fault { line, text: wrong },
+        "min" | "max" | "abs" | "floor" | "ceil" | "round" | "sqrt" | "sin" | "cos" | "tan" | "rect" | "circle" | "box" | "inset" | "prism" | "band" | "rod" | "first" | "length" | "unit" | "count" | "move" | "turn" | "trim" | "paint" | "face" => fail Fault { line, text: wrong },
         _ => fail Fault { line, text: "there is no piece or function called $name" },
     }
 }
@@ -504,7 +585,7 @@ priv fn kept_under(cells: Vec<Cell>, by: Plane) -> Vec<Cell> {
 }
 
 priv fn moved_solid(move s: Solid, from: Frame, to: Frame) -> Solid {
-    Solid { bodies: [Body { cells: carried(b.cells, from, to), color: b.color } for b in s.bodies], sides: [] }
+    Solid { bodies: [Body { cells: carried(b.cells, from, to), color: b.color, material: b.material } for b in s.bodies], sides: [] }
 }
 
 fn play_main(d: Doc, code: Code) -> Vec<Placed> fails { Fault } {
