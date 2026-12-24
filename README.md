@@ -32,6 +32,7 @@ Sizes are millimetres; `2.7m` and `15cm` also work. Inside a piece placed on ano
 - `+`, `-` and `*` join, subtract and intersect solids. `move(solid, (x, y, z))`, `turn(solid, degrees, (x, y))`, `trim(solid, point, direction)` keeps what is behind a plane, `paint(solid, material)`.
 - `along a to b { }` works from `a`: inside it x runs towards `b`, y to its left and z up.
 - `let`, `name = value`, `for i in 0..5 step 2 { }`, `if`, `else`, `and`, `or`, `not`, and any other piece by its name.
+- `move` and `turn` also take an outline, `inset` works on any shape, and `low(outline)` and `high(outline)` give its corners. A `ring` is a list of points, so `for p in edge` goes through it.
 - `min max abs floor ceil round sqrt sin cos tan length unit count`. Angles are degrees. A point has `.x .y .z`; a list is read with `[i]`.
 - `first(point)` is true for one of the pieces of this kind that meet there, so a shared column is built once.
 
@@ -45,11 +46,11 @@ material concrete = #b9b5aa90
 material steel = #4a5058 by weight 7850
 ```
 
-A material is measured by `volume` unless it says `piece`, `area` or `weight` with its kilograms in a cubic metre. Eight digits in a colour make it see-through. Quantities come from the solids, after openings are taken out. `use 0.02 of mortar` counts what is not drawn, with the last solid added.
+A material is measured by `volume` unless it says `piece`, `area` or `weight` with its kilograms in a cubic metre. A colour has six digits; eight make it see-through. Quantities come from the solids, after openings are taken out; each `add` or `prism` is one piece, even when it is cut. `use 0.02 of mortar` counts what is not drawn, with the last solid added.
 
 `detailed` is true when someone looks inside a piece and when quantities are counted. A piece draws one block while it is false and everything it is made of when it is true.
 
-`hema FILE` reads a building and prints each piece, its size, every mistake with its line, and the quantities.
+`hema FILE` reads a building and prints each piece, its size, every mistake with its line, and what each one and all of them take to build.
 
 ## Parts
 
