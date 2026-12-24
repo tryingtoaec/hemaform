@@ -20,6 +20,7 @@ The first release, for Linux on x86-64.
 - Moving an exterior wall takes the slabs and roofs that end on it, on the same storey, keeping the roof's pitch and overhang. Furniture standing against a moved wall goes with it, and furniture in its way is pushed clear. When a wall above or below lines up with it, one click moves that one too.
 - Stretch (Shift+M): box one side of the building in plan, then drag it or type a distance, on this level or all levels. Walls, slabs and roofs that cross the box stretch; openings, stairs and furniture keep their size. `stretch` does the same in programs.
 - A new level over closed walls, from Add level or the stair tool, gets its floor slab between the storeys, with the stairwell open.
+- Copy floor up fills the empty storey above, such as the one the stair tool made, instead of pushing it higher.
 - A pitched roof picked on wall centrelines or room faces starts at the outer faces, and walls that reach into the roof are cut under it. Changing the eaves moves the roof edge and keeps it on the walls.
 - The facade finish runs past upper floor edges in 3D, elevation and section; only open slab edges keep their trim. Skirting stays inside rooms. Downpipes follow the walls down to the ground.
 - Edit in plan, section, elevation or 3D: drag handles, push and pull faces, type exact lengths, or type commands in English or Spanish.
