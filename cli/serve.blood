@@ -2,6 +2,9 @@ namespace cli
 
 priv const LARGEST: u64 = 67108864
 priv const WORKERS: u64 = 24
+priv const PATIENCE: u64 = 1800000000000
+
+pub struct Desk { pub file: str, pub pages: str, pub agent: str }
 
 priv struct Request { verb: str, path: str, since: str, host: str, origin: str, body: str }
 
@@ -57,7 +60,29 @@ priv fn stamp(text: str) -> str { "${std.hash.wyhash(std.bytes.of_str(text).view
 
 priv fn local(name: str) -> bool { name.starts_with("127.0.0.1:") || name.starts_with("localhost:") }
 
-priv fn reply(client: std.os.Fd, r: Request, file: str, pages: str) needs { std.sys.Net, std.sys.Fs } {
+priv fn errand(desk: Desk, asked: str, checker: str) -> str {
+    """
+    A building is written in ${desk.file}, and a person is watching it change in Hemaform, a building modeller. ${std.path.join(desk.pages, "guide.md")} teaches the language it is written in.
+    Do what the person asks by changing that file and no other, with small edits and never by writing it whole: the person may be drawing at the same time. Leave a new placement without @number and it gets one. `$checker FILE` says whether the file is right, what every piece measures and what it takes to build; try difficult things in a copy first.
+    Finish when it checks without new warnings. Then answer in the language of the person, in one or two short plain sentences without file names or code.
+
+    $asked
+    """
+}
+
+priv fn ask(client: std.os.Fd, desk: Desk, asked: str) needs { std.sys.Net, std.sys.Process } {
+    let checker = std.sys.Process.self_path() catch { _ => "hema" }
+    let cmd = std.sys.command("sh")
+    for a in ["-c", "exec ${desk.agent} \"$$1\"", "sh", errand(desk, asked, checker)] { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, std.path.parent(desk.file) ?? ".")
+    cmd.timeout_ns = PATIENCE
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => { answer(client, "502 No Agent", "text/plain", []); return } }
+    let good = out.status is .Code { code: 0 }
+    answer(client, if good { "200 OK" } else { "502 No Agent" }, "text/plain; charset=utf-8", std.bytes.of_str(if good { out.stdout.trim() } else { out.stderr.trim() }).view_of())
+}
+
+priv fn reply(client: std.os.Fd, r: Request, desk: Desk) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
+    let file = desk.file
     if !local(r.host) || r.origin != "" && r.origin != "http://${r.host}" { answer(client, "403 Forbidden", "text/plain", []); return }
     if r.path == "/file" {
         let text = std.sys.Fs.read_text(file) catch { _ => "" }
@@ -71,41 +96,46 @@ priv fn reply(client: std.os.Fd, r: Request, file: str, pages: str) needs { std.
         answer(client, "200 OK", "text/plain", std.bytes.of_str(stamp(r.body)).view_of())
         return
     }
+    if r.path == "/ask" && desk.agent != "" {
+        if r.verb == "GET" { answer(client, "200 OK", "text/plain", []) } else { ask(client, desk, r.body) }
+        return
+    }
     let (name, kind) = match r.path {
         "/" => ("index.html", "text/html; charset=utf-8"),
         "/boot.js" => ("boot.js", "text/javascript"),
         "/hemaform.wasm.deflate" => ("hemaform.wasm.deflate", "application/octet-stream"),
         _ => { answer(client, "404 Not Found", "text/plain", []); return },
     }
-    let page = std.sys.Fs.read(std.path.join(pages, name)) catch { std.sys.IoError { .. } => { answer(client, "404 Not Found", "text/plain", []); return } }
+    let page = std.sys.Fs.read(std.path.join(desk.pages, name)) catch { std.sys.IoError { .. } => { answer(client, "404 Not Found", "text/plain", []); return } }
     answer(client, "200 OK", kind, page.view_of())
 }
 
-priv fn attend(move client: std.os.Fd, file: str, pages: str) needs { std.sys.Net, std.sys.Fs } {
-    if received(client) is .Some(r) { reply(client, r, file, pages) }
+priv fn attend(move client: std.os.Fd, desk: Desk) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
+    if received(client) is .Some(r) { reply(client, r, desk) }
     std.sys.Net.close_quiet(move client)
 }
 
-pub fn serve(file: str, pages: str, port: u16) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn serve(desk: Desk, port: u16) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let file = desk.file
     if !std.sys.Fs.exists(file)? { std.sys.write_text(file, model.Doc.new(model.LIBRARY).save())? }
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Stdio.write_out(std.bytes.of_str("$file is open at http://127.0.0.1:$port/\n").view_of())?
-    crew(WORKERS, listener, file, pages)
+    crew(WORKERS, listener, desk)
 }
 
-priv fn crew(more: u64, listener: std.os.Fd, file: str, pages: str) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
+priv fn crew(more: u64, listener: std.os.Fd, desk: Desk) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     if more == 0 { return }
     scope {
-        let one = fork { work(listener, file, pages) }
-        crew(more - 1, listener, file, pages)
+        let one = fork { work(listener, desk) }
+        crew(more - 1, listener, desk)
         std.tasks.Task.join_ok(move one)
     }
 }
 
-priv fn work(listener: std.os.Fd, file: str, pages: str) needs { std.sys.Net, std.sys.Fs } {
+priv fn work(listener: std.os.Fd, desk: Desk) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
     loop {
         let client = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
-        attend(move client, file, pages)
+        attend(move client, desk)
     }
 }
