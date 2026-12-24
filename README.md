@@ -26,7 +26,7 @@ A piece asks for places and has sizes. What it asks for decides how it is drawn:
 
 Sizes are millimetres; `2.7m` and `15cm` also work. Inside a piece placed on another, x runs along it, y goes up, z comes out, and `deep` is how thick it is there.
 
-- `add SOLID in MATERIAL` puts material in, `cut SOLID` takes it from this piece, `open SOLID` takes it from the piece it stands on.
+- `add SOLID in MATERIAL` puts material in, `cut SOLID` takes it from this piece, `open SOLID` takes it from the piece it stands on, or from every piece it goes through when it stands on none.
 - Outlines: `rect(x, y, wide, tall)`, `circle(x, y, radius)`, `inset(outline, by)`, `band(a, b, wide)`, or a list of points. A band is a line with a width that joins its neighbours.
 - Solids: `prism(outline, from, to)` stands an outline up between two heights. `box(x, y, z, wide, deep, high)`. `rod(a, b, wide)` or `rod([a, b, c], wide)` is a round bar through points.
 - `+`, `-` and `*` join, subtract and intersect solids. `move(solid, (x, y, z))`, `turn(solid, degrees, (x, y))`, `trim(solid, point, direction)` keeps what is behind a plane, `paint(solid, material)`.
@@ -34,9 +34,10 @@ Sizes are millimetres; `2.7m` and `15cm` also work. Inside a piece placed on ano
 - `let`, `name = value`, `for i in 0..5 step 2 { }`, `if`, `else`, `and`, `or`, `not`, and any other piece by its name.
 - `move` and `turn` also take an outline, `inset` works on any shape, and `low(outline)` and `high(outline)` give its corners. A `ring` is a list of points, so `for p in edge` goes through it.
 - `min max abs floor ceil round sqrt sin cos tan length unit count`. Angles are degrees. A point has `.x .y .z`; a list is read with `[i]`.
+- `check CONDITION, "text"` warns when it is false. `guard SOLID, "text"` warns when an opening cuts into it. Text and numbers join with `+`.
 - `first(point)` is true for one of the pieces of this kind that meet there, so a shared column is built once.
 
-A line outside a piece places it, and `wall@12(...)` gives it a number others can stand on: `window(on: face(@12, 0, 1500, 0))` is on side 0, 1500 along and 0 up. The saved file is this same text.
+A line outside a piece places it, and `wall@12(...)` gives it a number others can stand on: `window(on: face(@12, 0, 1500, 0))` is on side 0, 1500 along and 0 up. Any piece that stands on the ground takes `level: 2900` to stand higher. The saved file is this same text.
 
 ## Materials and quantities
 
@@ -50,7 +51,7 @@ A material is measured by `volume` unless it says `piece`, `area` or `weight` wi
 
 `detailed` is true when someone looks inside a piece and when quantities are counted. A piece draws one block while it is false and everything it is made of when it is true.
 
-`hema FILE` reads a building and prints each piece, its size, every mistake with its line, and what each one and all of them take to build.
+`hema FILE` reads a building and prints each piece, its size, every mistake with its line, and what each one and all of them take to build. `hema open FILE` opens it in the browser and follows it: what an agent writes in the file appears in the drawing, and what a person draws is written to the file.
 
 ## Parts
 
