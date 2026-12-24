@@ -4,6 +4,7 @@ priv const PHOTO_EYE_CLEARANCE: i64 = 300
 priv const PHOTO_DIRECT_US: u64 = 15000
 priv const PHOTO_SETTLE_TICKS: u64 = 6
 priv const PHOTO_SETTLE_NS: u64 = 120000000
+priv const PHOTO_RETRY_NS: u64 = 15000000000
 priv const PHOTO_REST_TICKS: u64 = 12
 priv const PHOTO_REST_SAMPLES: u64 = 4
 priv const PHOTO_STILL_MS: f32 = 45.0
@@ -81,6 +82,9 @@ priv struct PhotoCache {
     shown: u64 = 0,
     queued_epoch: u64 = 0,
     moved_at: u64 = 0,
+    judged_at: u64 = 0,
+    missing_since: u64 = 0,
+    full_pixels: u64 = 0,
 }
 
 priv struct PhotoSlot {
@@ -285,6 +289,24 @@ priv fn photo_arrive(mut s: Studio, mut cache: PhotoCache, ready: std.sync.Chann
     true
 }
 
+priv fn photo_missing(s: Studio, cache: PhotoCache) -> bool {
+    let measured = s.chrome.look.quality == .Auto && (s.chrome.look.measured == .Software || s.chrome.look.measured == .Light)
+    measured || cache.asked && !cache.warming && cache.gpu is .None && quality_traces(quality(s))
+}
+
+priv fn photo_recover(mut s: Studio, mut cache: PhotoCache) needs { std.sys.Clock } {
+    if !photo_missing(s, cache) { cache.missing_since = 0; return }
+    let now = std.sys.Clock.now()
+    if cache.missing_since == 0 { cache.missing_since = now; return }
+    if now - cache.missing_since < PHOTO_RETRY_NS { return }
+    cache.missing_since = 0
+    cache.asked = false
+    if s.chrome.look.quality == .Auto {
+        s.chrome.look.measured = .Full
+        s.chrome.look.judged = false
+    }
+}
+
 priv fn photo_retire(mut cache: PhotoCache, move tracer: trace.Tracer) needs { trace.Gpu } {
     if cache.building { cache.retiring = .Some(move tracer) } else { tracer.close() }
 }
@@ -310,6 +332,7 @@ priv fn photo_trace(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache,
     tracer.settle(calm)
     tracer.veil(cache.veil.u, cache.veil.v, cache.veil.radius, cache.veil.cut)
     tracer.clip(clip)
+    tracer.screen(s.photo.green)
     let live = cache.alone && !s.photo.image.is_none()
     let direct = !live || restart && tracer.spent() <= PHOTO_DIRECT_US
     if !direct && tracer.busy() {
@@ -344,7 +367,7 @@ priv fn photo_trace(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache,
     s.photo.traced_us = tracer_us
     cache.drew = cache.seat
     let took = (std.sys.Clock.now() - started).to_f32() * 0.000001
-    quality_note(mut s, mut cache, std.num.max(took, tracer_us.to_f32() * 0.001), samples)
+    quality_note(mut s, mut cache, std.num.max(took, tracer_us.to_f32() * 0.001), samples, width * height)
     s.photo.refining = queued || cache.traced < quality_samples(quality(s))
     let grainy = live && cache.rested >= PHOTO_REST_TICKS && cache.traced <= PHOTO_REST_SAMPLES
     if !grainy && move shown is .Some(rgba) {
@@ -514,7 +537,43 @@ priv fn photo_show(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, 
     if s.photo.image.is_none() { photo_fail(mut s, "Cannot upload preview") }
 }
 
+priv fn photo_greenery(surface: hemaform.Finish) -> bool { surface == .Foliage || surface == .Bark || surface == .Birchbark }
+
+priv fn photo_screen(s: Studio, tree: hemaform.RayIndex, scene: hemaform.RenderScene) -> f32 {
+    if s.photo.nav.pose is .None || s.photo.nav.walk || s.photo.nav.parallel { return 0.0 }
+    let .Some((low, high)) = photo_bounds(s, []) else { return 0.0 }
+    let eye = hemaform.R3 { x: scene.eye.x.to_f32(), y: scene.eye.y.to_f32(), z: scene.eye.z.to_f32() }
+    let dx = eye.x - std.num.clamp(eye.x, low.x.to_f32(), high.x.to_f32())
+    let dy = eye.y - std.num.clamp(eye.y, low.y.to_f32(), high.y.to_f32())
+    let dz = eye.z - std.num.clamp(eye.z, low.z.to_f32(), high.z.to_f32())
+    let near = (dx * dx + dy * dy + dz * dz).sqrt()
+    if near <= 0.0 { return 0.0 }
+    let blocked: u64 = 0
+    for i in 0..9u64 {
+        let fx = 0.2 + 0.3 * (i % 3).to_f32()
+        let fy = 0.2 + 0.3 * (i / 3).to_f32()
+        let x = low.x.to_f32() + (high.x - low.x).to_f32() * fx - eye.x
+        let y = low.y.to_f32() + (high.y - low.y).to_f32() * fy - eye.y
+        let z = low.z.to_f32() + (high.z - low.z).to_f32() * 0.35 - eye.z
+        let want = (x * x + y * y + z * z).sqrt()
+        let toward = hemaform.R3 { x: x / want, y: y / want, z: z / want }
+        if hemaform.view_past(tree, eye, toward, .None, 0.0) is .Some((travelled, _, hit)) && photo_greenery(hit.surface) && travelled < want - 500.0 { blocked += 1 }
+    }
+    if blocked >= 3 { near } else { 0.0 }
+}
+
 priv fn photo_picked(s: Studio, tree: hemaform.RayIndex, scene: hemaform.RenderScene, width: u64, height: u64, point: ui.canvas.Pt) -> u64 fails { std.Malformed } {
+    if s.photo.green > 0.0 {
+        let camera = hemaform.view_rig(scene, width)?
+        let (origin, dir) = camera.ray(width.to_f32(), height.to_f32(), point.x * width.to_f32(), point.y * height.to_f32())
+        let from: f32 = 0.0
+        for _ in 0..32u64 {
+            let .Some((travelled, _, hit)) = hemaform.view_past(tree, origin, dir, sculpt_cut(s), from) else { return 0 }
+            if !photo_greenery(hit.surface) || travelled >= s.photo.green { return hit.host }
+            from = travelled
+        }
+        return 0
+    }
     if stage_pick(s, tree, scene, width, height, point) is .Some(found) { found } else { hemaform.pick_view(tree, scene, width, height, point.x * width.to_f32(), point.y * height.to_f32())? }
 }
 
@@ -855,6 +914,7 @@ priv fn photo_index(mut s: Studio, mut cache: PhotoCache, scene: hemaform.Render
 priv fn refresh_photo(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, size: ui.Size) needs { ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, trace.Gpu } {
     let tick = std.mem.replace(mut s.photo.tick, false)
     canvas_settle(mut s, size)
+    photo_recover(mut s, mut cache)
     s.photo.lost = cache.asked && !cache.warming && cache.gpu is .None
     photo_prune(s, mut window, mut cache)
     let solid: Vec<u64> = []
@@ -920,6 +980,8 @@ priv fn photo_pane(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, 
     if s.photo.failed { s.photo.refining = false; return }
     if w < 1.0 || h < 1.0 { return }
     let (width, height) = quality_extent(quality(s), !(cache.gpu is .None), cache.rested >= PHOTO_REST_TICKS, w * density, h * density)
+    let (full_width, full_height) = quality_extent(.Full, true, false, w * density, h * density)
+    cache.full_pixels = full_width * full_height
     let reload = cache.scene is .None || (s.photo.image.is_none() && cache.key != PhotoKey {} && cache.lighting != .Some(cache.seat))
     let rebuild = reload || cache.tree is .None || cache.built_epoch != s.doc.epoch || cache.built_roofs != s.cam.roofs || cache.built_veil != pane_veil(s, s.panes.focus)
     if !rebuild && cache.key == photo_key(s, width, height) && s.photo.pick is .None && s.photo.peek is .None && !(tick && s.photo.refining) { return }
@@ -978,6 +1040,7 @@ priv fn photo_pane(mut s: Studio, mut window: ui.Window, mut cache: PhotoCache, 
         eye: scene.eye, target: scene.target, sun: scene.sun, lens: scene.lens,
         finishes: [], site: [], rails: [], parallel: scene.parallel, tilt: scene.tilt,
     })
+    s.photo.green = if cache.tree is .Some(tree) { photo_screen(s, tree, scene) } else { 0.0 }
     try {
         if cache.tree is .Some(tree) { photo_select(mut s, tree, scene, width, height)? }
         cache.veil = if cache.tree is .Some(tree) { see_veil(mut s, s.panes.focus, tree, scene, width, height, ui.Size { w, h })? } else { Veil {} }

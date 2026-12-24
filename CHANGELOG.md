@@ -35,6 +35,8 @@ The first release, for Linux on x86-64.
 - Orbit and pan without resetting the lighting at each mouse move. The middle-button pan with Shift follows the surface under the cursor.
 - Check balcony landings and edge protection before flagging upper doors. Interior glazing no longer counts as daylight by default.
 - Balanced 3D sharpens when the camera stops. You can keep navigating while the view changes.
+- A busy graphics card drops Auto quality to Balanced, never to the fast preview, and Studio goes back to Full or reopens a lost card by itself.
+- Orbiting no longer carries the camera through walls, planting that would hide the building after an orbit is seen through, and site hedges are leafy mounds instead of boxes.
 - Shaded, Hidden line, X-ray and Wireframe are working views: neutral light on the light or dark theme background, soft shadows and ambient occlusion, heavier silhouettes than joints, faint planting and faded hidden lines, at full resolution while orbiting.
 - Cut (Shift+K) in those views shows hatched poché by material, a strip of soil where the ground is cut, and no edges from the removed side.
 - A cut or floor peek in the rendered view stays photoreal: sun, sky and lamps light the opened rooms, cut solids show flat poché by material and cut ground an earth strip. A floor cut names the storey it opens.
