@@ -1,0 +1,297 @@
+namespace hemaform
+
+priv const KEPT: str = "hemaform.2"
+priv const TRIES: f64 = 12.0
+
+priv const ON_FAIL: u32 = 1
+priv const ON_ADAPTER: u32 = 2
+priv const ON_DEVICE: u32 = 3
+priv const ON_RETRY: u32 = 4
+priv const ON_FRAME: u32 = 9
+priv const ON_TIMER: u32 = 10
+priv const ON_RESIZE: u32 = 11
+priv const ON_MOVE: u32 = 12
+priv const ON_DOWN: u32 = 13
+priv const ON_UP: u32 = 14
+priv const ON_WHEEL: u32 = 15
+priv const ON_KEY: u32 = 16
+priv const ON_BLUR: u32 = 17
+priv const ON_PASTE: u32 = 18
+priv const ON_QUIET: u32 = 19
+priv const ON_SAVE: u32 = 20
+
+priv const KEYS: [(str, i32); 12] = [
+    ("Tab", 9), ("Enter", 13), ("Escape", 27), (" ", 32), ("Backspace", 127), ("ArrowUp", 63232), ("ArrowDown", 63233),
+    ("ArrowLeft", 63234), ("ArrowRight", 63235), ("Delete", 63272), ("Home", 63273), ("End", 63275),
+]
+
+priv struct Tab {
+    s: App,
+    scene: ui.Scene<Msg>,
+    shell: ui.Window,
+    stage: Stage,
+    host: u64,
+    canvas: u32,
+    scale: f64,
+    asked: bool = false,
+    waiting: bool = false,
+    saving: bool = false,
+    lasting: bool,
+    kept: u64 = 0,
+}
+
+priv fn after(promise: u32, token: u32) needs { page.Web } {
+    page.run(promise, "then", "[{\"%\":$token},{\"%\":$ON_FAIL}]")
+    page.drop(promise)
+}
+
+priv fn says(text: str) needs { page.Web } {
+    let body = page.get(page.WINDOW, "document.body")
+    page.put(body, "textContent", page.quoted(text))
+    page.drop(body)
+}
+
+priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.on(move msg)
+    cmds
+}
+
+priv fn route(mut t: Tab, kind: u32, mods: u32, a: i32, b: i32) needs { page.Web, ui.WindowHost } {
+    let event = ui.engine.HostEvent { kind, mods, a, b, t_ns: (page.Web.now() * 1000000.0).to_u64() }
+    let _ = t.shell.route_event_with(event, mut t.scene, mut t.s, draw, on)
+}
+
+priv fn frame(mut t: Tab) needs { page.Web, ui.WindowHost } {
+    route(mut t, ui.engine.EV_TICK, 0, 0, 0)
+    t.stage.refresh(mut t.s.doc)
+    t.scene.invalidate()
+    let kind = t.scene.step_host_with(t.s, mut t.shell, draw)
+    let bytes = t.scene.slab.v.decl.bytes.view_of()
+    let _ = t.shell.flush(bytes, kind, t.scene.wants_frame_now())
+    let eyes = t.s.eyes()
+    let .Some(painter) = std.hot.try_box_take<page.Painter>(t.host) else { return }
+    let sheet = painter.begin()
+    t.stage.draw(sheet, eyes.view_of(), t.scale, t.s.picked, t.s.hover)
+    painter.finish(sheet)
+    std.hot.box_put<page.Painter>(t.host, move painter)
+    let style = page.get(page.WINDOW, "hfCanvas.style")
+    if t.s.tool == .Wall && t.s.aim is .Some(_) { page.put(style, "cursor", "\"crosshair\"") }
+    else if t.s.hover != 0 { page.put(style, "cursor", "\"move\"") }
+    page.drop(style)
+}
+
+priv fn save(mut t: Tab) needs { page.Web } {
+    t.saving = false
+    if !t.lasting || t.s.doc.revision == t.kept { return }
+    t.kept = t.s.doc.revision
+    let store = page.get(page.WINDOW, "localStorage")
+    page.run(store, "setItem", "[\"$KEPT\",${page.quoted(t.s.doc.save())}]")
+    page.drop(store)
+}
+
+priv fn measured(canvas: u32) -> (f32, f32, f32) needs { page.Web } {
+    let scale = std.num.clamp(page.number(page.WINDOW, "devicePixelRatio"), 0.5, 4.0).to_f32()
+    (page.number(canvas, "clientWidth").to_f32(), page.number(canvas, "clientHeight").to_f32(), scale)
+}
+
+priv fn opened() -> (model.Doc, bool) needs { page.Web } {
+    let asked = page.text(page.WINDOW, "location.search").replace("?walls=", "")
+    let count = std.num.parse_u64(asked) ?? 0
+    if count > 0 { return (model.Doc.sample(std.num.min(count, 50000)), false) }
+    let store = page.get(page.WINDOW, "localStorage")
+    let held = page.call(store, "getItem", "[\"$KEPT\"]")
+    page.drop(store)
+    if held == 0 { return (model.Doc.new(), true) }
+    let text = page.text(held, "")
+    page.drop(held)
+    try { (model.Doc.load(text)?, true) } catch { _ => (model.Doc.new(), false) }
+}
+
+priv fn start(device: u32) needs { page.Web, ui.WindowHost } {
+    let canvas = page.get(page.WINDOW, "hfCanvas")
+    let context = page.call(canvas, "getContext", "[\"webgpu\"]")
+    let (width, height, scale) = measured(canvas)
+    let painter = page.Painter.open(device, context, (width * scale).round().to_u32(), (height * scale).round().to_u32(), scale)
+    let host = std.hot.box_new<page.Painter>(move painter)
+    let (doc, lasting) = opened()
+    let s = App { doc: move doc, width: width.to_f64(), height: height.to_f64() }
+    if s.doc.count > 0 { s.fit(); s.tool = .Select }
+    let t = Tab {
+        s: move s, scene: ui.Scene.open<Msg>(1024, width, height), shell: ui.Window.adopt(host, .Light, .Standard {}),
+        stage: Stage.open(device), host, canvas, scale: scale.to_f64(), lasting,
+    }
+    page.put(page.WINDOW, "hfTab", page.quoted("${std.hot.box_new<Tab>(move t)}"))
+    for (name, token) in [("pointermove", ON_MOVE), ("pointerdown", ON_DOWN), ("pointerup", ON_UP), ("wheel", ON_WHEEL), ("contextmenu", ON_QUIET)] { hears(canvas, name, token) }
+    for (name, token) in [("keydown", ON_KEY), ("blur", ON_BLUR), ("resize", ON_RESIZE), ("paste", ON_PASTE)] { hears(page.WINDOW, name, token) }
+    page.run(canvas, "focus", "[]")
+    page.run(page.WINDOW, "requestAnimationFrame", "[{\"%\":$ON_FRAME}]")
+}
+
+priv fn hears(on: u32, name: str, token: u32) needs { page.Web } {
+    page.run(on, "addEventListener", "[\"$name\",{\"%\":$token},{\"passive\":false}]")
+}
+
+priv fn mods_of(event: u32) -> u32 needs { page.Web } {
+    let command = page.flag(event, "ctrlKey") || page.flag(event, "metaKey")
+    (if command { 1u32 } else { 0 }) | (if page.flag(event, "shiftKey") { 2u32 } else { 0 }) | (if page.flag(event, "altKey") { 4u32 } else { 0 })
+}
+
+priv fn key(mut t: Tab, event: u32) needs { page.Web, ui.WindowHost } {
+    if page.flag(event, "isComposing") { return }
+    let name = page.text(event, "key")
+    let mods = mods_of(event)
+    let command = (mods & 1) != 0
+    if t.scene.focused() == ui.Id.none() || t.s.typing is .Some(_) && (name == "Escape" || name == "Enter") {
+        if name == "Enter" && t.s.typing is .Some(_) { t.s.settle() }
+        else if t.s.key(name, command, (mods & 2) != 0) {
+            page.run(event, "preventDefault", "[]")
+            if t.s.tool == .Wall { again(mut t) }
+        }
+        if t.scene.focused() == ui.Id.none() { return }
+    }
+    if command && (name == "v" || name == "V") { return }
+    let repeat = if page.flag(event, "repeat") { ui.engine.MOD_REPEAT } else { 0u32 }
+    for (known, code) in KEYS {
+        if known != name { continue }
+        page.run(event, "preventDefault", "[]")
+        route(mut t, ui.engine.EV_KEY, mods | repeat, code, 0)
+        return
+    }
+    let scalars = [c for c in name.chars()]
+    if scalars.len() != 1 { return }
+    page.run(event, "preventDefault", "[]")
+    let scalar: u32 = scalars[0]
+    if command { route(mut t, ui.engine.EV_KEY, mods | repeat, (if scalar >= 65 && scalar <= 90 { scalar + 32 } else { scalar }).to_i32(), 0) }
+    else { route(mut t, ui.engine.EV_TEXT, mods | repeat, 0, scalar.to_i32()) }
+}
+
+priv fn again(mut t: Tab) needs { page.Web } {
+    if t.s.from is .None { return }
+    t.s.follow(page.number(page.WINDOW, "hfX"), page.number(page.WINDOW, "hfY"))
+}
+
+priv fn pointer(mut t: Tab, token: u32, event: u32) needs { page.Web, ui.WindowHost } {
+    let x = page.number(event, "offsetX")
+    let y = page.number(event, "offsetY")
+    page.put(page.WINDOW, "hfX", "$x")
+    page.put(page.WINDOW, "hfY", "$y")
+    let button = std.f64.max(page.number(event, "button"), 0.0).to_u32()
+    let mods = mods_of(event)
+    let outside = y < BAR
+    if token == ON_DOWN {
+        page.run(t.canvas, "setPointerCapture", "[${page.number(event, "pointerId").to_i64()}]")
+        page.run(t.canvas, "focus", "[]")
+    }
+    if button == 0 {
+        let kind = if token == ON_MOVE { ui.engine.EV_MOVE } else if token == ON_DOWN { ui.engine.EV_DOWN } else { ui.engine.EV_UP }
+        route(mut t, kind, mods, (x * 16.0).round().to_i64().to_i32(), (y * 16.0).round().to_i64().to_i32())
+    }
+    if token == ON_DOWN { if !outside { t.s.press(x, y, button, (mods & 2) != 0) } }
+    else if token == ON_UP { t.s.lift() }
+    else if outside && t.s.grab is .None { t.s.hover = 0; if t.s.from is .None { t.s.aim = .None } }
+    else { t.s.follow(x, y) }
+}
+
+priv fn heard(mut t: Tab, token: u32, event: u32) needs { page.Web, ui.WindowHost } {
+    match token {
+        ON_FRAME => { t.asked = false; frame(mut t) },
+        ON_TIMER => t.waiting = false,
+        ON_SAVE => { save(mut t); return },
+        ON_MOVE | ON_DOWN | ON_UP => pointer(mut t, token, event),
+        ON_WHEEL => {
+            page.run(event, "preventDefault", "[]")
+            let unit = if page.number(event, "deltaMode") == 0.0 { 1.0 } else { 40.0 }
+            let across = page.number(event, "deltaX") * unit
+            let down = page.number(event, "deltaY") * unit
+            let mods = mods_of(event)
+            let pinch = (mods & 1) != 0
+            let notch = across == 0.0 && down.abs() >= 80.0
+            t.s.wheel(page.number(event, "offsetX"), page.number(event, "offsetY"), across, if pinch && !notch { down * 6.0 } else { down }, pinch || notch, (mods & 2) != 0)
+        },
+        ON_KEY => key(mut t, event),
+        ON_BLUR => route(mut t, ui.engine.EV_BLUR, 0, 0, 0),
+        ON_PASTE => {
+            let board = page.get(event, "clipboardData")
+            let text = page.call(board, "getData", "[\"text/plain\"]")
+            page.put(page.WINDOW, "hfClip", page.quoted(page.text(text, "")))
+            page.drop(text)
+            page.drop(board)
+            page.run(event, "preventDefault", "[]")
+            route(mut t, ui.engine.EV_KEY, 1, 118, 0)
+        },
+        ON_RESIZE => {
+            let (width, height, scale) = measured(t.canvas)
+            if std.hot.try_box_take<page.Painter>(t.host) is .Some(painter) {
+                painter.resize((width * scale).round().to_u32(), (height * scale).round().to_u32(), scale)
+                std.hot.box_put<page.Painter>(t.host, move painter)
+            }
+            t.s.width = width.to_f64()
+            t.s.height = height.to_f64()
+            t.scale = scale.to_f64()
+            route(mut t, ui.engine.EV_RESIZE, 0, (width * 16.0).to_i32(), (height * 16.0).to_i32())
+        },
+        _ => page.run(event, "preventDefault", "[]"),
+    }
+    if t.lasting && !t.saving && t.s.doc.revision != t.kept {
+        t.saving = true
+        page.run(page.WINDOW, "setTimeout", "[{\"%\":$ON_SAVE},600]")
+    }
+    if t.asked || token == ON_FRAME && !t.scene.wants_frame_now() {
+        if !t.asked && !t.waiting && t.scene.next_deadline_ns() is .Some(due) {
+            let now = page.Web.now() * 1000000.0
+            page.run(page.WINDOW, "setTimeout", "[{\"%\":$ON_TIMER},${std.f64.max(due.to_f64() - now, 0.0) / 1000000.0}]")
+            t.waiting = true
+        }
+        return
+    }
+    page.run(page.WINDOW, "requestAnimationFrame", "[{\"%\":$ON_FRAME}]")
+    t.asked = true
+}
+
+priv fn adapter() needs { page.Web } {
+    let gpu = page.get(page.WINDOW, "navigator.gpu")
+    if gpu == 0 { says("Hemaform needs a browser with WebGPU"); return }
+    after(page.call(gpu, "requestAdapter", "[{\"powerPreference\":\"high-performance\"}]"), ON_ADAPTER)
+    page.drop(gpu)
+}
+
+@export("hf_start")
+pub fn hf_start() {
+    provide { page.Web } {
+        let document = page.get(page.WINDOW, "document")
+        let canvas = page.call(document, "querySelector", "[\"canvas\"]")
+        page.put(page.WINDOW, "hfCanvas", "{\"$\":$canvas}")
+        page.drop(document)
+        adapter()
+    }
+}
+
+priv fn boot(token: u32, given: u32) needs { page.Web, ui.WindowHost } {
+    match token {
+        ON_ADAPTER => {
+            if given != 0 { after(page.call(given, "requestDevice", "[]"), ON_DEVICE); return }
+            let tries = page.number(page.WINDOW, "hfTries")
+            if tries >= TRIES { says("This browser has WebGPU turned off, or no graphics card it can use"); return }
+            page.put(page.WINDOW, "hfTries", "${tries + 1.0}")
+            page.run(page.WINDOW, "setTimeout", "[{\"%\":$ON_RETRY},150]")
+        },
+        ON_RETRY => adapter(),
+        ON_DEVICE => start(given),
+        _ => says("Hemaform could not start: ${page.text(given, "message")}"),
+    }
+}
+
+@export("hf_back")
+pub fn hf_back(token: u32, given: u32) -> u32 {
+    provide { page.Web, ui.WindowHost } {
+        if token < ON_FRAME {
+            boot(token, given)
+            return if token == ON_DEVICE { 1u32 } else { 0u32 }
+        }
+        let at = std.num.parse_u64(page.text(page.WINDOW, "hfTab")) ?? 0u64
+        let .Some(tab) = std.hot.try_box_take<Tab>(at) else { return 0u32 }
+        heard(mut tab, token, given)
+        std.hot.box_put<Tab>(at, move tab)
+    }
+    0u32
+}

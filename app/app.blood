@@ -1,0 +1,363 @@
+namespace hemaform
+
+const BAR: f64 = 44.0
+priv const GRIP: f64 = 11.0
+priv const SNAP: f64 = 12.0
+
+@derive(Copy, Eq)
+pub enum Tool { Select, Wall }
+
+@derive(Copy, Eq)
+pub enum Sight { Plan, Both, Solid }
+
+@derive(Copy, Eq)
+pub enum Field { Length, Thick, Tall }
+
+@derive(Copy)
+pub enum Grab {
+    None,
+    Pan { solid: bool, x: f64, y: f64 },
+    Turn { x: f64, y: f64 },
+    Wall { id: u64, from: model.V2, level: f64, x: f64, y: f64, going: bool },
+    End { id: u64, at: model.Point, x: f64, y: f64, going: bool },
+}
+
+pub enum Msg { Tool(Tool), Sight(Sight), Undo, Redo, Drop, Fit, Type { field: Field, text: str } }
+
+pub struct App {
+    doc: model.Doc,
+    tool: Tool = .Wall,
+    sight: Sight = .Both,
+    plan: Plan = Plan {},
+    orbit: Orbit = Orbit {},
+    width: f64,
+    height: f64,
+    picked: u64 = 0,
+    hover: u64 = 0,
+    grab: Grab = .None,
+    aim: Option<model.Aim> = .None,
+    level: f64 = 0.0,
+    from: Option<model.Point> = .None,
+    start: Option<model.Point> = .None,
+    typed: str = "",
+    typing: Option<Field> = .None,
+    text: str = "",
+    thick: i64 = 200,
+    tall: i64 = 2700,
+}
+
+fn App.panes(s: App) -> Vec<Pane> {
+    let h = std.f64.max(s.height - BAR, 1.0)
+    let half = (s.width * 0.5).floor()
+    match s.sight {
+        .Plan => [Pane { x: 0.0, y: BAR, w: s.width, h, solid: false }],
+        .Solid => [Pane { x: 0.0, y: BAR, w: s.width, h, solid: true }],
+        .Both => [Pane { x: 0.0, y: BAR, w: half, h, solid: false }, Pane { x: half, y: BAR, w: s.width - half, h, solid: true }],
+    }
+}
+
+fn App.eye(s: App, pane: Pane) -> Eye { if pane.solid { orbit_eye(s.orbit, pane) } else { plan_eye(s.plan, pane) } }
+
+fn App.eyes(s: App) -> Vec<Eye> { [s.eye(pane) for pane in s.panes()] }
+
+fn App.eye_at(s: App, x: f64, y: f64) -> Option<Eye> {
+    for e in s.eyes() { if x >= e.pane.x && x < e.pane.x + e.pane.w && y >= e.pane.y && y < e.pane.y + e.pane.h { return .Some(e) } }
+    .None
+}
+
+fn App.settle(mut s: App) {
+    if s.typing is .None { return }
+    s.doc.keep()
+    s.typing = .None
+}
+
+priv fn App.rest(mut s: App) {
+    s.doc.cancel()
+    s.typing = .None
+    s.from = .None
+    s.start = .None
+    s.typed = ""
+    s.grab = .None
+}
+
+fn App.on(mut s: App, move msg: Msg) {
+    match move msg {
+        .Tool(tool) => {
+            s.settle()
+            s.rest()
+            s.tool = tool
+            s.aim = .None
+            if tool == .Wall { s.picked = 0 }
+        },
+        .Sight(sight) => { s.settle(); s.sight = sight },
+        .Undo => { s.settle(); s.rest(); s.doc.undo(); s.check() },
+        .Redo => { s.settle(); s.rest(); s.doc.redo(); s.check() },
+        .Drop => {
+            s.settle()
+            if s.picked != 0 { s.doc.apply(s.doc.drop(s.picked)) }
+            s.picked = 0
+            s.hover = 0
+        },
+        .Fit => s.fit(),
+        .Type { field, text } => {
+            if s.typing is .Some(old) && old != field { s.settle() }
+            s.typing = .Some(field)
+            s.text = text
+            s.doc.cancel()
+            let .Some(mm) = millimetres(s.text) else { return }
+            if mm < 20.0 || mm > (match field { .Length => 200000.0, .Thick => 2000.0, .Tall => 50000.0 }) { return }
+            match field {
+                .Length => if s.doc.stretch(s.picked, mm) is .Some(e) { s.doc.attempt(move e) },
+                .Thick => s.thick = mm.round().to_i64(),
+                .Tall => s.tall = mm.round().to_i64(),
+            }
+            if field == .Length { return }
+            let .Some(w) = s.doc.wall(s.picked) else { return }
+            s.doc.attempt(s.doc.set(s.picked, model.Wall { thick: if field == .Thick { s.thick } else { w.thick }, tall: if field == .Tall { s.tall } else { w.tall }, ..w }))
+        },
+    }
+}
+
+priv fn App.check(mut s: App) {
+    if s.doc.wall(s.picked) is .None { s.picked = 0 }
+    if s.doc.wall(s.hover) is .None { s.hover = 0 }
+}
+
+fn millimetres(text: str) -> Option<f64> {
+    let clean = text.trim().replace(",", ".")
+    let metres = clean.contains(".") || clean.ends_with("m") && !clean.ends_with("mm")
+    let digits = clean.replace("m", "").trim()
+    let v = std.num.parse_f64(digits) catch { _ => return .None }
+    .Some(if metres || v < 50.0 { v * 1000.0 } else { v })
+}
+
+fn App.fit(mut s: App) {
+    let low = model.V2 { x: 1.0e12, y: 1.0e12 }
+    let high = model.V2 { x: -1.0e12, y: -1.0e12 }
+    for id in 1..=s.doc.last() {
+        let .Some(w) = s.doc.wall(id) else { continue }
+        for p in [w.a.flat(), w.b.flat()] {
+            low = model.V2 { x: std.f64.min(low.x, p.x), y: std.f64.min(low.y, p.y) }
+            high = model.V2 { x: std.f64.max(high.x, p.x), y: std.f64.max(high.y, p.y) }
+        }
+    }
+    if low.x > high.x {
+        s.plan = Plan {}
+        s.orbit = Orbit {}
+        return
+    }
+    let x = (low.x + high.x) * 0.5
+    let y = (low.y + high.y) * 0.5
+    let span = std.f64.max(high.x - low.x, 3000.0)
+    let deep = std.f64.max(high.y - low.y, 3000.0)
+    for pane in s.panes() {
+        if pane.solid {
+            s.orbit = Orbit { x, y, far: 6000.0, ..s.orbit }
+            while s.orbit.far < 900000.0 && !framed(s.eye(pane), low, high) { s.orbit = Orbit { far: s.orbit.far * 1.08, ..s.orbit } }
+        }
+        else { s.plan = Plan { x, y, scale: std.f64.min((pane.w - 120.0) / span, (pane.h - 120.0) / deep) } }
+    }
+}
+
+priv fn framed(e: Eye, low: model.V2, high: model.V2) -> bool {
+    for x in [low.x, high.x] {
+        for y in [low.y, high.y] {
+            for z in [0.0f64, 3000.0] {
+                let .Some(at) = e.spot(v3(x, y, z)) else { return false }
+                if (at.0.to_f64() - e.pane.x - e.pane.w * 0.5).abs() > e.pane.w * 0.44 || (at.1.to_f64() - e.pane.y - e.pane.h * 0.5).abs() > e.pane.h * 0.44 { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn App.point(s: App, x: f64, y: f64, level: f64) -> Option<(model.V2, f64)> {
+    let .Some(e) = s.eye_at(x, y) else { return .None }
+    let .Some(p) = e.ground(x, y, level) else { return .None }
+    .Some((p, e.reach(p, level, SNAP)))
+}
+
+fn grip_level(e: Eye, w: model.Wall) -> f64 { if e.flat { 0.0 } else { (w.base + w.tall).to_f64() } }
+
+priv fn App.grid(s: App, reach: f64) -> i64 { if reach > 900.0 { 500 } else if reach > 60.0 { 100 } else if reach > 12.0 { 50 } else { 10 } }
+
+fn App.under(s: App, x: f64, y: f64) -> (u64, f64) {
+    let .Some(e) = s.eye_at(x, y) else { return (0, 0.0) }
+    let (from, way) = e.ray(x, y)
+    if e.flat { return (s.doc.under(model.V2 { x: from.x, y: from.y }, e.reach(model.V2 { x: 0.0, y: 0.0 }, 0.0, 4.0)), 0.0) }
+    if s.doc.strike(from, way) is .Some(hit) { (hit.id, from.z + way.z * hit.far) } else { (0, 0.0) }
+}
+
+priv fn App.sight_line(mut s: App, x: f64, y: f64) {
+    s.doc.cancel()
+    s.level = 0.0
+    let .Some(p) = s.point(x, y, 0.0) else { s.aim = .None; return }
+    let aim = s.doc.aim(p.0, model.Seek { from: s.from, start: s.start, reach: p.1, step: s.grid(p.1) })
+    if s.from is .Some(from) {
+        if millimetres(s.typed) is .Some(mm) {
+            let dir = aim.at.flat().less(from.flat())
+            if dir.size() > 1.0 { aim = model.Aim { at: from.flat().along(dir.unit(), mm).point(), hold: .Line, guide: .Some(from) } }
+        }
+        let w = model.Wall { a: from, b: aim.at, thick: s.thick, tall: s.tall }
+        if w.length() >= model.SHORTEST { s.doc.attempt(s.doc.add(w)) }
+    }
+    s.aim = .Some(aim)
+}
+
+priv fn App.place(mut s: App) {
+    let .Some(aim) = s.aim else { return }
+    if s.from is .None {
+        s.from = .Some(aim.at)
+        s.start = .Some(aim.at)
+        return
+    }
+    if !s.doc.trying() { return }
+    let closed = s.start == .Some(aim.at) || aim.hold == .End || aim.hold == .Wall
+    s.doc.keep()
+    s.typed = ""
+    s.from = if closed { .None } else { .Some(aim.at) }
+    if closed { s.start = .None }
+}
+
+fn App.press(mut s: App, x: f64, y: f64, button: u32, shift: bool) {
+    s.settle()
+    let .Some(e) = s.eye_at(x, y) else { return }
+    if button != 0 {
+        s.grab = if e.flat || shift { .Pan { solid: !e.flat, x, y } } else { .Turn { x, y } }
+        return
+    }
+    if s.tool == .Wall { s.sight_line(x, y); s.place(); return }
+    if s.doc.wall(s.picked) is .Some(w) {
+        for at in [w.a, w.b] {
+            let p = at.flat()
+            if e.spot(v3(p.x, p.y, grip_level(e, w))) is .Some(spot) && (spot.0.to_f64() - x).abs() < GRIP && (spot.1.to_f64() - y).abs() < GRIP {
+                s.level = grip_level(e, w)
+                s.grab = .End { id: s.picked, at, x, y, going: false }
+                return
+            }
+        }
+    }
+    let (id, level) = s.under(x, y)
+    s.picked = id
+    s.hover = id
+    if id != 0 && e.ground(x, y, level) is .Some(from) { s.grab = .Wall { id, from, level, x, y, going: false } }
+    else { s.grab = if e.flat || shift { .Pan { solid: !e.flat, x, y } } else { .Turn { x, y } } }
+}
+
+priv fn far_enough(going: bool, x: f64, y: f64, from_x: f64, from_y: f64) -> bool { going || (x - from_x).abs() + (y - from_y).abs() > 3.0 }
+
+fn App.follow(mut s: App, x: f64, y: f64) {
+    match s.grab {
+        .None => {
+            if s.tool == .Wall { s.sight_line(x, y) } else { s.hover = s.under(x, y).0 }
+        },
+        .Pan { solid, x: old_x, y: old_y } => {
+            s.pan(solid, x - old_x, y - old_y)
+            s.grab = .Pan { solid, x, y }
+        },
+        .Turn { x: old_x, y: old_y } => {
+            s.turn(x - old_x, y - old_y)
+            s.grab = .Turn { x, y }
+        },
+        .Wall { id, from, level, x: from_x, y: from_y, going } => {
+            if !far_enough(going, x, y, from_x, from_y) { return }
+            s.grab = .Wall { id, from, level, x: from_x, y: from_y, going: true }
+            s.doc.cancel()
+            let .Some(e) = s.eye_at(x, y) else { return }
+            let .Some(p) = e.ground(x, y, level) else { return }
+            let .Some(w) = s.doc.wall(id) else { return }
+            let step = s.grid(e.reach(p, level, SNAP)).to_f64()
+            let normal = w.dir().left()
+            let by = p.less(from).dot(normal)
+            let held = w.a.flat().dot(normal)
+            by = ((held + by) / step).round() * step - held
+            if by.abs() >= 1.0 && s.doc.slide(id, by) is .Some(change) { s.doc.attempt(move change) }
+        },
+        .End { id, at, x: from_x, y: from_y, going } => {
+            if !far_enough(going, x, y, from_x, from_y) { return }
+            s.grab = .End { id, at, x: from_x, y: from_y, going: true }
+            s.doc.cancel()
+            let .Some(p) = s.point(x, y, s.level) else { return }
+            let .Some(w) = s.doc.wall(id) else { return }
+            let aim = s.doc.aim(p.0, model.Seek { from: .Some(if w.a == at { w.b } else { w.a }), reach: p.1, step: s.grid(p.1) })
+            s.aim = .Some(aim)
+            if aim.at != at && s.doc.pull(at, aim.at) is .Some(change) { s.doc.attempt(move change) }
+        },
+    }
+}
+
+fn App.lift(mut s: App) {
+    if s.grab is .Wall { .. } || s.grab is .End { .. } {
+        s.doc.keep()
+        s.aim = .None
+    }
+    s.grab = .None
+}
+
+fn App.pan(mut s: App, solid: bool, dx: f64, dy: f64) {
+    if !solid {
+        s.plan = Plan { x: s.plan.x - dx / s.plan.scale, y: s.plan.y + dy / s.plan.scale, ..s.plan }
+        return
+    }
+    for e in s.eyes() {
+        if e.flat { continue }
+        let k = s.orbit.far * 2.0 / e.pane.h / e.sy
+        let flat = model.V2 { x: s.orbit.yaw.cos(), y: s.orbit.yaw.sin() }
+        let deep = dy * k / std.f64.max(s.orbit.pitch.sin(), 0.35)
+        s.orbit = Orbit { x: s.orbit.x - e.right.x * dx * k + flat.x * deep, y: s.orbit.y - e.right.y * dx * k + flat.y * deep, ..s.orbit }
+    }
+}
+
+fn App.turn(mut s: App, dx: f64, dy: f64) {
+    s.orbit = Orbit { yaw: s.orbit.yaw - dx * 0.0055, pitch: std.num.clamp(s.orbit.pitch + dy * 0.0055, 0.03, 1.55), ..s.orbit }
+}
+
+fn App.wheel(mut s: App, x: f64, y: f64, dx: f64, dy: f64, zoom: bool, shift: bool) {
+    let .Some(e) = s.eye_at(x, y) else { return }
+    if !zoom {
+        if e.flat || shift { s.pan(!e.flat, -dx, -dy) } else { s.turn(-dx, -dy) }
+        return
+    }
+    let k = (std.num.clamp(dy, -240.0, 240.0) * 0.0016).exp()
+    if e.flat {
+        let scale = std.num.clamp(s.plan.scale / k, 0.0008, 4.0)
+        let hold = s.plan.scale / scale
+        let p = e.ray(x, y).0
+        s.plan = Plan { x: p.x + (s.plan.x - p.x) * hold, y: p.y + (s.plan.y - p.y) * hold, scale }
+        return
+    }
+    let far = std.num.clamp(s.orbit.far * k, 1500.0, 900000.0)
+    let hold = far / s.orbit.far
+    let p = e.ground(x, y, s.orbit.z) ?? model.V2 { x: s.orbit.x, y: s.orbit.y }
+    let away = model.V2 { x: s.orbit.x - p.x, y: s.orbit.y - p.y }
+    if away.size() > s.orbit.far * 2.0 { p = model.V2 { x: s.orbit.x, y: s.orbit.y } }
+    s.orbit = Orbit { x: p.x + (s.orbit.x - p.x) * hold, y: p.y + (s.orbit.y - p.y) * hold, far, ..s.orbit }
+}
+
+fn App.key(mut s: App, key: str, command: bool, shift: bool) -> bool {
+    let low = std.text.ascii_lower_str(key)
+    if command {
+        if low == "z" { s.on(if shift { .Redo } else { .Undo }) }
+        else if low == "y" { s.on(.Redo) }
+        else { return false }
+        return true
+    }
+    let drawing = s.tool == .Wall && s.from is .Some(_)
+    if drawing && low.len() == 1 && (low.byte(0) >= '0' && low.byte(0) <= '9' || low == "." || low == ",") { s.typed.push(low); return true }
+    if drawing && low == "backspace" && !s.typed.is_empty() { s.typed = "${s.typed[0..s.typed.len() - 1]}"; return true }
+    if drawing && low == "enter" { s.place(); return true }
+    match low {
+        "escape" => {
+            if s.typing is .Some(_) || s.doc.trying() || drawing { s.rest() } else if s.tool == .Wall { s.on(.Tool(.Select)) } else { s.picked = 0 }
+        },
+        "v" => s.on(.Tool(.Select)),
+        "w" => s.on(.Tool(.Wall)),
+        "1" => s.on(.Sight(.Plan)),
+        "2" => s.on(.Sight(.Both)),
+        "3" => s.on(.Sight(.Solid)),
+        "f" => s.on(.Fit),
+        "delete" | "backspace" => s.on(.Drop),
+        _ => return false,
+    }
+    true
+}

@@ -1,0 +1,154 @@
+namespace hemaform
+
+priv fn shader() -> str {
+    "
+struct View { right: vec4f, up: vec4f, ahead: vec4f, eye: vec4f, sun: vec4f, around: vec4f, frame: vec4f, picks: vec4u }
+@group(0) @binding(0) var<uniform> v: View;
+@group(0) @binding(1) var normals: texture_multisampled_2d<f32>;
+@group(0) @binding(2) var names: texture_multisampled_2d<u32>;
+@group(0) @binding(3) var depths: texture_depth_multisampled_2d;
+@group(0) @binding(4) var shadows: texture_depth_2d;
+@group(0) @binding(5) var compare: sampler_comparison;
+
+const NEAR = 0.1;
+const DEEP = 200.0;
+const GROUND = 1u;
+const BODY = 2u;
+const CUT = 3u;
+const PAPER = vec3f(0.896, 0.888, 0.856);
+const PLASTER = vec3f(0.930, 0.915, 0.880);
+const INK = vec3f(0.017, 0.016, 0.015);
+const BLOOD = vec3f(0.578, 0.007, 0.023);
+
+fn placed(p: vec3f) -> vec4f {
+    let d = p - v.eye.xyz;
+    let z = dot(d, v.ahead.xyz);
+    let x = dot(d, v.right.xyz) * v.right.w;
+    let y = dot(d, v.up.xyz) * v.up.w;
+    if (v.ahead.w > 0.5) { return vec4f(x, y, 1.0 - z / DEEP, 1.0); }
+    return vec4f(x, y, NEAR, z);
+}
+
+struct Body { @builtin(position) place: vec4f, @location(0) at: vec3f, @location(1) normal: vec3f, @location(2) @interpolate(flat) id: u32 }
+struct Marks { @location(0) normal: vec4f, @location(1) name: vec4u }
+
+fn named(id: u32, kind: u32) -> vec4u { return vec4u(id & 255u, (id >> 8u) & 255u, (id >> 16u) & 255u, kind); }
+
+@vertex fn body_vs(@location(0) p: vec3f, @location(1) normal: vec4f, @location(2) id: u32) -> Body { return Body(placed(p), p, normal.xyz, id); }
+@fragment fn body_fs(in: Body, @builtin(front_facing) front: bool) -> Marks {
+    if (in.at.z > v.eye.w) { discard; }
+    if (!front) { return Marks(vec4f(0.5, 0.5, 1.0, 0.0), named(in.id, CUT)); }
+    return Marks(vec4f(in.normal * 0.5 + 0.5, 0.0), named(in.id, BODY));
+}
+
+@vertex fn ground_vs(@builtin(vertex_index) i: u32) -> Body {
+    let c = vec2f(f32((0x1Au >> i) & 1u), f32((0x34u >> i) & 1u)) * 2.0 - 1.0;
+    let p = vec3f(v.around.xy + c * 3000.0, -0.004);
+    return Body(placed(p), p, vec3f(0.0, 0.0, 1.0), 0u);
+}
+fn ruled(p: vec2f, step: f32, foot: vec2f) -> f32 {
+    let off = abs(fract(p / step - 0.5) - 0.5) * step / max(foot, vec2f(1e-6));
+    let line = clamp(1.0 - off, vec2f(0.0), vec2f(1.0));
+    return max(line.x, line.y) * smoothstep(5.0, 22.0, step / max(foot.x, foot.y));
+}
+@fragment fn ground_fs(in: Body) -> Marks {
+    let p = in.at.xy;
+    let foot = fwidth(p);
+    let line = max(ruled(p, 1.0, foot) * 0.45, ruled(p, 10.0, foot));
+    return Marks(vec4f(0.5, 0.5, 1.0, line), named(0u, GROUND));
+}
+
+fn sunward(p: vec3f) -> vec3f {
+    let d = p - vec3f(v.around.xy, 0.0);
+    let r = normalize(cross(vec3f(0.0, 0.0, 1.0), v.sun.xyz));
+    let u = cross(v.sun.xyz, r);
+    return vec3f(dot(d, r) / v.sun.w, dot(d, u) / v.sun.w, 0.5 - dot(d, v.sun.xyz) / (v.sun.w * 4.0));
+}
+@vertex fn shadow_vs(@location(0) p: vec3f) -> @builtin(position) vec4f { return vec4f(sunward(p), 1.0); }
+
+@vertex fn full_vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.0, 1.0);
+}
+
+struct Hit { id: u32, kind: u32, line: f32, far: f32, normal: vec3f, at: vec3f }
+const SPOTS = array(vec2f(0.375, 0.125), vec2f(0.875, 0.375), vec2f(0.125, 0.625), vec2f(0.625, 0.875));
+
+fn hit(at: vec2i, s: i32) -> Hit {
+    let px = clamp(at, vec2i(0), vec2i(v.frame.zw) - 1);
+    let depth = textureLoad(depths, px, s);
+    if (depth <= 0.0) { return Hit(0u, 0u, 0.0, 1e6, vec3f(0.0, 0.0, 1.0), vec3f(0.0)); }
+    let name = textureLoad(names, px, s);
+    let mark = textureLoad(normals, px, s);
+    let ndc = (vec2f(px) + SPOTS[s]) / v.frame.zw * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+    let ortho = v.ahead.w > 0.5;
+    let z = select(NEAR / depth, (1.0 - depth) * DEEP, ortho);
+    let k = select(z, 1.0, ortho);
+    let p = v.eye.xyz + v.ahead.xyz * z + v.right.xyz * (ndc.x / v.right.w * k) + v.up.xyz * (ndc.y / v.up.w * k);
+    return Hit(name.x | (name.y << 8u) | (name.z << 16u), name.w, mark.w, z, normalize(mark.xyz * 2.0 - 1.0), p);
+}
+
+fn foot(far: f32) -> f32 { return 2.0 / (v.frame.w * v.up.w) * select(far, 1.0, v.ahead.w > 0.5); }
+
+fn crease(a: Hit, b: Hit) -> f32 {
+    if (a.kind <= GROUND && b.kind <= GROUND) { return 0.0; }
+    if (a.kind == CUT || b.kind == CUT) { return select(0.0, 1.0, a.kind != b.kind && foot(1.0) > 0.05); }
+    if (a.kind == 0u || b.kind == 0u) { return 1.0; }
+    let step = b.at - a.at;
+    let apart = min(abs(dot(a.normal, step)), abs(dot(b.normal, step)));
+    if (apart > foot(min(a.far, b.far)) * 1.5 + 0.02) { return 1.0; }
+    return select(0.0, 0.62, dot(a.normal, b.normal) < 0.9);
+}
+
+fn lit(p: vec3f, n: vec3f) -> f32 {
+    if (v.sun.w <= 0.0) { return 1.0; }
+    let slope = dot(n, v.sun.xyz);
+    if (slope <= 0.0) { return 0.0; }
+    let texel = v.sun.w * 2.0 / 2048.0;
+    let c = sunward(p + n * texel * 1.6);
+    let at = c.xy * vec2f(0.5, -0.5) + 0.5;
+    if (any(at < vec2f(0.0)) || any(at > vec2f(1.0))) { return smoothstep(0.0, 0.2, slope); }
+    let reach = max(1.4 / 2048.0, 0.035 / (v.sun.w * 2.0));
+    var sum = 0.0;
+    for (var i = 0; i < 12; i++) {
+        let r = sqrt((f32(i) + 0.5) / 12.0) * reach;
+        let t = f32(i) * 2.3999632;
+        sum += textureSampleCompareLevel(shadows, compare, at + vec2f(cos(t), sin(t)) * r, c.z - 0.0004);
+    }
+    return sum / 12.0 * smoothstep(0.0, 0.2, slope);
+}
+
+fn shaded(h: Hit) -> vec3f {
+    if (h.kind == 0u) { return PAPER; }
+    let chosen = h.id != 0u && h.id == v.picks.x;
+    let near = h.id != 0u && h.id == v.picks.y;
+    if (h.kind == CUT) { return select(select(INK, mix(INK, BLOOD, 0.45), near), BLOOD, chosen); }
+    let sun = lit(h.at, h.normal);
+    if (h.kind == GROUND) {
+        let sheet = mix(PAPER, PAPER * 0.80, h.line);
+        let fade = select(smoothstep(60.0, 400.0, h.far), 0.0, v.ahead.w > 0.5);
+        return mix(sheet * mix(vec3f(0.60, 0.63, 0.69), vec3f(1.0), sun), PAPER, fade);
+    }
+    let sky = 0.5 + 0.5 * h.normal.z;
+    let shade = mix(vec3f(0.33, 0.34, 0.37), vec3f(0.55, 0.58, 0.64), sky) + vec3f(0.06, 0.05, 0.035) * (0.5 + 0.5 * dot(h.normal.xy, vec2f(0.45, -0.9)));
+    let base = mix(PLASTER, BLOOD, select(select(0.0, 0.16, near), 0.88, chosen));
+    return base * (shade + vec3f(0.66, 0.61, 0.52) * sun * max(dot(h.normal, v.sun.xyz), 0.0));
+}
+
+@fragment fn shade_fs(@builtin(position) place: vec4f) -> @location(0) vec4f {
+    let px = vec2i(floor(place.xy - v.frame.xy));
+    let wide = i32(v.picks.z);
+    var sum = vec3f(0.0);
+    var ink = 0.0;
+    var last = Hit(0u, 9u, 0.0, 0.0, vec3f(0.0), vec3f(0.0));
+    var tone = vec3f(0.0);
+    for (var s = 0; s < 4; s++) {
+        let h = hit(px, s);
+        if (h.id != last.id || h.kind != last.kind || h.line != last.line || any(h.normal != last.normal)) { tone = shaded(h); }
+        last = h;
+        let edge = max(crease(h, hit(px + vec2i(wide, 0), s)), crease(h, hit(px + vec2i(0, wide), s)));
+        sum += mix(tone, INK, edge * select(clamp(1.35 - h.far * 0.012, 0.25, 0.85), 0.75, v.ahead.w > 0.5));
+    }
+    return vec4f(sum * 0.25, 1.0);
+}
+"
+}
