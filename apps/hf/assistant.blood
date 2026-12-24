@@ -25,6 +25,7 @@ priv struct Session {
     missing: str = "",
     attempts: u64 = 0,
     replanned: bool = false,
+    stumbled: bool = false,
     turns: u64 = 0,
     idle: u64 = 0,
     seen: Vec<str> = [],
@@ -55,7 +56,7 @@ priv enum StepState { Applied, Read, Failed, Repeated }
 
 priv struct Step { text: str, state: StepState }
 
-priv enum Ending { Answered { text: str }, Stopped { cause: str }, Failed { cause: str } }
+priv enum Ending { Answered { text: str }, Declined { text: str }, Stopped { cause: str }, Failed { cause: str } }
 
 priv const TURN_LIMIT: u64 = 40
 priv const IDLE_LIMIT: u64 = 6
@@ -270,6 +271,8 @@ priv fn assistant_prose(mut s: Session, mut messages: str, reply: Reply) -> Opti
                 else { "" }
             if !gap.is_empty() {
                 note = "Harness: $gap Continue with a corrected run. Keep successful steps. Split work into batches if needed. If impossible, reply BLOCKED: then the specific constraint. Do not claim success."
+            } else if s.stumbled && s.changed {
+                note = "Harness: a step failed. Only if the proposal now does what was asked, confirm it with run, empty code and answer. Otherwise reply BLOCKED: then why."
             } else if s.edits == 0 && !s.changed {
                 note = "Harness: nothing in the model changed. If the request asks for a change, make it now with run, choosing sensible defaults instead of asking. If it is only a question, answer it again. If impossible, reply BLOCKED: then the constraint."
             }
@@ -283,6 +286,10 @@ priv fn assistant_prose(mut s: Session, mut messages: str, reply: Reply) -> Opti
         return .None
     }
     if !s.missing.is_empty() { return .Some(.Stopped { cause: s.missing.clone() }) }
+    if s.stumbled && s.changed {
+        let said = std.text.strip_prefix(reply.text, "BLOCKED:") ?? reply.text
+        return .Some(.Declined { text: said.trim() })
+    }
     .Some(.Answered { text: reply.text.clone() })
 }
 
@@ -323,6 +330,7 @@ priv fn assistant_turn(mut s: Session, mut messages: str, reply: Reply, team: Op
             changes = assistant_changes(step.text)
             s.seen = []
         }
+        if step.state == .Failed && call.name != "read" { s.stumbled = true }
         if step.state == .Failed && call.name == "delegate" { s.problem = session_problem(step.text) }
         if step.state == .Read && step.text != "Rechecking the existing proposal." {
             learned = true
@@ -493,8 +501,10 @@ priv fn assistant(mut s: Session) -> Ending needs { std.sys.Env, std.sys.Fs, std
         RemoteError.MissingKey => "Put your DeepSeek key in ~/.config/hemaform/deepseek.key or set DEEPSEEK_API_KEY.",
         RemoteError.InvalidKey | RemoteError.Authentication => "Check DEEPSEEK_API_KEY or the key in ~/.config/hemaform/deepseek.key.",
         RemoteError.Transport => "DeepSeek connection failed. Check /usr/bin/curl and network access.",
-        RemoteError.RateLimited => "DeepSeek rate limit reached. Wait a moment and try again.",
-        RemoteError.Rejected => "DeepSeek did not accept the request. Check the account balance and the service status, then try again.",
+        RemoteError.RateLimited => "DeepSeek is limiting requests (HTTP 429) after $REMOTE_ATTEMPTS attempts. Wait a minute and send it again.",
+        RemoteError.Unavailable => "DeepSeek is having server trouble after $REMOTE_ATTEMPTS attempts. Your project and key are fine; send it again shortly.",
+        RemoteError.Unpaid => "DeepSeek reports that the account has no balance (HTTP 402). Add funds, then try again.",
+        RemoteError.Rejected => "DeepSeek did not accept the request. Check the service status, then try again.",
     }
     .Failed { cause }
 }
@@ -520,16 +530,22 @@ priv fn assistant_message(s: Session, ending: Ending, kept: bool) -> str {
             }
             if last.is_empty() { "$text$open" } else { "$text\n\nThe last program failed and is not in this proposal. ${s.problem}$open" }
         },
+        .Declined { text } => "No changes proposed. $text$last",
         .Stopped { cause } | .Failed { cause } => {
-            let gap = if s.missing.is_empty() || s.missing == cause { "" } else { " ${s.missing}" }
-            if kept { return "Partial proposal: part of the request may be missing. $cause$gap$last$open\n\nAsk for the rest to continue." }
-            "No changes proposed. $cause$last"
+            let gap = if s.missing.is_empty() || s.missing == cause { "" } else { " ${assistant_said(s.missing)}" }
+            if kept { return "Partial proposal: part of the request may be missing. ${assistant_said(cause)}$gap$last$open\n\nAsk for the rest to continue." }
+            "No changes proposed. ${assistant_said(cause)}$last"
         },
     }
 }
 
+priv fn assistant_said(missing: str) -> str {
+    if missing.starts_with("Check ") || missing.starts_with("Cannot verify ") { "The result did not pass the assistant's own final check." }
+    else { missing.clone() }
+}
+
 priv fn assistant_finish(move s: Session, ending: Ending, create: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let kept = (s.changed && (s.code.len() == 1 || std.json.encode(s.model) != std.json.encode(s.base))) || (!create && s.look.is_some())
+    let kept = !(ending is .Declined(_)) && ((s.changed && (s.code.len() == 1 || std.json.encode(s.model) != std.json.encode(s.base))) || (!create && s.look.is_some()))
     if kept && !s.missing.is_empty() && s.model.levels.len() > s.base.levels.len() {
         let diff = s.model.difference(s.base)
         if diff.added.is_empty() && diff.changed.is_empty() && diff.removed.is_empty() { kept = false }

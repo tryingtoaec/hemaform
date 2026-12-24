@@ -51,6 +51,7 @@ pub struct Chat {
     effort: u64 = 0,
     busy: bool = false,
     offer: Option<ChatOffer> = .None,
+    prior: Option<ChatOffer> = .None,
     sent: str = "",
     source: str = "",
     scratch: str = "",
@@ -114,10 +115,32 @@ priv fn chat_area(s: Studio, w: f32, h: f32) -> Patch {
     Patch { x: (w - width) * 0.5, y: bottom - height, w: width, h: height }
 }
 
+priv const CHAT_LINE_CHARS: u64 = 72
+priv const CHAT_LINE: f32 = 18.0
+priv const CHAT_GROW: f32 = 180.0
+
+priv fn chat_plain(text: str) -> str {
+    let out = ""
+    for line in text.replace("**", "").replace("`", "").split("\n") {
+        let bare: view str = line.trim()
+        while bare.starts_with("#") { bare = bare[1..bare.len()] }
+        if !out.is_empty() { out.push("\n") }
+        out.push(if bare.len() == line.trim().len() { line } else { bare.trim() })
+    }
+    out
+}
+
+priv fn chat_more(chat: Chat) -> f32 {
+    if chat.log.is_empty() { return 0.0 }
+    let lines: u64 = 0
+    for line in chat_plain(chat.log[chat.log.len() - 1].reply).split("\n") { lines += 1 + line.len() / CHAT_LINE_CHARS }
+    (std.num.max(lines, 2) - 2).to_f32().min(CHAT_GROW / CHAT_LINE) * CHAT_LINE
+}
+
 priv fn chat_height(s: Studio, bottom: f32) -> f32 {
     let extra = if s.chat.notice.is_empty() { 0.0f32 } else { 24.0 }
     let tall = if s.chat.key.open { 258.0f32 } else if s.chat.expanded { 460.0 }
-        else if s.chat.busy { 82.0 } else if s.chat.offer.is_some() { 132.0 + extra } else { 96.0 + extra }
+        else if s.chat.busy { 82.0 } else if s.chat.offer.is_some() { 132.0 + extra + chat_more(s.chat) } else { 96.0 + extra + chat_more(s.chat) }
     let reserve = if s.chrome.history.open && bottom >= 360.0 { SHOT_H + 36.0 } else { 0.0 }
     std.num.min(tall, bottom - EDGE_GAP - reserve)
 }
@@ -138,7 +161,7 @@ priv fn chat_exchange(s: Studio, mut v: ui.View<Msg>, st: InspectorStyles, index
         v.text("pending", pending, st.context)
         return
     }
-    v.text("reply", entry.reply, st.context)
+    v.text("reply", chat_plain(entry.reply), st.context)
     if !s.chat.expanded { return }
     if latest && s.chat.offer is .Some(offer) { v.text("diff", offer.diff, st.meta) }
     v.row("details", ui.Box { h: .Fixed(INSPECTOR_STEP), gap: 6.0, align: .Center }) { mut v =>
@@ -284,7 +307,7 @@ priv fn chat_update(mut s: Studio, move event: ChatEvent, mut cmds: ui.Cmds<Msg>
         .Preview => chat_preview(mut s),
         .Accept => chat_accept(mut s),
         .Keep => chat_keep(mut s),
-        .Dismiss => { chat_retract(mut s); s.chat.offer = .None; s.chat.notice = "" },
+        .Dismiss => { chat_retract(mut s); s.chat.offer = .None; s.chat.prior = .None; s.chat.notice = "" },
     }
 }
 
@@ -338,14 +361,16 @@ priv fn chat_send(mut s: Studio, mut cmds: ui.Cmds<Msg>, mut job: ChatJob) needs
         s.chat.notice = "Apply or cancel the face edit before asking."
         return
     }
-    if s.programs.preview is .Some(_) {
+    let refining = chat_shown(s) && s.chat.offer.is_some()
+    if s.programs.preview is .Some(_) && !refining {
         s.chat.notice = "Accept or dismiss the current preview first."
         return
     }
-    let target = chat_source(mut s)
+    let target = if refining { chat_proposed(mut s) } else { chat_source(mut s) }
     if target == "" { return }
     job.err = std.bytes.Bytes.new()
     let request = chat_request(s, prompt)
+    if refining { request.prompt = "The model already holds your proposal that the user has not accepted yet. Change it as asked.\n${request.prompt}" }
     try { chat_launch(mut job, target, std.json.encode(request), s.chat.team, s.chat.effort)? } catch {
         std.sys.IoError { .. } | std.NotFound {} => {
             chat_clean(mut s)
@@ -353,9 +378,9 @@ priv fn chat_send(mut s: Studio, mut cmds: ui.Cmds<Msg>, mut job: ChatJob) needs
             return
         },
     }
-    s.chat.sent = std.json.encode(s.doc.building)
+    if !refining { s.chat.sent = std.json.encode(s.doc.building) }
     s.chat.busy = true
-    s.chat.offer = .None
+    s.chat.prior = std.mem.replace(mut s.chat.offer, .None)
     s.chat.partial = .None
     s.chat.step = ""
     s.chat.notice = ""
@@ -373,6 +398,16 @@ priv fn chat_source(mut s: Studio) -> str needs { std.sys.Env, std.sys.Fs } {
         return s.doc.path.clone()
     }
     let text = std.json.encode_pretty(s.doc.building)
+    chat_scratch(mut s, move text)
+}
+
+priv fn chat_proposed(mut s: Studio) -> str needs { std.sys.Env, std.sys.Fs } {
+    chat_clean(mut s)
+    let text = std.json.encode_pretty(s.doc.building)
+    chat_scratch(mut s, move text)
+}
+
+priv fn chat_scratch(mut s: Studio, move text: str) -> str needs { std.sys.Env, std.sys.Fs } {
     text.push("\n")
     let digest = hemaform.review_key(text)
     let path = std.path.join(std.sys.temp_dir(), "hemaform-chat-${digest[0..16]}.json")
@@ -436,11 +471,27 @@ priv fn chat_stop(mut s: Studio, mut job: ChatJob) needs { std.sys.Fs, std.sys.P
     chat_retract(mut s)
     let .Some(design) = std.mem.replace(mut s.chat.partial, .None) else {
         chat_reply(mut s, "Cancelled.")
+        chat_restore(mut s)
         return
     }
-    s.chat.offer = .Some(ChatOffer { design: move design, diff: "" })
+    s.chat.offer = .Some(ChatOffer { design: chat_joined(mut s, move design), diff: "" })
     chat_reply(mut s, "Stopped. The finished steps are proposed; Accept keeps them.")
     chat_preview(mut s)
+}
+
+priv fn chat_restore(mut s: Studio) needs { std.sys.Fs } {
+    let .Some(offer) = std.mem.replace(mut s.chat.prior, .None) else { return }
+    s.chat.offer = .Some(move offer)
+    chat_preview(mut s)
+}
+
+priv fn chat_joined(mut s: Studio, move design: ChatDesign) -> ChatDesign {
+    let .Some(prior) = std.mem.replace(mut s.chat.prior, .None) else { return move design }
+    let code: Vec<str> = [line.clone() for line in prior.design.code]
+    for line in design.code { code.push(line.clone()) }
+    design.code = move code
+    design.complete = design.complete && prior.design.complete
+    move design
 }
 
 priv fn chat_close(move job: ChatJob) needs { std.sys.Process } {
@@ -461,6 +512,7 @@ priv fn chat_poll(mut s: Studio, mut cmds: ui.Cmds<Msg>, mut job: ChatJob) needs
             s.chat.busy = false
             chat_retract(mut s)
             chat_reply(mut s, "Request timed out or failed.")
+            chat_restore(mut s)
             return
         },
     }
@@ -475,7 +527,7 @@ priv fn chat_poll(mut s: Studio, mut cmds: ui.Cmds<Msg>, mut job: ChatJob) needs
     s.chat.busy = false
     chat_clean(mut s)
     let output = try { child.close()? } catch {
-        std.sys.IoError { .. } => { chat_retract(mut s); chat_reply(mut s, "Cannot read assistant response."); return },
+        std.sys.IoError { .. } => { chat_retract(mut s); chat_reply(mut s, "Cannot read assistant response."); chat_restore(mut s); return },
     }
     let early = job.err.to_str() catch { std.Malformed {} => "" }
     chat_finish(mut s, output.status, output.stdout, "$early${output.stderr}")
@@ -573,9 +625,10 @@ priv fn chat_finish(mut s: Studio, status: std.sys.Exit, stdout: str, stderr: st
     }
     if status == .Code(0) {
         let parsed = try std.json.decode<ChatDesign>(stdout)
-        let .Ok(design) = move parsed else { chat_reply(mut s, "The proposal does not fit the saved file. Ask again."); return }
+        let .Ok(design) = move parsed else { chat_reply(mut s, "The proposal does not fit the saved file. Ask again."); chat_restore(mut s); return }
         if design.base != hemaform.review_key(s.chat.source) {
             chat_reply(mut s, "The proposal does not fit the saved file. Ask again.")
+            chat_restore(mut s)
             return
         }
         if !s.chat.log.is_empty() {
@@ -584,15 +637,17 @@ priv fn chat_finish(mut s: Studio, status: std.sys.Exit, stdout: str, stderr: st
         }
         let answer = chat_answer(mut s.chat, stderr)
         chat_reply(mut s, move answer)
-        s.chat.offer = .Some(ChatOffer { design: move design, diff: "" })
+        s.chat.offer = .Some(ChatOffer { design: chat_joined(mut s, move design), diff: "" })
         chat_preview(mut s, s.chat.auto)
     } else if status == .Code(1) {
         let answer = chat_answer(mut s.chat, stderr)
         chat_reply(mut s, if answer == "" { "No changes proposed." } else { move answer })
+        chat_restore(mut s)
     } else {
         let failure = chat_answer(mut s.chat, stderr)
         if s.chat.draft == "" && !s.chat.log.is_empty() { s.chat.draft = s.chat.log[s.chat.log.len() - 1].prompt.clone() }
         chat_reply(mut s, if failure == "" { "The request stopped unexpectedly." } else { move failure })
+        chat_restore(mut s)
     }
 }
 
