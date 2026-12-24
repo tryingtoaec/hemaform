@@ -43,11 +43,25 @@ Sizes are millimetres; `2.7m` and `15cm` also work. Inside a piece placed on ano
 - `move` and `turn` also take an outline, `inset` works on any shape, and `low(outline)` and `high(outline)` give its corners. A `ring` is a list of points, so `for p in edge` goes through it. `+` joins two lists, so a loop can draw an outline: `shape = shape + [(x, z)]`.
 - `min max abs floor ceil round sqrt sin cos tan length unit count`. Angles are degrees. A point has `.x .y .z`; a list is read with `[i]`.
 - `check CONDITION, "text"` warns when it is false. `guard SOLID, "text"` warns when an opening cuts into it. Text and numbers join with `+`, so a loop can name what it places: `pile((i * 3m, 0), name: "P" + i)`.
+- `note [a, b, c]` draws a line through points and `note "text" at point` writes a text; `from point` starts it there and `to point` ends it there. Notes are seen and printed but take no material. `weight 0.35` after a line is the pen in millimetres of paper, 0.18 unless you say it, and stays the same at any zoom. `size 250` after a text is the height of its letters in the building, 125 unless you say it: 2.5 mm on paper at 1:50. A text runs along x, so `along` turns it; `move` and `turn` do not carry notes.
+- `fixed(2.5, 3)` is the text `2.500`. `where(point)` is that point measured from the zero of the drawing, whatever `along` or `level:` it is inside.
 - `first(point)` is true for one of the pieces of this kind that meet there, so a shared column is built once.
 
 A line outside a piece places it, and `wall@12(...)` gives it a number others can stand on: `window(on: face(@12, 0, 1500, 0))` is on side 0, 1500 along and 0 up. Any piece that stands on the ground takes `level: 2900` to stand higher. A piece knows its own values and what it stands on, not what is around it: a stair is told the thickness of the slab it opens. The saved file is this same text.
 
 Side 0 of a wall is the one on your right going from `a` to `b`, side 2 the one on your left, and both are measured from `a`; side 0 of an outline goes from its first point to the second, side 1 from there to the third. A lying `rod` of `rect` has side 0 on the right and side 1 on the left; an upright one counts them like its outline.
+
+## Dimensions, axes and labels
+
+The program knows none of these either: they are pieces of the library made with `note`, there to be changed.
+
+- `dimension(a, b, off: 500)` writes the length from `a` to `b` in metres. `off` is how far to the left of that line it is written, and a negative one puts it on the right. `places: 2` leaves two decimals. Along a slope it is the true length. An upright one is read looking along y, to the left of its line, and `swing: -90` turns it to be read looking along x.
+- `chain(at: [(0, 0), (1500, 0), (3000, 0)], off: 500)` is one dimension after another, measured along the line from the first point to the last.
+- `axis(a, b, name: "A")` ends in a bubble before `a`, `over` past both points.
+- `label(at, text: "Pile")` points at `at` from `right` and `up` of it. With both at 0 it writes the text on the point.
+- `level(at, high: 620)` writes how high the point is, `+0.620`.
+
+A dimension follows the pieces that have a point where it has one: move or stretch the wall and it says the new length. Dragging its own end only measures something else, and typing its length moves what it measures. In plan each floor shows its own notes, those with its `level`. A file made before these pieces existed can have them by copying them from `model/library.blood`.
 
 ## Materials and quantities
 
@@ -80,7 +94,7 @@ A size is length, width and thickness along the part itself, whichever way it li
 
 `detailed` is true when someone looks inside a piece and when quantities are counted. A piece draws one block while it is false and everything it is made of when it is true. While a piece is open, pointing at a part lights it up and says its name and size.
 
-`hema FILE` reads a building and prints each piece, its size and the lowest corner of the box it fills, every mistake with its line, what each one and all of them take to build, and the cut list. Volumes and weights under ten have three decimals, to compare with a calculation by hand. `hema open FILE` opens it in the browser and follows it: what an agent writes in the file appears in the drawing, and what a person draws is written to the file.
+`hema FILE` reads a building and prints each piece, its size, the lowest corner of the box it fills and what its notes say, every mistake with its line, what each one and all of them take to build, and the cut list. Volumes and weights under ten have three decimals, to compare with a calculation by hand. `hema open FILE` opens it in the browser and follows it: what an agent writes in the file appears in the drawing, and what a person draws is written to the file.
 
 `hemaform FILE` opens it in its own window instead, with no server or browser. `hemaform FILE --picture OUT.png [WIDE TALL]` draws the same view to a picture without opening anything, so an agent can look at what it built.
 
@@ -119,7 +133,7 @@ section((3m, -1m), (3m, 6m), name: "Section A", on_sheet: "S-01")
 
 A section looks to the left of the line from `a` to `b`, with `a` on the left of the paper. When the line passes outside the building nothing is cut and it is an elevation. A plan has y up, and its arrow points to the north of `place`, or up without one.
 
-What is cut is drawn heavy and filled with the colour of its material, what lies beyond is drawn light, and what is behind something is not drawn. Two pieces side by side show the line between them; one piece made of several solids joined with `+` shows none. A turn of less than 16 degrees is taken as a curve and only its outline is drawn. Where two pieces go into each other the line where they meet is not drawn.
+What is cut is drawn heavy and filled with the colour of its material, what lies beyond is drawn light, and what is behind something is not drawn. Two pieces side by side show the line between them; one piece made of several solids joined with `+` shows none. A turn of less than 16 degrees is taken as a curve and only its outline is drawn. Where two pieces go into each other the line where they meet is not drawn. A dimension, an axis or any other piece of notes is printed over the rest when all of it is inside the view and lies flat to the paper.
 
 `hema draw FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has three layers, `steel`, `steel cut` and `steel fill`, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns when a view does not fit or its page does not exist.
 
