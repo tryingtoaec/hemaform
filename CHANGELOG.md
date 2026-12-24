@@ -7,6 +7,7 @@ The first release, for Linux on x86-64.
 ### Draw and edit
 
 - A docked frame: tool rail, project and library panels, a permanent properties column and a status bar with the current step. Panels never cover the drawing, and opening one keeps the plan's scale.
+- Every floor plan is framed on the whole building, so switching floors keeps the scale and the walls stay where they were.
 - Walls, doors, windows, slabs, roofs, stairs, columns, beams, structural grids, rooms, dimensions and parametric components.
 - Draw walls one after another or as a rectangle, on their centreline, exterior face or interior face, at any height. The options stay in the Properties column, and the Auto type gives 250 mm outside and 150 mm inside closed walls.
 - The move and rotate gizmo in 3D sits at the foot of the selection with a round rotate handle that reads from any angle; hold Alt to rotate a wall without its joins. In Layout the sheet list lives in the project browser.
@@ -20,7 +21,7 @@ The first release, for Linux on x86-64.
 - Moving an exterior wall takes the slabs and roofs that end on it, on the same storey, keeping the roof's pitch and overhang. Furniture standing against a moved wall goes with it, and furniture in its way is pushed clear. When a wall above or below lines up with it, one click moves that one too.
 - Stretch (Shift+M): box one side of the building in plan, then drag it or type a distance, on this level or all levels. Walls, slabs and roofs that cross the box stretch; openings, stairs and furniture keep their size. `stretch` does the same in programs.
 - A new level over closed walls, from Add level or the stair tool, gets its floor slab between the storeys, with the stairwell open.
-- Copy floor up fills the empty storey above, such as the one the stair tool made, instead of pushing it higher.
+- Copy floor up fills the empty storey above, such as the one the stair tool made, instead of pushing it higher. Standing on that empty storey, the floor stack offers to copy the floor below into it.
 - The furniture list stays put while you pick and place pieces; the selected piece's card sits under it.
 - A rectangle's size can be typed as 10000x8000 as well as width, Tab, depth.
 - Furniture that would overlap previews in orange and names what it hits before you place it.
