@@ -1,0 +1,290 @@
+namespace app
+
+pub const SHEET_SIDE: u64 = 256
+priv const STUDY_PACE: u64 = 50000
+priv const FIRST_DAY: i64 = 20533
+priv const FIXED: model.V3 = model.V3 { x: -0.6247, y: -0.2499, z: 0.7398 }
+priv const HOURS_A_SECOND: f64 = 1.0
+priv const RAMP_HOURS: f64 = 3.0
+priv const RAMP: [u32; 5] = [0x66758AFF, 0x9AA7AEFF, 0xCFCFC4FF, 0xF1E3B9FF, 0xF2CD82FF]
+priv const SUN_WIDE: f64 = 268.0
+priv const SUN_PAD: f64 = 12.0
+priv const SUN_ROW: f64 = 28.0
+priv const SUN_TEXT: f64 = 20.0
+priv const KNOB: f64 = 14.0
+
+@derive(Copy, Eq)
+pub enum Count { Off, Day, Year }
+
+@derive(Copy)
+pub enum Shine { Open, Play, Path, Hour(f64), Day(i64), Count(Count) }
+
+@derive(Copy)
+pub struct Ruler { pub low: model.V2 = model.V2 { x: 0.0, y: 0.0 }, pub step: model.V2 = model.V2 { x: 1.0, y: 1.0 }, pub wide: u64 = 0, pub tall: u64 = 0, pub target: u64 = 0 }
+
+@derive(Copy, Eq)
+priv struct Asked { place: model.Place, day: i64, count: Count, picked: u64 }
+
+pub struct Sun {
+    pub on: bool = false,
+    pub day: i64 = FIRST_DAY,
+    pub hour: f64 = 10.0,
+    pub playing: bool = false,
+    pub path: bool = false,
+    pub count: Count = .Off,
+    pub ruler: Ruler = Ruler {},
+    pub words: Vec<u32> = [],
+    priv asked: Option<Asked> = .None,
+    priv work: Option<model.SunGrid> = .None,
+    priv sheet: Option<model.SunGrid> = .None,
+}
+
+fn ramp() -> str {
+    let tones = [std.text.join(["${((tone >> shift & 255).to_f64() / 255.0).pow(2.2)}" for shift in [24u32, 16, 8]], ", ") for tone in RAMP]
+    "const RAMP = array(${std.text.join(["vec3f($tone)" for tone in tones], ", ")});\nconst RAMP_STEP = $RAMP_HOURS;\nconst RAMP_LAST = ${RAMP.len - 1}u;"
+}
+
+fn State.shine(mut s: State, ask: Shine) {
+    match ask {
+        .Open => { s.sun.on = !s.sun.on; s.sun.playing = false },
+        .Path => { s.sun.path = !s.sun.path; s.fit() },
+        .Hour(hour) => { s.sun.hour = hour; s.sun.playing = false },
+        .Day(day) => s.sun.day = day,
+        .Count(count) => s.sun.count = if count == s.sun.count { .Off } else { count },
+        .Play => {
+            let (rise, set) = s.sunny_hours()
+            s.sun.playing = !s.sun.playing
+            if s.sun.playing && (s.sun.hour < rise || s.sun.hour >= set) { s.sun.hour = rise }
+        },
+    }
+}
+
+fn State.play(mut s: State, seconds: f64) {
+    if !s.sun.playing { return }
+    let (_, set) = s.sunny_hours()
+    s.sun.hour = std.f64.min(s.sun.hour + std.num.clamp(seconds, 0.0, 0.1) * HOURS_A_SECOND, set)
+    if s.sun.hour >= set { s.sun.playing = false }
+}
+
+priv fn State.sunny_hours(s: State) -> (f64, f64) { if s.doc.code.place is .Some(p) { p.daylight(s.sun.day) ?? (0.0, 24.0) } else { (0.0, 24.0) } }
+
+pub fn State.sun_at(mut s: State, text: str) -> bool {
+    let parts = text.split("T")
+    let .Some(day) = model.day_of(parts[0]) else { return false }
+    if s.doc.code.place is .None || parts.len() > 2 { return false }
+    s.sun.on = true
+    s.sun.day = day
+    s.sun.count = if parts.len() == 1 { .Day } else { .Off }
+    if parts.len() == 1 { return true }
+    let clock = parts[1].split(":")
+    if clock.len() != 2 { return false }
+    let hour = std.num.parse_u64(clock[0]) ?? 99
+    let minute = std.num.parse_u64(clock[1]) ?? 99
+    s.sun.hour = hour.to_f64() + minute.to_f64() / 60.0
+    hour < 24 && minute < 60
+}
+
+pub fn State.light(s: State) -> Light {
+    let (low, high) = s.doc.bounds() ?? (v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0))
+    let .Some(p) = s.doc.code.place else { return Light.new(FIXED, 1.0, low, high) }
+    let toward = p.sun(s.sun.day, s.sun.hour)
+    Light.new(toward, std.num.clamp(toward.z * 25.0, 0.0, 1.0), low, high)
+}
+
+pub fn State.counting(s: State) -> bool { s.sun.work is .Some(_) }
+
+pub fn State.study(mut s: State, changed: bool) {
+    let place: Option<model.Place> = if s.sun.on && s.sun.count != .Off { s.doc.code.place } else { .None }
+    let .Some(p) = place else {
+        s.sun.work = .None
+        s.sun.asked = .None
+        s.sun.ruler = Ruler {}
+        return
+    }
+    let days: Vec<i64> = if s.sun.count == .Year { model.year_of(s.sun.day) } else { [s.sun.day] }
+    let asked = Asked { place: p, day: days[0], count: s.sun.count, picked: s.picked }
+    if changed || s.sun.asked != .Some(asked) {
+        s.sun.asked = .Some(asked)
+        s.sun.work = .Some(s.blank_sheet(p, move days))
+    }
+    let .Some(work) = std.mem.take(mut s.sun.work) else { return }
+    if !work.count(s.doc, STUDY_PACE) { s.sun.work = .Some(move work); return }
+    let words: Vec<u32> = Vec.with_capacity(work.hours.len() * 2)
+    for i in 0..work.hours.len() {
+        words.push(std.f32.to_bits(work.hours[i].to_f32()))
+        words.push(std.f32.to_bits((if work.known(i) { work.heights[i] * 0.001 } else { -1.0e6 }).to_f32()))
+    }
+    s.sun.words = move words
+    s.sun.ruler = Ruler { low: work.low, step: work.step, wide: work.wide, tall: work.tall, target: s.picked + 1 }
+    s.sun.sheet = .Some(move work)
+}
+
+priv fn State.blank_sheet(s: State, p: model.Place, move days: Vec<i64>) -> model.SunGrid {
+    if s.doc.made_of(s.picked) is .Some(made) { return model.SunGrid.tops(p, move days, made, SHEET_SIDE) }
+    let (low, high) = s.doc.bounds() ?? (v3(0.0, 0.0, 0.0), v3(9000.0, 6500.0, 0.0))
+    let more = std.num.clamp(high.z * 1.5, 3000.0, 30000.0)
+    model.SunGrid.flat(p, move days, low.flat().less(v2(more, more)), high.flat().plus(v2(more, more)), SHEET_SIDE, 0.0)
+}
+
+priv fn State.hours_here(s: State) -> Option<f64> {
+    let .Some(sheet) = s.sun.sheet else { return .None }
+    if s.sun.ruler.target != s.picked + 1 || s.hover != s.picked { return .None }
+    let .Some(e) = s.eye_at(s.pointer) else { return .None }
+    let (from, way) = e.ray(s.pointer)
+    let far = if s.picked == 0 { from.z / -way.z } else if s.strike(s.pointer) is .Some(hit) { hit.far } else { return .None }
+    let at = from.along(way, far).flat().less(sheet.low)
+    let column = (at.x / sheet.step.x).floor()
+    let row = (at.y / sheet.step.y).floor()
+    if !(far > 0.0 && column >= 0.0 && row >= 0.0 && column < sheet.wide.to_f64() && row < sheet.tall.to_f64()) { return .None }
+    let i = row.to_u64() * sheet.wide + column.to_u64()
+    if sheet.known(i) { .Some(sheet.hours[i]) } else { .None }
+}
+
+priv fn State.dome(s: State) -> Option<(model.V3, f64)> {
+    if !s.sun.on || !s.sun.path || s.doc.code.place is .None { return .None }
+    let (low, high) = s.doc.bounds() ?? (v3(0.0, 0.0, 0.0), v3(9000.0, 6500.0, 0.0))
+    let size = high.flat().less(low.flat()).size()
+    .Some((low.along(high, 1.0).times(0.5).flat().high(0.0), size * 0.55 + 1000.0))
+}
+
+fn State.sky_box(s: State) -> Option<(model.V3, model.V3)> {
+    let .Some((at, reach)) = s.dome() else { return .None }
+    .Some((at.along(v3(1.0, 1.0, 0.0), -reach), at.along(v3(1.0, 1.0, 1.0), reach)))
+}
+
+priv fn State.compass(s: State, pane: Pane) -> model.V2 {
+    let covered = pane.x + pane.w >= s.size.x - 1.0 && (s.inside || s.card() is .Some(_))
+    v2(pane.x + pane.w - 38.0 - (if covered { CARD_WIDE + MARGIN } else { 0.0 }), pane.y + 42.0)
+}
+
+fn sky(s: State, e: Eye, mut c: ui.canvas.Ctx) {
+    let .Some(p) = s.doc.code.place else { return }
+    if e.flat {
+        let at = s.compass(e.pane)
+        let way = p.northward()
+        let up = v2(way.x, -way.y)
+        let tip = at.along(up, 17.0)
+        c.arc(pt(at), 17.0, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 1.0, ink: ink(0.28) })
+        for side in [5.5f64, -5.5] { c.tri_solid(pt(tip), pt(at.along(up, -11.0).along(up.left(), side)), pt(at.along(up, -7.0)), ink(if side > 0.0 { 0.72 } else { 0.30 }), 0) }
+    }
+    let .Some((at, reach)) = s.dome() else { return }
+    let around = [at.along(v3((i.to_f64() * 0.15707963).cos(), (i.to_f64() * 0.15707963).sin(), 0.0), reach) for i in 0u64..41]
+    thread(e, mut c, around, 1.0, ink(0.20))
+    let .Some((rise, set)) = p.daylight(s.sun.day) else { return }
+    let path = [at.along(p.sun(s.sun.day, rise + (set - rise) * i.to_f64() / 24.0), reach) for i in 0u64..25]
+    thread(e, mut c, path, 1.5, red(0.62))
+    for hour in rise.ceil().to_i64()..=set.floor().to_i64() { if e.shows(at.along(p.sun(s.sun.day, hour.to_f64()), reach)) is .Some(spot) { dot(mut c, spot, 4.0, red(1.0), paper()) } }
+    let toward = p.sun(s.sun.day, s.sun.hour)
+    if toward.z <= 0.0 { return }
+    if e.shows(at) is .Some(from) && e.shows(at.along(toward, reach)) is .Some(to) {
+        line(mut c, from, to, 1.0, red(0.35))
+        dot(mut c, to, 13.0, ui.Color.from_rgb(0xefb443, 1.0), paper())
+    }
+}
+
+priv fn thread(e: Eye, mut c: ui.canvas.Ctx, points: Vec<model.V3>, width: f32, tone: ui.Color) {
+    for i in 1..points.len() { if e.shows(points[i - 1]) is .Some(a) && e.shows(points[i]) is .Some(b) { line(mut c, a, b, width, tone) } }
+}
+
+priv fn written(mut v: ui.View<Msg>, text: str, at: model.V2, size: f32, tone: ui.Color) {
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x: at.x.to_f32() - 20.0, y: at.y.to_f32() - 8.0, w: 40.0, h: 16.0 }, color: tone, font: ui.Font.aligned(size, ui.FACE_MEDIUM, .Center) })
+}
+
+fn sky_labels(s: State, mut v: ui.View<Msg>) {
+    let .Some(p) = s.doc.code.place else { return }
+    let way = p.northward()
+    for e in s.eyes() {
+        if e.flat { written(mut v, "N", s.compass(e.pane).along(v2(way.x, -way.y), 27.0), 12.0, ink(0.72)) }
+        let .Some((at, reach)) = s.dome() else { continue }
+        if e.shows(at.along(way.high(0.0), reach * 1.06)) is .Some(spot) && e.pane.holds(spot, 0.0) { written(mut v, "N", spot, 11.0, ink(0.5)) }
+        let .Some((rise, set)) = p.daylight(s.sun.day) else { continue }
+        for hour in rise.ceil().to_i64()..=set.floor().to_i64() {
+            if hour % 3 == 0 && e.shows(at.along(p.sun(s.sun.day, hour.to_f64()), reach * 1.07)) is .Some(spot) && e.pane.holds(spot, 0.0) { written(mut v, "${hour % 24}", spot, 11.0, red(0.85)) }
+        }
+    }
+}
+
+pub fn State.sun_card(s: State) -> Option<Area> {
+    if !s.sun.on || s.doc.code.place is .None { return .None }
+    let panes = s.panes()
+    let pane = panes[panes.len() - 1]
+    if pane.x + MARGIN + SUN_WIDE + APART > s.size.x - MARGIN - CARD_WIDE { pane = panes[0] }
+    let x = pane.x + MARGIN
+    let y = std.f64.max(pane.y + MARGIN, under([s.notices()], x, SUN_WIDE))
+    let h = SUN_PAD * 2.0 + SUN_ROW * 5.0 + SUN_TEXT * 2.0 + (if s.sun.count == .Off { 0.0 } else { SUN_TEXT + 26.0 })
+    if s.floors() is .Some(f) && f.x < x + SUN_WIDE && x < f.x + f.w && y < f.y && y + h + APART > f.y { return .Some(Area { x: x + NOTICE_WIDE + APART, y: pane.y + MARGIN, w: SUN_WIDE, h }) }
+    .Some(Area { x, y, w: SUN_WIDE, h })
+}
+
+fn sun_panel(s: State, mut v: ui.View<Msg>) {
+    let .Some(p) = s.doc.code.place else { return }
+    let sun = s.sun
+    let (rise, set) = s.sunny_hours()
+    let first = model.year_of(sun.day)[0] - 15
+    v.col("sheet", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(SUN_PAD.to_f32()), style: floating(mut v) }) { mut v =>
+        let date = std.time.civil_from_days(sun.day)
+        stepper(mut v, "day", "${date.day.to_u64()} ${std.time.month_long(date.month)}", .Day(sun.day - 1), .Day(sun.day + 1))
+        slider(mut v, "days", "Day of the year", (sun.day - first).to_f64() / 364.0) { at => .Day(first + (at * 364.0).round().to_i64()) }
+        stepper(mut v, "hour", model.clock(sun.hour), .Hour(sun.hour - 0.25), .Hour(sun.hour + 0.25))
+        slider(mut v, "hours", "Hour of the day", (sun.hour - rise) / (set - rise)) { at => .Hour(rise + at * (set - rise)) }
+        v.row("modes", ui.Box { w: .Fill, h: fixed(SUN_ROW), align: .Center }) { mut v =>
+            button(mut v, if sun.playing { "Stop" } else { "Play" }, if sun.playing { 1.0 } else { 0.58 }, sun.playing, .Sun(.Play))
+            button(mut v, "Path", if sun.path { 1.0 } else { 0.58 }, sun.path, .Sun(.Path))
+            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            button(mut v, "Day", if sun.count == .Day { 1.0 } else { 0.58 }, sun.count == .Day, .Sun(.Count(.Day)))
+            button(mut v, "Year", if sun.count == .Year { 1.0 } else { 0.58 }, sun.count == .Year, .Sun(.Count(.Year)))
+        }
+        let (round, high) = p.bearing(p.sun(sun.day, sun.hour))
+        said(mut v, "stands", if high > 0.0 { "Sun ${high.round().to_i64()}° up, ${round.round().to_i64()}° from north" } else { "The sun is down" })
+        said(mut v, "daylight", if p.daylight(sun.day) is .Some(_) { "Up from ${model.clock(rise)} to ${model.clock(set)}" } else { "The sun does not rise" })
+        if sun.count != .Off { legend(s, mut v) }
+    }
+}
+
+priv fn legend(s: State, mut v: ui.View<Msg>) {
+    let what = if s.sun.count == .Day { "Hours of sun" } else { "Hours of sun a day" }
+    said(mut v, "counted", if s.sun.work is .Some(work) { "Counting ${(work.done(s.doc) * 100.0).to_u64()}%" } else if s.hours_here() is .Some(hours) { "$what here: ${tenths(hours)}" } else { what })
+    v.row("ramp", ui.Box { w: .Fill, h: fixed(26.0), align: .Center }) { mut v =>
+        for i in 0..RAMP.len {
+            let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(RAMP[i] >> 8, 1.0)), radius: 3.0 })
+            v.rect("tone$i", ui.Box { w: fixed(12.0), h: fixed(12.0), style })
+            gap(mut v, "in$i", 4.0)
+            v.text("hours$i", "${(i.to_f64() * RAMP_HOURS).to_u64()}${if i + 1 == RAMP.len { "+" } else { "" }}", type_of(mut v, 11.0, ui.FACE_MEDIUM, ink(0.6)))
+            v.spacer("out$i", .Fill, .Fixed { pt: 1.0 })
+        }
+    }
+}
+
+priv fn tenths(hours: f64) -> str {
+    let all = (hours * 10.0).round().to_u64()
+    "${all / 10}.${all % 10}"
+}
+
+priv fn said(mut v: ui.View<Msg>, key: str, text: str) {
+    v.row(key, ui.Box { w: .Fill, h: fixed(SUN_TEXT), align: .Center }) { mut v => v.text("text", text, type_of(mut v, 12.0, ui.FACE_REGULAR, ink(0.6))) }
+}
+
+priv fn stepper(mut v: ui.View<Msg>, key: str, text: str, less: Shine, more: Shine) {
+    v.row(key, ui.Box { w: .Fill, h: fixed(SUN_ROW), align: .Center }) { mut v =>
+        v.text("text", text, type_of(mut v, 14.0, ui.FACE_SEMIBOLD, ink(1.0)))
+        v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+        button(mut v, "−", 0.58, false, .Sun(less))
+        button(mut v, "+", 0.58, false, .Sun(more))
+    }
+}
+
+priv fn slider(mut v: ui.View<Msg>, key: str, label: str, ratio: f64, send: |f64| -> Shine) {
+    let at = std.num.clamp(ratio, 0.0, 1.0)
+    let wide = SUN_WIDE - SUN_PAD * 2.0
+    v.stack(key, ui.Box { w: .Fill, h: fixed(SUN_ROW) }) { mut v =>
+        let middle = (SUN_ROW * 0.5).to_f32()
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: middle - 1.5, w: wide.to_f32(), h: 3.0 }, fill: ink(0.14), radius: 1.5 })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: ((wide - KNOB) * at).to_f32(), y: middle - KNOB.to_f32() * 0.5, w: KNOB.to_f32(), h: KNOB.to_f32() }, fill: red(1.0), radius: KNOB.to_f32() * 0.5 })
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, ui.FACE_REGULAR), pad: ui.Insets.zero() })
+        v.button_box("grab", label, .Fill, .Fill, clear, .Sun(send(at)))
+        v.on_drag { ev =>
+            if ev.kind is .Cancel { return .None }
+            .Some(.Sun(send(std.num.clamp((ev.x - ev.rect.x).to_f64() - KNOB * 0.5, 0.0, wide - KNOB) / (wide - KNOB))))
+        }
+    }
+}

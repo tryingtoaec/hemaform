@@ -1,0 +1,249 @@
+namespace model
+
+@derive(Copy, Eq)
+pub struct Place { pub latitude: f64, pub longitude: f64, pub north: f64, pub zone: f64 }
+
+pub const RAYS: u64 = 64
+priv const RADIAN: f64 = 0.017453292519943295
+priv const ON_THE_HORIZON: f64 = -0.833
+priv const NOWHERE: f64 = -1.0e12
+priv const OPAQUE: u32 = 199
+priv const FINEST: f64 = 20.0
+
+pub struct SunGrid {
+    pub low: V2,
+    pub step: V2,
+    pub wide: u64,
+    pub tall: u64,
+    pub heights: Vec<f64>,
+    pub hours: Vec<f64>,
+    pub shade: Vec<u64>,
+    pub rise: f64 = 0.0,
+    pub span: f64 = 0.0,
+    priv place: Place,
+    priv days: Vec<i64>,
+    priv day: u64 = 0,
+    priv next: u64 = 0,
+    priv rays: Vec<V3> = [],
+    priv runs: Vec<V2> = [],
+    priv floor: f64,
+    priv roof: f64,
+}
+
+priv fn Place.turned(p: Place, day: i64, hour: f64) -> (f64, f64) {
+    let days = day.to_f64() - 10957.5 + (hour - p.zone) / 24.0
+    let t = days / 36525.0
+    let mean = (357.52911 + t * (35999.05029 - t * 0.0001537)) * RADIAN
+    let ahead = mean.sin() * (1.914602 - t * 0.004817) + (mean * 2.0).sin() * (0.019993 - t * 0.000101) + (mean * 3.0).sin() * 0.000289
+    let node = (125.04 - t * 1934.136) * RADIAN
+    let along = (280.46646 + t * (36000.76983 + t * 0.0003032) + ahead - 0.00569 - node.sin() * 0.00478) * RADIAN
+    let tilt = (23.4392911 - t * 0.0130042 + node.cos() * 0.00256) * RADIAN
+    let east = (tilt.cos() * along.sin()).atan2(along.cos()) / RADIAN
+    let turn = 280.46061837 + 360.98564736629 * days + p.longitude - east
+    ((tilt.sin() * along.sin()).asin(), std.f64.rem_euclid(turn + 180.0, 360.0) - 180.0)
+}
+
+pub fn Place.sun(p: Place, day: i64, hour: f64) -> V3 {
+    let (lean, turn) = p.turned(day, hour)
+    let up = p.latitude * RADIAN
+    let round = turn * RADIAN
+    let east = -lean.cos() * round.sin()
+    let north = lean.sin() * up.cos() - lean.cos() * round.cos() * up.sin()
+    let bare = (lean.sin() * up.sin() + lean.cos() * round.cos() * up.cos()).asin() / RADIAN
+    let bent = if bare < -1.0 { 0.0 } else { std.f64.max(1.02 / ((bare + 10.3 / (bare + 5.11)) * RADIAN).tan(), 0.0) / 60.0 }
+    let height = (bare + bent) * RADIAN
+    let flat = V2 { x: east, y: north }.unit().times(height.cos())
+    let twist = p.north * RADIAN
+    V3 { x: flat.x * twist.cos() - flat.y * twist.sin(), y: flat.x * twist.sin() + flat.y * twist.cos(), z: height.sin() }
+}
+
+pub fn Place.northward(p: Place) -> V2 { V2 { x: -(p.north * RADIAN).sin(), y: (p.north * RADIAN).cos() } }
+
+pub fn Place.bearing(p: Place, toward: V3) -> (f64, f64) {
+    (std.f64.rem_euclid(toward.x.atan2(toward.y) / RADIAN + p.north, 360.0), std.num.clamp(toward.z, -1.0, 1.0).asin() / RADIAN)
+}
+
+pub fn Place.daylight(p: Place, day: i64) -> Option<(f64, f64)> {
+    let noon = 12.0 + p.zone - p.longitude / 15.0
+    for _ in 0..2 { noon -= p.turned(day, noon).1 / 15.0 }
+    let ends = (noon, noon)
+    for _ in 0..3 {
+        if p.crossing(day, ends.0) is .Some(rise) && p.crossing(day, ends.1) is .Some(set) { ends = (noon - rise, noon + set); continue }
+        return if p.sun(day, noon).z > 0.0 { .Some((noon - 12.0, noon + 12.0)) } else { .None }
+    }
+    .Some(ends)
+}
+
+priv fn Place.crossing(p: Place, day: i64, hour: f64) -> Option<f64> {
+    let (lean, _) = p.turned(day, hour)
+    let up = p.latitude * RADIAN
+    let round = ((ON_THE_HORIZON * RADIAN).sin() - up.sin() * lean.sin()) / (up.cos() * lean.cos())
+    if round.abs() >= 1.0 { .None } else { .Some(round.acos() / RADIAN / 15.0) }
+}
+
+pub fn day_of(text: str) -> Option<i64> { .Some(std.time.days_from_civil(std.time.parse_date(text) catch { std.Malformed { .. } => return .None })) }
+
+pub fn year_of(day: i64) -> Vec<i64> {
+    let first = std.time.days_from_civil(std.time.Date { year: std.time.civil_from_days(day).year, month: 1, day: 1 })
+    [first + (month * 365 + 182) / 12 for month in 0i64..12]
+}
+
+fn Body.shades(b: Body) -> bool { b.color == 0 || b.color & 255 >= OPAQUE }
+
+pub fn SunGrid.flat(place: Place, move days: Vec<i64>, low: V2, high: V2, most: u64, height: f64) -> SunGrid {
+    let size = high.less(low)
+    let wide = std.num.clamp((size.x / FINEST).ceil().to_u64(), 1, most)
+    let tall = std.num.clamp((size.y / FINEST).ceil().to_u64(), 1, most)
+    let step = V2 { x: std.f64.max(size.x / wide.to_f64(), 1.0), y: std.f64.max(size.y / tall.to_f64(), 1.0) }
+    let count = wide * tall
+    SunGrid {
+        low, step, wide, tall, heights: Vec.filled(count, height), hours: Vec.filled(count, 0.0), shade: Vec.filled(count, 0u64),
+        place, days: move days, floor: height, roof: height,
+    }
+}
+
+pub fn SunGrid.spot(place: Place, move days: Vec<i64>, at: V3) -> SunGrid {
+    let s = SunGrid.flat(place, move days, at.flat(), at.flat(), 1, at.z)
+    s.low = at.flat().along(s.step, -0.5)
+    move s
+}
+
+pub fn SunGrid.tops(place: Place, move days: Vec<i64>, made: Made, most: u64) -> SunGrid {
+    let s = SunGrid.flat(place, move days, made.low.flat(), made.high.flat(), most, NOWHERE)
+    let down = V3 { x: 0.0, y: 0.0, z: -1.0 }
+    s.floor = made.high.z
+    s.roof = made.low.z
+    for body in made.solid.bodies {
+        for c in body.cells {
+            let (left, right) = s.columns(c.low.x, c.high.x)
+            let (front, back) = s.rows(c.low.y, c.high.y)
+            for row in front..back {
+                for column in left..right {
+                    let p = s.at(column, row).high(made.high.z + 1.0)
+                    if c.struck(p, down) is .Some(hit) { s.heights[row * s.wide + column] = std.f64.max(s.heights[row * s.wide + column], p.z - hit.0) }
+                }
+            }
+        }
+    }
+    for z in s.heights { if z > NOWHERE { s.floor = std.f64.min(s.floor, z); s.roof = std.f64.max(s.roof, z) } }
+    move s
+}
+
+pub fn SunGrid.at(s: SunGrid, column: u64, row: u64) -> V2 { V2 { x: s.low.x + (column.to_f64() + 0.5) * s.step.x, y: s.low.y + (row.to_f64() + 0.5) * s.step.y } }
+
+pub fn SunGrid.known(s: SunGrid, i: u64) -> bool { s.heights[i] > NOWHERE }
+
+priv fn between(low: f64, high: f64, most: u64) -> (u64, u64) {
+    let end = most.to_f64()
+    (std.num.clamp((low - 0.5).ceil(), 0.0, end).to_u64(), std.num.clamp((high + 0.5).floor(), 0.0, end).to_u64())
+}
+
+priv fn SunGrid.columns(s: SunGrid, low: f64, high: f64) -> (u64, u64) { between((low - s.low.x) / s.step.x, (high - s.low.x) / s.step.x, s.wide) }
+
+priv fn SunGrid.rows(s: SunGrid, low: f64, high: f64) -> (u64, u64) { between((low - s.low.y) / s.step.y, (high - s.low.y) / s.step.y, s.tall) }
+
+priv fn SunGrid.dawn(mut s: SunGrid) {
+    let day = s.days[s.day]
+    let (rise, set) = s.place.daylight(day) ?? (12.0, 12.0)
+    s.rise = rise
+    s.span = (set - rise) / RAYS.to_f64()
+    s.rays = [s.place.sun(day, rise + (i.to_f64() + 0.5) * s.span) for i in 0..RAYS]
+    let dark: u64 = 0
+    for i in 0..RAYS { if s.rays[i].z < 0.001 { dark |= 1u64 << i.to_u32() } }
+    for bits in mut s.shade { bits = dark }
+}
+
+priv fn SunGrid.dusk(mut s: SunGrid) {
+    let share = s.span / s.days.len().to_f64()
+    for i in 0..s.shade.len() { s.hours[i] += (RAYS - s.shade[i].popcount()).to_f64() * share }
+    s.day += 1
+    s.next = 0
+}
+
+pub fn SunGrid.count(mut s: SunGrid, d: Doc, most: u64) -> bool {
+    let work: u64 = 0
+    while s.day < s.days.len() {
+        if s.next == 0 { s.dawn(); s.next = 1; work += s.shade.len() }
+        while s.next <= d.last() {
+            if work > most { return false }
+            if d.made_of(s.next) is .Some(made) && made.high.z > s.floor { for body in made.solid.bodies { if body.shades() { for c in body.cells { work += s.cast(c) } } } }
+            s.next += 1
+        }
+        s.dusk()
+    }
+    true
+}
+
+pub fn SunGrid.done(s: SunGrid, d: Doc) -> f64 { (s.day.to_f64() + s.next.to_f64() / (d.last() + 1).to_f64()) / s.days.len().to_f64() }
+
+priv fn SunGrid.cast(mut s: SunGrid, c: Cell) -> u64 {
+    if c.high.z <= s.floor { return 1 }
+    let work = RAYS
+    for i in 0..RAYS {
+        let ray = s.rays[i]
+        if ray.z < 0.001 { continue }
+        let near = std.f64.max(c.low.z - s.roof, 0.0) / ray.z
+        let far = (c.high.z - s.floor) / ray.z
+        let (left, right) = s.columns(c.low.x - std.f64.max(ray.x * near, ray.x * far), c.high.x - std.f64.min(ray.x * near, ray.x * far))
+        let (front, back) = s.rows(c.low.y - std.f64.max(ray.y * near, ray.y * far), c.high.y - std.f64.min(ray.y * near, ray.y * far))
+        if left >= right || front >= back { continue }
+        let bit = 1u64 << i.to_u32()
+        if s.roof == s.floor { s.fill(c, ray, front, back, bit); work += 20 + back - front; continue }
+        work += (right - left) * (back - front)
+        for row in front..back {
+            for column in left..right {
+                let at = row * s.wide + column
+                if s.shade[at] & bit != 0 || s.heights[at] == NOWHERE { continue }
+                if c.struck(s.at(column, row).high(s.heights[at]), ray) is .Some(hit) && hit.1 > 0.5 { s.shade[at] |= bit }
+            }
+        }
+    }
+    work
+}
+
+priv fn SunGrid.fill(mut s: SunGrid, c: Cell, ray: V3, front: u64, back: u64, bit: u64) {
+    s.runs.clear()
+    for _ in front..back { s.runs.push(V2 { x: s.wide.to_f64(), y: -1.0 }) }
+    for f in c.faces {
+        if f.plane.normal.dot(ray) <= 0.0 { continue }
+        let p = c.corner(f, f.sides() - 1)
+        let foot: Option<V2> = .None
+        for i in 0..f.sides() {
+            let q = c.corner(f, i)
+            if p.z > s.floor || q.z > s.floor { s.edge(s.cast_down(p, q, ray), s.cast_down(q, p, ray), front) }
+            if (p.z > s.floor) != (q.z > s.floor) {
+                let at = if p.z > s.floor { s.cast_down(q, p, ray) } else { s.cast_down(p, q, ray) }
+                if foot is .Some(other) { s.edge(other, at, front) } else { foot = .Some(at) }
+            }
+            p = q
+        }
+    }
+    for i in 0..s.runs.len() {
+        let (left, right) = between(s.runs[i].x, s.runs[i].y, s.wide)
+        let start = (front + i) * s.wide
+        for at in start + left..start + std.num.max(left, right) { s.shade[at] |= bit }
+    }
+}
+
+priv fn SunGrid.cast_down(s: SunGrid, p: V3, other: V3, ray: V3) -> V2 {
+    let top = if p.z >= s.floor { p } else { p.along(other.along(p, -1.0), (s.floor - p.z) / (other.z - p.z)) }
+    let at = top.along(ray, (s.floor - top.z) / ray.z)
+    V2 { x: (at.x - s.low.x) / s.step.x, y: (at.y - s.low.y) / s.step.y }
+}
+
+priv fn SunGrid.edge(mut s: SunGrid, p: V2, q: V2, front: u64) {
+    let low = if p.y <= q.y { p } else { q }
+    let high = if p.y <= q.y { q } else { p }
+    let slope = if high.y > low.y { (high.x - low.x) / (high.y - low.y) } else { 0.0 }
+    let (first, last) = between(low.y, high.y, s.tall)
+    for row in std.num.max(first, front)..std.num.min(last, front + s.runs.len()) {
+        let x = low.x + (row.to_f64() + 0.5 - low.y) * slope
+        let run = s.runs[row - front]
+        s.runs[row - front] = V2 { x: std.f64.min(run.x, x), y: std.f64.max(run.y, x) }
+    }
+}
+
+pub fn clock(hour: f64) -> str {
+    let minutes = std.f64.rem_euclid((hour * 60.0).round(), 1440.0).to_u64()
+    "${"${100 + minutes / 60}"[1..3]}:${"${100 + minutes % 60}"[1..3]}"
+}

@@ -1,7 +1,7 @@
 namespace app
 
 @derive(Copy, Eq)
-pub enum Bind { Block, Smooth, Whole, Deep, Shade, Compare }
+pub enum Bind { Block, Smooth, Whole, Deep, Shade, Compare, Sheet }
 
 @derive(Copy, Eq)
 pub enum Format { Color, Name, Depth, Screen }
@@ -38,17 +38,20 @@ pub service Card {
 
 priv const FOR_BODIES: u64 = 44
 priv const FOR_BLOCK: u64 = 72
-priv const BLOCK_BYTES: u64 = 128
+priv const FOR_SHEET: u64 = 136
+priv const BLOCK_BYTES: u64 = 208
 priv const NOTHING: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
 priv const PAPER: [f64; 4] = [0.896, 0.888, 0.856, 1.0]
 priv const ONE: [Bind; 1] = [.Block]
-priv const ALL: [Bind; 7] = [.Block, .Smooth, .Whole, .Deep, .Shade, .Compare, .Smooth]
+priv const ALL: [Bind; 9] = [.Block, .Smooth, .Whole, .Deep, .Shade, .Compare, .Smooth, .Shade, .Sheet]
 priv const MARKS: [Format; 4] = [.Color, .Name, .Depth, .Color]
 
 @derive(Copy)
 priv struct Targets { wide: u64 = 0, tall: u64 = 0, textures: [u64; 4] = [0; 4], views: [u64; 4] = [0; 4], block: u64 = 0, scene: u64 = 0, group: u64 = 0 }
 
-pub struct Shot { pub eyes: Vec<Eye>, pub picked: u64, pub hover: u64, pub cut: f64, pub part: u64 = 0 }
+pub struct Shot { pub eyes: Vec<Eye>, pub picked: u64, pub hover: u64, pub part: u64 = 0, pub cut: f64, pub light: Light, pub ruler: Ruler = Ruler {}, pub sheet: Vec<u32> = [] }
+
+priv struct Caster { block: u64, scene: u64, view: u64, words: Vec<u32> = [] }
 
 pub struct Gpu {
     priv one: u64,
@@ -57,13 +60,13 @@ pub struct Gpu {
     priv ground: u64,
     priv cast: u64,
     priv shade: u64,
-    priv shadow: u64,
+    priv casters: Vec<Caster>,
+    priv sheet: u64,
     priv compare: u64,
     priv buffer: u64 = 0,
     priv room: u64 = 0,
     priv used: u64 = 0,
     priv targets: [Targets; 2] = [Targets {}; 2],
-    priv sun: Sunlight = Sunlight {},
 }
 
 pub fn Gpu.open() -> Gpu needs { Card } {
@@ -71,13 +74,19 @@ pub fn Gpu.open() -> Gpu needs { Card } {
     let one = Card.layout(ONE)
     let all = Card.layout(ALL)
     let marks: Vec<Format> = [.Color, .Name, .Color]
+    let casters: Vec<Caster> = []
+    for _ in 0..2 {
+        let block = Card.buffer(BLOCK_BYTES, FOR_BLOCK)
+        casters.push(Caster { block, scene: Card.group(one, ONE, [block]), view: Card.view(Card.texture(SHADOW_SIDE, SHADOW_SIDE, 1, .Depth)) })
+    }
     Gpu {
         one, all,
         walls: Card.pipe(one, shader, Pipe { vertex: "body_vs", fragment: "body_fs", bodies: true, samples: 4, order: .Nearer, targets: marks.clone() }),
         ground: Card.pipe(one, shader, Pipe { vertex: "ground_vs", fragment: "ground_fs", samples: 4, order: .Nearer, targets: move marks }),
         cast: Card.pipe(one, shader, Pipe { vertex: "shadow_vs", bodies: true, order: .Farther }),
         shade: Card.pipe(all, shader, Pipe { vertex: "full_vs", fragment: "shade_fs", targets: [.Screen] }),
-        shadow: Card.view(Card.texture(SHADOW_SIDE, SHADOW_SIDE, 1, .Depth)),
+        casters: move casters,
+        sheet: Card.buffer(SHEET_SIDE * SHEET_SIDE * 8, FOR_SHEET),
         compare: Card.compare(),
     }
 }
@@ -98,7 +107,7 @@ pub fn Gpu.load(mut g: Gpu, batches: Vec<Batch>, used: u64) needs { Card } {
     if batches.is_empty() { return }
     g.reserve(used)
     g.used = used
-    g.sun = Sunlight {}
+    for c in mut g.casters { c.words.clear() }
     let blanks: Vec<(u64, u64)> = []
     for b in batches {
         if b.blank > 0 { blanks.push((b.at * VERTEX_BYTES, b.blank * VERTEX_BYTES)); continue }
@@ -124,7 +133,7 @@ priv fn Gpu.fit(mut g: Gpu, i: u64, wide: u64, tall: u64) needs { Card } {
         t.views[at] = Card.view(t.textures[at])
     }
     if t.group != 0 { Card.drop(.Group, t.group) }
-    t.group = Card.group(g.all, ALL, [t.block, t.views[0], t.views[1], t.views[2], g.shadow, g.compare, t.views[3]])
+    t.group = Card.group(g.all, ALL, [t.block, t.views[0], t.views[1], t.views[2], g.casters[0].view, g.compare, t.views[3], g.casters[1].view, g.sheet])
     t.wide = wide
     t.tall = tall
     g.targets[i] = t
@@ -137,24 +146,29 @@ priv fn Gpu.draw_walls(g: Gpu, pass: u64, pipe: u64) needs { Card } {
     Card.draw(pass, g.used)
 }
 
-priv fn Gpu.cast_shadow(mut g: Gpu, encoder: u64, e: Eye, scene: u64) needs { Card } {
-    let sun = e.sunlight()
-    if e.flat || sun == g.sun { return }
-    g.sun = sun
-    let pass = Card.pass(encoder, [], NOTHING, g.shadow, 1.0)
-    Card.use_group(pass, scene)
-    g.draw_walls(pass, g.cast)
-    Card.end(pass)
+priv fn Gpu.cast_shadow(mut g: Gpu, encoder: u64, e: Eye, light: Light) needs { Card } {
+    let patches = e.patches(light)
+    for i in 0..patches.len() {
+        let words = light.caster(patches[i])
+        if words == g.casters[i].words { continue }
+        Card.write(g.casters[i].block, 0, words.view_of())
+        g.casters[i].words = move words
+        let pass = Card.pass(encoder, [], NOTHING, g.casters[i].view, 1.0)
+        Card.use_group(pass, g.casters[i].scene)
+        g.draw_walls(pass, g.cast)
+        Card.end(pass)
+    }
 }
 
 pub fn Gpu.draw(mut g: Gpu, encoder: u64, view: u64, scale: f64, shot: Shot) needs { Card } {
+    if !shot.sheet.is_empty() { Card.write(g.sheet, 0, shot.sheet.view_of()) }
     for i in 0..shot.eyes.len() {
         let pane = shot.eyes[i].pane
         g.fit(i, std.num.max((pane.w * scale).round(), 1.0).to_u64(), std.num.max((pane.h * scale).round(), 1.0).to_u64())
         let t = g.targets[i]
-        let block = shot.eyes[i].block(scale, shot.picked, shot.hover, shot.part, shot.cut)
+        let block = shot.eyes[i].block(scale, shot)
         Card.write(t.block, 0, block.view_of())
-        g.cast_shadow(encoder, shot.eyes[i], t.scene)
+        g.cast_shadow(encoder, shot.eyes[i], shot.light)
         let pass = Card.pass(encoder, [t.views[0], t.views[1], t.views[3]], NOTHING, t.views[2], 0.0)
         Card.use_group(pass, t.scene)
         g.draw_walls(pass, g.walls)

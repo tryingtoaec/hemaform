@@ -117,11 +117,25 @@ plan((-1m, -1m), (10m, 6m), name: "Ground floor", on_sheet: "S-01")
 section((3m, -1m), (3m, 6m), name: "Section A", on_sheet: "S-01")
 ```
 
-A section looks to the left of the line from `a` to `b`, with `a` on the left of the paper. When the line passes outside the building nothing is cut and it is an elevation. A plan has y up and its arrow takes y as north.
+A section looks to the left of the line from `a` to `b`, with `a` on the left of the paper. When the line passes outside the building nothing is cut and it is an elevation. A plan has y up, and its arrow points to the north of `place`, or up without one.
 
 What is cut is drawn heavy and filled with the colour of its material, what lies beyond is drawn light, and what is behind something is not drawn. Two pieces side by side show the line between them; one piece made of several solids joined with `+` shows none. A turn of less than 16 degrees is taken as a curve and only its outline is drawn. Where two pieces go into each other the line where they meet is not drawn.
 
 `hema draw FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has three layers, `steel`, `steel cut` and `steel fill`, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns when a view does not fit or its page does not exist.
+
+## The sun
+
+```
+place = (-12.05, -77.04) north 15 zone -5
+```
+
+One line outside the pieces says where on Earth the building stands: latitude and longitude in degrees, south and west negative. `north` is how far north is turned from the top of the plan, in degrees, the same way `turn` goes: 15 leans the arrow to the left. It is true north; a compass is some degrees off. `zone` is the hours of the clock from Greenwich on that day, with summer time if there is any. Without `north` it is 0, and without `zone` it comes from the longitude. A file without a place keeps the fixed light of a drawing.
+
+With a place the shadows follow a day and an hour, and the plan has a north arrow. Sun opens the panel that moves them, plays a day and draws the path of the sun. Day and Year there colour the ground by its hours of direct sun, or the top of the piece that is picked; Year is the average of twelve days, one from each month. The ground is at height 0, and what is see-through takes no sun away.
+
+`hema sun FILE 2026-06-21 door=1200,-500 table=3000,2000,750 @14` prints when the sun rises and sets, the hours of sun at each point and between which hours, the same over the top of piece 14, and the average through the year. A point is x, y and z in millimetres. The day from sunrise to sunset is looked at 64 times, so in Peru a time is right to about six minutes. Without a day it takes both solstices.
+
+`--sun 2026-06-21T08:00` at the end of `hemaform FILE --picture OUT.png` draws the shadows of that hour, and `--sun 2026-06-21` the hours of sun of that day.
 
 ## Parts
 
