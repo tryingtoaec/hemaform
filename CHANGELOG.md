@@ -25,6 +25,8 @@ The first release, for Linux on x86-64.
 - A rectangle's size can be typed as 10000x8000 as well as width, Tab, depth.
 - Furniture that would overlap previews in orange and names what it hits before you place it.
 - Undo history names floor copies, floor reorders and program removal instead of calling them assistant edits.
+- An assistant read can ask several things at once, and an unnamed room can be named by its place in the list.
+- A proposal outlines only what belongs to the storey on screen in plan, not the floor above drawn over it, outlines new doors and windows, and moves the plan to the changed storey when nothing on screen changes.
 - A pitched roof picked on wall centrelines or room faces starts at the outer faces, and walls that reach into the roof are cut under it. Changing the eaves moves the roof edge and keeps it on the walls.
 - The facade finish runs past upper floor edges in 3D, elevation and section; only open slab edges keep their trim. Skirting stays inside rooms. Downpipes follow the walls down to the ground.
 - Edit in plan, section, elevation or 3D: drag handles, push and pull faces, type exact lengths, or type commands in English or Spanish.
