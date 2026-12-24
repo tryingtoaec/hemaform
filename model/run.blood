@@ -2,7 +2,6 @@ namespace model
 
 pub const LEVEL: str = "level"
 priv const STEPS: u64 = 400000
-priv const CELLS: u64 = 20000
 pub const NO_MATERIAL: u64 = 18446744073709551615
 priv const BARE: Paint = Paint { color: 0, material: NO_MATERIAL }
 pub const PLASTER: u32 = 0xF2EEE4FF
@@ -64,13 +63,8 @@ priv struct Run {
     frame: Frame,
     names: Vec<Given> = [],
     base: u64 = 0,
-    solid: Solid = Solid {},
-    extras: Vec<Extra> = [],
-    guards: Vec<Guard> = [],
-    warnings: Vec<str> = [],
+    made: Made = Made {},
     detailed: bool = false,
-    open: Vec<Cell> = [],
-    band: f64 = 0.0,
     steps: u64 = 0,
     cells: u64 = 0,
     deep: u64 = 0,
@@ -94,10 +88,10 @@ fn seat_frame(d: Doc, seat: Seat) -> Option<(Frame, f64)> {
 
 pub fn evaluate(d: Doc, id: u64, detailed: bool) -> Made {
     let r = Run { id, frame: Frame.world(), detailed }
-    let fault: Option<Fault> = .None
-    try { play(d, mut r, id)? } catch { Fault { line, text } => { fault = .Some(Fault { line, text }) } }
-    let Run { solid, extras, guards, warnings, open, band, .. } = move r
-    Made { solid: move solid, extras: move extras, guards: move guards, warnings: move warnings, open: move open, band, fault: move fault }
+    let fault = (try play(d, mut r, id)).err()
+    let Run { made, .. } = move r
+    made.fault = move fault
+    move made
 }
 
 fn bound(mut made: Made) {
@@ -111,19 +105,20 @@ fn bound(mut made: Made) {
 
 priv fn play(d: Doc, mut r: Run, id: u64) fails { Fault } {
     let .Some(element) = d.get(id) else { return }
-    let .Some(at) = d.code.piece(element.kind) else { fail Fault { line: 0, text: "there is no piece called ${element.kind}" } }
+    let .Some(piece) = d.code.named(element.kind) else { fail Fault { line: 0, text: "there is no piece called ${element.kind}" } }
     let given: Vec<Given> = [Given { name: g.name.clone(), value: g.value.clone() } for g in element.values]
-    enter(d, mut r, at, move given, 0)?
+    enter(d, mut r, piece, move given, 0)?
 }
 
-priv fn enter(d: Doc, mut r: Run, at: u64, move given: Vec<Given>, line: u32) fails { Fault } {
-    let piece = d.code.pieces[at]
+priv fn enter(d: Doc, mut r: Run, piece: Piece, move given: Vec<Given>, line: u32) fails { Fault } {
     r.deep += 1
     defer r.deep -= 1
     if r.deep > 24 { fail Fault { line, text: "${piece.name} keeps calling itself" } }
     let base = r.base
     let from = r.names.len()
-    for g in given { if g.name == LEVEL && g.value is .Number(up) { r.frame = Frame { at: r.frame.at.along(r.frame.z, up), ..r.frame } } }
+    for g in given {
+        if g.name == LEVEL && g.value is .Number(up) { r.frame = Frame { at: r.frame.at.along(r.frame.z, up), ..r.frame } }
+    }
     for p in piece.params {
         let value: Value = p.default.clone()
         for g in given { if g.name == p.name { value = g.value.clone() } }
@@ -157,7 +152,7 @@ priv fn statement(d: Doc, mut r: Run, code: Code, node: u64) fails { Fault } {
     step(mut r, line)?
     match code.nodes[node] {
         .Let { name, value, fresh } => {
-            if !fresh && code.nodes[value] is .Pair { op, left, right } && code.nodes[left] is .Name(own) && own == name && place_of(r, name) is .Some(at) {
+            if !fresh && added_to(code, name, value) is .Some((op, right)) && place_of(r, name) is .Some(at) {
                 let more = eval(d, mut r, code, right)?
                 let held = std.mem.replace(mut r.names[at].value, Value.None)
                 r.names[at].value = combined(op, move held, move more, line)?
@@ -179,17 +174,17 @@ priv fn statement(d: Doc, mut r: Run, code: Code, node: u64) fails { Fault } {
             }
         },
         .If { when, yes, no } => {
-            let on = match eval(d, mut r, code, when)? { .Flag(on) => on, _ => fail Fault { line, text: "if needs something true or false" } }
+            let on = flag(d, mut r, code, when, "if", line)?
             statements(d, mut r, code, if on { yes } else { no })?
         },
         .Add { solid, color } => {
             let made = solid_of(eval(d, mut r, code, solid)?, line)?
             let paint = if color is .Some(at) { paint_of(d, eval(d, mut r, code, at)?, line)? } else { BARE }
-            join(mut r.solid, move made, paint)
+            join(mut r.made.solid, move made, paint)
         },
         .Cut(solid) => {
-            let tool = cells_of(solid_of(eval(d, mut r, code, solid)?, line)?)
-            for body in mut r.solid.bodies { cut_later(mut body.cells, tool) }
+            let tool = cells(d, mut r, code, solid, line)?
+            for body in mut r.made.solid.bodies { cut_later(mut body.cells, tool) }
         },
         .Along { from, to, body } => {
             let a = eval(d, mut r, code, from)?
@@ -205,28 +200,37 @@ priv fn statement(d: Doc, mut r: Run, code: Code, node: u64) fails { Fault } {
             let much = number(d, mut r, code, amount)?
             let paint = paint_of(d, eval(d, mut r, code, material)?, line)?
             if paint.material == NO_MATERIAL { fail Fault { line, text: "use needs a material, not a colour" } }
-            r.extras.push(Extra { body: r.solid.bodies.len(), material: paint.material, amount: much })
+            r.made.extras.push(Extra { body: r.made.solid.bodies.len(), material: paint.material, amount: much })
         },
         .Check { holds, text } => {
-            let good = match eval(d, mut r, code, holds)? { .Flag(on) => on, _ => fail Fault { line, text: "check needs something true or false" } }
-            if !good { r.warnings.push(said(eval(d, mut r, code, text)?, line)?) }
+            if !flag(d, mut r, code, holds, "check", line)? { r.made.warnings.push(message(d, mut r, code, text, line)?) }
         },
-        .Guard { solid, text } => {
-            let cells = cells_of(solid_of(eval(d, mut r, code, solid)?, line)?)
-            r.guards.push(Guard { cells: move cells, text: said(eval(d, mut r, code, text)?, line)? })
-        },
-        .Open(solid) => r.open.append_move(cells_of(solid_of(eval(d, mut r, code, solid)?, line)?)),
+        .Guard { solid, text } => r.made.guards.push(Guard { cells: cells(d, mut r, code, solid, line)?, text: message(d, mut r, code, text, line)? }),
+        .Open(solid) => r.made.open.append_move(cells(d, mut r, code, solid, line)?),
         .Call { name, .. } => {
             let made = eval(d, mut r, code, node)?
             if r.placing { return }
             if d.code.piece(name) is .None { fail Fault { line, text: "$name gives a value: use it with add, cut or let" } }
-            join(mut r.solid, solid_of(move made, line)?, BARE)
+            join(mut r.made.solid, solid_of(move made, line)?, BARE)
         },
         _ => fail Fault { line, text: "this line does nothing" },
     }
 }
 
-priv fn said(v: Value, line: u32) -> str fails { Fault } { match v { .Text(t) => t.clone(), _ => fail Fault { line, text: "this needs a text between quotes" } } }
+priv fn added_to(code: Code, name: str, value: u64) -> Option<(Op, u64)> {
+    let .Pair { op, left, right } = code.nodes[value] else { return .None }
+    if code.nodes[left] is .Name(own) && own == name { .Some((op, right)) } else { .None }
+}
+
+priv fn flag(d: Doc, mut r: Run, code: Code, node: u64, who: str, line: u32) -> bool fails { Fault } {
+    match eval(d, mut r, code, node)? { .Flag(on) => on, _ => fail Fault { line, text: "$who needs something true or false" } }
+}
+
+priv fn message(d: Doc, mut r: Run, code: Code, node: u64, line: u32) -> str fails { Fault } {
+    match eval(d, mut r, code, node)? { .Text(t) => t, _ => fail Fault { line, text: "this needs a text between quotes" } }
+}
+
+priv fn cells(d: Doc, mut r: Run, code: Code, node: u64, line: u32) -> Vec<Cell> fails { Fault } { cells_of(solid_of(eval(d, mut r, code, node)?, line)?) }
 
 priv fn paint_of(d: Doc, move v: Value, line: u32) -> Paint fails { Fault } {
     match move v {
@@ -241,22 +245,14 @@ priv fn paint_of(d: Doc, move v: Value, line: u32) -> Paint fails { Fault } {
 
 priv fn join(mut into: Solid, move more: Solid, paint: Paint) {
     let Solid { bodies, sides } = move more
-    for body in move bodies {
-        let Body { cells, color, material, .. } = move body
-        let own = Paint { color, material }
-        let used = if own == BARE { paint } else { own }
-        into.bodies.push(Body { cells: move cells, color: used.color, material: used.material })
-    }
+    for body in mut bodies { if (Paint { color: body.color, material: body.material }) == BARE { body.color = paint.color; body.material = paint.material } }
+    into.bodies.append_move(move bodies)
     into.sides.append_move(move sides)
 }
 
 priv fn cells_of(move s: Solid) -> Vec<Cell> {
     let out: Vec<Cell> = []
-    let Solid { bodies, .. } = move s
-    for body in move bodies {
-        let Body { cells, .. } = move body
-        out.append_move(settled(move cells))
-    }
+    for body in mut s.bodies { out.append_move(settled(std.mem.take(mut body.cells))) }
     move out
 }
 
@@ -296,16 +292,12 @@ priv fn eval(d: Doc, mut r: Run, code: Code, node: u64) -> Value fails { Fault }
             fail Fault { line, text: "there is no $name here" }
         },
         .Tuple(nodes) => {
-            let n = numbers(d, mut r, code, nodes)?
+            let n = [number(d, mut r, code, part)? for part in nodes]
             if n.len() > 3 { fail Fault { line, text: "a point has two or three numbers" } }
             .Point(V3 { x: n[0], y: n[1], z: if n.len() == 3 { n[2] } else { 0.0 } })
         },
-        .List(nodes) => {
-            let items: Vec<Value> = []
-            for n in nodes { items.push(eval(d, mut r, code, n)?) }
-            .List(move items)
-        },
-        .Not(of) => match eval(d, mut r, code, of)? { .Flag(on) => .Flag(!on), _ => fail Fault { line, text: "not needs something true or false" } },
+        .List(nodes) => .List([eval(d, mut r, code, n)? for n in nodes]),
+        .Not(of) => .Flag(!flag(d, mut r, code, of, "not", line)?),
         .Minus(of) => match eval(d, mut r, code, of)? {
             .Number(n) => .Number(-n),
             .Point(p) => .Point(p.times(-1.0)),
@@ -322,24 +314,25 @@ priv fn eval(d: Doc, mut r: Run, code: Code, node: u64) -> Value fails { Fault }
             let by = if step is .Some(at) { number(d, mut r, code, at)? } else { 1.0 }
             if by <= 0.0 || (end - start) / by > 100000.0 { fail Fault { line, text: "this range never ends" } }
             let items: Vec<Value> = []
-            loop (i: f64 = 0.0) {
-                if start + i * by >= end - 0.000001 { break }
-                items.push(.Number(start + i * by))
-                continue(i + 1.0)
-            }
+            let i: f64 = 0.0
+            while start + i * by < end - 0.000001 { items.push(.Number(start + i * by)); i += 1.0 }
             .List(move items)
         },
         .Part { of, name } => match eval(d, mut r, code, of)? {
-            .Point(p) => match name { "x" => .Number(p.x), "y" => .Number(p.y), "z" => .Number(p.z), _ => fail Fault { line, text: "a point has x, y and z, not $name" } },
+            .Point(p) => match name {
+                "x" => .Number(p.x),
+                "y" => .Number(p.y),
+                "z" => .Number(p.z),
+                _ => fail Fault { line, text: "a point has x, y and z, not $name" },
+            },
             .Element(id) => d.value(id, name) ?? fail Fault { line, text: "element $id has no $name" },
             _ => fail Fault { line, text: "this has no $name" },
         },
         .Item { of, index } => {
             let at = number(d, mut r, code, index)?
-            match eval(d, mut r, code, of)? {
-                .List(items) => if at >= 0.0 && at < items.len().to_f64() { items[at.to_u64()].clone() } else { fail Fault { line, text: "this list has ${items.len()} items, counting from 0" } },
-                _ => fail Fault { line, text: "only a list can be read with []" },
-            }
+            let .List(items) = eval(d, mut r, code, of)? else { fail Fault { line, text: "only a list can be read with []" } }
+            if !(at >= 0.0 && at < items.len().to_f64()) { fail Fault { line, text: "this list has ${items.len()} items, counting from 0" } }
+            items[at.to_u64()].clone()
         },
         .Call { name, id, args } => call(d, mut r, code, name, id, args, line)?,
         _ => fail Fault { line, text: "this is not a value" },
@@ -348,12 +341,6 @@ priv fn eval(d: Doc, mut r: Run, code: Code, node: u64) -> Value fails { Fault }
 
 priv fn number(d: Doc, mut r: Run, code: Code, node: u64) -> f64 fails { Fault } {
     match eval(d, mut r, code, node)? { .Number(n) => n, _ => fail Fault { line: code.lines[node], text: "this needs a number" } }
-}
-
-priv fn numbers(d: Doc, mut r: Run, code: Code, nodes: Vec<u64>) -> Vec<f64> fails { Fault } {
-    let out: Vec<f64> = []
-    for n in nodes { out.push(number(d, mut r, code, n)?) }
-    move out
 }
 
 priv fn combined(op: Op, move a: Value, move b: Value, line: u32) -> Value fails { Fault } {
@@ -388,7 +375,7 @@ priv fn combined(op: Op, move a: Value, move b: Value, line: u32) -> Value fails
         return .List(move all)
     }
     if a is .Flag(_) && b is .Flag(on) && (op == .And || op == .Or) { return .Flag(on) }
-    if op == .Add && (a is .Text(_) && (b is .Text(_) || b is .Number(_)) || b is .Text(_) && a is .Number(_)) { return .Text("${plain(a)}${plain(b)}") }
+    if op == .Add && spoken(a) is .Some(s) && spoken(b) is .Some(t) { return .Text("$s$t") }
     if a is .Text(s) && b is .Text(t) && (op == .Same || op == .Other) { return .Flag((s == t) == (op == .Same)) }
     if a is .Flag(s) && b is .Flag(t) && (op == .Same || op == .Other) { return .Flag((s == t) == (op == .Same)) }
     if (a is .Solid(_) || a is .List(_)) && (b is .Solid(_) || b is .List(_)) {
@@ -404,27 +391,26 @@ priv fn combined(op: Op, move a: Value, move b: Value, line: u32) -> Value fails
     fail Fault { line, text: "these two do not go together" }
 }
 
-priv fn plain(v: Value) -> str { if v is .Text(t) { t.clone() } else { v.written() } }
+priv fn spoken(v: Value) -> Option<str> { match v { .Text(t) => .Some(t.clone()), .Number(_) => .Some(v.written()), _ => .None } }
 
 priv fn call(d: Doc, mut r: Run, code: Code, name: str, id: u64, args: Vec<Arg>, line: u32) -> Value fails { Fault } {
-    if d.code.piece(name) is .Some(at) { return piece_call(d, mut r, code, at, id, args, line)? }
-    let v: Vec<Value> = []
-    for a in args { v.push(eval(d, mut r, code, a.node)?) }
-    built_in(d, mut r, name, mut v, line)?
+    if d.code.named(name) is .Some(piece) { return piece_call(d, mut r, code, piece, id, args, line)? }
+    let values = [eval(d, mut r, code, a.node)? for a in args]
+    built_in(d, mut r, name, move values, line)?
 }
 
-priv fn piece_call(d: Doc, mut r: Run, code: Code, at: u64, id: u64, args: Vec<Arg>, line: u32) -> Value fails { Fault } {
-    let piece = d.code.pieces[at]
+priv fn piece_call(d: Doc, mut r: Run, code: Code, piece: Piece, id: u64, args: Vec<Arg>, line: u32) -> Value fails { Fault } {
     let given: Vec<Given> = []
     for i in 0..args.len() {
         let name = if args[i].name != "" { args[i].name.clone() } else if i < piece.params.len() { piece.params[i].name.clone() } else { "" }
-        if name == LEVEL && !piece.params.any({ p => p.name == LEVEL }) {
+        if name == LEVEL && piece.param(LEVEL) is .None {
             given.push(Given { name, value: .Number(number(d, mut r, code, args[i].node)?) })
             continue
         }
-        let .Some(p) = piece.params.find_index({ p => p.name == name }) else { fail Fault { line, text: if name == "" { "${piece.name} takes ${piece.params.len()} values" } else { "${piece.name} has no $name" } } }
+        if name == "" { fail Fault { line, text: "${piece.name} takes ${piece.params.len()} values" } }
+        let .Some(p) = piece.param(name) else { fail Fault { line, text: "${piece.name} has no $name" } }
         let value = eval(d, mut r, code, args[i].node)?
-        if !fits(piece.params[p].need, value) { fail Fault { line, text: "$name is not what ${piece.name} needs there" } }
+        if !fits(p.need, value) { fail Fault { line, text: "$name is not what ${piece.name} needs there" } }
         given.push(Given { name, value: move value })
     }
     for p in piece.params { if p.default is .None && !given.any({ g => g.name == p.name }) { fail Fault { line, text: "${piece.name} needs ${p.name}" } } }
@@ -432,14 +418,14 @@ priv fn piece_call(d: Doc, mut r: Run, code: Code, at: u64, id: u64, args: Vec<A
         r.placed.push(Placed { id, element: Element { kind: piece.name.clone(), values: move given } })
         return .None
     }
-    let outer = std.mem.replace(mut r.solid, Solid {})
+    let outer = std.mem.replace(mut r.made.solid, Solid {})
     let frame = r.frame
     let own = r.id
     r.id = 0
-    enter(d, mut r, at, move given, line)?
+    enter(d, mut r, piece, move given, line)?
     r.id = own
     r.frame = frame
-    .Solid(std.mem.replace(mut r.solid, move outer))
+    .Solid(std.mem.replace(mut r.made.solid, move outer))
 }
 
 priv fn fits(need: Need, v: Value) -> bool {
@@ -453,205 +439,6 @@ priv fn fits(need: Need, v: Value) -> bool {
         .Color => v is .Color(_),
         .Material => v is .Material(_) || v is .Color(_),
     }
-}
-
-priv fn outline(v: Value, line: u32) -> Vec<V2> fails { Fault } {
-    match v {
-        .Band { ring, .. } => ring.clone(),
-        .List(items) => {
-            let ring: Vec<V2> = []
-            for item in items {
-                let .Point(p) = item else { fail Fault { line, text: "an outline is a list of points" } }
-                ring.push(V2 { x: p.x, y: p.y })
-            }
-            ring
-        },
-        _ => fail Fault { line, text: "this needs an outline: rect, circle, band or a list of points" },
-    }
-}
-
-priv fn ring_value(ring: Vec<V2>) -> Value { .List([Value.Point(V3 { x: p.x, y: p.y, z: 0.0 }) for p in ring]) }
-
-priv fn poured(mut r: Run, move cells: Vec<Cell>, move sides: Vec<Side>, line: u32) -> Value fails { Fault } {
-    r.cells += cells.len()
-    if r.cells > CELLS { fail Fault { line, text: "this makes too many solids" } }
-    .Solid(Solid { bodies: [Body { cells: move cells, color: 0, material: NO_MATERIAL }], sides: move sides })
-}
-
-priv fn extruded(mut r: Run, shape: Value, low: f64, high: f64, line: u32) -> Value fails { Fault } {
-    let ring = outline(shape, line)?
-    let sides: Vec<Side> = []
-    let flip = if area(ring) < 0.0 { -1.0f64 } else { 1.0 }
-    for i in 0..(if r.detailed { 0 } else { ring.len() }) {
-        let p = ring[i]
-        let way = ring[(i + 1) % ring.len()].less(p).unit()
-        let start = p
-        let run = way
-        if shape is .Band { at, dir, .. } && way.cross(dir).abs() < 0.0001 {
-            start = p.along(dir, at.less(p).dot(dir))
-            run = dir
-        }
-        sides.push(Side {
-            at: r.frame.out(V3 { x: start.x, y: start.y, z: low }),
-            run: r.frame.turned(V3 { x: run.x, y: run.y, z: 0.0 }),
-            out: r.frame.turned(V3 { x: way.y * flip, y: -way.x * flip, z: 0.0 }),
-        })
-        if i == 3 && shape is .Band { dir, .. } && way.dot(dir) < -0.9999 { sides.swap(2, 3) }
-    }
-    poured(mut r, prism(ring, low, high, r.frame), move sides, line)?
-}
-
-priv fn round_ring(sides: u64, radius: f64) -> Vec<V2> {
-    let step = 6.283185307179586 / sides.to_f64()
-    let same_area = radius * (step / step.sin()).sqrt()
-    [V2 { x: same_area * (i.to_f64() * step).cos(), y: same_area * (i.to_f64() * step).sin() } for i in 0..sides]
-}
-
-priv fn rod(mut r: Run, stops: Vec<Value>, wide: f64, line: u32) -> Value fails { Fault } {
-    let cells: Vec<Cell> = []
-    for i in 1..stops.len() {
-        let .Point(p) = stops[i - 1] else { fail Fault { line, text: "a rod goes through points" } }
-        let .Point(q) = stops[i] else { fail Fault { line, text: "a rod goes through points" } }
-        let along = r.frame.along(p, q)
-        cells.append_move(prism(round_ring(6, wide * 0.5), 0.0, q.along(p, -1.0).size(), Frame { at: along.at, x: along.y, y: along.z, z: along.x }))
-    }
-    poured(mut r, move cells, [], line)?
-}
-
-priv fn leads(d: Doc, id: u64, p: V2) -> bool {
-    if id == 0 { return true }
-    for other in d.around(p, 1.0) {
-        if other >= id || d.element(other).kind != d.element(id).kind || !d.levels_meet(id, other) { continue }
-        for q in d.handles(other) { if q.near(p) { return false } }
-    }
-    true
-}
-
-priv fn inset(ring: Vec<V2>, by: f64) -> Vec<V2> {
-    let n = ring.len()
-    let side = if area(ring) < 0.0 { -by } else { by }
-    let out: Vec<V2> = []
-    for i in 0..n {
-        let before = ring[i].less(ring[(i + n - 1) % n]).unit()
-        let after = ring[(i + 1) % n].less(ring[i]).unit()
-        let p = ring[i].along(before.left(), side)
-        let q = ring[i].along(after.left(), side)
-        out.push(if meet(p, before, q, after) is .Some(t) { p.along(before, t) } else { p })
-    }
-    move out
-}
-
-priv fn built_in(d: Doc, mut r: Run, name: str, mut v: Vec<Value>, line: u32) -> Value fails { Fault } {
-    let n: Vec<f64> = []
-    for value in v { if value is .Number(x) { n.push(x) } }
-    let plain = n.len() == v.len()
-    let wrong = "$name does not take these values"
-    match name {
-        "min" | "max" if plain && n.len() > 0 => {
-            let best = n[0]
-            for x in n { best = if name == "min" { std.f64.min(best, x) } else { std.f64.max(best, x) } }
-            .Number(best)
-        },
-        "abs" | "floor" | "ceil" | "round" | "sqrt" | "sin" | "cos" | "tan" if plain && n.len() == 1 => {
-            let turn = n[0] * 0.017453292519943295
-            .Number(match name { "abs" => n[0].abs(), "floor" => n[0].floor(), "ceil" => n[0].ceil(), "round" => n[0].round(), "sqrt" => std.f64.max(n[0], 0.0).sqrt(), "sin" => turn.sin(), "cos" => turn.cos(), _ => turn.sin() / turn.cos() })
-        },
-        "rect" if plain && n.len() == 4 => ring_value([V2 { x: n[0], y: n[1] }, V2 { x: n[0] + n[2], y: n[1] }, V2 { x: n[0] + n[2], y: n[1] + n[3] }, V2 { x: n[0], y: n[1] + n[3] }]),
-        "circle" if plain && n.len() == 3 => {
-            let ring: Vec<V2> = []
-            ring_value([V2 { x: n[0] + p.x, y: n[1] + p.y } for p in round_ring(24, n[2])])
-        },
-        "box" if plain && n.len() == 6 => extruded(mut r, ring_value([V2 { x: n[0], y: n[1] }, V2 { x: n[0] + n[3], y: n[1] }, V2 { x: n[0] + n[3], y: n[1] + n[4] }, V2 { x: n[0], y: n[1] + n[4] }]), n[2], n[2] + n[5], line)?,
-        "inset" if v.len() == 2 && n.len() == 1 => ring_value(inset(outline(v[0], line)?, n[0])),
-        "prism" if v.len() == 3 && n.len() == 2 => extruded(mut r, v[0], n[0], n[1], line)?,
-        "across" if v.len() == 3 && n.len() == 2 => {
-            let f = r.frame
-            poured(mut r, prism(outline(v[0], line)?, -n[1], -n[0], Frame { at: f.at, x: f.x, y: f.z, z: f.y.times(-1.0) }), [], line)?
-        },
-        "band" if v.len() == 3 && n.len() == 1 => {
-            let .Point(a) = v[0] else { fail Fault { line, text: wrong } }
-            let .Point(b) = v[1] else { fail Fault { line, text: wrong } }
-            if n[0] <= 0.0 || a.along(b, -1.0).size() < 1.0 { fail Fault { line, text: "a band needs a width and two different points" } }
-            r.band = n[0]
-            band(d, r.id, V2 { x: a.x, y: a.y }, V2 { x: b.x, y: b.y }, n[0])
-        },
-        "rod" if v.len() == 2 && n.len() == 1 => {
-            let .List(stops) = v[0] else { fail Fault { line, text: wrong } }
-            rod(mut r, stops, n[0], line)?
-        },
-        "rod" if v.len() == 3 && n.len() == 1 => rod(mut r, [v[0].clone(), v[1].clone()], n[0], line)?,
-        "first" if v.len() == 1 => match v[0] { .Point(p) => .Flag(leads(d, r.id, p.flat())), _ => fail Fault { line, text: wrong } },
-        "low" | "high" if v.len() == 1 && all_points(v[0]) => {
-            let .List(items) = v[0] else { fail Fault { line, text: wrong } }
-            let far = V3 { x: 1.0e12, y: 1.0e12, z: 1.0e12 }
-            let best = if name == "low" { far } else { far.times(-1.0) }
-            for item in items { if item is .Point(p) { best = if name == "low" { best.lowest(p) } else { best.highest(p) } } }
-            .Point(best)
-        },
-        "length" if v.len() == 1 => match v[0] { .Point(p) => .Number(p.size()), _ => fail Fault { line, text: wrong } },
-        "unit" if v.len() == 1 => match v[0] { .Point(p) => .Point(p.unit()), _ => fail Fault { line, text: wrong } },
-        "count" if v.len() == 1 => match v[0] { .List(items) => .Number(items.len().to_f64()), _ => fail Fault { line, text: wrong } },
-        "move" if v.len() == 2 => {
-            let .Point(by) = v[1] else { fail Fault { line, text: wrong } }
-            if all_points(v[0]) { return shifted(v[0], { p => p.along(by, 1.0) }) }
-            let from = r.frame
-            .Solid(moved_solid(solid_of(std.mem.replace(mut v[0], Value.None), line)?, from, Frame { at: from.out(by), ..from }))
-        },
-        "turn" if v.len() == 3 && n.len() == 1 => {
-            let .Point(at) = v[2] else { fail Fault { line, text: wrong } }
-            let centre = r.frame.out(at)
-            let turn = n[0] * 0.017453292519943295
-            if all_points(v[0]) {
-                return shifted(v[0], { p => V3 { x: at.x + (p.x - at.x) * turn.cos() - (p.y - at.y) * turn.sin(), y: at.y + (p.x - at.x) * turn.sin() + (p.y - at.y) * turn.cos(), z: p.z } })
-            }
-            let world = Frame { at: centre, ..Frame.world() }
-            .Solid(moved_solid(solid_of(std.mem.replace(mut v[0], Value.None), line)?, world, Frame { x: V3 { x: turn.cos(), y: turn.sin(), z: 0.0 }, y: V3 { x: -turn.sin(), y: turn.cos(), z: 0.0 }, ..world }))
-        },
-        "trim" if v.len() == 3 => {
-            let .Point(at) = v[1] else { fail Fault { line, text: wrong } }
-            let .Point(way) = v[2] else { fail Fault { line, text: wrong } }
-            let normal = r.frame.turned(way).unit()
-            let by = Plane { normal, shift: normal.dot(r.frame.out(at)) }
-            let s = solid_of(std.mem.replace(mut v[0], Value.None), line)?
-            for body in mut s.bodies { body.cells = kept_under(std.mem.take(mut body.cells), by) }
-            .Solid(move s)
-        },
-        "paint" if v.len() == 2 => {
-            let paint = paint_of(d, v[1].clone(), line)?
-            let s = solid_of(std.mem.replace(mut v[0], Value.None), line)?
-            for body in mut s.bodies { body.color = paint.color; body.material = paint.material }
-            .Solid(move s)
-        },
-        "face" if v.len() == 4 && n.len() == 3 => {
-            let .Element(host) = v[0] else { fail Fault { line, text: wrong } }
-            .Seat(Seat { host, side: std.f64.max(n[0], 0.0).to_u64(), u: n[1], v: n[2] })
-        },
-        "min" | "max" | "abs" | "floor" | "ceil" | "round" | "sqrt" | "sin" | "cos" | "tan" | "rect" | "circle" | "box" | "inset" | "prism" | "across" | "band" | "rod" | "first" | "low" | "high" | "length" | "unit" | "count" | "move" | "turn" | "trim" | "paint" | "face" => fail Fault { line, text: wrong },
-        _ => fail Fault { line, text: "there is no piece or function called $name" },
-    }
-}
-
-priv fn all_points(v: Value) -> bool {
-    let .List(items) = v else { return false }
-    !items.is_empty() && items.all({ item => item is .Point(_) })
-}
-
-priv fn shifted(v: Value, to: |V3| -> V3) -> Value {
-    let out: Vec<Value> = []
-    if v is .List(items) { for item in items { if item is .Point(p) { out.push(.Point(to(p))) } } }
-    .List(move out)
-}
-
-priv fn kept_under(move cells: Vec<Cell>, by: Plane) -> Vec<Cell> {
-    let kept: Vec<Cell> = []
-    for c in move cells { if c.behind(by) is .Some(part) { kept.push(move part) } }
-    move kept
-}
-
-priv fn moved_solid(move s: Solid, from: Frame, to: Frame) -> Solid {
-    for body in mut s.bodies { body.cells = carried(std.mem.take(mut body.cells), from, to) }
-    s.sides.clear()
-    move s
 }
 
 fn play_main(d: Doc, code: Code) -> Vec<Placed> fails { Fault } {

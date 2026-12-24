@@ -1,0 +1,251 @@
+namespace model
+
+priv const CELLS: u64 = 20000
+priv const DEGREE: f64 = 0.017453292519943295
+
+priv struct Args { name: str, values: Vec<Value>, line: u32 }
+
+priv fn Args.wrong(a: Args) -> Fault { Fault { line: a.line, text: "${a.name} does not take these values" } }
+
+priv fn Args.takes(a: Args, count: u64) fails { Fault } { if a.values.len() != count { fail a.wrong() } }
+
+priv fn Args.numbers(a: Args, wanted: u64, count: u64) -> Vec<f64> fails { Fault } {
+    a.takes(count)?
+    let found: Vec<f64> = []
+    for v in a.values { if v is .Number(n) { found.push(n) } }
+    if found.len() != wanted { fail a.wrong() }
+    move found
+}
+
+priv fn Args.number(a: Args) -> f64 fails { Fault } { a.numbers(1, 1)?[0] }
+
+priv fn Args.point(a: Args, at: u64) -> V3 fails { Fault } {
+    let .Point(p) = a.values[at] else { fail a.wrong() }
+    p
+}
+
+priv fn Args.solid(a: Args, at: u64) -> Solid fails { Fault } { solid_of(a.values[at].clone(), a.line)? }
+
+priv fn built_in(d: Doc, mut r: Run, name: str, move values: Vec<Value>, line: u32) -> Value fails { Fault } {
+    let a = Args { name: name.clone(), values: move values, line }
+    if maths(a)? is .Some(made) { return made }
+    if outlines(d, mut r, a)? is .Some(made) { return made }
+    if solids(mut r, a)? is .Some(made) { return made }
+    if transforms(d, r, a)? is .Some(made) { return made }
+    match name {
+        "first" => { a.takes(1)?; .Flag(leads(d, r.id, a.point(0)?.flat())) },
+        "face" => {
+            let n = a.numbers(3, 4)?
+            let .Element(host) = a.values[0] else { fail a.wrong() }
+            .Seat(Seat { host, side: std.f64.max(n[0], 0.0).to_u64(), u: n[1], v: n[2] })
+        },
+        _ => fail Fault { line, text: "there is no piece or function called $name" },
+    }
+}
+
+priv fn maths(a: Args) -> Option<Value> fails { Fault } {
+    .Some(match a.name {
+        "min" | "max" => {
+            let n = a.numbers(a.values.len(), a.values.len())?
+            if n.is_empty() { fail a.wrong() }
+            let best = n[0]
+            for x in n { best = if a.name == "min" { std.f64.min(best, x) } else { std.f64.max(best, x) } }
+            .Number(best)
+        },
+        "abs" => .Number(a.number()?.abs()),
+        "floor" => .Number(a.number()?.floor()),
+        "ceil" => .Number(a.number()?.ceil()),
+        "round" => .Number(a.number()?.round()),
+        "sqrt" => .Number(std.f64.max(a.number()?, 0.0).sqrt()),
+        "sin" => .Number((a.number()? * DEGREE).sin()),
+        "cos" => .Number((a.number()? * DEGREE).cos()),
+        "tan" => { let turn = a.number()? * DEGREE; .Number(turn.sin() / turn.cos()) },
+        "length" => { a.takes(1)?; .Number(a.point(0)?.size()) },
+        "unit" => { a.takes(1)?; .Point(a.point(0)?.unit()) },
+        "count" => if a.values.len() == 1 && a.values[0] is .List(items) { .Number(items.len().to_f64()) } else { fail a.wrong() },
+        _ => return .None,
+    })
+}
+
+priv fn outlines(d: Doc, mut r: Run, a: Args) -> Option<Value> fails { Fault } {
+    .Some(match a.name {
+        "rect" => { let n = a.numbers(4, 4)?; rectangle(n[0], n[1], n[2], n[3]) },
+        "circle" => { let n = a.numbers(3, 3)?; ring_value([V2 { x: n[0] + p.x, y: n[1] + p.y } for p in round_ring(24, n[2])]) },
+        "inset" => { let n = a.numbers(1, 2)?; ring_value(inset(outline(a.values[0], a.line)?, n[0])) },
+        "band" => {
+            let wide = a.numbers(1, 3)?[0]
+            let from = a.point(0)?
+            let to = a.point(1)?
+            if wide <= 0.0 || from.along(to, -1.0).size() < 1.0 { fail Fault { line: a.line, text: "a band needs a width and two different points" } }
+            r.made.band = wide
+            band(d, r.id, from.flat(), to.flat(), wide)
+        },
+        "low" | "high" => {
+            a.takes(1)?
+            let .List(corners) = a.values[0] else { fail a.wrong() }
+            if !all_points(a.values[0]) { fail a.wrong() }
+            let far = V3 { x: 1.0e12, y: 1.0e12, z: 1.0e12 }
+            let best = if a.name == "low" { far } else { far.times(-1.0) }
+            for corner in corners { if corner is .Point(p) { best = if a.name == "low" { best.lowest(p) } else { best.highest(p) } } }
+            .Point(best)
+        },
+        _ => return .None,
+    })
+}
+
+priv fn solids(mut r: Run, a: Args) -> Option<Value> fails { Fault } {
+    .Some(match a.name {
+        "box" => { let n = a.numbers(6, 6)?; extruded(mut r, rectangle(n[0], n[1], n[3], n[4]), n[2], n[2] + n[5], a.line)? },
+        "prism" => { let n = a.numbers(2, 3)?; extruded(mut r, a.values[0], n[0], n[1], a.line)? },
+        "across" => {
+            let n = a.numbers(2, 3)?
+            let lying = Frame { y: r.frame.z, z: r.frame.y.times(-1.0), ..r.frame }
+            poured(mut r, prism(outline(a.values[0], a.line)?, -n[1], -n[0], lying), [], a.line)?
+        },
+        "rod" => {
+            if a.values.len() == 3 { return .Some(rod(mut r, [a.values[0].clone(), a.values[1].clone()], a.numbers(1, 3)?[0], a.line)?) }
+            let wide = a.numbers(1, 2)?[0]
+            let .List(stops) = a.values[0] else { fail a.wrong() }
+            rod(mut r, stops, wide, a.line)?
+        },
+        _ => return .None,
+    })
+}
+
+priv fn transforms(d: Doc, r: Run, a: Args) -> Option<Value> fails { Fault } {
+    .Some(match a.name {
+        "move" => {
+            a.takes(2)?
+            let by = a.point(1)?
+            if all_points(a.values[0]) { return .Some(a.values[0].moved({ p => p.along(by, 1.0) })) }
+            .Solid(moved_solid(a.solid(0)?, r.frame, Frame { at: r.frame.out(by), ..r.frame }))
+        },
+        "turn" => {
+            let angle = a.numbers(1, 3)?[0] * DEGREE
+            let centre = a.point(2)?
+            if all_points(a.values[0]) { return .Some(a.values[0].moved({ p => turned(p, centre, angle) })) }
+            let still = Frame { at: r.frame.out(centre), ..Frame.world() }
+            let x = V3 { x: angle.cos(), y: angle.sin(), z: 0.0 }
+            let y = V3 { x: -angle.sin(), y: angle.cos(), z: 0.0 }
+            .Solid(moved_solid(a.solid(0)?, still, Frame { x, y, ..still }))
+        },
+        "trim" => {
+            a.takes(3)?
+            let normal = r.frame.turned(a.point(2)?).unit()
+            let by = Plane { normal, shift: normal.dot(r.frame.out(a.point(1)?)) }
+            let s = a.solid(0)?
+            for body in mut s.bodies { body.cells = kept_under(std.mem.take(mut body.cells), by) }
+            .Solid(move s)
+        },
+        "paint" => {
+            a.takes(2)?
+            let paint = paint_of(d, a.values[1].clone(), a.line)?
+            let s = a.solid(0)?
+            for body in mut s.bodies { body.color = paint.color; body.material = paint.material }
+            .Solid(move s)
+        },
+        _ => return .None,
+    })
+}
+
+priv fn outline(v: Value, line: u32) -> Vec<V2> fails { Fault } {
+    match v {
+        .Band { ring, .. } => ring.clone(),
+        .List(items) => [if item is .Point(p) { p.flat() } else { fail Fault { line, text: "an outline is a list of points" } } for item in items],
+        _ => fail Fault { line, text: "this needs an outline: rect, circle, band or a list of points" },
+    }
+}
+
+priv fn ring_value(ring: Vec<V2>) -> Value { .List([Value.Point(p.high(0.0)) for p in ring]) }
+
+priv fn rectangle(x: f64, y: f64, wide: f64, tall: f64) -> Value {
+    ring_value([V2 { x, y }, V2 { x: x + wide, y }, V2 { x: x + wide, y: y + tall }, V2 { x, y: y + tall }])
+}
+
+priv fn round_ring(sides: u64, radius: f64) -> Vec<V2> {
+    let step = 6.283185307179586 / sides.to_f64()
+    let same_area = radius * (step / step.sin()).sqrt()
+    [V2 { x: same_area * (i.to_f64() * step).cos(), y: same_area * (i.to_f64() * step).sin() } for i in 0..sides]
+}
+
+priv fn inset(ring: Vec<V2>, by: f64) -> Vec<V2> {
+    let n = ring.len()
+    let side = if area(ring) < 0.0 { -by } else { by }
+    let out: Vec<V2> = []
+    for i in 0..n {
+        let before = ring[i].less(ring[(i + n - 1) % n]).unit()
+        let after = ring[(i + 1) % n].less(ring[i]).unit()
+        let p = ring[i].along(before.left(), side)
+        let q = ring[i].along(after.left(), side)
+        out.push(if meet(p, before, q, after) is .Some(t) { p.along(before, t) } else { p })
+    }
+    move out
+}
+
+priv fn leads(d: Doc, id: u64, p: V2) -> bool {
+    if id == 0 { return true }
+    for other in d.around(p, 1.0) {
+        if other >= id || d.element(other).kind != d.element(id).kind || !d.levels_meet(id, other) { continue }
+        for q in d.handles(other) { if q.near(p) { return false } }
+    }
+    true
+}
+
+priv fn poured(mut r: Run, move cells: Vec<Cell>, move sides: Vec<Side>, line: u32) -> Value fails { Fault } {
+    r.cells += cells.len()
+    if r.cells > CELLS { fail Fault { line, text: "this makes too many solids" } }
+    .Solid(Solid { bodies: [Body { cells: move cells, color: 0, material: NO_MATERIAL }], sides: move sides })
+}
+
+priv fn extruded(mut r: Run, shape: Value, low: f64, high: f64, line: u32) -> Value fails { Fault } {
+    let ring = outline(shape, line)?
+    let sides: Vec<Side> = []
+    let flip = if area(ring) < 0.0 { -1.0f64 } else { 1.0 }
+    for i in 0..ring.len() {
+        let p = ring[i]
+        let way = ring[(i + 1) % ring.len()].less(p).unit()
+        let start = p
+        let run = way
+        if shape is .Band { at, dir, .. } && way.cross(dir).abs() < 0.0001 {
+            start = p.along(dir, at.less(p).dot(dir))
+            run = dir
+        }
+        sides.push(Side { at: r.frame.out(start.high(low)), run: r.frame.turned(run.high(0.0)), out: r.frame.turned(way.left().times(-flip).high(0.0)) })
+        if i == 3 && shape is .Band { dir, .. } && way.dot(dir) < -0.9999 { sides.swap(2, 3) }
+    }
+    poured(mut r, prism(ring, low, high, r.frame), move sides, line)?
+}
+
+priv fn rod(mut r: Run, stops: Vec<Value>, wide: f64, line: u32) -> Value fails { Fault } {
+    let cells: Vec<Cell> = []
+    for i in 1..stops.len() {
+        let .Point(p) = stops[i - 1] else { fail Fault { line, text: "a rod goes through points" } }
+        let .Point(q) = stops[i] else { fail Fault { line, text: "a rod goes through points" } }
+        let along = r.frame.along(p, q)
+        cells.append_move(prism(round_ring(6, wide * 0.5), 0.0, q.along(p, -1.0).size(), Frame { at: along.at, x: along.y, y: along.z, z: along.x }))
+    }
+    poured(mut r, move cells, [], line)?
+}
+
+priv fn all_points(v: Value) -> bool {
+    let .List(items) = v else { return false }
+    !items.is_empty() && items.all({ item => item is .Point(_) })
+}
+
+priv fn turned(p: V3, centre: V3, angle: f64) -> V3 {
+    let x = p.x - centre.x
+    let y = p.y - centre.y
+    V3 { x: centre.x + x * angle.cos() - y * angle.sin(), y: centre.y + x * angle.sin() + y * angle.cos(), z: p.z }
+}
+
+priv fn kept_under(move cells: Vec<Cell>, by: Plane) -> Vec<Cell> {
+    let kept: Vec<Cell> = []
+    for c in move cells { if c.behind(by) is .Some(part) { kept.push(move part) } }
+    move kept
+}
+
+priv fn moved_solid(move s: Solid, from: Frame, to: Frame) -> Solid {
+    for body in mut s.bodies { body.cells = carried(std.mem.take(mut body.cells), from, to) }
+    s.sides.clear()
+    move s
+}
