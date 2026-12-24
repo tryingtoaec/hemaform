@@ -17,7 +17,7 @@ The first release, for Linux on x86-64.
 - Drag a door or window tag clear of what it covers; it keeps its place relative to the opening, prints there and resets from the card. Plan tags on screen keep one readable size.
 - A second name in an open room offers a separation line, so each zone gets its own area. Drag the line to adjust the zones.
 - A dimension shows its line, witness lines and value at the cursor before you place it.
-- Moving an exterior wall takes the slabs and roofs that end on it, on the same storey, keeping the roof's pitch and overhang. When a wall above or below lines up with it, one click moves that one too.
+- Moving an exterior wall takes the slabs and roofs that end on it, on the same storey, keeping the roof's pitch and overhang. Furniture standing against a moved wall goes with it, and furniture in its way is pushed clear. When a wall above or below lines up with it, one click moves that one too.
 - Stretch (Shift+M): box one side of the building in plan, then drag it or type a distance, on this level or all levels. Walls, slabs and roofs that cross the box stretch; openings, stairs and furniture keep their size. `stretch` does the same in programs.
 - A new level over closed walls, from Add level or the stair tool, gets its floor slab between the storeys, with the stairwell open.
 - A pitched roof picked on wall centrelines or room faces starts at the outer faces, and walls that reach into the roof are cut under it. Changing the eaves moves the roof edge and keeps it on the walls.
