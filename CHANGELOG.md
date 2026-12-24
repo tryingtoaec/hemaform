@@ -24,7 +24,7 @@ The first release, for Linux on x86-64.
 - The facade finish runs past upper floor edges in 3D, elevation and section; only open slab edges keep their trim. Skirting stays inside rooms. Downpipes follow the walls down to the ground.
 - Edit in plan, section, elevation or 3D: drag handles, push and pull faces, type exact lengths, or type commands in English or Spanish.
 - Offset, copy, array, move and align preview their result before the click, and a refused one names and highlights the element in the way.
-- The assistant retries a busy service and says what failed, offers nothing when it could not do the request, refines a waiting proposal when you keep typing, and shows its reply in full.
+- The assistant retries a busy service and says what failed, offers the steps that worked as a labelled partial proposal that Auto never applies, refines a waiting proposal when you keep typing, and shows its reply in full. A proposal you do not accept leaves the view as it was.
 - Ctrl-click or Ctrl-drag to add to a selection in plan or 3D. Shift-click toggles membership. A mixed selection offers each kind on its own, and 3D outlines only what you can see. Press U in 3D, click a face, type a signed distance and press Enter.
 - Drag right to left across part of a 3D face to select it, even if the box touches no edges. Drag left to right to select only fully enclosed elements.
 - Drag doors and windows to the nearest free stretch of wall, clear of corners, junctions and openings at the same height.
