@@ -23,6 +23,7 @@ The first release, for Linux on x86-64.
 - A pitched roof picked on wall centrelines or room faces starts at the outer faces, and walls that reach into the roof are cut under it. Changing the eaves moves the roof edge and keeps it on the walls.
 - The facade finish runs past upper floor edges in 3D, elevation and section; only open slab edges keep their trim. Skirting stays inside rooms. Downpipes follow the walls down to the ground.
 - Edit in plan, section, elevation or 3D: drag handles, push and pull faces, type exact lengths, or type commands in English or Spanish.
+- Offset, copy, array, move and align preview their result before the click, and a refused one names and highlights the element in the way.
 - Ctrl-click or Ctrl-drag to add to a selection in plan or 3D. Shift-click toggles membership. Press U in 3D, click a face, type a signed distance and press Enter.
 - Drag right to left across part of a 3D face to select it, even if the box touches no edges. Drag left to right to select only fully enclosed elements.
 - Drag doors and windows to the nearest free stretch of wall, clear of corners, junctions and openings at the same height.
