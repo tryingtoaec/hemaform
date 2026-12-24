@@ -1,0 +1,168 @@
+namespace native
+
+priv const MILLI: u64 = 1000000
+priv const SETTLE: u64 = 200
+priv const HIDDEN: u64 = 100
+priv const NOTCH: f64 = 24.0
+priv const WHEEL: f64 = 100.0
+
+struct Desk {
+    seat: app.Seat,
+    stage: u64,
+    path: str,
+    stale: bool = true,
+    shown: bool = false,
+    looked: u64 = 0,
+    changed: i64 = 0,
+    size: u64 = 0,
+    save_at: u64 = 0,
+}
+
+priv fn stamp(text: str) -> str { "${std.hash.wyhash(std.bytes.of_str(text).view_of(), 0)}" }
+
+priv fn name_of(path: str) -> str { std.path.file_name(path) ?? path }
+
+priv fn Desk.follow(mut d: Desk, always: bool) -> bool needs { std.sys.Fs } {
+    try {
+        let file = std.sys.Fs.stat(d.path)?
+        if !always && file.modified.ns == d.changed && file.len == d.size && !d.seat.s.link.lost { return false }
+        let text = std.sys.Fs.read_text(d.path)?
+        d.changed = file.modified.ns
+        d.size = file.len
+        let now = stamp(text)
+        let news = now != d.seat.s.link.stamp || d.seat.s.link.lost
+        if now != d.seat.s.link.stamp { d.seat.s.heard(now, name_of(d.path), text) } else { d.seat.s.reach() }
+        news
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            let news = !d.seat.s.link.lost
+            d.seat.s.lose()
+            news
+        },
+    }
+}
+
+priv fn Desk.save(mut d: Desk) needs { std.sys.Fs } {
+    d.save_at = 0
+    let _ = d.follow(true)
+    let .Some(text) = d.seat.s.to_save() else { return }
+    try {
+        std.sys.Fs.write_atomic(d.path, std.bytes.of_str(text).view_of())?
+        d.seat.s.saved(stamp(text))
+    } catch { std.sys.IoError { .. } => d.seat.s.lose() }
+}
+
+priv fn Desk.hear(mut d: Desk, ev: ui.engine.HostEvent) -> bool needs { ui.WindowHost } {
+    let mods = app.Mods { command: ev.mods & 1 != 0, shift: ev.mods & 2 != 0 }
+    let again = ev.mods & ui.engine.MOD_REPEAT != 0
+    let x = ev.a.to_f64() / 16.0
+    let y = ev.b.to_f64() / 16.0
+    match ev.kind {
+        ui.engine.EV_MOVE | ui.engine.EV_DOWN | ui.engine.EV_UP => {
+            let button = match ui.engine.button_from_mods(ev.mods) { .Left => 0u32, .Middle => 1u32, .Right => 2u32 }
+            d.seat.point(ev.kind, model.V2 { x, y }, button, mods)
+        },
+        ui.engine.EV_SCROLL => {
+            let notch = ev.mods & ui.engine.WHEEL_PRECISE == 0
+            let step = if notch { -WHEEL / NOTCH } else { -1.0 }
+            d.seat.wheel(d.seat.s.pointer, model.V2 { x: x * step, y: y * step }, notch && x == 0.0, mods)
+        },
+        ui.engine.EV_KEY => { let _ = d.seat.key(app.key_name(ev.a), mods, again) },
+        ui.engine.EV_TEXT => { let _ = d.seat.key(app.key_name(ev.b), mods, again) },
+        ui.engine.EV_RESIZE => d.seat.resize(x.to_f32(), y.to_f32()),
+        ui.engine.EV_TICK | ui.engine.EV_MODS => return false,
+        _ => d.seat.route(ev.kind, ev.mods, ev.a, ev.b),
+    }
+    true
+}
+
+priv fn Desk.wait(d: Desk, now: u64) -> u64 {
+    if d.stale { return 0 }
+    if d.seat.moving() { return if d.shown { 0 } else { HIDDEN } }
+    let until = d.looked + app.FOLLOW * MILLI
+    if d.save_at != 0 { until = std.num.min(until, d.save_at) }
+    if d.seat.scene.next_deadline_ns() is .Some(due) { until = std.num.min(until, due) }
+    if until > now { (until - now) / MILLI + 1 } else { 0 }
+}
+
+fn Desk.turn(mut d: Desk) -> bool needs { std.sys.Fs, ui.WindowHost, Under } {
+    let events = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 64]
+    let count = d.seat.shell.poll(d.wait(ui.WindowHost.now_ns()), mut events)
+    let fresh = d.stale
+    d.stale = false
+    for i in 0..count {
+        if events[i].kind == ui.engine.EV_QUIT { d.save(); return false }
+        if d.hear(events[i]) { fresh = true }
+    }
+    let now = ui.WindowHost.now_ns()
+    if now >= d.looked + app.FOLLOW * MILLI {
+        d.looked = now
+        if d.follow(false) { fresh = true }
+    }
+    if d.seat.s.clip != "" { let _ = d.seat.shell.clipboard_write(std.mem.take(mut d.seat.s.clip)) }
+    if !d.seat.s.unsaved() { d.save_at = 0 }
+    else if d.save_at == 0 { d.save_at = now + SETTLE * MILLI }
+    else if now >= d.save_at { d.save(); fresh = true }
+    if d.seat.scene.next_deadline_ns() is .Some(due) && now >= due { fresh = true }
+    if fresh || d.seat.moving() { d.frame() }
+    true
+}
+
+priv struct Order { path: str, picture: str = "", wide: f32 = 1490.0, tall: f32 = 900.0 }
+
+priv fn side(text: str) -> Option<f32> {
+    let size = std.num.parse_u64(text) ?? return .None
+    if size < 200 || size > 8192 { .None } else { .Some(size.to_f32()) }
+}
+
+priv fn ordered(args: [str]) -> Option<Order> {
+    if args.len == 0 || args[0].starts_with("--") { return .None }
+    let order = Order { path: args[0].clone() }
+    if args.len == 1 { return .Some(move order) }
+    if args[1] != "--picture" || args.len != 3 && args.len != 5 { return .None }
+    order.picture = args[2].clone()
+    if args.len == 5 {
+        order.wide = side(args[3]) ?? return .None
+        order.tall = side(args[4]) ?? return .None
+    }
+    .Some(move order)
+}
+
+priv fn read(order: Order) -> (str, model.Doc) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, model.Fault } {
+    if order.picture == "" && !std.sys.Fs.exists(order.path)? {
+        std.sys.write_text(order.path, model.Doc.new(model.LIBRARY).save())?
+    }
+    let text = std.sys.Fs.read_text(order.path)?
+    if order.picture != "" { return (text, model.Doc.load(text)?) }
+    let doc = model.Doc.load(text) catch { model.Fault { .. } => model.Doc.new(model.LIBRARY) }
+    (move text, move doc)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let args = std.os.args()
+    let .Some(order) = ordered(args.view_of()) else {
+        std.sys.Stdio.eprintln("hemaform FILE                              opens a building in a window and follows its file\nhemaform FILE --picture OUT [WIDE TALL]    draws it to a PNG without a window")
+        return 2
+    }
+    let (text, doc) = try { read(order)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { std.sys.Stdio.eprintln("cannot read ${order.path}"); return 2 },
+        model.Fault { line, text } => { std.sys.Stdio.eprintln("${order.path}, line $line: $text"); return 1 },
+    }
+    provide { ui.WindowHost, Under, std.tasks.PoolTasks } {
+        let name = name_of(order.path)
+        let mode: ui.SurfaceMode = if order.picture == "" { .Standard { min_w_pt: 720.0, min_h_pt: 480.0 } } else { .Headless { scale: .Scale1x } }
+        let shell = ui.Window.open(order.wide, order.tall, "$name - Hemaform", .Light, mode)
+        if !shell.is_open() { std.sys.Stdio.eprintln("cannot open a window or a graphics card"); return 2 }
+        let d = Desk { seat: app.Seat.open(move doc, order.wide, order.tall, move shell), stage: std.hot.box_new<Stage>(Stage {}), path: order.path.clone() }
+        d.seat.s.heard(stamp(text), name, text)
+        d.seat.s.arrive()
+        if order.picture == "" {
+            d.work(helper(order.path))
+            return 0
+        }
+        d.frame()
+        while d.seat.s.doc.busy { d.frame() }
+        if !d.shown || !d.seat.shell.screenshot(order.picture) { std.sys.Stdio.eprintln("cannot draw ${order.picture}"); return 1 }
+    }
+    0
+}

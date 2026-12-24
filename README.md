@@ -1,6 +1,6 @@
 # Hemaform
 
-A building modeller for the browser, written in Blood. It knows no walls, doors or windows. Those are pieces, written in a few lines of its own language, and a person or an agent can change them, delete them or write others.
+A building modeller for the browser and the Linux desktop, written in Blood. It knows no walls, doors or windows. Those are pieces, written in a few lines of its own language, and a person or an agent can change them, delete them or write others.
 
 ```
 piece wall(a: point, b: point, thick = 200, high = 2700, base = 0, finish = #f2eee4) {
@@ -56,12 +56,17 @@ A material is measured by `volume` unless it says `piece`, `area` or `weight` wi
 
 `hema FILE` reads a building and prints each piece, its size and the lowest corner of the box it fills, every mistake with its line, and what each one and all of them take to build. Volumes and weights under ten have three decimals, to compare with a calculation by hand. `hema open FILE` opens it in the browser and follows it: what an agent writes in the file appears in the drawing, and what a person draws is written to the file.
 
+`hemaform FILE` opens it in its own window instead, with no server or browser. `hemaform FILE --picture OUT.png [WIDE TALL]` draws the same view to a picture without opening anything, so an agent can look at what it built.
+
+With `HEMA_AGENT` set to the command of an agent, both show a row to ask it for changes. `hema ask FILE TEXT` does the same from a script, and `hemaform` uses the `hema` beside it. `HEMA_PAGES` is the folder with `guide.md`, a copy of this file for the agent to read.
+
 ## Parts
 
 - `model` holds the pieces, the elements and one way to change them, an `Edit`. Drawing, typing, code, undo and files all go through it.
 - `app` is the program: tools, cameras, interface and shader. It does not know where it runs.
 - `cli` is `hema`, for agents and scripts.
-- `web` puts it in a browser. A native window is another folder next to it, over the same `app`.
+- `web` puts it in a browser.
+- `native` puts it in a Linux window, over the same `app`.
 
 ## Rules
 
@@ -76,6 +81,9 @@ blood test model
 blood test --engine vm app
 blood build web --release --opt z --target wasm32-unknown-unknown --emit cdylib -o dist/hemaform.wasm
 blood build cli.main --release -o dist/hema
+native/build.sh
 ```
 
 Serve `web/page/index.html`, `web/page/boot.js` and the module as raw deflate, named `hemaform.wasm.deflate`.
+
+`native/build.sh` makes `dist/hemaform`. It builds its own copy of the `ui` toolkit with `native/ui.patch`, which adds the right and middle buttons, sideways scrolling and drawing under the interface. It needs the headers of Wayland, xcb, xkbcommon, HarfBuzz, FreeType and Fontconfig, and `$WGPU` naming the `wgpu-linux-x86_64-release.zip` of wgpu-native 29.0.1.1.
