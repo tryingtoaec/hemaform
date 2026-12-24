@@ -20,6 +20,8 @@ pub struct Span { pub a: V2, pub b: V2, pub half: f64 }
 @derive(Copy)
 priv struct Reach2 { low: V2, high: V2 }
 
+priv struct Half { id: u64, made: Made, next: u64 }
+
 priv const CROSSED: f64 = 1000.0
 
 pub struct Doc {
@@ -29,7 +31,9 @@ pub struct Doc {
     priv elements: Vec<Element> = [],
     priv made: Vec<Made> = [],
     priv tallies: Vec<Option<Vec<Amount>>> = [],
-    pub detail: Detail = .Off,
+    priv detail: Detail = .Off,
+    pub pace: u64 = std.u64.MAX,
+    pub busy: bool = false,
     pub cut: f64 = CUT,
     priv boxes: Vec<Reach2> = [],
     priv guests: Vec<Vec<u64>> = [],
@@ -42,6 +46,9 @@ pub struct Doc {
     priv past: Vec<Edit> = [],
     priv future: Vec<Edit> = [],
     priv stale: Vec<u64> = [],
+    priv reshaped: Vec<u64> = [],
+    priv half: Option<Half> = .None,
+    priv done: u64 = 0,
     priv queued: Vec<bool> = [],
     pub count: u64 = 0,
     pub revision: u64 = 0,
@@ -175,21 +182,41 @@ priv fn index(mut d: Doc, id: u64) {
     d.grid.add(id, low, high)
 }
 
-priv fn rebuild(mut d: Doc, id: u64) -> bool {
-    let old = (d.made[id - 1].band, d.made[id - 1].low.z, d.made[id - 1].high.z)
-    let made = evaluate(d, id, false)
-    if d.detail == .All || d.detail == .One(id) {
-        let inner = evaluate(d, id, true)
-        inner.shell = std.mem.take(mut made.solid.bodies)
-        inner.solid.sides = std.mem.take(mut made.solid.sides)
-        inner.weigh()
-        made = move inner
-    }
-    d.tallies[id - 1] = .None
-    let changed = made.band != old.0 || made.low.z != old.1 || made.high.z != old.2
+priv fn place(mut d: Doc, id: u64, move made: Made) {
     d.made[id - 1] = move made
     index(mut d, id)
-    changed
+}
+
+priv fn closed(d: Doc, id: u64) -> Made {
+    let made = evaluate(d, id, false)
+    for body in mut made.solid.bodies { body.cells = settled(std.mem.take(mut body.cells)) }
+    bound(mut made)
+    move made
+}
+
+fn opened(mut d: Doc, id: u64) -> Option<Made> {
+    let half = std.mem.take(mut d.half) ?? Half { id: 0, made: Made {}, next: 0 }
+    if half.id != id {
+        half = Half { id, made: evaluate(d, id, true), next: 0 }
+        d.done += half.made.solid.bodies.len() * 3
+    }
+    for i in half.next..half.made.solid.bodies.len() {
+        if !awaits_cuts(half.made.solid.bodies[i].cells) { continue }
+        if d.done > d.pace { half.next = i; d.half = .Some(move half); return .None }
+        let cells = settled(std.mem.take(mut half.made.solid.bodies[i].cells))
+        d.done += cells.len()
+        half.made.solid.bodies[i].cells = move cells
+    }
+    bound(mut half.made)
+    .Some(move half.made)
+}
+
+priv fn rebuild(mut d: Doc, id: u64) -> bool {
+    let old = (d.made[id - 1].band, d.made[id - 1].low.z, d.made[id - 1].high.z)
+    place(mut d, id, closed(d, id))
+    d.tallies[id - 1] = .None
+    let made = d.made[id - 1]
+    made.band != old.0 || made.low.z != old.1 || made.high.z != old.2
 }
 
 priv fn refresh(mut d: Doc, move dirty: Vec<u64>, all: bool) {
@@ -222,8 +249,10 @@ priv fn refresh(mut d: Doc, move dirty: Vec<u64>, all: bool) {
     if !all { for i in 0..free.len() { for guest in d.guests[free[i] - 1].clone() { note(mut seated, guest) } } }
     if again { for id in free { let _ = rebuild(mut d, id) } }
     for id in seated { let _ = rebuild(mut d, id) }
-    for id in free { if !d.guests[id - 1].is_empty() || !crossing(d, id).is_empty() { pierce(mut d, id) } }
+    for id in free { pierce(mut d, id) }
     for list in [move free, move seated, move dirty] { for id in list { queue(mut d, id) } }
+    d.half = .None
+    if d.detail != .Off { d.busy = true }
 }
 
 priv fn Made.uncut(made: Made) -> [Body] { if made.shell.is_empty() { made.solid.bodies.view_of() } else { made.shell.view_of() } }
@@ -244,7 +273,7 @@ priv fn reached(d: Doc, id: u64) -> Vec<u64> {
 
 priv fn crossing(d: Doc, id: u64) -> Vec<u64> {
     let made = d.made[id - 1]
-    if made.high.x <= made.low.x { return [] }
+    if made.high.x <= made.low.x || d.element(id).host() is .Some(_) { return [] }
     let out: Vec<u64> = []
     for other in d.within(made.low.flat(), made.high.flat()) {
         if other == id || d.made[other - 1].open.is_empty() || d.element(other).host() is .Some(_) { continue }
@@ -263,10 +292,22 @@ priv fn around_cells(cells: Vec<Cell>) -> (V3, V3) {
 }
 
 priv fn pierce(mut d: Doc, id: u64) {
-    for other in crossing(d, id) { note(mut d.reaches[other - 1], id) }
+    let through = crossing(d, id)
+    if d.guests[id - 1].is_empty() && through.is_empty() { return }
+    for other in through { note(mut d.reaches[other - 1], id) }
     let tools = d.openings(id)
     inspect(mut d, id, tools)
-    for body in mut d.made[id - 1].solid.bodies { if touches(body.cells, tools) { body.cells = without(std.mem.take(mut body.cells), tools) } }
+    if d.made[id - 1].shell.is_empty() { d.made[id - 1].shell = d.made[id - 1].solid.bodies.clone() }
+    carve(mut d.made[id - 1].solid.bodies, tools)
+}
+
+fn carve(mut bodies: Vec<Body>, tools: Vec<Cell>) {
+    for body in mut bodies {
+        if !touches(body.cells, tools) { continue }
+        let whole = volume(body.cells)
+        body.cells = without(std.mem.take(mut body.cells), tools)
+        body.left = volume(body.cells) / whole
+    }
 }
 
 fn meeting(a: Vec<Cell>, b: Vec<Cell>) -> f64 { if touches(a, b) { volume(shared(a, b)) } else { 0.0 } }
@@ -372,19 +413,34 @@ priv fn swap(mut d: Doc, mut e: Edit) {
 }
 
 pub fn Doc.look_inside(mut d: Doc, detail: Detail) {
-    if d.detail == detail { return }
     d.settle()
-    let dirty: Vec<u64> = []
-    for each in [d.detail, detail] {
-        match each {
-            .Off => {},
-            .One(id) => if d.has(id) { note(mut dirty, id) },
-            .All => dirty = [id for id in 1..=d.elements.len()],
-        }
-    }
-    let all = dirty.len() == d.elements.len()
+    d.done = 0
+    if d.detail == detail && !d.busy { return }
     d.detail = detail
-    refresh(mut d, move dirty, all)
+    for id in std.mem.take(mut d.reshaped) { queue(mut d, id) }
+    d.busy = true
+    for id in 1..=d.last() {
+        let inside = d.has(id) && (detail == .All || detail == .One(id))
+        if d.made[id - 1].opened == inside { continue }
+        if d.done > d.pace || !reshape(mut d, id, inside) { return }
+        if !d.queued[id - 1] { d.reshaped.push(id) }
+        d.done += 8
+    }
+    d.busy = !d.reshaped.is_empty()
+}
+
+priv fn reshape(mut d: Doc, id: u64, inside: bool) -> bool {
+    let made = if inside { opened(mut d, id) ?? return false } else { closed(d, id) }
+    let old = std.mem.replace(mut d.made[id - 1], Made {})
+    if inside {
+        made.shell = if old.shell.is_empty() { std.mem.take(mut old.solid.bodies) } else { std.mem.take(mut old.shell) }
+        made.solid.sides = std.mem.take(mut old.solid.sides)
+        made.opened = true
+    }
+    made.crossed = std.mem.take(mut old.crossed)
+    place(mut d, id, move made)
+    pierce(mut d, id)
+    true
 }
 
 pub fn Doc.trying(d: Doc) -> bool { !d.trial.changes.is_empty() || d.trial.source is .Some(_) }
@@ -481,8 +537,11 @@ pub fn Doc.top_of(d: Doc, level: f64) -> f64 {
 
 pub fn Doc.cut_at(mut d: Doc, height: f64) {
     if d.cut == height { return }
+    for id in 1..=d.last() {
+        let made = d.made[id - 1]
+        if [d.cut, height].any({ z => made.low.z < z && made.high.z > z }) { queue(mut d, id) }
+    }
     d.cut = height
-    for id in 1..=d.elements.len() { queue(mut d, id) }
 }
 
 pub fn Doc.bounds(d: Doc) -> Option<(V3, V3)> {
