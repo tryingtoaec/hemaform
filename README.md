@@ -71,7 +71,7 @@ With `HEMA_AGENT` set to the command of an agent, both show a row to ask it for 
 ## Rules
 
 - A frame stays under 16 ms with 5,000 elements. `?walls=5000` opens that model.
-- The first version stays under 10,000 lines.
+- Every thing that is built is its own piece, with its real size: a board, a stud, a sheet.
 - Nothing joins until what is already there is fast and pleasant.
 
 ## Build
