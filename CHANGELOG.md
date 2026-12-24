@@ -7,7 +7,7 @@ The first release, for Linux on x86-64.
 ### Draw and edit
 
 - A docked frame: tool rail, project and library panels, a permanent properties column and a status bar with the current step. Panels never cover the drawing, and opening one keeps the plan's scale.
-- Every floor plan is framed on the whole building, so switching floors keeps the scale and the walls stay where they were.
+- Every floor plan is framed on the whole building, so switching floors keeps the scale and the walls stay where they were. The walls of the floor below show through as dashed lines.
 - Walls, doors, windows, slabs, roofs, stairs, columns, beams, structural grids, rooms, dimensions and parametric components.
 - Draw walls one after another or as a rectangle, on their centreline, exterior face or interior face, at any height. The options stay in the Properties column, and the Auto type gives 250 mm outside and 150 mm inside closed walls.
 - The move and rotate gizmo in 3D sits at the foot of the selection with a round rotate handle that reads from any angle; hold Alt to rotate a wall without its joins. In Layout the sheet list lives in the project browser.
