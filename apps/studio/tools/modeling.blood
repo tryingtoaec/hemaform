@@ -18,6 +18,12 @@ pub struct Drafting {
     placing: Placing = Placing {},
     under: u64 = 0,
     ortho: bool = true,
+    wall_rect: bool = false,
+    wall_line: hemaform.LocationLine = .Centre,
+    wall_flip: bool = false,
+    wall_height: Option<i64> = .None,
+    legs: Vec<WallLeg> = [],
+    base: Option<ChainBase> = .None,
     roof_kind: str = "flat",
     polygon: bool = false,
     step: i64 = 100,
@@ -166,17 +172,8 @@ priv fn straight_run(start: MeasurePoint, end: MeasurePoint) -> Run {
     }
 }
 
-priv const WALLS_SURELY_CLOSED: u64 = 64
-
-priv fn wall_thickness(s: Studio) -> i64 { wall_thickness_on(s, s.cam.level) }
-
-priv fn wall_thickness_on(s: Studio, level: u64) -> i64 {
-    if !s.prefs.walls_auto { return s.prefs.thickness }
-    let walls: u64 = 0
-    for w in s.doc.building.walls { if w.level == level { walls += 1 } }
-    if walls >= WALLS_SURELY_CLOSED { return hemaform.INTERIOR_WALL }
-    let (_, links) = wall_graph(s, level)
-    if links.is_empty() { hemaform.EXTERIOR_WALL } else { hemaform.INTERIOR_WALL }
+priv fn wall_thickness(s: Studio) -> i64 {
+    if s.prefs.walls_auto { hemaform.EXTERIOR_WALL } else { s.prefs.thickness }
 }
 
 priv struct WallRun { from: MeasurePoint, to: MeasurePoint, angled: bool, closing: bool }
@@ -197,25 +194,34 @@ priv fn wall_run(s: Studio, level: u64, start: MeasurePoint, point: MeasurePoint
 }
 
 priv fn place_wall(mut s: Studio, point: MeasurePoint) -> () fails { hemaform.BuildingError } {
-    let thickness = wall_thickness(s)
     let .Some(start) = s.draw.anchor else {
         s.draw.chain = .None
-        s.draw.anchor = .Some(joined(s, point, thickness))
+        s.draw.legs.clear()
+        s.draw.base = .None
+        s.draw.anchor = .Some(joined(s, point, wall_thickness_at(s, s.cam.level, point, point)))
         s.draw.tip = .None
         return
     }
+    if s.draw.wall_rect {
+        place_room(mut s, start, point)?
+        return
+    }
+    let thickness = wall_thickness_at(s, s.cam.level, start, point)
     let run = wall_run(s, s.cam.level, start, point, thickness)
     let from = run.from
     let to = run.to
-    if run.angled {
-        let wall = hemaform.AngledWall { id: s.doc.building.next_id()?, level: s.cam.level, x: from.u, y: from.v, x2: to.u, y2: to.v, thickness }
+    if !run.angled && to.u == start.u && to.v == start.v {
+        finish(mut s, "Walls finished")
+        return
+    }
+    if s.draw.wall_line != .Centre {
+        let leg = WallLeg { from: if run.angled { from } else { start }, to, thickness, angled: run.angled }
+        if !chain_face(mut s, leg, run.closing)? { return }
+    } else if run.angled {
+        let wall = hemaform.AngledWall { id: s.doc.building.next_id()?, level: s.cam.level, x: from.u, y: from.v, x2: to.u, y2: to.v, thickness, rise: wall_rise(s) }
         let index = if s.doc.building.angled is .Some(walls) { walls.len() } else { 0 }
         create(mut s, .Angled(wall), index)?
     } else {
-        if to.u == start.u && to.v == start.v {
-            finish(mut s, "Walls finished")
-            return
-        }
         try { draw_wall(mut s, start, to, thickness)? } catch {
             e => {
                 let .Some(id) = wall_stair(s, planned_wall(s, start, to, thickness)) else { fail e }
@@ -671,8 +677,8 @@ priv fn logical_tip(walls: [hemaform.Partition], i: u64, last: bool) -> i64 {
     if joint_at(walls, i, last) is .Some(joint) { wall_mid(walls[joint.other]) } else { wall_tip(walls[i], last) }
 }
 
-priv fn refit(b: hemaform.Building, host: u64, shift: i64, span: i64, mut out: Vec<hemaform.Aperture>) -> () fails { hemaform.BuildingError } {
-    for opening in b.openings {
+priv fn refit(openings: [hemaform.Aperture], host: u64, shift: i64, span: i64, mut out: Vec<hemaform.Aperture>) -> () fails { hemaform.BuildingError } {
+    for opening in openings {
         if opening.host != host { continue }
         let moved = opening
         moved.offset += shift
@@ -724,13 +730,26 @@ priv fn wall_pieces(walls: [hemaform.Partition], made: hemaform.Partition) -> Ve
 }
 
 priv fn draw_wall(mut s: Studio, from: MeasurePoint, to: MeasurePoint, thickness: i64) -> () fails { hemaform.BuildingError } {
-    let vertical = from.u == to.u
+    let draft = wall_draft(s.doc.building)?
+    let _ = join_wall(mut draft, from, to, wall_shape(s, s.cam.level, from.u == to.u, thickness))?
+    if draft.last == 0 { fail .Dimensions }
+    settle_walls(mut s, draft, "Wall added")?
+}
+
+priv fn wall_draft(b: hemaform.Building) -> WallDraft fails { hemaform.BuildingError } {
+    let angled: Vec<hemaform.AngledWall> = []
+    if b.angled is .Some(walls) { for w in walls { angled.push(w) } }
+    WallDraft { walls: [w for w in b.walls], angled, openings: [o for o in b.openings], next: b.next_id()?, last: 0 }
+}
+
+priv fn join_wall(mut draft: WallDraft, from: MeasurePoint, to: MeasurePoint, shape: hemaform.Partition) -> bool fails { hemaform.BuildingError } {
+    let vertical = shape.vertical
+    let thickness = shape.thickness
     let line = if vertical { from.u } else { from.v }
     let lo = line - thickness / 2
     let low = if vertical { std.num.min(from.v, to.v) } else { std.num.min(from.u, to.u) }
     let high = if vertical { std.num.max(from.v, to.v) } else { std.num.max(from.u, to.u) }
-    let walls = s.doc.building.walls.view_of()
-    let shape = hemaform.Partition { id: 0, level: s.cam.level, x: 0, y: 0, vertical, span: 0, thickness }
+    let walls: Vec<hemaform.Partition> = [w for w in draft.walls]
     let made = placed_wall(shape, lo, low, high)
     let changed: Vec<hemaform.Partition> = [w for w in walls]
     let touched: Vec<u64> = []
@@ -746,12 +765,12 @@ priv fn draw_wall(mut s: Studio, from: MeasurePoint, to: MeasurePoint, thickness
             let w = walls[j]
             if w.level != made.level { continue }
             if w.vertical == vertical {
-                if wall_mid(w) == line && logical_tip(walls, j, !last) == at { straight = true }
+                if wall_mid(w) == line && logical_tip(walls.view_of(), j, !last) == at { straight = true }
                 continue
             }
             if wall_mid(w) != at { continue }
-            let head = logical_tip(walls, j, false)
-            let tail = logical_tip(walls, j, true)
+            let head = logical_tip(walls.view_of(), j, false)
+            let tail = logical_tip(walls.view_of(), j, true)
             if line < head || line > tail { continue }
             butt = .Some(j)
             if line == head || line == tail {
@@ -774,8 +793,8 @@ priv fn draw_wall(mut s: Studio, from: MeasurePoint, to: MeasurePoint, thickness
     for j in 0..walls.len() {
         let w = walls[j]
         if w.level != made.level || w.vertical == vertical || wall_mid(w) <= low || wall_mid(w) >= high { continue }
-        let head = logical_tip(walls, j, false)
-        let tail = logical_tip(walls, j, true)
+        let head = logical_tip(walls.view_of(), j, false)
+        let tail = logical_tip(walls.view_of(), j, true)
         if head < line && line < tail {
             holes.push((wall_lo(w), wall_lo(w) + w.thickness))
         } else if line == head || line == tail {
@@ -786,48 +805,39 @@ priv fn draw_wall(mut s: Studio, from: MeasurePoint, to: MeasurePoint, thickness
             touched.push(j)
         }
     }
-    if s.doc.building.angled is .Some(angled) {
-        for w in angled {
-            if w.level != made.level { continue }
-            let length = w.length()
-            let nx = -(w.y2 - w.y).to_f64() / length
-            let ny = (w.x2 - w.x).to_f64() / length
-            let facing = if vertical { ny } else { nx }
-            if facing.abs() < 0.17 { continue }
-            let other = if vertical { nx } else { ny }
-            let origin = (if vertical { w.y } else { w.x }).to_f64()
-            let offset = (line - (if vertical { w.x } else { w.y })).to_f64()
-            let centre = origin - other * offset / facing
-            if centre <= low.to_f64() + 1.0 || centre >= high.to_f64() - 1.0 { continue }
-            let px = if vertical { line.to_f64() } else { centre }
-            let py = if vertical { centre } else { line.to_f64() }
-            let t = ((px - w.x.to_f64()) * (w.x2 - w.x).to_f64() + (py - w.y.to_f64()) * (w.y2 - w.y).to_f64()) / (length * length)
-            if t <= 0.001 || t >= 0.999 { continue }
-            let half = (w.thickness.to_f64() * 0.5 / facing).abs()
-            holes.push(((centre - half).ceil().to_i64() + 1, (centre + half).floor().to_i64() - 1))
-        }
+    for w in draft.angled {
+        if w.level != made.level { continue }
+        let length = w.length()
+        let nx = -(w.y2 - w.y).to_f64() / length
+        let ny = (w.x2 - w.x).to_f64() / length
+        let facing = if vertical { ny } else { nx }
+        if facing.abs() < 0.17 { continue }
+        let other = if vertical { nx } else { ny }
+        let origin = (if vertical { w.y } else { w.x }).to_f64()
+        let offset = (line - (if vertical { w.x } else { w.y })).to_f64()
+        let centre = origin - other * offset / facing
+        if centre <= low.to_f64() + 1.0 || centre >= high.to_f64() - 1.0 { continue }
+        let px = if vertical { line.to_f64() } else { centre }
+        let py = if vertical { centre } else { line.to_f64() }
+        let t = ((px - w.x.to_f64()) * (w.x2 - w.x).to_f64() + (py - w.y.to_f64()) * (w.y2 - w.y).to_f64()) / (length * length)
+        if t <= 0.001 || t >= 0.999 { continue }
+        let half = (w.thickness.to_f64() * 0.5 / facing).abs()
+        holes.push(((centre - half).ceil().to_i64() + 1, (centre + half).floor().to_i64() - 1))
     }
     holes.sort_by { p, q => p.0.cmp(q.0) }
-    let before: Vec<hemaform.Placed> = []
-    let after: Vec<hemaform.Placed> = []
     for k in 0..touched.len() {
         let j = touched[k]
         if k > 0 && touched[k - 1] == j { continue }
         let w = changed[j]
         if w.span <= 0 { fail .Collision }
-        before.push(hemaform.Placed { element: .Wall(walls[j]), index: j })
-        after.push(hemaform.Placed { element: .Wall(w), index: j })
         let moved: Vec<hemaform.Aperture> = []
-        refit(s.doc.building, w.id, wall_head(walls[j]) - wall_head(w), w.span, mut moved)?
+        refit(draft.openings.view_of(), w.id, wall_head(walls[j]) - wall_head(w), w.span, mut moved)?
         for opening in moved {
-            for i in 0..s.doc.building.openings.len() {
-                if s.doc.building.openings[i].id != opening.id { continue }
-                before.push(hemaform.Placed { element: .Opening(s.doc.building.openings[i]), index: i })
-                after.push(hemaform.Placed { element: .Opening(opening), index: i })
+            for i in 0..draft.openings.len() {
+                if draft.openings[i].id == opening.id { draft.openings[i] = opening }
             }
         }
     }
-    let fresh = s.doc.building.next_id()?
     let cursor = ends[0]
     let pieces: u64 = 0
     holes.push((ends[1], ends[1]))
@@ -835,14 +845,16 @@ priv fn draw_wall(mut s: Studio, from: MeasurePoint, to: MeasurePoint, thickness
         let stop = std.num.min(hole.0, ends[1])
         if stop > cursor {
             let piece = placed_wall(shape, lo, cursor, stop)
-            piece.id = fresh + pieces
-            after.push(hemaform.Placed { element: .Wall(piece), index: walls.len() + pieces })
+            piece.id = draft.next
+            draft.last = draft.next
+            draft.next += 1
+            changed.push(piece)
             pieces += 1
         }
         cursor = std.num.max(cursor, hole.1)
     }
-    if pieces == 0 { fail .Dimensions }
-    replace_elements(mut s, move before, move after, [], [fresh + pieces - 1], "Wall added")?
+    draft.walls = move changed
+    pieces > 0
 }
 
 @derive(Copy)
@@ -928,7 +940,7 @@ priv fn reflow(b: hemaform.Building, move nudges: Vec<Nudge>, gone: [u64], mut b
         after.push(hemaform.Placed { element: .Wall(v), index: i })
         let slid = if own is .Some(n) { if w.vertical { n.dy } else { n.dx } } else { 0 }
         let openings: Vec<hemaform.Aperture> = []
-        refit(b, w.id, wall_head(w) + slid - ends[0], v.span, mut openings)?
+        refit(b.openings.view_of(), w.id, wall_head(w) + slid - ends[0], v.span, mut openings)?
         for opening in openings {
             for k in 0..b.openings.len() {
                 if b.openings[k].id != opening.id { continue }
@@ -1633,6 +1645,10 @@ priv fn fill_around(mut s: Studio, ring: [MeasurePoint], holes: [Vec<MeasurePoin
 pub enum BuildEvent {
     Ortho,
     OrthoSet { on: bool },
+    WallShape { rect: bool },
+    WallLine { line: hemaform.LocationLine },
+    WallFlip,
+    WallStorey,
     RoofKind { kind: str },
     Reshape { id: u64, kind: str },
     SlabShape { polygon: bool },
@@ -1642,7 +1658,25 @@ pub enum BuildEvent {
 priv fn build_command(mut s: Studio, move event: BuildEvent) -> () fails { hemaform.BuildingError } {
     match move event {
         .Ortho => s.draw.ortho = !s.draw.ortho,
-        .OrthoSet(on) => s.draw.ortho = on,
+        .OrthoSet(on) => {
+            s.draw.wall_rect = false
+            s.draw.ortho = on
+        },
+        .WallShape { rect } => {
+            clear_marks(mut s)
+            s.draw.wall_rect = rect
+            activate(mut s, .Wall)
+        },
+        .WallLine { line } => {
+            s.draw.wall_line = line
+            s.draw.wall_flip = false
+            s.draw.base = .None
+        },
+        .WallFlip => {
+            s.draw.wall_flip = !s.draw.wall_flip
+            s.draw.base = .None
+        },
+        .WallStorey => s.draw.wall_height = .None,
         .RoofKind { kind } => { clear_input(mut s); choose_roof(mut s, kind)?; activate(mut s, .Roof) },
         .Reshape { id, kind } => { clear_input(mut s); reshape_roof(mut s, id, kind)? },
         .SlabShape { polygon } => { clear_input(mut s); choose_slab(mut s, polygon); activate(mut s, .Slab) },

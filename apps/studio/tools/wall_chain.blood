@@ -1,0 +1,342 @@
+namespace studio
+
+priv const WALL_LOWEST: i64 = 100
+priv const WALL_TALLEST: i64 = 100000
+
+@derive(Copy)
+pub struct WallLeg { from: MeasurePoint, to: MeasurePoint, thickness: i64, angled: bool }
+
+pub struct ChainBase {
+    walls: Vec<hemaform.Partition>,
+    angled: Vec<hemaform.AngledWall>,
+    openings: Vec<hemaform.Aperture>,
+    next: u64,
+    cursor: u64,
+}
+
+priv struct WallDraft {
+    walls: Vec<hemaform.Partition>,
+    angled: Vec<hemaform.AngledWall>,
+    openings: Vec<hemaform.Aperture>,
+    next: u64,
+    last: u64,
+}
+
+priv fn walled_in(b: hemaform.Building, level: u64, u: f64, v: f64) -> bool {
+    let east = false
+    let west = false
+    let north = false
+    let south = false
+    for w in b.walls {
+        if w.level != level { continue }
+        let slack = w.thickness.to_f64()
+        let along = w.span.to_f64()
+        if w.vertical {
+            if v < w.y.to_f64() - slack || v > w.y.to_f64() + along + slack { continue }
+            if w.x.to_f64() > u { east = true }
+            if (w.x + w.thickness).to_f64() < u { west = true }
+        } else {
+            if u < w.x.to_f64() - slack || u > w.x.to_f64() + along + slack { continue }
+            if w.y.to_f64() > v { north = true }
+            if (w.y + w.thickness).to_f64() < v { south = true }
+        }
+    }
+    if b.angled is .Some(walls) {
+        for w in walls {
+            if w.level != level { continue }
+            let (ax, ay, bx, by) = (w.x.to_f64(), w.y.to_f64(), w.x2.to_f64(), w.y2.to_f64())
+            if ay != by && (ay - v) * (by - v) <= 0.0 {
+                let x = ax + (bx - ax) * (v - ay) / (by - ay)
+                if x > u { east = true }
+                if x < u { west = true }
+            }
+            if ax != bx && (ax - u) * (bx - u) <= 0.0 {
+                let y = ay + (by - ay) * (u - ax) / (bx - ax)
+                if y > v { north = true }
+                if y < v { south = true }
+            }
+        }
+    }
+    east && west && north && south
+}
+
+priv fn wall_thickness_at(s: Studio, level: u64, from: MeasurePoint, to: MeasurePoint) -> i64 {
+    if !s.prefs.walls_auto { return s.prefs.thickness }
+    if walled_in(s.doc.building, level, (from.u + to.u).to_f64() * 0.5, (from.v + to.v).to_f64() * 0.5) { hemaform.INTERIOR_WALL }
+    else { hemaform.EXTERIOR_WALL }
+}
+
+priv fn wall_rise(s: Studio) -> Option<hemaform.WallRise> {
+    let .Some(height) = s.draw.wall_height else { return .None }
+    .Some(hemaform.WallRise { height: .Some(height) })
+}
+
+priv fn wall_height_shown(s: Studio) -> i64 {
+    if s.draw.wall_height is .Some(height) { return height }
+    for level in s.doc.building.levels { if level.id == s.cam.level { return level.height } }
+    0
+}
+
+priv fn wall_height_typed(mut s: Studio, draft: str) {
+    clear_input(mut s)
+    let shown = wall_height_shown(s)
+    let storey = for level in s.doc.building.levels { if level.id == s.cam.level { break level.height } } else { 0 }
+    let value = if std.text.trim(draft) == "" { storey } else if calc_value(draft, .Length, .Some(shown)) is .Some(found) { found } else {
+        s.notices.text = "Not a number: $draft"
+        return
+    }
+    if value < WALL_LOWEST || value > WALL_TALLEST {
+        s.notices.text = "Wall height out of range"
+        return
+    }
+    s.draw.wall_height = if value == storey { Option<i64>.None } else { Option<i64>.Some(value) }
+    s.notices.text = if value == storey { "Walls reach the storey above" } else { "Walls $value mm high" }
+}
+
+priv fn wall_shape(s: Studio, level: u64, vertical: bool, thickness: i64) -> hemaform.Partition {
+    hemaform.Partition { id: 0, level, x: 0, y: 0, vertical, span: 0, thickness, rise: wall_rise(s) }
+}
+
+priv fn chain_exterior_left(legs: [WallLeg], flip: bool) -> bool {
+    let area: i64 = 0
+    for leg in legs { area += leg.from.u * leg.to.v - leg.to.u * leg.from.v }
+    let first = legs[0].from
+    let last = legs[legs.len() - 1].to
+    area += last.u * first.v - first.u * last.v
+    (area <= 0) != flip
+}
+
+priv fn wall_layout(legs: [WallLeg], closed: bool, line: hemaform.LocationLine, exterior_left: bool) -> Vec<[MeasurePoint; 2]> {
+    let side: f64 = match line {
+        .Exterior => if exterior_left { 1.0 } else { -1.0 },
+        .Interior => if exterior_left { -1.0 } else { 1.0 },
+        .Centre | .Core => 0.0,
+    }
+    let shifted: Vec<[MeasurePoint; 2]> = []
+    for leg in legs {
+        let du = (leg.to.u - leg.from.u).to_f64()
+        let dv = (leg.to.v - leg.from.v).to_f64()
+        let length = (du * du + dv * dv).sqrt()
+        let reach = if length < 1.0 { 0.0 } else { side * (leg.thickness / 2).to_f64() / length }
+        let ou = (dv * reach).round().to_i64()
+        let ov = (-du * reach).round().to_i64()
+        shifted.push([MeasurePoint { u: leg.from.u + ou, v: leg.from.v + ov }, MeasurePoint { u: leg.to.u + ou, v: leg.to.v + ov }])
+    }
+    let out: Vec<[MeasurePoint; 2]> = [run for run in shifted]
+    let corners = if closed { shifted.len() } else if shifted.is_empty() { 0 } else { shifted.len() - 1 }
+    for i in 0..corners {
+        let j = (i + 1) % shifted.len()
+        let du = (shifted[i][1].u - shifted[i][0].u).to_f64()
+        let dv = (shifted[i][1].v - shifted[i][0].v).to_f64()
+        let eu = (shifted[j][1].u - shifted[j][0].u).to_f64()
+        let ev = (shifted[j][1].v - shifted[j][0].v).to_f64()
+        let cross = du * ev - dv * eu
+        if cross.abs() <= 0.01 * (du * du + dv * dv).sqrt() * (eu * eu + ev * ev).sqrt() { continue }
+        let along = ((shifted[j][0].u - shifted[i][0].u).to_f64() * ev - (shifted[j][0].v - shifted[i][0].v).to_f64() * eu) / cross
+        let corner = MeasurePoint { u: shifted[i][0].u + (du * along).round().to_i64(), v: shifted[i][0].v + (dv * along).round().to_i64() }
+        out[i][1] = corner
+        out[j][0] = corner
+    }
+    out
+}
+
+priv fn wall_side(line: hemaform.LocationLine, exterior_left: bool, leg: WallLeg) -> Option<hemaform.WallBuild> {
+    if line == .Centre { return .None }
+    let du = leg.to.u - leg.from.u
+    let dv = leg.to.v - leg.from.v
+    let flip = if leg.angled { exterior_left }
+        else if du == 0 { if exterior_left { dv < 0 } else { dv > 0 } }
+        else if exterior_left { du > 0 } else { du < 0 }
+    .Some(hemaform.WallBuild { line: .Some(line), flip: if flip { Option<bool>.Some(true) } else { Option<bool>.None } })
+}
+
+priv fn rect_legs(s: Studio, a: MeasurePoint, b: MeasurePoint) -> Option<Vec<WallLeg>> {
+    let low = MeasurePoint { u: std.num.min(a.u, b.u), v: std.num.min(a.v, b.v) }
+    let high = MeasurePoint { u: std.num.max(a.u, b.u), v: std.num.max(a.v, b.v) }
+    let corners: [MeasurePoint; 4] = [
+        MeasurePoint { u: low.u, v: high.v }, high,
+        MeasurePoint { u: high.u, v: low.v }, low,
+    ]
+    let legs: Vec<WallLeg> = []
+    for i in 0..4 {
+        let from = corners[i]
+        let to = corners[(i + 1) % 4]
+        let thickness = wall_thickness_at(s, s.cam.level, from, to)
+        if (to.u - from.u).abs() + (to.v - from.v).abs() <= 2 * thickness { return .None }
+        legs.push(WallLeg { from, to, thickness, angled: false })
+    }
+    .Some(move legs)
+}
+
+priv fn chain_base(s: Studio) -> ChainBase fails { hemaform.BuildingError } {
+    let angled: Vec<hemaform.AngledWall> = []
+    if s.doc.building.angled is .Some(walls) { for w in walls { angled.push(w) } }
+    ChainBase {
+        walls: [w for w in s.doc.building.walls],
+        angled,
+        openings: [o for o in s.doc.building.openings],
+        next: s.doc.building.next_id()?,
+        cursor: s.doc.cursor,
+    }
+}
+
+priv fn uncovered(walls: [hemaform.Partition], level: u64, from: MeasurePoint, to: MeasurePoint) -> Vec<[MeasurePoint; 2]> {
+    let vertical = from.u == to.u
+    let line = if vertical { from.u } else { from.v }
+    let taken: Vec<(i64, i64)> = []
+    for j in 0..walls.len() {
+        let w = walls[j]
+        if w.level == level && w.vertical == vertical && wall_mid(w) == line { taken.push((logical_tip(walls, j, false), logical_tip(walls, j, true))) }
+    }
+    taken.sort_by { p, q => p.0.cmp(q.0) }
+    let low = if vertical { std.num.min(from.v, to.v) } else { std.num.min(from.u, to.u) }
+    let high = if vertical { std.num.max(from.v, to.v) } else { std.num.max(from.u, to.u) }
+    taken.push((high, high))
+    let out: Vec<[MeasurePoint; 2]> = []
+    let cursor = low
+    for (start, end) in taken {
+        let stop = std.num.min(start, high)
+        if stop > cursor {
+            out.push(if vertical { [MeasurePoint { u: line, v: cursor }, MeasurePoint { u: line, v: stop }] }
+                else { [MeasurePoint { u: cursor, v: line }, MeasurePoint { u: stop, v: line }] })
+        }
+        cursor = std.num.max(cursor, end)
+    }
+    out
+}
+
+priv fn draw_legs(mut s: Studio, base: ChainBase, legs: [WallLeg], closed: bool, rect: bool, notice: str) -> bool fails { hemaform.BuildingError } {
+    let line = s.draw.wall_line
+    let exterior_left = chain_exterior_left(legs, !rect && s.draw.wall_flip)
+    let runs = wall_layout(legs, closed, line, exterior_left)
+    for i in 0..legs.len() {
+        if legs[i].angled { continue }
+        let made = planned_wall(s, runs[i][0], runs[i][1], legs[i].thickness)
+        let .Some(id) = wall_stair(s, made) else { continue }
+        pick_only(mut s, id)
+        s.notices.text = "Cannot build the wall through the stair"
+        return false
+    }
+    let draft = WallDraft {
+        walls: [w for w in base.walls],
+        angled: [w for w in base.angled],
+        openings: [o for o in base.openings],
+        next: base.next,
+        last: 0,
+    }
+    for i in 0..legs.len() {
+        let from = runs[i][0]
+        let to = runs[i][1]
+        let build = wall_side(line, exterior_left, legs[i])
+        if legs[i].angled {
+            draft.angled.push(hemaform.AngledWall {
+                id: draft.next, level: s.cam.level, x: from.u, y: from.v, x2: to.u, y2: to.v,
+                thickness: legs[i].thickness, rise: wall_rise(s), build,
+            })
+            draft.last = draft.next
+            draft.next += 1
+            continue
+        }
+        let shape = wall_shape(s, s.cam.level, from.u == to.u, legs[i].thickness)
+        shape.build = build
+        if !rect {
+            if !join_wall(mut draft, from, to, shape)? { fail .Dimensions }
+            continue
+        }
+        for piece in uncovered(draft.walls.view_of(), s.cam.level, from, to) {
+            let _ = join_wall(mut draft, piece[0], piece[1], shape)?
+        }
+    }
+    if draft.last == 0 { fail .Dimensions }
+    settle_walls(mut s, draft, notice)?
+    true
+}
+
+priv fn settle_walls(mut s: Studio, draft: WallDraft, notice: str) -> () fails { hemaform.BuildingError } {
+    let before: Vec<hemaform.Placed> = []
+    let after: Vec<hemaform.Placed> = []
+    let drafted: Map<u64, u64> = Map.new()
+    for j in 0..draft.walls.len() { drafted.insert(draft.walls[j].id, j) }
+    for j in 0..draft.angled.len() { drafted.insert(draft.angled[j].id, j) }
+    for j in 0..draft.openings.len() { drafted.insert(draft.openings[j].id, j) }
+    let kept: Set<u64> = Set.new()
+    for i in 0..s.doc.building.walls.len() {
+        let w = s.doc.building.walls[i]
+        if drafted.lookup(w.id) is .Some(j) && j < draft.walls.len() && draft.walls[j].id == w.id {
+            kept.insert(w.id)
+            if draft.walls[j] == w { continue }
+            after.push(hemaform.Placed { element: .Wall(draft.walls[j]), index: j })
+        }
+        before.push(hemaform.Placed { element: .Wall(w), index: i })
+    }
+    if s.doc.building.angled is .Some(walls) {
+        for i in 0..walls.len() {
+            let w = walls[i]
+            if drafted.lookup(w.id) is .Some(j) && j < draft.angled.len() && draft.angled[j].id == w.id {
+                kept.insert(w.id)
+                if draft.angled[j] == w { continue }
+                after.push(hemaform.Placed { element: .Angled(draft.angled[j]), index: j })
+            }
+            before.push(hemaform.Placed { element: .Angled(w), index: i })
+        }
+    }
+    for i in 0..s.doc.building.openings.len() {
+        let o = s.doc.building.openings[i]
+        let .Some(j) = drafted.lookup(o.id) else { continue }
+        if draft.openings[j] == o { continue }
+        before.push(hemaform.Placed { element: .Opening(o), index: i })
+        after.push(hemaform.Placed { element: .Opening(draft.openings[j]), index: j })
+    }
+    for j in 0..draft.walls.len() {
+        if !kept.contains(draft.walls[j].id) { after.push(hemaform.Placed { element: .Wall(draft.walls[j]), index: j }) }
+    }
+    for j in 0..draft.angled.len() {
+        if !kept.contains(draft.angled[j].id) { after.push(hemaform.Placed { element: .Angled(draft.angled[j]), index: j }) }
+    }
+    replace_elements(mut s, move before, move after, [], [draft.last], notice)?
+}
+
+priv fn place_room(mut s: Studio, start: MeasurePoint, point: MeasurePoint) -> () fails { hemaform.BuildingError } {
+    let corner = if s.draw.entry.exact { point } else { joined(s, point, wall_thickness_at(s, s.cam.level, point, point)) }
+    let .Some(legs) = rect_legs(s, start, corner) else {
+        s.notices.text = "Click the opposite corner further away"
+        return
+    }
+    let base = chain_base(s)?
+    if draw_legs(mut s, base, legs.view_of(), true, true, "Room walls added")? { finish(mut s, "Room walls added") }
+}
+
+priv fn chain_face(mut s: Studio, leg: WallLeg, closing: bool) -> bool fails { hemaform.BuildingError } {
+    let fresh = if s.draw.base is .Some(held) { held.cursor != s.doc.cursor } else { true }
+    if fresh {
+        s.draw.legs.clear()
+        s.draw.base = .Some(chain_base(s)?)
+    }
+    let .Some(base) = s.draw.base.take() else { return false }
+    s.draw.legs.push(leg)
+    let drawn = false
+    defer {
+        if !drawn { s.draw.legs.truncate(s.draw.legs.len() - 1) }
+        s.draw.base = .Some(move base)
+    }
+    let legs: Vec<WallLeg> = [run for run in s.draw.legs]
+    if !draw_legs(mut s, base, legs.view_of(), closing, false, "Wall added")? { return false }
+    base.cursor = s.doc.cursor
+    drawn = true
+    true
+}
+
+priv fn chain_preview(s: Studio, point: MeasurePoint, typed: bool) -> Vec<WallLeg> {
+    let .Some(start) = s.draw.anchor else { return [] }
+    if s.draw.wall_rect {
+        let corner = if typed { point } else { joined(s, point, wall_thickness_at(s, s.cam.level, point, point)) }
+        return if rect_legs(s, start, corner) is .Some(legs) { move legs } else { [] }
+    }
+    let thickness = wall_thickness_at(s, s.cam.level, start, point)
+    let run = wall_run(s, s.cam.level, start, point, thickness)
+    if run.to.u == start.u && run.to.v == start.v { return [] }
+    let legs: Vec<WallLeg> = [leg for leg in s.draw.legs]
+    if s.draw.chain is .None { legs.clear() }
+    legs.push(WallLeg { from: if run.angled { run.from } else { start }, to: run.to, thickness, angled: run.angled })
+    legs
+}
