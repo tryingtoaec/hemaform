@@ -1,16 +1,8 @@
-<img src="assets/hemaform.png" alt="Hemaform" width="378">
+![Hemaform — Written in Blood. Architectural illustration of a cutaway house with a blood-red pool.](assets/maquette.png)
 
 Parametric CAD and BIM where people, scripts and agents edit the same model.
 
 YES I KNOW THIS IS VERY BAD YET JUST LET THE CLANKER COOK
-
-written in blood btw
-
-![The Barcelona Pavilion, modelled and ray traced in Hemaform](assets/barcelona.jpg)
-
-![Umbral House under the Bloodbath weather preset](assets/bloodbath.jpg)
-
-![All 163 floors of the Burj Khalifa cut open](assets/burj-section.jpg)
 
 ## A solid is a pile of convex pieces
 
