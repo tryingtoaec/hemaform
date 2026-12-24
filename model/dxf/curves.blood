@@ -1,0 +1,177 @@
+namespace dxf
+
+priv const TENS: [f64; 19] = [1.0, 1.0e1, 1.0e2, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7, 1.0e8, 1.0e9, 1.0e10, 1.0e11, 1.0e12, 1.0e13, 1.0e14, 1.0e15, 1.0e16, 1.0e17, 1.0e18]
+priv const FULL: u64 = 100000000000000000
+
+priv fn whole_number(text: [u8], from: u64, to: u64) -> i64 { real(text, from, to).to_i64() }
+
+priv fn real(text: [u8], from: u64, to: u64) -> f64 {
+    let i = from
+    while i < to && text[i] == ' ' { i += 1 }
+    let negative = i < to && text[i] == '-'
+    if i < to && (text[i] == '-' || text[i] == '+') { i += 1 }
+    let digits: u64 = 0
+    let power: i64 = 0
+    let point = false
+    while i < to {
+        let b = text[i]
+        if b == '.' { point = true }
+        else if b < '0' || b > '9' { break }
+        else if digits < FULL {
+            digits = digits * 10 + (b - '0').to_u64()
+            if point { power -= 1 }
+        } else if !point { power += 1 }
+        i += 1
+    }
+    if i < to && (text[i] == 'e' || text[i] == 'E') { power += std.num.clamp(real(text, i + 1, to), -400.0, 400.0).to_i64() }
+    let size = digits.to_f64()
+    let value = if power == 0 || digits == 0 { size }
+        else if power < 0 && power >= -18 { size / TENS[(-power).to_u64()] }
+        else { size * std.f64.pow(10.0, power.to_f64()) }
+    if negative { -value } else { value }
+}
+
+priv fn said(text: [u8], from: u64, to: u64) -> str { std.text.from_utf8_slice(text[from..to]) catch { std.Malformed { .. } => std.text.from_windows_1252(text[from..to]) } }
+
+priv fn swept(centre: model.V2, major: model.V2, minor: model.V2, from: f64, to: f64) -> Vec<model.V2> {
+    let n = std.f64.max(((to - from).abs() * 250.0).sqrt().ceil(), 1.0).to_u64() * 2
+    [centre.along(major, (from + (to - from) * i.to_f64() / n.to_f64()).cos()).along(minor, (from + (to - from) * i.to_f64() / n.to_f64()).sin()) for i in 0..=n]
+}
+
+priv fn bulged(a: model.V2, b: model.V2, bulge: f64) -> Vec<model.V2> {
+    let turn = bulge.atan() * 4.0
+    let chord = b.less(a)
+    let middle = a.plus(b).times(0.5)
+    let centre = middle.along(chord.left(), 0.5 * (1.0 - bulge * bulge) / (2.0 * bulge))
+    let from = a.less(centre)
+    let points = swept(centre, from, from.left(), 0.0, turn)
+    points[points.len() - 1] = b
+    move points
+}
+
+priv fn splined(h: Held) -> Vec<model.V2> {
+    let n = h.corners.len()
+    let degree = h.get(71, 3.0).to_u64()
+    if n <= degree || degree == 0 || degree > 10 || h.knots.len() < n + degree + 1 { return h.fits.clone() }
+    let out: Vec<model.V2> = []
+    let last = h.knots[degree]
+    let each = std.num.clamp(4000 / (n - degree), 2, 12)
+    for span in degree..n {
+        let from = h.knots[span]
+        let to = h.knots[span + 1]
+        if to - from <= 0.0 { continue }
+        for i in 0..each { out.push(on_spline(h, span, degree, from + (to - from) * i.to_f64() / each.to_f64())) }
+        last = to
+    }
+    let end = n - 1
+    while end > degree && h.knots[end] >= last { end -= 1 }
+    out.push(on_spline(h, end, degree, last))
+    move out
+}
+
+priv fn on_spline(h: Held, span: u64, degree: u64, t: f64) -> model.V2 {
+    let held = [model.V3 { x: 0.0, y: 0.0, z: 0.0 }; 11]
+    for j in 0..=degree {
+        let at = span - degree + j
+        let weight = if h.weights.len() == h.corners.len() { h.weights[at] } else { 1.0 }
+        held[j] = model.V3 { x: h.corners[at].at.x * weight, y: h.corners[at].at.y * weight, z: weight }
+    }
+    for level in 1..=degree {
+        for back in 0..=degree - level {
+            let j = degree - back
+            let from = h.knots[j + span - degree]
+            let wide = h.knots[j + 1 + span - level] - from
+            let k = if wide > 0.0 { (t - from) / wide } else { 0.0 }
+            held[j] = held[j - 1].times(1.0 - k).along(held[j], k)
+        }
+    }
+    let end = held[degree]
+    model.V2 { x: end.x / end.z, y: end.y / end.z }
+}
+
+priv fn clipped(line: Endless, low: model.V2, high: model.V2) -> Option<(model.V2, model.V2)> {
+    let from = if line.back { -1.0e15 } else { 0.0 }
+    let to: f64 = 1.0e15
+    for (at, way, least, most) in [(line.at.x, line.dir.x, low.x, high.x), (line.at.y, line.dir.y, low.y, high.y)] {
+        if way.abs() < 1.0e-12 {
+            if at < least || at > most { return .None }
+            continue
+        }
+        let near = (least - at) / way
+        let far = (most - at) / way
+        from = std.f64.max(from, std.f64.min(near, far))
+        to = std.f64.min(to, std.f64.max(near, far))
+    }
+    if from >= to { .None } else { .Some((line.at.along(line.dir, from), line.at.along(line.dir, to))) }
+}
+
+priv fn unit_of(code: i64) -> f64 {
+    match code { 1 => 25.4, 2 => 304.8, 3 => 1609344.0, 4 => 1.0, 5 => 10.0, 6 => 1000.0, 7 => 1000000.0, 10 => 914.4, 14 => 100.0, _ => 0.0 }
+}
+
+priv const FIRST_INKS: [u32; 10] = [0x000000, 0xFF0000, 0xFFFF00, 0x00FF00, 0x00FFFF, 0x0000FF, 0xFF00FF, 0xFFFFFF, 0x808080, 0xC0C0C0]
+priv const GREYS: [u32; 6] = [0x333333, 0x505050, 0x696969, 0x828282, 0xBEBEBE, 0xFFFFFF]
+priv const SHADES: [f64; 5] = [255.0, 165.0, 127.0, 76.0, 38.0]
+
+priv fn ink_of(color: u32) -> u32 {
+    if color >= EXACT { return (color & 0xFFFFFF) << 8 | 255 }
+    if color < 10 { return FIRST_INKS[color.to_u64()] << 8 | 255 }
+    if color >= 250 { return GREYS[std.num.min(color.to_u64() - 250, 5)] << 8 | 255 }
+    let full = SHADES[(color % 10 / 2).to_u64()]
+    let pale = if color % 2 == 1 { 0.5 } else { 0.0 }
+    let hue = (color / 10 - 1).to_f64() / 4.0
+    let out: u32 = 0
+    for shift in [0.0f64, 2.0, 4.0] {
+        let turn = (hue + 6.0 - shift) % 6.0
+        let part = std.num.clamp((turn - 3.0).abs() - 1.0, 0.0, 1.0)
+        out = out << 8 | (full * (part + (1.0 - part) * pale)).round().to_u32()
+    }
+    out << 8 | 255
+}
+
+priv fn plain_text(text: str) -> str { unmarked(text, false) }
+
+priv fn rich_text(text: str) -> str { unmarked(text, true) }
+
+priv fn unmarked(text: str, rich: bool) -> str {
+    let c = [letter for letter in text.chars()]
+    let out = ""
+    let i: u64 = 0
+    while i < c.len() {
+        let one = c[i]
+        let next: u32 = if i + 1 < c.len() { c[i + 1] } else { 0 }
+        if one == '%' && next == '%' && i + 2 < c.len() {
+            let sign = match c[i + 2] { 'c' | 'C' => "Ø", 'd' | 'D' => "°", 'p' | 'P' => "±", '%' => "%", _ => "" }
+            out.push(sign)
+            i += 3
+        } else if one == '\\' && (next == 'U' || next == 'u') && i + 6 < c.len() && c[i + 2] == '+' {
+            let code: u64 = 0
+            for k in i + 3..i + 7 { code = code * 16 + hex_digit(c[k]) }
+            out.push(std.text.from_scalar(code.to_u32()))
+            i += 7
+        } else if !rich { out.push(std.text.from_scalar(one)); i += 1 }
+        else if one == '{' || one == '}' { i += 1 }
+        else if one == '^' && next == 'J' { out.push("\n"); i += 2 }
+        else if one == '^' && next == 'I' { out.push(" "); i += 2 }
+        else if one != '\\' { out.push(std.text.from_scalar(one)); i += 1 }
+        else {
+            i += 2
+            match next {
+                'P' | 'N' | 'X' => out.push("\n"),
+                '~' => out.push(" "),
+                '\\' | '{' | '}' => out.push(std.text.from_scalar(next)),
+                'L' | 'l' | 'O' | 'o' | 'K' | 'k' => {},
+                _ => {
+                    while i < c.len() && c[i] != ';' {
+                        if next == 'S' { out.push(if c[i] == '#' || c[i] == '^' { "/" } else { std.text.from_scalar(c[i]) }) }
+                        i += 1
+                    }
+                    i += 1
+                },
+            }
+        }
+    }
+    move out
+}
+
+priv fn hex_digit(c: u32) -> u64 { if c >= '0' && c <= '9' { (c - '0').to_u64() } else { ((c & 0xDF) - 'A' + 10).to_u64() & 15 } }

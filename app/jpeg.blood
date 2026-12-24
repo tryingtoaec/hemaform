@@ -1,0 +1,431 @@
+namespace app
+
+priv const ORDER: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+priv const QUICK: u64 = 9
+
+priv struct Codes { quick: Vec<u16> = [], tops: [i64; 18] = [0; 18], shifts: [i64; 18] = [0; 18], letters: Vec<u8> = [] }
+
+priv struct Channel { name: u8, across: u64, down: u64, table: u64, wide: u64, tall: u64, held: Vec<i16> = [], plane: Vec<u8> = [], last: i64 = 0, dc: u64 = 0, ac: u64 = 0 }
+
+priv struct Scan { channels: Vec<u64>, first: u64, end: u64, high: u32, low: u32, next: u64 = 0, count: u64 }
+
+struct Jpeg {
+    data: Vec<u8>,
+    at: u64 = 2,
+    wide: u64 = 0,
+    tall: u64 = 0,
+    turn: u64 = 1,
+    late: bool = false,
+    adobe: i64 = -1,
+    tables: [[f64; 64]; 4] = [[1.0; 64]; 4],
+    codes: Vec<Codes>,
+    channels: Vec<Channel> = [],
+    across: u64 = 1,
+    down: u64 = 1,
+    rest: u64 = 0,
+    run: u64 = 0,
+    bits: u64 = 0,
+    count: u32 = 0,
+    scan: Option<Scan> = .None,
+    over: bool = false,
+    row: u64 = 0,
+    side: u64 = 8,
+}
+
+priv fn Codes.read(body: [u8]) -> (Codes, u64) fails { model.Fault } {
+    if body.len < 17 { fail unread("this JPEG is cut short") }
+    let c = Codes { quick: Vec.filled(1u64 << QUICK, 0u16) }
+    let code: i64 = 0
+    let used: u64 = 0
+    for size in 1u64..=16 {
+        let many = body[size].to_u64()
+        c.shifts[size] = used.to_i64() - code
+        for i in 0..many {
+            if 17 + used >= body.len { fail unread("this JPEG is cut short") }
+            let letter = body[17 + used]
+            c.letters.push(letter)
+            if size <= QUICK {
+                let from = (code.to_u64() + i) << (QUICK - size).to_u32()
+                for k in from..std.num.min(from + (1u64 << (QUICK - size).to_u32()), 1u64 << QUICK) { c.quick[k] = (size.to_u16() << 8) | letter.to_u16() }
+            }
+            used += 1
+        }
+        code += many.to_i64()
+        c.tops[size] = code
+        code *= 2
+    }
+    (move c, 17 + used)
+}
+
+fn Jpeg.open(move data: Vec<u8>) -> Jpeg fails { model.Fault } {
+    let j = Jpeg { data: move data, codes: [Codes {} for _ in 0..8] }
+    while j.channels.is_empty() { j.segment()? }
+    move j
+}
+
+priv fn Jpeg.segment(mut j: Jpeg) fails { model.Fault } {
+    while j.at + 1 < j.data.len() && !(j.data[j.at] == 0xFF && j.data[j.at + 1] != 0 && j.data[j.at + 1] != 0xFF) { j.at += 1 }
+    if j.at + 4 > j.data.len() {
+        if j.channels.is_empty() { fail unread("this JPEG is cut short") }
+        j.over = true
+        return
+    }
+    let mark = j.data[j.at + 1]
+    if mark == 0xD9 { j.over = true; return }
+    if mark >= 0xD0 && mark <= 0xD8 || mark == 1 { j.at += 2; return }
+    let size = big(j.data, j.at + 2, 2)
+    let body = j.data.slice(std.num.min(j.at + 4, j.data.len()), std.num.min(j.at + 2 + std.num.max(size, 2), j.data.len()))
+    j.at += 2 + std.num.max(size, 2)
+    match mark {
+        0xC0 | 0xC1 | 0xC2 => j.frame(body, mark == 0xC2)?,
+        0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF => fail unread("this kind of JPEG is not read: save it again as an ordinary one"),
+        0xC4 => {
+            let from: u64 = 0
+            while from + 17 <= body.len() {
+                let place = (body[from] & 3).to_u64() + (if body[from] >> 4 != 0 { 4 } else { 0 })
+                let (codes, used) = Codes.read(body[from..body.len()])?
+                j.codes[place] = move codes
+                from += used
+            }
+        },
+        0xDB => {
+            let from: u64 = 0
+            while from + 65 <= body.len() {
+                let double = body[from] >> 4 != 0
+                if double && from + 129 > body.len() { break }
+                for i in 0u64..64 { j.tables[(body[from] & 3).to_u64()][ORDER[i].to_u64()] = (if double { big(body, from + 1 + i * 2, 2) } else { body[from + 1 + i].to_u64() }).to_f64() }
+                from += if double { 129 } else { 65 }
+            }
+        },
+        0xDD => if body.len() >= 2 { j.rest = big(body, 0, 2) },
+        0xDA => j.begin(body)?,
+        0xE1 => j.turn = turn_in(body) ?? j.turn,
+        0xEE => if body.len() >= 12 && std.bytes.starts_with(body, b"Adobe") { j.adobe = body[11].to_i64() },
+        _ => {},
+    }
+}
+
+priv fn turn_in(body: Vec<u8>) -> Option<u64> {
+    if body.len() < 14 || !std.bytes.starts_with(body, b"Exif") { return .None }
+    let small = body[6] == 'I'
+    let start = 6 + word_in(body, 10, 4, small)
+    if start + 2 > body.len() { return .None }
+    for i in 0..word_in(body, start, 2, small) {
+        let at = start + 2 + i * 12
+        if at + 12 > body.len() { return .None }
+        if word_in(body, at, 2, small) == 0x112 { return .Some(std.num.clamp(word_in(body, at + 8, 2, small), 1, 8)) }
+    }
+    .None
+}
+
+priv fn word_in(body: [u8], at: u64, count: u64, small: bool) -> u64 {
+    if !small { return big(body, at, count) }
+    let out: u64 = 0
+    for i in 0..count { out = out << 8 | body[at + count - 1 - i].to_u64() }
+    out
+}
+
+priv fn Jpeg.frame(mut j: Jpeg, body: Vec<u8>, late: bool) fails { model.Fault } {
+    if body.len() < 6 || body.len() < 6 + body[5].to_u64() * 3 || body[0] != 8 || !j.channels.is_empty() { fail unread("this JPEG is damaged") }
+    j.late = late
+    j.tall = big(body, 1, 2)
+    j.wide = big(body, 3, 2)
+    for i in 0..body[5].to_u64() {
+        let at = 6 + i * 3
+        let across = (body[at + 1] >> 4).to_u64()
+        let down = (body[at + 1] & 15).to_u64()
+        if across == 0 || down == 0 || across > 4 || down > 4 { fail unread("this JPEG is damaged") }
+        j.across = std.num.max(j.across, across)
+        j.down = std.num.max(j.down, down)
+        j.channels.push(Channel { name: body[at], across, down, table: (body[at + 2] & 3).to_u64(), wide: 0, tall: 0 })
+    }
+    if j.wide == 0 || j.tall == 0 || j.channels.is_empty() || j.channels.len() == 2 || j.channels.len() > 4 { fail unread("this JPEG is damaged") }
+    let columns = up(j.wide, 8 * j.across)
+    let rows = up(j.tall, 8 * j.down)
+    for c in mut j.channels {
+        c.wide = columns * c.across
+        c.tall = rows * c.down
+        c.held = Vec.filled(c.wide * c.tall * 64, 0i16)
+    }
+}
+
+priv fn up(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+priv fn Jpeg.begin(mut j: Jpeg, body: Vec<u8>) fails { model.Fault } {
+    let many = if body.is_empty() { 0 } else { body[0].to_u64() }
+    if many == 0 || body.len() < 4 + many * 2 || j.channels.is_empty() { fail unread("this JPEG is damaged") }
+    let s = Scan { channels: [], first: body[1 + many * 2].to_u64(), end: std.num.min(body[2 + many * 2].to_u64(), 63), high: (body[3 + many * 2] >> 4).to_u32(), low: (body[3 + many * 2] & 15).to_u32(), count: 0 }
+    for i in 0..many {
+        let at = j.channels.find_index({ c => c.name == body[1 + i * 2] }) ?? fail unread("this JPEG is damaged")
+        j.channels[at].dc = (body[2 + i * 2] >> 4 & 3).to_u64()
+        j.channels[at].ac = 4 + (body[2 + i * 2] & 3).to_u64()
+        s.channels.push(at)
+    }
+    if !j.late { s.first = 0; s.end = 63; s.high = 0; s.low = 0 }
+    if s.low > 13 || s.first > s.end { fail unread("this JPEG is damaged") }
+    s.count = if many == 1 { j.own_wide(s.channels[0]) * j.own_tall(s.channels[0]) } else { up(j.wide, 8 * j.across) * up(j.tall, 8 * j.down) }
+    j.restart()
+    j.scan = .Some(move s)
+}
+
+priv fn Jpeg.own_wide(j: Jpeg, at: u64) -> u64 { up(up(j.wide * j.channels[at].across, j.across), 8) }
+
+priv fn Jpeg.own_tall(j: Jpeg, at: u64) -> u64 { up(up(j.tall * j.channels[at].down, j.down), 8) }
+
+priv fn Jpeg.restart(mut j: Jpeg) {
+    j.bits = 0
+    j.count = 0
+    j.run = 0
+    for c in mut j.channels { c.last = 0 }
+}
+
+priv fn Jpeg.fill(mut j: Jpeg) {
+    while j.count <= 48 {
+        let b: u64 = 0
+        if j.at < j.data.len() {
+            b = j.data[j.at].to_u64()
+            if b == 0xFF {
+                if j.at + 1 < j.data.len() && j.data[j.at + 1] == 0 { j.at += 2 } else { b = 0 }
+            } else { j.at += 1 }
+        }
+        j.bits = j.bits << 8 | b
+        j.count += 8
+    }
+}
+
+priv fn Jpeg.take(mut j: Jpeg, many: u32) -> i64 {
+    if many == 0 { return 0 }
+    if j.count < many { j.fill() }
+    j.count -= many
+    (j.bits >> j.count & (1u64 << many) - 1).to_i64()
+}
+
+priv fn Jpeg.signed(mut j: Jpeg, many: u32) -> i64 {
+    if many == 0 { return 0 }
+    let v = j.take(many)
+    if v < power(many - 1) { v - power(many) + 1 } else { v }
+}
+
+priv fn Jpeg.letter(mut j: Jpeg, table: u64) -> u64 fails { model.Fault } {
+    if j.count < 16 { j.fill() }
+    let c = j.codes[table]
+    if c.quick.is_empty() { fail unread("this JPEG is damaged") }
+    let quick = c.quick[j.bits >> (j.count - QUICK.to_u32()) & (1u64 << QUICK) - 1]
+    if quick != 0 {
+        j.count -= (quick >> 8).to_u32()
+        return (quick & 255).to_u64()
+    }
+    for size in QUICK + 1..=16 {
+        let code = (j.bits >> (j.count - size.to_u32()) & (1u64 << size.to_u32()) - 1).to_i64()
+        if code >= c.tops[size] { continue }
+        let at = code + c.shifts[size]
+        if at < 0 || at.to_u64() >= c.letters.len() { break }
+        j.count -= size.to_u32()
+        return c.letters[at.to_u64()].to_u64()
+    }
+    fail unread("this JPEG is damaged")
+}
+
+priv fn Jpeg.block(mut j: Jpeg, at: u64, base: u64, first: u64, end: u64, high: u32, low: u32) fails { model.Fault } {
+    let k = first
+    if k == 0 {
+        if high == 0 {
+            let size = j.letter(j.channels[at].dc)?
+            j.channels[at].last += j.signed(std.num.min(size, 16).to_u32())
+            j.channels[at].held[base] = small(j.channels[at].last * power(low))
+        } else if j.take(1) != 0 { j.channels[at].held[base] = small(j.channels[at].held[base].to_i64() | power(low)) }
+        k = 1
+        if j.late { return }
+    }
+    if high != 0 { j.refine(at, base, k, end, low)?; return }
+    if j.run > 0 { j.run -= 1; return }
+    while k <= end {
+        let letter = j.letter(j.channels[at].ac)?
+        let size = letter & 15
+        let skip = letter >> 4
+        if size == 0 {
+            if skip < 15 {
+                j.run = (1u64 << skip.to_u32()) - 1 + j.take(skip.to_u32()).to_u64()
+                return
+            }
+            k += 16
+            continue
+        }
+        k += skip
+        if k > 63 { fail unread("this JPEG is damaged") }
+        j.channels[at].held[base + ORDER[k].to_u64()] = small(j.signed(size.to_u32()) * power(low))
+        k += 1
+    }
+}
+
+priv fn power(of: u32) -> i64 { (1u64 << of).to_i64() }
+
+priv fn small(v: i64) -> i16 { std.num.clamp(v, -32768, 32767).to_i16() }
+
+priv fn Jpeg.touch(mut j: Jpeg, at: u64, place: u64, one: i64) {
+    let v = j.channels[at].held[place].to_i64()
+    if j.take(1) != 0 && v.abs() & one == 0 { j.channels[at].held[place] = small(if v > 0 { v + one } else { v - one }) }
+}
+
+priv fn Jpeg.refine(mut j: Jpeg, at: u64, base: u64, first: u64, end: u64, low: u32) fails { model.Fault } {
+    let one = power(low)
+    let k = first
+    while j.run == 0 && k <= end {
+        let letter = j.letter(j.channels[at].ac)?
+        let skip = letter >> 4
+        let value: i64 = 0
+        if letter & 15 == 0 {
+            if skip < 15 { j.run = (1u64 << skip.to_u32()) + j.take(skip.to_u32()).to_u64(); break }
+        } else { value = if j.take(1) != 0 { one } else { -one } }
+        while k <= end {
+            let place = base + ORDER[k].to_u64()
+            k += 1
+            if j.channels[at].held[place] != 0 { j.touch(at, place, one); continue }
+            if skip == 0 { if value != 0 { j.channels[at].held[place] = small(value) }; break }
+            skip -= 1
+        }
+    }
+    if j.run == 0 { return }
+    while k <= end {
+        let place = base + ORDER[k].to_u64()
+        if j.channels[at].held[place] != 0 { j.touch(at, place, one) }
+        k += 1
+    }
+    j.run -= 1
+}
+
+priv fn Jpeg.unit(mut j: Jpeg, s: Scan) fails { model.Fault } {
+    if j.rest > 0 && s.next > 0 && s.next % j.rest == 0 {
+        while j.at + 1 < j.data.len() && !(j.data[j.at] == 0xFF && j.data[j.at + 1] >= 0xD0 && j.data[j.at + 1] <= 0xD9) { j.at += 1 }
+        if j.at + 1 < j.data.len() && j.data[j.at + 1] <= 0xD7 { j.at += 2 }
+        j.restart()
+    }
+    if s.channels.len() == 1 {
+        let at = s.channels[0]
+        let wide = j.own_wide(at)
+        j.block(at, (s.next / wide * j.channels[at].wide + s.next % wide) * 64, s.first, s.end, s.high, s.low)?
+        return
+    }
+    let columns = up(j.wide, 8 * j.across)
+    for at in s.channels {
+        let (across, down, wide) = (j.channels[at].across, j.channels[at].down, j.channels[at].wide)
+        for v in 0..down { for u in 0..across { j.block(at, ((s.next / columns * down + v) * wide + s.next % columns * across + u) * 64, s.first, s.end, s.high, s.low)? } }
+    }
+}
+
+fn Jpeg.work(mut j: Jpeg, most: u64, shrink: u64) -> bool fails { model.Fault } {
+    if std.mem.take(mut j.scan) is .Some(s) {
+        let end = std.num.min(s.next + most / 200 + 1, s.count)
+        while s.next < end {
+            j.unit(s)?
+            s.next += 1
+        }
+        if s.next < s.count { j.scan = .Some(move s) }
+        return false
+    }
+    if !j.over { j.segment()?; return false }
+    j.side = std.num.max(8 / shrink, 1)
+    let left = most / 100 + 1
+    for c in mut j.channels {
+        if c.plane.is_empty() { c.plane = Vec.filled(c.wide * c.tall * j.side * j.side, 0u8) }
+        while c.held.len() > 0 && left > 0 {
+            left -= 1
+            let at = c.held.len() / 64 - 1
+            c.develop(at, j.tables[c.table], j.side)
+            c.held.truncate(at * 64)
+        }
+    }
+    j.channels.all({ c => c.held.is_empty() })
+}
+
+priv fn Channel.develop(mut c: Channel, at: u64, table: [f64; 64], side: u64) {
+    let corner = at / c.wide * side * c.wide * side + at % c.wide * side
+    let across = c.wide * side
+    let base = at * 64
+    let flat = c.held[base].to_f64() * table[0] * 0.125 + 128.0
+    let plain = side == 1
+    if !plain {
+        plain = true
+        for i in 1u64..64 { if c.held[base + i] != 0 { plain = false; break } }
+    }
+    if plain {
+        for y in 0..side { for x in 0..side { c.plane[corner + y * across + x] = toned(flat) } }
+        return
+    }
+    let v = [0.0f64; 64]
+    for i in 0u64..64 { v[i] = c.held[base + i].to_f64() * table[i] }
+    for i in 0u64..8 { waved(mut v, i, 8) }
+    for i in 0u64..8 { waved(mut v, i * 8, 1) }
+    let step = 8 / side
+    if step == 1 {
+        for y in 0u64..8 { for x in 0u64..8 { c.plane[corner + y * across + x] = toned(v[y * 8 + x] + 128.0) } }
+        return
+    }
+    for y in 0..side {
+        for x in 0..side {
+            let sum: f64 = 0.0
+            for b in y * step..(y + 1) * step { for a in x * step..(x + 1) * step { sum += v[b * 8 + a] } }
+            c.plane[corner + y * across + x] = toned(sum / (step * step).to_f64() + 128.0)
+        }
+    }
+}
+
+priv fn toned(v: f64) -> u8 { std.f64.clamp(v + 0.5, 0.0, 255.0).to_u8() }
+
+priv const HALVES: [f64; 7] = [0.4903926402016152, 0.46193976625564337, 0.4157348061512726, 0.3535533905932738, 0.2777851165098011, 0.1913417161825449, 0.09754516100806412]
+
+priv fn waved(mut v: [f64; 64], at: u64, step: u64) {
+    let a = [v[at], v[at + step], v[at + step * 2], v[at + step * 3], v[at + step * 4], v[at + step * 5], v[at + step * 6], v[at + step * 7]]
+    let sum = (a[0] + a[4]) * HALVES[3]
+    let gap = (a[0] - a[4]) * HALVES[3]
+    let wide = a[2] * HALVES[1] + a[6] * HALVES[5]
+    let thin = a[2] * HALVES[5] - a[6] * HALVES[1]
+    let even = [sum + wide, gap + thin, gap - thin, sum - wide]
+    let odd = [
+        a[1] * HALVES[0] + a[3] * HALVES[2] + a[5] * HALVES[4] + a[7] * HALVES[6],
+        a[1] * HALVES[2] - a[3] * HALVES[6] - a[5] * HALVES[0] - a[7] * HALVES[4],
+        a[1] * HALVES[4] - a[3] * HALVES[0] + a[5] * HALVES[6] + a[7] * HALVES[2],
+        a[1] * HALVES[6] - a[3] * HALVES[4] + a[5] * HALVES[2] - a[7] * HALVES[0],
+    ]
+    for i in 0u64..4 {
+        v[at + step * i] = even[i] + odd[i]
+        v[at + step * (7 - i)] = even[i] - odd[i]
+    }
+}
+
+fn Jpeg.line(j: Jpeg, y: u64, wide: u64, mut out: Vec<u32>) {
+    let rows = [y * j.channels[0].down / j.down * j.channels[0].wide * j.side; 4]
+    for i in 1..j.channels.len() { rows[i] = y * j.channels[i].down / j.down * j.channels[i].wide * j.side }
+    if j.channels.len() == 1 {
+        for x in 0..wide { out.push(0xFF000000 | j.channels[0].plane[rows[0] + x * j.channels[0].across / j.across].to_u32() * 0x10101) }
+        return
+    }
+    let mixed_up = if j.channels.len() == 3 { j.adobe != 0 } else { j.adobe == 2 }
+    let four = j.channels.len() == 4
+    let (one, two, three) = (j.channels[0].across, j.channels[1].across, j.channels[2].across)
+    let (a, b, c): (u64, u64, u64) = (0, 0, 0)
+    let (u, v, w) = (rows[0], rows[1], rows[2])
+    for x in 0..wide {
+        let (l, m, n) = (j.channels[0].plane[u].to_i64(), j.channels[1].plane[v].to_i64(), j.channels[2].plane[w].to_i64())
+        a += one
+        if a >= j.across { a -= j.across; u += 1 }
+        b += two
+        if b >= j.across { b -= j.across; v += 1 }
+        c += three
+        if c >= j.across { c -= j.across; w += 1 }
+        let (red, green, blue) = if mixed_up { (l + (91881 * (n - 128) + 32768 >> 16), l - (22554 * (m - 128) + 46802 * (n - 128) + 32768 >> 16), l + (116130 * (m - 128) + 32768 >> 16)) } else { (l, m, n) }
+        if four {
+            let k = j.channels[3].plane[rows[3] + x * j.channels[3].across / j.across].to_i64()
+            red = std.num.clamp(red, 0, 255) * k / 255
+            green = std.num.clamp(green, 0, 255) * k / 255
+            blue = std.num.clamp(blue, 0, 255) * k / 255
+        }
+        out.push(0xFF000000 | byte_of(blue) << 16 | byte_of(green) << 8 | byte_of(red))
+    }
+}
+
+@inline(always)
+priv fn byte_of(v: i64) -> u32 { (if v < 0 { 0 } else if v > 255 { 255 } else { v }).to_u32() }

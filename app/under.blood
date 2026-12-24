@@ -1,0 +1,323 @@
+namespace app
+
+priv const BYTES_A_STEP: u64 = 60000
+priv const WORK_A_STEP: u64 = 60000
+priv const LINES_A_STEP: u64 = 3000
+priv const TOUCH: f64 = 6.0
+priv const PLAIN_VIEW: f64 = 0.03
+priv const BRIGHTEST: f64 = 0.16
+
+priv struct Source {
+    file: str,
+    reading: Option<dxf.Dxf> = .None,
+    developing: Option<Darkroom> = .None,
+    drawing: dxf.Drawing = dxf.Drawing {},
+    photo: Photo = Photo { size: model.V2 { x: 0.0, y: 0.0 }, levels: [] },
+    picture: bool = false,
+    number: u64 = 0,
+    fault: str = "",
+    edition: u64 = 0,
+}
+
+priv struct Laid { id: u64, trace: model.Trace, edition: u64, cut: dxf.Cut, number: u64, count: u64, size: model.V2, picture: bool }
+
+priv struct Making { laid: Laid, cutter: dxf.Cutter, ready: bool = false, words: Vec<u32> = [] }
+
+@derive(Copy)
+pub struct Sheet { pub number: u64, pub count: u64, pub at: model.V3, pub right: model.V3, pub up: model.V3, pub size: model.V2, pub picture: bool }
+
+pub struct Under { priv sources: Vec<Source> = [], priv laid: Vec<Laid> = [], priv sent: Vec<Batch> = [], priv making: Option<Making> = .None, priv numbers: u64 = 0, pub busy: bool = false }
+
+priv fn Source.start(mut f: Source, move bytes: Vec<u8>) {
+    f.fault = ""
+    f.reading = .None
+    f.developing = .None
+    let made = try {
+        if is_photo(bytes) { f.developing = .Some(Darkroom.new(move bytes)?) } else { f.reading = .Some(dxf.Dxf.new(move bytes)?) }
+    }
+    if made is .Err(fault) { f.fault = "${f.file}: ${fault.text}" }
+}
+
+priv fn Source.work(mut f: Source) -> bool {
+    if std.mem.take(mut f.reading) is .Some(reader) {
+        if !reader.read(BYTES_A_STEP) { f.reading = .Some(move reader); return true }
+        f.drawing = reader.drawing()
+        f.picture = false
+        f.edition += 1
+        return true
+    }
+    if std.mem.take(mut f.developing) is .Some(room) {
+        let done = try room.work(WORK_A_STEP)
+        match done {
+            .Ok(over) => {
+                if !over { f.developing = .Some(move room); return true }
+                f.photo = room.photo()
+                f.picture = true
+                f.edition += 1
+            },
+            .Err(fault) => f.fault = "${f.file}: ${fault.text}",
+        }
+        return true
+    }
+    false
+}
+
+priv fn legible(color: u32) -> u32 {
+    let r = (color >> 24).to_f64() / 255.0
+    let g = (color >> 16 & 255).to_f64() / 255.0
+    let b = (color >> 8 & 255).to_f64() / 255.0
+    if std.f64.min(r, std.f64.min(g, b)) > 0.72 { return 0xFF191B1D }
+    let light = r * r * 0.21 + g * g * 0.72 + b * b * 0.07
+    let k = if light > BRIGHTEST { (BRIGHTEST / light).sqrt() * 255.0 } else { 255.0 }
+    0xFF000000 | (b * k).round().to_u32() << 16 | (g * k).round().to_u32() << 8 | (r * k).round().to_u32()
+}
+
+priv fn Making.write(mut m: Making, most: u64) -> bool {
+    let middle = m.laid.trace_middle()
+    let last: u32 = 0
+    let tone = legible(0)
+    let from = m.words.len() / LINE_WORDS
+    let end = std.num.min(from + most, m.laid.cut.strokes.len())
+    if from == 0 { m.words.reserve(m.laid.cut.strokes.len() * LINE_WORDS) }
+    for i in from..end {
+        let s = m.laid.cut.strokes[i]
+        if s.color != last { last = s.color; tone = legible(last) }
+        for v in [s.a.x - middle.x, s.a.y - middle.y, s.b.x - middle.x, s.b.y - middle.y] { m.words.push(std.f32.to_bits(v.to_f32())) }
+        m.words.push(match s.role { .Dot => tone & 0x80FFFFFF, .Guide => tone & 0xC0FFFFFF, _ => tone })
+    }
+    end == m.laid.cut.strokes.len()
+}
+
+priv fn Laid.trace_middle(l: Laid) -> model.V2 { if l.picture { l.size.times(0.5) } else { l.cut.low.plus(l.cut.high).times(0.5) } }
+
+fn State.traced_files(s: State) -> Vec<str> {
+    let names: Vec<str> = []
+    for id in s.doc.traced {
+        let .Some(made) = s.doc.made_of(id) else { continue }
+        for t in made.traces { if t.file != "" && !names.contains(t.file) { names.push(t.file.clone()) } }
+    }
+    move names
+}
+
+fn State.lay(mut s: State) {
+    s.under.busy = false
+    if s.doc.traced.is_empty() && s.under.sources.is_empty() { return }
+    let names = s.traced_files()
+    for f in s.under.sources { if f.number != 0 && !names.contains(f.file) { s.under.sent.push(Batch { at: 0, leaf: Leaf { number: f.number } }) } }
+    s.under.sources.retain({ f => names.contains(f.file) })
+    for name in names {
+        if !s.under.sources.any({ f => f.file == name }) { s.under.sources.push(Source { file: name.clone() }) }
+    }
+    for f in mut s.under.sources {
+        if s.beside.take(f.file) is .Some(bytes) { f.start(move bytes) }
+        if !s.under.busy && f.work() { s.under.busy = true }
+    }
+    let old = std.mem.take(mut s.under.laid)
+    let gone: Vec<u64> = [l.number for l in old if !l.picture]
+    let waited = false
+    for id in s.doc.traced {
+        let .Some(made) = s.doc.made_of(id) else { continue }
+        for t in made.traces {
+            let at = s.under.sources.find_index({ f => f.file == t.file }) ?? continue
+            let edition = s.under.sources[at].edition
+            if edition == 0 { continue }
+            let held = old.find_index({ l => l.id == id && l.edition == edition && l.trace.same_cut(t) })
+            if held is .Some(i) {
+                let l = std.mem.replace(mut old[i], blank_laid())
+                gone = [n for n in gone if n != l.number]
+                l.trace = t.clone()
+                s.under.laid.push(move l)
+            } else if !waited {
+                waited = true
+                s.under.make(at, id, t)
+            }
+        }
+    }
+    if waited { s.under.busy = true } else { s.under.making = .None }
+    for number in gone { s.under.sent.push(Batch { at: 0, leaf: Leaf { number } }) }
+    if s.under.busy && s.doc.bounds() is .None { s.fit() }
+}
+
+priv fn blank_laid() -> Laid {
+    let zero = v3(0.0, 0.0, 0.0)
+    let trace = model.Trace { file: "", at: zero, right: zero, up: zero, layers: [], low: v2(0.0, 0.0), high: v2(0.0, 0.0) }
+    Laid { id: 0, trace: move trace, edition: 0, cut: dxf.Cut.none(), number: 0, count: 0, size: v2(0.0, 0.0), picture: false }
+}
+
+priv fn Under.make(mut u: Under, at: u64, id: u64, trace: model.Trace) {
+    let edition = u.sources[at].edition
+    if u.sources[at].picture { u.hang(at, id, trace); return }
+    let m = std.mem.take(mut u.making) ?? Making { laid: blank_laid(), cutter: u.sources[at].drawing.cutter(trace) }
+    if m.laid.id != id || m.laid.edition != edition || !m.laid.trace.same_cut(trace) {
+        u.numbers += 1
+        m = Making { laid: Laid { id, trace: trace.clone(), edition, number: u.numbers, ..blank_laid() }, cutter: u.sources[at].drawing.cutter(trace) }
+    }
+    if !m.ready {
+        m.ready = m.cutter.work(u.sources[at].drawing, LINES_A_STEP)
+        if m.ready { m.laid.cut = m.cutter.take() }
+    } else if m.write(LINES_A_STEP * 2) {
+        let Making { laid, words, .. } = move m
+        laid.trace = trace.clone()
+        laid.count = laid.cut.strokes.len()
+        u.sent.push(Batch { at: 0, words: move words, leaf: Leaf { number: laid.number } })
+        u.laid.push(move laid)
+        return
+    }
+    u.making = .Some(move m)
+}
+
+priv fn Under.hang(mut u: Under, at: u64, id: u64, trace: model.Trace) {
+    let levels = std.mem.take(mut u.sources[at].photo.levels)
+    if !levels.is_empty() {
+        if u.sources[at].number != 0 { u.sent.push(Batch { at: 0, leaf: Leaf { number: u.sources[at].number } }) }
+        u.numbers += 1
+        u.sources[at].number = u.numbers
+        let many = levels.len()
+        for i in 0..many {
+            let words = std.mem.take(mut levels[i].pixels)
+            u.sent.push(Batch { at: 0, words: move words, leaf: Leaf { number: u.numbers, level: i, levels: many, wide: levels[i].wide, tall: levels[i].tall } })
+        }
+    }
+    u.laid.push(Laid { id, trace: trace.clone(), edition: u.sources[at].edition, number: u.sources[at].number, count: 1, size: u.sources[at].photo.size, picture: true, ..blank_laid() })
+}
+
+fn Under.reading(u: Under) -> str {
+    for f in u.sources { if f.reading is .Some(_) || f.developing is .Some(_) { return f.file.clone() } }
+    if u.making is .Some(m) { m.laid.trace.file.clone() } else { "the drawing" }
+}
+
+fn Under.send(mut u: Under) -> Vec<Batch> { std.mem.take(mut u.sent) }
+
+fn Under.sheets(u: Under) -> Vec<Sheet> {
+    let out: Vec<Sheet> = []
+    for only in [true, false] {
+        for l in u.laid { if l.picture == only && l.count > 0 { out.push(Sheet { number: l.number, count: l.count, at: l.trace.out(l.trace_middle()), right: l.trace.right, up: l.trace.up, size: l.size, picture: l.picture }) } }
+    }
+    move out
+}
+
+fn Under.bounds(u: Under) -> Option<(model.V3, model.V3)> {
+    let low = v3(1.0e12, 1.0e12, 0.0)
+    let high = v3(-1.0e12, -1.0e12, 0.0)
+    for l in u.laid {
+        if l.count == 0 { continue }
+        let (from, to) = if l.picture { (v2(0.0, 0.0), l.size) } else { (l.cut.low, l.cut.high) }
+        for p in [from, to, v2(from.x, to.y), v2(to.x, from.y)] { low = low.lowest(l.trace.out(p)); high = high.highest(l.trace.out(p)) }
+    }
+    if low.x > high.x { .None } else { .Some((low, high)) }
+}
+
+fn State.traced_troubles(s: State) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for id in s.doc.traced {
+        let .Some(made) = s.doc.made_of(id) else { continue }
+        for t in made.traces {
+            let missing = s.beside.trouble(t.file)
+            if missing != "" { out.push((id, missing)); continue }
+            let .Some(at) = s.under.sources.find_index({ f => f.file == t.file }) else { continue }
+            if s.under.sources[at].fault != "" { out.push((id, s.under.sources[at].fault.clone())) }
+            if s.under.sources[at].edition == 0 || s.under.sources[at].picture { continue }
+            for name in t.layers { if !s.under.sources[at].drawing.layers.any({ layer => layer.name == name }) { out.push((id, "${t.file} has no layer called $name")) } }
+        }
+    }
+    move out
+}
+
+fn State.traced_said(s: State, id: u64) -> Option<str> {
+    let .Some(made) = s.doc.made_of(id) else { return .None }
+    for t in made.traces {
+        let .Some(at) = s.under.sources.find_index({ f => f.file == t.file }) else { continue }
+        if s.under.sources[at].edition == 0 { continue }
+        if s.under.sources[at].picture {
+            let size = s.under.sources[at].photo.size
+            return .Some("${t.file}: ${size.x.to_u64()} x ${size.y.to_u64()} pixels. Set its size with two points whose distance you know")
+        }
+        let skipped = std.text.join(["${one.1} ${one.0}" for one in s.under.sources[at].drawing.skipped], ", ")
+        return .Some("${t.file}: ${s.under.sources[at].drawing.strokes.len()} lines${if skipped == "" { "" } else { ", not shown: $skipped" }}")
+    }
+    .None
+}
+
+priv struct Touched { at: model.V2, world: model.V3, from: model.V3 }
+
+priv fn Laid.pointed(l: Laid, e: Eye, at: model.V2) -> Option<Touched> {
+    let (from, way) = e.ray(at)
+    let normal = l.trace.right.cross(l.trace.up).unit()
+    let slant = way.dot(normal)
+    if slant.abs() < PLAIN_VIEW { return .None }
+    let far = l.trace.at.along(from, -1.0).dot(normal) / slant
+    if far < 0.0 { return .None }
+    let world = from.along(way, far)
+    .Some(Touched { at: l.inside(world), world, from })
+}
+
+priv fn Laid.inside(l: Laid, world: model.V3) -> model.V2 {
+    let d = world.along(l.trace.at, -1.0)
+    let (x, y) = (l.trace.right, l.trace.up)
+    let (xx, xy, yy) = (x.dot(x), x.dot(y), y.dot(y))
+    let whole = xx * yy - xy * xy
+    v2((d.dot(x) * yy - d.dot(y) * xy) / whole, (d.dot(y) * xx - d.dot(x) * xy) / whole)
+}
+
+priv fn Laid.level(l: Laid) -> bool { l.trace.right.z.abs() + l.trace.up.z.abs() < 1.0e-9 * (l.trace.right.size() + l.trace.up.size()) }
+
+priv fn rank(hold: model.Hold) -> u64 { match hold { .End => 4, .Line => 3, .Middle => 2, .Body => 1, .Free => 0 } }
+
+fn State.over_traces(s: State, at: model.V2, seek: model.Seek, skip: u64, move aim: model.Aim) -> model.Aim {
+    if s.under.laid.is_empty() { return aim }
+    let .Some(e) = s.eye_at(at) else { return aim }
+    let best = rank(aim.hold)
+    let gap = if e.shows(aim.at.high(s.aim_level)) is .Some(spot) { spot.less(at).size() } else { 1.0e9 }
+    let out = aim
+    for l in s.under.laid {
+        if l.picture || l.id == skip { continue }
+        let .Some(p) = l.pointed(e, at) else { continue }
+        let size = l.trace.right.size()
+        let reach = e.size_of(SNAP, p.world) / size
+        let start: Option<model.V2> = if seek.from is .Some(from) && l.level() { .Some(l.inside(from.high(l.trace.at.z))) } else { .None }
+        if l.cut.nearest(p.at, reach, seek.step / size, start) is .Some(found) {
+            let world = l.trace.out(found.at)
+            let off = if e.shows(world) is .Some(spot) { spot.less(at).size() } else { 1.0e9 }
+            let how = rank(found.hold)
+            if how > best || how == best && off < gap {
+                best = how
+                gap = off
+                out = model.Aim { at: world.flat().round(), hold: found.hold, traced: .Some(world.z) }
+            }
+        }
+        if aim.hold != .Line || best > 3 || !l.level() { continue }
+        let .Some(from) = seek.from else { continue }
+        let dir = aim.at.less(from)
+        if dir.size() < 1.0 { continue }
+        let begin = l.inside(from.high(l.trace.at.z))
+        let way = l.inside(aim.at.high(l.trace.at.z)).less(begin).unit()
+        if l.cut.meets(begin, way, p.at, reach) is .Some(q) {
+            let world = l.trace.out(q)
+            out = model.Aim { at: world.flat().round(), hold: .Body, guide: .Some(from), traced: .Some(world.z) }
+        }
+    }
+    out
+}
+
+fn State.traced_at(s: State, at: model.V2, picture: bool) -> u64 {
+    let .Some(e) = s.eye_at(at) else { return 0 }
+    for l in s.under.laid {
+        if l.picture != picture { continue }
+        let .Some(p) = l.pointed(e, at) else { continue }
+        if picture && p.at.x >= 0.0 && p.at.y >= 0.0 && p.at.x <= l.size.x && p.at.y <= l.size.y { return l.id }
+        if !picture && l.cut.nearest(p.at, e.size_of(TOUCH, p.world) / l.trace.right.size(), 0.001, .None) is .Some(_) { return l.id }
+    }
+    0
+}
+
+fn State.traced_point(s: State, at: model.V2, id: u64) -> Option<model.V3> {
+    let .Some(e) = s.eye_at(at) else { return .None }
+    for l in s.under.laid {
+        if l.id != id { continue }
+        let .Some(p) = l.pointed(e, at) else { continue }
+        if l.picture { return .Some(p.world) }
+        let found = l.cut.nearest(p.at, e.size_of(SNAP, p.world) / l.trace.right.size(), 0.001, .None)
+        return .Some(if found is .Some(f) { l.trace.out(f.at) } else { p.world })
+    }
+    .None
+}

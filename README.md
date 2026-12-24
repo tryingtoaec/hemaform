@@ -71,7 +71,7 @@ survey site = "plot.xyz" from (512300m, 8664100m, 3250m) every 500
 piece land(finish = soil) { add under(site) in finish }
 ```
 
-A survey is a file beside the building with one point on each line, `x y z` in metres with spaces between them; a line that starts with `#` is skipped. The building only says its name. `from` is the place of the survey where the building has its (0, 0, 0), and `every` is the distance between contour lines, one metre if it is left out. Its points are joined into a surface that keeps only the ones it needs: none of the others is more than 25 mm off it, until it has 40,000. A corner of the plot where nothing was measured is left open.
+A survey is a file beside the building with one point on each line, `x y z` in metres with spaces between them; a line that starts with `#` is skipped. The building only says its name. `from` is the place of the survey where the building has its (0, 0, 0), and `every` is the distance between contour lines, one metre if it is left out. Its points are joined into a surface that keeps only the ones it needs: none of the others is more than 25 mm off it, until it has 40,000. A corner of the plot where nothing was measured is left open. When the file changes, the ground does too.
 
 - `onto(site, point)` is that point on the ground, so `onto(site, at).z` is its height. `onto(site, [a, b])` is the line from `a` to `b` lying on the ground, with a point wherever it bends: a profile, or the way of a path.
 - `under(site)` is everything under the surface. `solid * under(site)` is the part of a solid that is in the ground and `solid - under(site)` the part that stands out of it. `under(site, outline)` keeps the ground inside an outline.
@@ -86,9 +86,29 @@ piece pile(at: point, wide = 250, top = 500, deep = 1200, finish = concrete) {
 }
 ```
 
-`hema land plot.xyz` says how big a survey is, its lowest and highest points, and the line that uses it. `hema land plot.xyz house.hema` writes that line in a building with three pieces to begin with: `land`, a level `platform` that digs and fills, and a `trench` that follows the ground. A survey is read when the building opens: open it again after changing the file.
+`hema land plot.xyz` says how big a survey is, its lowest and highest points, and the line that uses it. `hema land plot.xyz house.hema` writes that line in a building with three pieces to begin with: `land`, a level `platform` that digs and fills, and a `trench` that follows the ground.
 
 In plan the ground shows its contour lines, every fifth one heavier and with its height, also where it rises over the height of the cut. The row at the bottom reads the height and slope under the pointer. In 3D a piece is drawn where the pointer meets the slope. Click the ground to see spot heights over it.
+
+## Drawings and pictures to draw over
+
+A DXF, a DWG, a scanned plan or an aerial photo can lie under the model. It stays in its own file, in the same folder as the building, and one line puts it there:
+
+```
+underlay(at: (0, 0), file: "plan.dxf", x: 2684372.672, y: 1839965.144, scale: 1000)
+```
+
+- The point `(x, y)` of the drawing goes at `at`. `x`, `y`, `left`, `bottom`, `wide` and `tall` are real millimetres, after the scale.
+- `scale: 1` trusts the unit the DXF names. A drawing made in metres in a file that says millimetres needs `scale: 1000`. In a picture, `scale` is the millimetres of one pixel, and `(0, 0)` is its lower left corner.
+- `turn` is in degrees. `stands: true` stands it up, x along `turn` and y up, to follow an elevation in 3D.
+- `layers: "walls, axes"` shows only those. Left empty, it shows the ones that are on in the drawing.
+- With `wide` and `tall` only that part shows, from `(left, bottom)`: one elevation out of a file with twenty drawings.
+
+The pointer takes its ends, middles, centres and crossings as it takes those of a piece. Pick it with a click on one of its lines, or anywhere on a picture. *Set its size* asks for two points and the real distance between them. When the file changes, the drawing does too.
+
+`hema drawing FILE` says what is in a DXF or DWG: its unit, its layers, each part that stands apart with its corner and size, and what is not shown. `hema drawing FILE.dwg OUT.dxf` writes it as DXF. A DWG is read through `dwg2dxf`, from [LibreDWG](https://www.gnu.org/software/libredwg/), beside `hema` or on the `PATH`. Text is drawn with one plain stroke, a hatch as its outline, and every line as a continuous one.
+
+`underlay` is a piece like the others. What it is made of is `trace(file, corner, right, up, layers, low, high)`: `corner` is where the zero of the drawing goes, `right` and `up` are where one of its millimetres points, and the last three can be left out. `low` and `high` are two corners of the part to show, in the millimetres of the file.
 
 ## Materials and quantities
 
@@ -210,8 +230,8 @@ With `HEMA_AGENT` set to the command of an agent, both show a row to ask it for 
 
 ## Parts
 
-- `model` holds the pieces, the elements and one way to change them, an `Edit`. Drawing, typing, code, undo and files all go through it.
-- `app` is the program: tools, cameras, interface and shader. It does not know where it runs.
+- `model` holds the pieces, the elements and one way to change them, an `Edit`. Drawing, typing, code, undo and files all go through it. `model/dxf` reads drawings.
+- `app` is the program: tools, cameras, interface and shader. It does not know where it runs. A file that sits beside the building comes through `Beside`: add its name in `State.siblings`, and `beside.take(name)` gives its bytes once, each time they arrive or change. Each host only answers `beside.next()`.
 - `cli` is `hema`, for agents and scripts.
 - `web` puts it in a browser.
 - `native` puts it in a Linux window, over the same `app`.
