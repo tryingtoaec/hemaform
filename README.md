@@ -30,7 +30,7 @@ A point may have a height: `tube(a: (0, 0, 450), b: (3m, 0, 1200))` slopes. It i
 
 Sizes are millimetres; `2.7m` and `15cm` also work. Inside a piece placed on another, x runs along it, y goes up, z comes out, and `deep` is how thick it is there.
 
-- `add SOLID in MATERIAL` puts material in, `cut SOLID` takes it from this piece, `open SOLID` takes it from the piece it stands on, or from every piece it goes through when it stands on none. Doors and windows in its way stay whole and warn, since half a door is no door: move one or the other.
+- `add SOLID in MATERIAL` puts material in, `cut SOLID` takes it from this piece, `open SOLID` takes it from the piece it stands on, or from every piece it goes through when it stands on none. Doors and windows in its way stay whole and warn, since half a door is no door: move one or the other. `open SOLID from slab` opens only the pieces of that name it goes through.
 - Each `add` makes a part, and so does each solid joined with `+` inside it. A part is called after the piece that made it, so a `stud(...)` inside a `stud_wall` is a stud. `add box(0, 0, 0, long, 100, 50) in timber as "plate"` gives it another name.
 - Outlines: `rect(x, y, wide, tall)`, `circle(x, y, radius)`, both centred on (0, 0) as `rect(wide, tall)` and `circle(radius)`, `inset(outline, by)`, `band(a, b, wide)`, or a list of points. A band is a line with a width that joins its neighbours.
 - Solids: `prism(outline, from, to)` stands an outline up between two heights. `box(x, y, z, wide, deep, high)`. `rod(a, b, wide)` or `rod([a, b, c], wide)` is a round bar through points.
@@ -63,6 +63,33 @@ The program knows none of these either: they are pieces of the library made with
 
 A dimension follows the pieces that have a point where it has one: move or stretch the wall and it says the new length. Dragging its own end only measures something else, and typing its length moves what it measures. In plan each floor shows its own notes, those with its `level`. A file made before these pieces existed can have them by copying them from `model/library.blood`.
 
+## The ground
+
+```
+survey site = "plot.xyz" from (512300m, 8664100m, 3250m) every 500
+
+piece land(finish = soil) { add under(site) in finish }
+```
+
+A survey is a file beside the building with one point on each line, `x y z` in metres with spaces between them; a line that starts with `#` is skipped. The building only says its name. `from` is the place of the survey where the building has its (0, 0, 0), and `every` is the distance between contour lines, one metre if it is left out. Its points are joined into a surface that keeps only the ones it needs: none of the others is more than 25 mm off it, until it has 40,000. A corner of the plot where nothing was measured is left open.
+
+- `onto(site, point)` is that point on the ground, so `onto(site, at).z` is its height. `onto(site, [a, b])` is the line from `a` to `b` lying on the ground, with a point wherever it bends: a profile, or the way of a path.
+- `under(site)` is everything under the surface. `solid * under(site)` is the part of a solid that is in the ground and `solid - under(site)` the part that stands out of it. `under(site, outline)` keeps the ground inside an outline.
+- The ground stays where it was measured: `move`, `turn` and `level` do not change it, and `onto` and `under` always speak of it before anything was dug. That is why the order of the pieces does not matter.
+- A piece digs with `open SOLID from land`, and counts what it dug with `use SOLID * under(site) of excavation`. The ground itself is not counted.
+
+```
+piece pile(at: point, wide = 250, top = 500, deep = 1200, finish = concrete) {
+    let ground = onto(site, at).z
+    check top > ground, "the ground covers this pile"
+    add prism(circle(at.x, at.y, wide / 2), ground - deep, top) in finish
+}
+```
+
+`hema land plot.xyz` says how big a survey is, its lowest and highest points, and the line that uses it. `hema land plot.xyz house.hema` writes that line in a building with three pieces to begin with: `land`, a level `platform` that digs and fills, and a `trench` that follows the ground. A survey is read when the building opens: open it again after changing the file.
+
+In plan the ground shows its contour lines, every fifth one heavier and with its height, also where it rises over the height of the cut. The row at the bottom reads the height and slope under the pointer. In 3D a piece is drawn where the pointer meets the slope. Click the ground to see spot heights over it.
+
 ## Materials and quantities
 
 ```
@@ -71,7 +98,7 @@ material concrete = #b9b5aa90
 material steel = #4a5058 by weight 7850
 ```
 
-A material is measured by `volume` unless it says `piece`, `area` or `weight` with its kilograms in a cubic metre. A colour has six digits; eight make it see-through. Quantities come from the solids, after openings are taken out; each `add` or `prism` is one piece, even when it is cut. `use 0.02 of mortar` counts what is not drawn, with the last solid added.
+A material is measured by `volume` unless it says `piece`, `area` or `weight` with its kilograms in a cubic metre. A colour has six digits; eight make it see-through. Quantities come from the solids, after openings are taken out; each `add` or `prism` is one piece, even when it is cut. `use 0.02 of mortar` counts what is not drawn, with the last solid added. `use SOLID of excavation` measures a solid without drawing it.
 
 A material can also say what a cubic metre of it weighs in kilograms, how stiff it is and at what stress it gives, both in N/mm²: `material timber = #c08a4e weighs 550 stiff 9000 strong 18`. `by weight 7850` already says the first.
 
@@ -155,6 +182,8 @@ A section looks to the left of the line from `a` to `b`, with `a` on the left of
 
 What is cut is drawn heavy and filled with the colour of its material, what lies beyond is drawn light, and what is behind something is not drawn. Two pieces side by side show the line between them; one piece made of several solids joined with `+` shows none. A turn of less than 16 degrees is taken as a curve and only its outline is drawn. Where two pieces go into each other the line where they meet is not drawn. A dimension, an axis or any other piece of notes is printed over the rest when all of it is inside the view and lies flat to the paper.
 
+A section cuts the ground too, as it was measured less what was dug, and fills it. The ground beyond the cut is not drawn. A plan shows its contour lines where nothing covers them, every fifth one heavier and with its height.
+
 `hema draw FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has three layers, `steel`, `steel cut` and `steel fill`, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns when a view does not fit or its page does not exist.
 
 ## The sun
@@ -165,9 +194,9 @@ place = (-12.05, -77.04) north 15 zone -5
 
 One line outside the pieces says where on Earth the building stands: latitude and longitude in degrees, south and west negative. `north` is how far north is turned from the top of the plan, in degrees, the same way `turn` goes: 15 leans the arrow to the left. It is true north; a compass is some degrees off. `zone` is the hours of the clock from Greenwich on that day, with summer time if there is any. Without `north` it is 0, and without `zone` it comes from the longitude. A file without a place keeps the fixed light of a drawing.
 
-With a place the shadows follow a day and an hour, and the plan has a north arrow. Sun opens the panel that moves them, plays a day and draws the path of the sun. Day and Year there colour the ground by its hours of direct sun, or the top of the piece that is picked; Year is the average of twelve days, one from each month. The ground is at height 0, and what is see-through takes no sun away.
+With a place the shadows follow a day and an hour, and the plan has a north arrow. Sun opens the panel that moves them, plays a day and draws the path of the sun. Day and Year there colour the ground by its hours of direct sun, or the top of the piece that is picked; Year is the average of twelve days, one from each month. The ground is the survey where there is one, and at height 0 elsewhere. What is see-through takes no sun away, and neither do hills: only what is built is counted.
 
-`hema sun FILE 2026-06-21 door=1200,-500 table=3000,2000,750 @14` prints when the sun rises and sets, the hours of sun at each point and between which hours, the same over the top of piece 14, and the average through the year. A point is x, y and z in millimetres. The day from sunrise to sunset is looked at 64 times, so in Peru a time is right to about six minutes. Without a day it takes both solstices.
+`hema sun FILE 2026-06-21 door=1200,-500 table=3000,2000,750 @14` prints when the sun rises and sets, the hours of sun at each point and between which hours, the same over the top of piece 14, and the average through the year. A point is x, y and z in millimetres, and lies on the ground without z. The day from sunrise to sunset is looked at 64 times, so in Peru a time is right to about six minutes. Without a day it takes both solstices.
 
 `--sun 2026-06-21T08:00` at the end of `hemaform FILE --picture OUT.png` draws the shadows of that hour, and `--sun 2026-06-21` the hours of sun of that day.
 
