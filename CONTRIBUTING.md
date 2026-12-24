@@ -334,9 +334,28 @@ AI chat runs `hemaform ask` from the same directory as Studio. Each message read
 
 Studio can show intermediate changes while DeepSeek continues working. Stop removes the temporary preview. When the assistant declares a target floor count, Hemaform checks for walls, slabs and stairs between storeys. Review the final proposal on the canvas, then accept or dismiss it.
 
-## Studio code map
+## Code map
 
-Folders group files only: they share their package's namespace and need no manifest. Studio keeps `main.blood` and `state.blood` at the top, then `app` (process, remote control, packaging), `commands` (palette, keys, menus, help), `ui` (chrome and widgets), `document` (edits, history, selection), `tools`, `direct` (handles and push and pull), `views`, `render`, `panels` and `files`. `pkg/hemaform/architecture` has `model` (the saved building and edits to it), `elements` (one kind of thing each), `edit`, `rules`, `drawing`, `plates` (presentation sheets), `exchange`, `program` and `work`. Tests sit beside their subject.
+Folders group files only: they share their package's namespace and need no manifest. Tests sit beside their subject.
+
+`pkg/hemaform/architecture` is layered. A folder may use itself and the folders listed, never a higher one; `dev test` and the gate fail on a new upward reference (`apps/dev/layers.blood`).
+
+| Folder | Holds | May use |
+|---|---|---|
+| `model` | The saved building and edits to it | `elements` |
+| `elements` | One kind of thing each | `model` |
+| `drawing` | Plan, section, elevation, sheets | `model`, `elements` |
+| `rules` | Findings | `model`, `elements` |
+| `plates` | Presentation sheets | `model`, `elements`, `rules`, `drawing` |
+| `exchange` | IFC, STEP, OBJ, CSV | `model`, `elements`, `drawing` |
+| `work` | Costs, schedule, reports | `model`, `elements`, `rules`, `drawing`, `plates`, `exchange` |
+| `program`, `edit` | The agent language and the generators written in it | everything |
+
+The saved `Building` also holds sheets, procedures, work records and chosen rule packs, whose types live higher up; those references are listed as debts in `layers.blood`. A paid debt must be removed from the list, and no new one added.
+
+`apps/studio` keeps `main.blood` and `state.blood` at the top, then `app` (process, remote control, packaging), `commands` (palette, keys, menus, help), `ui` (chrome and widgets), `document` (edits, history, selection), `tools`, `direct` (handles and push and pull), `views`, `render`, `panels` and `files`.
+
+## Studio state
 
 `Studio` in `apps/studio/state.blood` is a set of owned modules. `main.blood` routes each message to one of them. A change to the building is recorded with `commit` and a live preview calls `touch`, both in `document.blood`.
 
