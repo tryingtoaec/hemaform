@@ -23,6 +23,7 @@ The first release, for Linux on x86-64.
 - Copy floor up fills the empty storey above, such as the one the stair tool made, instead of pushing it higher.
 - The furniture list stays put while you pick and place pieces; the selected piece's card sits under it.
 - A rectangle's size can be typed as 10000x8000 as well as width, Tab, depth.
+- Furniture that would overlap previews in orange and names what it hits before you place it.
 - A pitched roof picked on wall centrelines or room faces starts at the outer faces, and walls that reach into the roof are cut under it. Changing the eaves moves the roof edge and keeps it on the walls.
 - The facade finish runs past upper floor edges in 3D, elevation and section; only open slab edges keep their trim. Skirting stays inside rooms. Downpipes follow the walls down to the ground.
 - Edit in plan, section, elevation or 3D: drag handles, push and pull faces, type exact lengths, or type commands in English or Spanish.
