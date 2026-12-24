@@ -60,6 +60,43 @@ A material is measured by `volume` unless it says `piece`, `area` or `weight` wi
 
 With `HEMA_AGENT` set to the command of an agent, both show a row to ask it for changes. `hema ask FILE TEXT` does the same from a script, and `hemaform` uses the `hema` beside it. `HEMA_PAGES` is the folder with `guide.md`, a copy of this file for the agent to read.
 
+## Drawings
+
+A project is delivered on paper. A page and the views on it are pieces too, so adding a sheet is adding lines to the file. Two words make them:
+
+- `page SIZE as NAME by SCALE with ROWS` is a sheet of paper: `"A0"` to `"A4"` lying down, or its millimetres, like `(420, 594)`. `ROWS` is its strip of titles, a list of pairs of label and text.
+- `view SOLID toward DIRECTION as NAME on PAGE at PLACE by SCALE of KINDS` looks into a solid from outside it. The solid is not built: it is the space the view covers. The side it is looked at from is the cut, and its depth is how far one sees. A piece that starts within that depth is drawn whole.
+
+What comes after the first two values can be left out, in any order, except `on`. Without `at` the views share the page between them; `at (x, y)` puts the lower left corner of the view there, in millimetres of paper. Without `by` a view takes the scale of its page. `of "pile post"` draws only those kinds of piece.
+
+These three are enough for a set of plans, sections and elevations. They are pieces like any other, so change them or write yours:
+
+```
+piece paper(name = "Sheet", project = "", date = "", size = "A2", scale = 50) {
+    page size as name by scale with [["Project", project], ["Sheet", name], ["Scale", "1:" + scale], ["Date", date]]
+}
+
+piece plan(a: point, b: point, name = "Plan", on_sheet = "", cut_at = 1200, deep = 3m, only = "") {
+    let from = low([a, b])
+    let size = high([a, b]) - from
+    view box(from.x, from.y, cut_at - deep, size.x, size.y, deep) toward (0, 0, -1) as name on on_sheet of only
+}
+
+piece section(a: point, b: point, name = "Section", on_sheet = "", deep = 12m, foot = -2m, head = 9m, only = "") {
+    along a to b { view box(0, 0, foot, length(b - a), deep, head - foot) toward (0, 1, 0) as name on on_sheet of only }
+}
+
+paper(name: "S-01", project: "House", date: "2026-08-11")
+plan((-1m, -1m), (10m, 6m), name: "Ground floor", on_sheet: "S-01")
+section((3m, -1m), (3m, 6m), name: "Section A", on_sheet: "S-01")
+```
+
+A section looks to the left of the line from `a` to `b`, with `a` on the left of the paper. When the line passes outside the building nothing is cut and it is an elevation. A plan has y up and its arrow takes y as north.
+
+What is cut is drawn heavy and filled with the colour of its material, what lies beyond is drawn light, and what is behind something is not drawn. Two pieces side by side show the line between them; one piece made of several solids joined with `+` shows none. A turn of less than 16 degrees is taken as a curve and only its outline is drawn. Where two pieces go into each other the line where they meet is not drawn.
+
+`hema draw FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has three layers, `steel`, `steel cut` and `steel fill`, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns when a view does not fit or its page does not exist.
+
 ## Parts
 
 - `model` holds the pieces, the elements and one way to change them, an `Edit`. Drawing, typing, code, undo and files all go through it.

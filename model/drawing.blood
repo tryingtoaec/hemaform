@@ -1,0 +1,446 @@
+namespace model
+
+pub const CUT_PEN: f64 = 0.3
+pub const SEEN_PEN: f64 = 0.13
+priv const NOTE_PEN: f64 = 0.18
+priv const NO_LAYER: u64 = 18446744073709551615
+priv const TOUCH: f64 = 0.05
+priv const CLOSURE: f64 = 0.02
+priv const SLIVER: f64 = 0.5
+priv const HALF: f64 = 3.141592653589793
+priv const CREASE: f64 = 0.28
+priv const FLAT: f64 = 0.01
+priv const SKY: Plane = Plane { normal: V3 { x: 0.0, y: 0.0, z: 1.0 }, shift: 0.0 }
+
+pub struct Layer { pub name: str, pub weight: f64, pub color: u32 }
+
+@derive(Copy)
+pub struct Stroke { pub a: V2, pub b: V2, pub layer: u64, pub weight: f64 }
+
+pub struct Fill { pub rings: Vec<Vec<V2>>, pub layer: u64 }
+
+pub struct Words { pub text: str, pub at: V2, pub run: V2, pub high: f64, pub anchor: Anchor, pub layer: u64 }
+
+pub struct Ink { pub fills: Vec<Fill> = [], pub strokes: Vec<Stroke> = [], pub words: Vec<Words> = [] }
+
+priv struct Block { cell: Cell, body: u64, cut: bool, sides: Vec<Plane>, hides: Vec<Plane> }
+
+priv struct Pens { name: str, seen: u64, cut: u64 }
+
+priv struct Rooms { low: V2, size: f64, wide: u64, tall: u64, from: Vec<u64>, held: Vec<u64> }
+
+priv struct Trace { marks: Vec<u64>, path: Vec<u64>, near: Vec<u64>, free: Vec<(f64, f64)>, stops: Vec<f64>, wedges: Vec<(f64, f64)> }
+
+@derive(Copy)
+priv struct Ruled { angle: i64, dir: V2, off: f64, from: f64, to: f64, layer: u64, weight: f64 }
+
+priv fn layer_named(mut layers: Vec<Layer>, name: str, weight: f64, color: u32) -> u64 {
+    if layers.find_index({ l => l.name == name }) is .Some(at) { return at }
+    layers.push(Layer { name: name.clone(), weight, color })
+    layers.len() - 1
+}
+
+priv fn Pens.of(mut p: Pens, on_cut: bool, mut layers: Vec<Layer>) -> u64 {
+    if on_cut {
+        if p.cut == NO_LAYER { p.cut = layer_named(mut layers, "${p.name} cut", CUT_PEN, 0) }
+        return p.cut
+    }
+    if p.seen == NO_LAYER { p.seen = layer_named(mut layers, p.name, SEEN_PEN, 0) }
+    p.seen
+}
+
+priv fn hull(corners: Vec<V3>) -> Vec<V2> {
+    let points = [p.flat() for p in corners]
+    points.sort_by({ (a: V2, b: V2) -> Ordering => if a.x < b.x || a.x == b.x && a.y < b.y { Ordering.Less } else if a.x == b.x && a.y == b.y { Ordering.Equal } else { Ordering.Greater } })
+    let ring: Vec<V2> = []
+    for back in [false, true] {
+        let from = ring.len()
+        for i in 0..points.len() {
+            let p = points[if back { points.len() - 1 - i } else { i }]
+            while ring.len() >= from + 2 && ring[ring.len() - 1].less(ring[ring.len() - 2]).cross(p.less(ring[ring.len() - 1])) <= 0.0 { ring.truncate(ring.len() - 1) }
+            ring.push(p)
+        }
+        ring.truncate(ring.len() - 1)
+    }
+    move ring
+}
+
+priv fn block(move cell: Cell, body: u64, cut: bool) -> Block {
+    let sides = [f.plane for f in cell.faces]
+    let hides = [Plane { normal: p.normal, shift: p.shift - TOUCH } for p in sides if p.normal.z > 0.0001]
+    let ring = hull(cell.corners)
+    for i in 0..ring.len() {
+        let way = ring[(i + 1) % ring.len()].less(ring[i]).unit()
+        let out = V3 { x: way.y, y: -way.x, z: 0.0 }
+        hides.push(Plane { normal: out, shift: out.dot(ring[i].high(0.0)) + CLOSURE })
+    }
+    Block { cell: move cell, body, cut, sides: move sides, hides: move hides }
+}
+
+priv fn within(limits: Vec<Plane>, a: V3, b: V3) -> (f64, f64) {
+    let from: f64 = 0.0
+    let to: f64 = 1.0
+    for p in limits {
+        let s = p.normal.dot(a) - p.shift
+        let e = p.normal.dot(b) - p.shift
+        if s > 0.0 && e > 0.0 { return (1.0, 0.0) }
+        if s > 0.0 { from = std.f64.max(from, s / (s - e)) } else if e > 0.0 { to = std.f64.min(to, s / (s - e)) }
+    }
+    (from, to)
+}
+
+priv fn beside(sides: Vec<Plane>, a: V3, b: V3) -> (f64, f64) {
+    let from: f64 = 0.0
+    let to: f64 = 1.0
+    for p in sides {
+        let s = p.normal.dot(a) - p.shift
+        let e = p.normal.dot(b) - p.shift
+        if s > TOUCH && e > TOUCH { return (1.0, 0.0) }
+        if (s - e).abs() <= TOUCH * 2.0 { continue }
+        if s > e { from = std.f64.max(from, s / (s - e)) } else { to = std.f64.min(to, s / (s - e)) }
+    }
+    (from, to)
+}
+
+priv fn take_out(mut free: Vec<(f64, f64)>, from: f64, to: f64, least: f64) {
+    let i: u64 = 0
+    while i < free.len() {
+        let (a, b) = free[i]
+        if to <= a || from >= b { i += 1; continue }
+        let before = from - a > least
+        let after = b - to > least
+        if before { free[i] = (a, from) }
+        if before && after { free.push((to, b)) }
+        if !before && after { free[i] = (to, b) }
+        if before || after { i += 1; continue }
+        free.swap(i, free.len() - 1)
+        free.truncate(free.len() - 1)
+    }
+}
+
+priv fn gathered(mut stops: Vec<f64>, least: f64) {
+    let kept: u64 = 0
+    let i: u64 = 0
+    while i < stops.len() {
+        let from = stops[i]
+        while i + 1 < stops.len() && stops[i + 1] - from < least { i += 1 }
+        stops[kept] = if from == 0.0 { 0.0 } else if stops[i] == 1.0 { 1.0 } else { (from + stops[i]) * 0.5 }
+        kept += 1
+        i += 1
+    }
+    stops.truncate(kept)
+}
+
+priv fn Rooms.column(r: Rooms, x: f64) -> u64 { std.num.min(std.f64.max((x - r.low.x) / r.size, 0.0).to_u64(), r.wide - 1) }
+
+priv fn Rooms.row(r: Rooms, y: f64) -> u64 { std.num.min(std.f64.max((y - r.low.y) / r.size, 0.0).to_u64(), r.tall - 1) }
+
+priv fn rooms_of(blocks: Vec<Block>) -> Rooms {
+    let low = blocks[0].cell.low
+    let high = blocks[0].cell.high
+    for b in blocks { low = low.lowest(b.cell.low); high = high.highest(b.cell.high) }
+    let span = high.along(low, -1.0)
+    let size = std.f64.max((span.x * span.y / blocks.len().to_f64()).sqrt(), std.f64.max(span.x, span.y) / 2000.0) + 1.0
+    let r = Rooms { low: low.flat(), size, wide: (span.x / size).to_u64() + 1, tall: (span.y / size).to_u64() + 1, from: [], held: [] }
+    let order = [i for i in 0..blocks.len()]
+    order.sort_by({ (a: u64, b: u64) -> Ordering => if blocks[a].cell.high.z > blocks[b].cell.high.z { Ordering.Less } else if blocks[a].cell.high.z < blocks[b].cell.high.z { Ordering.Greater } else { Ordering.Equal } })
+    let next: Vec<u64> = []
+    for _ in 0..r.wide * r.tall + 1 { next.push(0) }
+    for filling in [false, true] {
+        for i in order {
+            let c = blocks[i].cell
+            for x in r.column(c.low.x)..=r.column(c.high.x) {
+                for y in r.row(c.low.y)..=r.row(c.high.y) {
+                    let at = y * r.wide + x
+                    if filling { r.held[next[at]] = i; next[at] += 1 } else { next[at + 1] += 1 }
+                }
+            }
+        }
+        if filling { break }
+        for i in 1..next.len() { next[i] += next[i - 1] }
+        for _ in 0..next[next.len() - 1] { r.held.push(0) }
+        r.from = next.clone()
+    }
+    move r
+}
+
+priv fn Rooms.path(r: Rooms, a: V3, b: V3, mut path: Vec<u64>) {
+    path.clear()
+    let (p, q) = if a.x <= b.x { (a, b) } else { (b, a) }
+    let steep = if q.x - p.x < 0.001 { 0.0 } else { (q.y - p.y) / (q.x - p.x) }
+    let first = r.column(p.x - TOUCH)
+    let last = r.column(q.x + TOUCH)
+    for x in first..=last {
+        let enter = if x == first { p.y } else { p.y + steep * (r.low.x + x.to_f64() * r.size - p.x) }
+        let leave = if x == last { q.y } else { p.y + steep * (r.low.x + (x + 1).to_f64() * r.size - p.x) }
+        for y in r.row(std.f64.min(enter, leave) - TOUCH)..=r.row(std.f64.max(enter, leave) + TOUCH) { path.push(y * r.wide + x) }
+    }
+}
+
+priv fn Block.wedge(b: Block, p: V3, across: V3, up: V3) -> (f64, f64) {
+    let first: Option<f64> = .None
+    let most: f64 = 0.0
+    let least: f64 = 0.0
+    for side in b.sides {
+        let over = side.normal.dot(p) - side.shift
+        if over > TOUCH { return (0.0, 0.0) }
+        if over < -TOUCH { continue }
+        let angle = side.normal.dot(up).atan2(side.normal.dot(across))
+        let .Some(known) = first else { first = .Some(angle); continue }
+        let turn = angle - known
+        if turn > HALF { turn -= HALF * 2.0 }
+        if turn < -HALF { turn += HALF * 2.0 }
+        most = std.f64.max(most, turn)
+        least = std.f64.min(least, turn)
+    }
+    let .Some(angle) = first else { return (0.0, HALF * 2.0) }
+    let from = angle + HALF * 0.5 + most
+    if from < 0.0 { from += HALF * 2.0 }
+    if from >= HALF * 2.0 { from -= HALF * 2.0 }
+    (from, std.f64.max(HALF - most + least, 0.0))
+}
+
+priv fn shows(mut wedges: Vec<(f64, f64)>, across: V3, up: V3, on_cut: bool) -> bool {
+    wedges.sort_by({ (a: (f64, f64), b: (f64, f64)) -> Ordering => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } })
+    let reach: f64 = -HALF * 2.0
+    for w in wedges { reach = std.f64.max(reach, w.0 + w.1 - HALF * 2.0) }
+    let gaps: u64 = 0
+    let gap = (0.0f64, 0.0f64)
+    for w in wedges {
+        if w.0 > reach + FLAT { gaps += 1; gap = (reach, w.0) }
+        reach = std.f64.max(reach, w.0 + w.1)
+    }
+    if gaps != 1 { return gaps > 1 }
+    let bend = (gap.1 - gap.0 - HALF).abs()
+    if bend < FLAT { return false }
+    if on_cut { return true }
+    let one = gap.0 + HALF * 0.5
+    let two = gap.1 - HALF * 0.5
+    let one_seen = one.cos() * across.z + one.sin() * up.z > 0.0001
+    let two_seen = two.cos() * across.z + two.sin() * up.z > 0.0001
+    if !one_seen && !two_seen { return false }
+    bend > CREASE || one_seen != two_seen
+}
+
+priv fn trace(blocks: Vec<Block>, rooms: Rooms, me: u64, a: V3, b: V3, mark: u64, mut t: Trace, mut pens: Pens, mut layers: Vec<Layer>, mut out: Vec<Stroke>) {
+    let span = b.along(a, -1.0)
+    let long = span.flat().size()
+    if long < SLIVER { return }
+    let least = SLIVER / long
+    let own = blocks[me]
+    t.free.clear()
+    t.free.push((0.0, 1.0))
+    let (from, to) = within(own.hides, a, b)
+    if from < to { take_out(mut t.free, from, to, least) }
+    if t.free.is_empty() { return }
+    let low = a.lowest(b)
+    let high = a.highest(b)
+    t.near.clear()
+    rooms.path(a, b, mut t.path)
+    for room in t.path {
+        for k in rooms.from[room]..rooms.from[room + 1] {
+            let i = rooms.held[k]
+            if t.marks[i] == mark { continue }
+            t.marks[i] = mark
+            let other = blocks[i]
+            let c = other.cell
+            if c.low.x > high.x + TOUCH || c.high.x < low.x - TOUCH || c.low.y > high.y + TOUCH || c.high.y < low.y - TOUCH || c.high.z < low.z - TOUCH { continue }
+            if other.body == own.body && c.low.z <= high.z + TOUCH { t.near.push(i) }
+            let (enter, leave) = within(other.hides, a, b)
+            if enter < leave { take_out(mut t.free, enter, leave, least) }
+            if t.free.is_empty() { return }
+        }
+    }
+    let on_cut = own.cut && a.z > -TOUCH && b.z > -TOUCH
+    let dir = span.unit()
+    let up = if dir.z.abs() > 0.9 { V3 { x: 1.0, y: 0.0, z: 0.0 } } else { SKY.normal }
+    let across = up.cross(dir).unit()
+    up = dir.cross(across)
+    t.stops.clear()
+    t.stops.push(0.0)
+    t.stops.push(1.0)
+    for i in t.near {
+        let (enter, leave) = beside(blocks[i].sides, a, b)
+        if enter < leave { t.stops.push(enter); t.stops.push(leave) }
+    }
+    t.stops.sort_by({ (p: f64, q: f64) -> Ordering => if p < q { Ordering.Less } else if p > q { Ordering.Greater } else { Ordering.Equal } })
+    gathered(mut t.stops, least)
+    for k in 1..t.stops.len() {
+        let enter = t.stops[k - 1]
+        let leave = t.stops[k]
+        let middle = a.along(span, (enter + leave) * 0.5)
+        t.wedges.clear()
+        let known = false
+        for i in t.near {
+            let w = blocks[i].wedge(middle, across, up)
+            if w.1 <= 0.0 { continue }
+            if i < me && w.1 < HALF - FLAT { known = true }
+            t.wedges.push(w)
+        }
+        if known || !shows(mut t.wedges, across, up, on_cut) { continue }
+        let ink = pens.of(on_cut, mut layers)
+        for (from, to) in t.free {
+            let p = std.f64.max(from, enter)
+            let q = std.f64.min(to, leave)
+            if q > p { out.push(Stroke { a: a.along(span, p).flat(), b: a.along(span, q).flat(), layer: ink, weight: 0.0 }) }
+        }
+    }
+}
+
+priv fn reaches_into(v: View, low: V3, high: V3) -> bool {
+    let middle = v.frame.seen(low.along(high, 1.0).times(0.5))
+    let half = high.along(low, -1.0).times(0.5)
+    let x = v.frame.x.x.abs() * half.x + v.frame.x.y.abs() * half.y + v.frame.x.z.abs() * half.z
+    let y = v.frame.y.x.abs() * half.x + v.frame.y.y.abs() * half.y + v.frame.y.z.abs() * half.z
+    let z = v.frame.z.x.abs() * half.x + v.frame.z.y.abs() * half.y + v.frame.z.z.abs() * half.z
+    middle.x + x > 0.0 && middle.x - x < v.wide && middle.y + y > 0.0 && middle.y - y < v.tall && middle.z - z < -NEAR && middle.z + z > -v.deep
+}
+
+priv fn window(v: View) -> Vec<Plane> {
+    let x = V3 { x: 1.0, y: 0.0, z: 0.0 }
+    let y = V3 { x: 0.0, y: 1.0, z: 0.0 }
+    [Plane { normal: x, shift: v.wide }, Plane { normal: x.times(-1.0), shift: 0.0 }, Plane { normal: y, shift: v.tall }, Plane { normal: y.times(-1.0), shift: 0.0 }]
+}
+
+priv fn cap(cell: Cell, frame: Vec<Plane>) -> Option<Vec<V2>> {
+    let c = cell.clone()
+    for p in frame {
+        let .Some(kept) = c.behind(p) else { return .None }
+        c = move kept
+    }
+    for f in c.faces { if f.plane.normal.z > 0.9999 && f.plane.shift.abs() < TOUCH { return .Some([c.corner(f, i).flat() for i in 0..f.sides()]) } }
+    .None
+}
+
+pub fn Doc.drawn(d: Doc, v: View, mut layers: Vec<Layer>) -> Ink {
+    let ink = Ink {}
+    let blocks: Vec<Block> = []
+    let pens: Vec<Pens> = []
+    let frame = window(v)
+    for id in 1..=d.last() {
+        let .Some(made) = d.made_of(id) else { continue }
+        let kind = d.element(id).kind
+        if !v.kinds.is_empty() && !v.kinds.contains(kind) { continue }
+        noted(v, made.notes, mut ink, mut layers)
+        if made.high.x <= made.low.x || !reaches_into(v, made.low, made.high) { continue }
+        for body in made.solid.bodies {
+            if !body.cells.any({ c => reaches_into(v, c.low, c.high) }) { continue }
+            let name = if body.material == NO_MATERIAL { kind.clone() } else { d.code.materials[body.material].name.clone() }
+            let rings: Vec<Vec<V2>> = []
+            for c in carried(body.cells.clone(), v.frame, Frame.world()) {
+                let cut = c.high.z > NEAR && c.low.z < -NEAR
+                let .Some(kept) = c.clone().behind(SKY) else { continue }
+                if kept.high.z - kept.low.z <= NEAR { continue }
+                if cut && cap(kept, frame) is .Some(ring) { rings.push(move ring) }
+                blocks.push(block(move kept, pens.len(), cut))
+            }
+            if !rings.is_empty() { ink.fills.push(Fill { rings: move rings, layer: layer_named(mut layers, "$name fill", 0.0, if body.color == 0 { PLASTER } else { body.color }) }) }
+            pens.push(Pens { name, seen: NO_LAYER, cut: NO_LAYER })
+        }
+    }
+    if blocks.is_empty() { return ink }
+    let rooms = rooms_of(blocks)
+    let t = Trace { marks: [0u64 for _ in 0..blocks.len()], path: [], near: [], free: [], stops: [], wedges: [] }
+    let edges: Vec<(u32, u32)> = []
+    let mark: u64 = 0
+    let strokes: Vec<Stroke> = []
+    for i in 0..blocks.len() {
+        let c = blocks[i].cell
+        edges.clear()
+        for f in c.faces {
+            let p = c.rims[f.to.to_u64() - 1]
+            for k in f.from.to_u64()..f.to.to_u64() {
+                let q = c.rims[k]
+                let edge = if p < q { (p, q) } else { (q, p) }
+                p = q
+                if edges.contains(edge) { continue }
+                edges.push(edge)
+                mark += 1
+                trace(blocks, rooms, i, c.corners[edge.0.to_u64()], c.corners[edge.1.to_u64()], mark, mut t, mut pens[blocks[i].body], mut layers, mut strokes)
+            }
+        }
+    }
+    let kept: Vec<Stroke> = []
+    for s in strokes {
+        let (from, to) = within(frame, s.a.high(0.0), s.b.high(0.0))
+        let span = s.b.less(s.a)
+        if (to - from) * span.size() > SLIVER { kept.push(Stroke { a: s.a.along(span, from), b: s.a.along(span, to), ..s }) }
+    }
+    ink.strokes.append_move(tidy(kept, layers))
+    move ink
+}
+
+priv fn ruled(s: Stroke, layers: Vec<Layer>) -> Ruled {
+    let dir = s.b.less(s.a).unit()
+    if dir.y < -0.000001 || dir.y <= 0.000001 && dir.x < 0.0 { dir = dir.times(-1.0) }
+    let from = s.a.dot(dir)
+    let to = s.b.dot(dir)
+    Ruled { angle: (dir.y.atan2(dir.x) * 10000.0).round().to_i64(), dir, off: dir.cross(s.a), from: std.f64.min(from, to), to: std.f64.max(from, to), layer: s.layer, weight: layers[s.layer].weight }
+}
+
+priv fn tidy(strokes: Vec<Stroke>, layers: Vec<Layer>) -> Vec<Stroke> {
+    let lines = [ruled(s, layers) for s in strokes]
+    lines.sort_by({ (a: Ruled, b: Ruled) -> Ordering => if a.angle != b.angle { a.angle.cmp(b.angle) } else if a.off < b.off { Ordering.Less } else if a.off > b.off { Ordering.Greater } else { Ordering.Equal } })
+    let out: Vec<Stroke> = []
+    let first: u64 = 0
+    while first < lines.len() {
+        let last = first + 1
+        while last < lines.len() && lines[last].angle == lines[first].angle && lines[last].off - lines[last - 1].off < TOUCH { last += 1 }
+        let group = lines.slice(first, last)
+        first = last
+        group.sort_by({ (a: Ruled, b: Ruled) -> Ordering =>
+            if a.weight != b.weight { return if a.weight > b.weight { Ordering.Less } else { Ordering.Greater } }
+            if a.layer != b.layer { return a.layer.cmp(b.layer) }
+            if a.from < b.from { Ordering.Less } else if a.from > b.from { Ordering.Greater } else { Ordering.Equal }
+        })
+        once(group, mut out)
+    }
+    move out
+}
+
+priv fn once(group: Vec<Ruled>, mut out: Vec<Stroke>) {
+    let dir = group[0].dir
+    let start = dir.left().times(group[0].off)
+    let covered: Vec<(f64, f64)> = []
+    let free: Vec<(f64, f64)> = []
+    let fresh = out.len()
+    for g in group {
+        free.clear()
+        free.push((g.from, g.to))
+        for c in covered { take_out(mut free, c.0 - TOUCH, c.1 + TOUCH, 0.0) }
+        for (from, to) in free {
+            let last = out.len()
+            if last > fresh && out[last - 1].layer == g.layer && (out[last - 1].b.dot(dir) - from).abs() <= TOUCH * 2.0 { out[last - 1].b = start.along(dir, to); continue }
+            out.push(Stroke { a: start.along(dir, from), b: start.along(dir, to), layer: g.layer, weight: 0.0 })
+        }
+        let end = covered.len()
+        if end > 0 && covered[end - 1].0 <= g.from && covered[end - 1].1 >= g.from - TOUCH { covered[end - 1].1 = std.f64.max(covered[end - 1].1, g.to) } else { covered.push((g.from, g.to)) }
+    }
+}
+
+priv fn inside(v: View, p: V3, depth: f64) -> bool { p.x >= 0.0 && p.x <= v.wide && p.y >= 0.0 && p.y <= v.tall && (p.z - depth).abs() < 1.0 && p.z <= TOUCH && p.z >= -v.deep - TOUCH }
+
+priv fn noted(v: View, notes: Vec<Note>, mut ink: Ink, mut layers: Vec<Layer>) {
+    if notes.is_empty() { return }
+    let f = v.frame
+    let depth = f.seen(match notes[0] { .Line { a, .. } => a, .Text { at, .. } => at }).z
+    for n in notes {
+        let lies = match n {
+            .Line { a, b, .. } => inside(v, f.seen(a), depth) && inside(v, f.seen(b), depth),
+            .Text { at, run, rise, .. } => inside(v, f.seen(at), depth) && run.cross(rise).dot(f.z).abs() > 0.999,
+        }
+        if !lies { return }
+    }
+    let layer = layer_named(mut layers, "notes", NOTE_PEN, 0)
+    for n in notes {
+        match n {
+            .Line { a, b, weight } => ink.strokes.push(Stroke { a: f.seen(a).flat(), b: f.seen(b).flat(), layer, weight }),
+            .Text { text, at, run, rise, high, anchor } => {
+                let way = V2 { x: run.dot(f.x), y: run.dot(f.y) }
+                let faces = run.cross(rise).dot(f.z) > 0.0
+                let held: Anchor = match anchor { .Middle => .Middle, .Start => if faces { .Start } else { .End }, .End => if faces { .End } else { .Start } }
+                ink.words.push(Words { text: text.clone(), at: f.seen(at).flat(), run: if faces { way } else { way.times(-1.0) }, high, anchor: held, layer })
+            },
+        }
+    }
+}
