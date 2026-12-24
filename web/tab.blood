@@ -7,6 +7,8 @@ priv const ON_FAIL: u32 = 1
 priv const ON_ADAPTER: u32 = 2
 priv const ON_DEVICE: u32 = 3
 priv const ON_RETRY: u32 = 4
+priv const ON_FILE: u32 = 5
+priv const ON_TEXT: u32 = 6
 priv const ON_FRAME: u32 = 9
 priv const ON_TIMER: u32 = 10
 priv const ON_RESIZE: u32 = 11
@@ -20,6 +22,14 @@ priv const ON_PASTE: u32 = 18
 priv const ON_QUIET: u32 = 19
 priv const ON_SAVE: u32 = 20
 priv const ON_WRITE: u32 = 21
+priv const ON_ASK: u32 = 22
+priv const ON_NEWS: u32 = 23
+priv const ON_READ: u32 = 24
+priv const ON_LOST: u32 = 25
+priv const ON_SAVED: u32 = 26
+priv const PACE: u64 = 300
+priv const LOST: str = "Not saving"
+priv const NEVER: u64 = 18446744073709551615
 
 priv const KEYS: [(str, i32); 12] = [
     ("Tab", 9), ("Enter", 13), ("Escape", 27), (" ", 32), ("Backspace", 127), ("ArrowUp", 63232), ("ArrowDown", 63233),
@@ -42,12 +52,24 @@ priv struct Tab {
     waiting: bool = false,
     saving: bool = false,
     shelf: str,
+    stamp: str = "",
+    synced: str = "",
     kept: u64 = 0,
 }
 
-priv fn after(promise: u32, token: u32) needs { page.Web } {
-    page.run(promise, "then", "[{\"%\":$token},{\"%\":$ON_FAIL}]")
+priv fn after(promise: u32, token: u32, failed: u32) needs { page.Web } {
+    page.run(promise, "then", "[{\"%\":$token},{\"%\":$failed}]")
     page.drop(promise)
+}
+
+priv fn later(token: u32, wait: u64) needs { page.Web } { page.run(page.WINDOW, "setTimeout", "[{\"%\":$token},$wait]") }
+
+priv struct News { stamp: str, file: str, text: str }
+
+priv fn news_in(body: str) -> Option<News> {
+    let first = body.find("\n") ?? return .None
+    let second = body.find_from("\n", first + 1) ?? return .None
+    .Some(News { stamp: "${body[0..first]}", file: "${body[first + 1..second]}", text: "${body[second + 1..body.len()]}" })
 }
 
 priv fn says(text: str) needs { page.Web } {
@@ -82,7 +104,7 @@ priv fn frame(mut t: Tab) needs { page.Web, ui.WindowHost } {
     let eyes = t.s.eyes()
     let .Some(painter) = std.hot.try_box_take<page.Painter>(t.host) else { return }
     let sheet = painter.begin()
-    t.gpu.draw(sheet, eyes, t.scale, if t.s.inside { 0 } else { t.s.picked }, if t.s.inside { 0 } else { t.s.hover })
+    t.gpu.draw(sheet, eyes, t.scale, if t.s.inside { 0 } else { t.s.picked }, if t.s.inside { 0 } else { t.s.hover }, t.s.doc.cut)
     painter.finish(sheet)
     std.hot.box_put<page.Painter>(t.host, move painter)
     let style = page.get(page.WINDOW, "hfCanvas.style")
@@ -110,9 +132,25 @@ priv fn save(mut t: Tab) needs { page.Web } {
     t.saving = false
     if t.s.doc.revision == t.kept { return }
     t.kept = t.s.doc.revision
+    let text = t.s.doc.save()
+    if t.stamp != "" {
+        after(page.call(page.WINDOW, "fetch", "[\"file?since=${t.stamp}\",{\"method\":\"POST\",\"body\":${page.quoted(text)}}]"), ON_SAVED, ON_LOST)
+        return
+    }
     let store = page.get(page.WINDOW, "localStorage")
-    page.run(store, "setItem", "[${page.quoted(t.shelf)},${page.quoted(t.s.doc.save())}]")
+    page.run(store, "setItem", "[${page.quoted(t.shelf)},${page.quoted(text)}]")
     page.drop(store)
+}
+
+priv fn hear_file(mut t: Tab, body: str) needs { page.Web } {
+    if news_in(body) is .Some(news) {
+        t.s.file = news.file.clone()
+        t.s.receive(t.synced, news.text)
+        if t.s.outside == "" { t.synced = news.text.clone() }
+        t.stamp = news.stamp.clone()
+        t.kept = if t.s.doc.save() == t.synced { t.s.doc.revision } else { NEVER }
+    }
+    later(ON_ASK, PACE)
 }
 
 priv fn measured(canvas: u32) -> (f32, f32, f32) needs { page.Web } {
@@ -120,7 +158,8 @@ priv fn measured(canvas: u32) -> (f32, f32, f32) needs { page.Web } {
     (page.number(canvas, "clientWidth").to_f32(), page.number(canvas, "clientHeight").to_f32(), scale)
 }
 
-priv fn opened() -> (model.Doc, str) needs { page.Web } {
+priv fn opened(news: Option<News>) -> (model.Doc, str) needs { page.Web } {
+    if news is .Some(n) { return (model.Doc.load(n.text) catch { model.Fault { .. } => model.Doc.new(model.LIBRARY) }, "") }
     let asked = page.text(page.WINDOW, "location.search").replace("?", "")
     let count = std.num.parse_u64(asked.replace("walls=", "")) ?? 0
     if count > 0 { return (model.Doc.sample(std.num.min(count, 50000)), "") }
@@ -133,8 +172,9 @@ priv fn opened() -> (model.Doc, str) needs { page.Web } {
     try { (model.Doc.load(text)?, shelf) } catch { model.Fault { .. } => (model.Doc.new(model.LIBRARY), "") }
 }
 
-priv fn start(device: u32) needs { page.Web, ui.WindowHost } {
+priv fn start(news: Option<News>) needs { page.Web, ui.WindowHost } {
     let canvas = page.get(page.WINDOW, "hfCanvas")
+    let device = page.get(page.WINDOW, "hfDevice")
     let context = page.call(canvas, "getContext", "[\"webgpu\"]")
     let (width, height, scale) = measured(canvas)
     let painter = page.Painter.open(device, context, (width * scale).round().to_u32(), (height * scale).round().to_u32(), scale)
@@ -144,11 +184,23 @@ priv fn start(device: u32) needs { page.Web, ui.WindowHost } {
     let paper = page.call(document, "querySelector", "[\"textarea\"]")
     page.drop(document)
     hears(paper, "input", ON_WRITE)
-    let (doc, shelf) = opened()
+    let (doc, shelf) = opened(news)
     let t = Tab {
         s: app.State.open(move doc, model.V2 { x: width.to_f64(), y: height.to_f64() }), scene: ui.Scene.open<app.Msg>(1024, width, height), shell: ui.Window.adopt(host, .Light, .Standard {}),
         solids: app.Scene.new(), gpu: Gpu.open(device, format), host, canvas, paper, scale: scale.to_f64(), shelf: move shelf,
     }
+    if news is .Some(n) {
+        t.s.file = n.file.clone()
+        t.stamp = n.stamp.clone()
+        t.synced = n.text.clone()
+        let whole = try model.Doc.load(n.text)
+        if whole is .Err(fault) { t.s.outside = "${n.file}, line ${fault.line}: ${fault.text}" }
+        else if t.s.doc.save() != t.synced { t.kept = NEVER }
+        later(ON_ASK, PACE)
+    }
+    let keys = page.text(page.WINDOW, "location.hash")
+    for i in 1..keys.len() { let _ = t.s.key("${keys[i..i + 1]}", app.Mods {}) }
+    t.s.arrive()
     page.put(page.WINDOW, "hfTab", page.quoted("${std.hot.box_new<Tab>(move t)}"))
     for (name, token) in [("pointermove", ON_MOVE), ("pointerdown", ON_DOWN), ("pointerup", ON_UP), ("wheel", ON_WHEEL), ("contextmenu", ON_QUIET)] { hears(canvas, name, token) }
     for (name, token) in [("keydown", ON_KEY), ("blur", ON_BLUR), ("resize", ON_RESIZE), ("paste", ON_PASTE)] { hears(page.WINDOW, name, token) }
@@ -172,7 +224,7 @@ priv fn key(mut t: Tab, event: u32) needs { page.Web, ui.WindowHost } {
     if page.flag(event, "isComposing") { return }
     let name = page.text(event, "key")
     let mods = mods_of(event)
-    if t.scene.focused() == ui.Id.none() {
+    if t.scene.field_route(t.scene.focused()) is .None {
         if t.s.key(name, mods) { page.run(event, "preventDefault", "[]") }
         return
     }
@@ -218,6 +270,21 @@ priv fn heard(mut t: Tab, token: u32, event: u32) needs { page.Web, ui.WindowHos
         ON_FRAME => { t.asked = false; frame(mut t) },
         ON_TIMER => t.waiting = false,
         ON_SAVE => { save(mut t); return },
+        ON_ASK => { after(page.call(page.WINDOW, "fetch", "[\"file?since=${t.stamp}\"]"), ON_NEWS, ON_LOST); return },
+        ON_NEWS => {
+            if t.s.outside.starts_with(LOST) { t.s.outside = "" }
+            if page.number(event, "status") == 200.0 { after(page.call(event, "text", "[]"), ON_READ, ON_LOST) } else { later(ON_ASK, PACE) }
+        },
+        ON_READ => hear_file(mut t, page.text(event, "")),
+        ON_SAVED => {
+            if page.number(event, "status") != 200.0 { t.kept = NEVER }
+            return
+        },
+        ON_LOST => {
+            t.s.outside = "$LOST, ${t.s.file} is no longer being followed"
+            t.kept = NEVER
+            later(ON_ASK, PACE * 5)
+        },
         ON_MOVE | ON_DOWN | ON_UP => pointer(mut t, token, event),
         ON_WHEEL => {
             page.run(event, "preventDefault", "[]")
@@ -262,9 +329,9 @@ priv fn heard(mut t: Tab, token: u32, event: u32) needs { page.Web, ui.WindowHos
         page.drop(board)
         t.s.clip = ""
     }
-    if t.shelf != "" && !t.saving && t.s.doc.revision != t.kept {
+    if (t.shelf != "" || t.stamp != "" && !t.s.outside.starts_with(LOST)) && !t.saving && t.s.doc.revision != t.kept {
         t.saving = true
-        page.run(page.WINDOW, "setTimeout", "[{\"%\":$ON_SAVE},600]")
+        page.run(page.WINDOW, "setTimeout", "[{\"%\":$ON_SAVE},${if t.stamp == "" { 600u64 } else { 200 }}]")
     }
     if t.asked || token == ON_FRAME && !t.scene.wants_frame_now() && !t.s.travels() {
         if !t.asked && !t.waiting && t.scene.next_deadline_ns() is .Some(due) {
@@ -281,7 +348,7 @@ priv fn heard(mut t: Tab, token: u32, event: u32) needs { page.Web, ui.WindowHos
 priv fn adapter() needs { page.Web } {
     let gpu = page.get(page.WINDOW, "navigator.gpu")
     if gpu == 0 { says("Hemaform needs a browser with WebGPU"); return }
-    after(page.call(gpu, "requestAdapter", "[{\"powerPreference\":\"high-performance\"}]"), ON_ADAPTER)
+    after(page.call(gpu, "requestAdapter", "[{\"powerPreference\":\"high-performance\"}]"), ON_ADAPTER, ON_FAIL)
     page.drop(gpu)
 }
 
@@ -299,14 +366,19 @@ pub fn hf_start() {
 priv fn boot(token: u32, given: u32) needs { page.Web, ui.WindowHost } {
     match token {
         ON_ADAPTER => {
-            if given != 0 { after(page.call(given, "requestDevice", "[]"), ON_DEVICE); return }
+            if given != 0 { after(page.call(given, "requestDevice", "[]"), ON_DEVICE, ON_FAIL); return }
             let tries = page.number(page.WINDOW, "hfTries")
             if tries >= TRIES { says("This browser has WebGPU turned off, or no graphics card it can use"); return }
             page.put(page.WINDOW, "hfTries", "${tries + 1.0}")
             page.run(page.WINDOW, "setTimeout", "[{\"%\":$ON_RETRY},150]")
         },
         ON_RETRY => adapter(),
-        ON_DEVICE => start(given),
+        ON_DEVICE => {
+            page.put(page.WINDOW, "hfDevice", "{\"$\":$given}")
+            after(page.call(page.WINDOW, "fetch", "[\"file?since=\"]"), ON_FILE, ON_TEXT)
+        },
+        ON_FILE => if page.number(given, "status") == 200.0 { after(page.call(given, "text", "[]"), ON_TEXT, ON_TEXT) } else { start(.None) },
+        ON_TEXT => start(news_in(page.text(given, ""))),
         _ => says("Hemaform could not start: ${page.text(given, "message")}"),
     }
 }
@@ -316,7 +388,7 @@ pub fn hf_back(token: u32, given: u32) -> u32 {
     provide { page.Web, ui.WindowHost } {
         if token < ON_FRAME {
             boot(token, given)
-            return if token == ON_DEVICE { 1u32 } else { 0u32 }
+            return 0
         }
         let at = std.num.parse_u64(page.text(page.WINDOW, "hfTab")) ?? 0u64
         let .Some(tab) = std.hot.try_box_take<Tab>(at) else { return 0u32 }
