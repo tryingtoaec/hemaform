@@ -44,7 +44,7 @@ The first release, for Linux on x86-64.
 - A cut or floor peek in the rendered view stays photoreal: sun, sky and lamps light the opened rooms, cut solids show flat poché by material and cut ground an earth strip. A floor cut names the storey it opens.
 - Light the rendered view from a physically based sky with real sun, sky and lamp units. Exposure and white balance follow the hour, the weather and whether you stand indoors, never what is in the frame, so the picture holds while you orbit and each view keeps its own.
 - Leaves let the sky through and shadows keep their detail, so backlit trees and lawns stay readable without brightening the sunny side.
-- Shade at noon reads mid grey, night views keep the shapes of unlit walls, lamps cast soft pools without clipping walls, and Golden hour lights the side you are looking at with a warmer, slightly darker exposure and long shadows over a glowing lawn.
+- Shade at noon reads mid grey, night views keep the shapes of unlit walls, lamps cast soft pools without clipping walls, and Golden hour lights the side you are looking at with a warmer, slightly darker exposure and long shadows over a glowing lawn. Sunsets expose a stop darker than day, Clay is a neutral white model, and Top and other parallel views stay outside tall buildings.
 
 ### Construction
 

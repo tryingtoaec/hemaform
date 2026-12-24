@@ -304,8 +304,13 @@ priv fn tone(exposed: R3) -> R3 {
     rgb3(encoded(c.x), encoded(c.y), encoded(c.z))
 }
 
-priv fn display_bytes(c: R3, look: f32) -> (u8, u8, u8) {
-    let out = grade(tone(c), look)
+priv fn whitened(c: R3) -> R3 {
+    let grey = luminance(c)
+    r_scale(r_mix(c, rgb3(grey, grey, grey), 0.85), 0.6)
+}
+
+priv fn display_bytes(c: R3, look: f32, clay: bool) -> (u8, u8, u8) {
+    let out = grade(tone(if clay { whitened(c) } else { c }), look)
     (display_byte(out.x), display_byte(out.y), display_byte(out.z))
 }
 
@@ -330,9 +335,9 @@ priv fn exposed_air(tree: RayIndex, scene: RenderScene) -> RenderSky fails { std
     let memo = SkyMemo {}
     let air = view_air(tree, scene, mut memo)?
     if !fixed_exposure(scene) {
-        let seen = adapted(tree, render_point(scene.eye)?, air)
+        let seen = adapted(tree, render_point(scene.eye)?, air, scene.parallel ?? false)
         let compensation = if scene.atmosphere is .Some(a) { a.exposure } else { 0 }
-        air.exposure = exposure_gain(seen.ev.to_f32() * 0.001, air.scale, compensation)
+        air.exposure = exposure_gain(seen.ev.to_f32() * 0.001 + dusk_stops(air.solar.z, seen.covered), air.scale, compensation)
         if air.blood <= 0.0 { white_balance(mut air, seen.covered) }
     }
     air
@@ -369,10 +374,10 @@ priv fn shelter(tree: RayIndex, eye: R3) -> f32 {
     std.f32.smoothstep(0.55, 0.85, blocked.to_f32() / SHELTER_RAYS.to_f32())
 }
 
-priv fn adapted(tree: RayIndex, eye: R3, air: RenderSky) -> ViewExposure {
+priv fn adapted(tree: RayIndex, eye: R3, air: RenderSky, aerial: bool) -> ViewExposure {
     let lux = 3.1415927 / air.scale
     let outside = air.adapt
-    let within = shelter(tree, eye)
+    let within = if aerial { 0.0f32 } else { shelter(tree, eye) }
     let light = outside
     if within > 0.0 {
         let lamps = LAMP_REFERENCE_LUX * air.lamp / air.scale
@@ -386,11 +391,11 @@ priv fn adapted(tree: RayIndex, eye: R3, air: RenderSky) -> ViewExposure {
         let share = 0.7 * within
         light = (room.ln() * share + outside.ln() * (1.0 - share)).exp()
     }
-    ViewExposure { ev: (metered_ev(light) * 1000.0).round().to_i64(), covered: built_over(tree, eye, rgb3(0.0, 0.0, 1.0)) }
+    ViewExposure { ev: (metered_ev(light) * 1000.0).round().to_i64(), covered: !aerial && built_over(tree, eye, rgb3(0.0, 0.0, 1.0)) }
 }
 
 pub fn view_exposure(tree: RayIndex, scene: RenderScene, mut memo: SkyMemo) -> ViewExposure fails { std.Malformed } {
-    adapted(tree, render_point(scene.eye)?, view_air(tree, scene, mut memo)?)
+    adapted(tree, render_point(scene.eye)?, view_air(tree, scene, mut memo)?, scene.parallel ?? false)
 }
 
 pub fn view_grade(scene: RenderScene) -> [f32; 4] {
@@ -432,7 +437,7 @@ priv fn render_row(tree: RayIndex, shot: Shot, row: u64, mut out: [u8]) {
         }
         let gain = shot.air.exposure * inv * vignette(x, y, shot.width.to_f32(), shot.air.vignette)
         let linear = r_mul(sum, r_scale(shot.air.balance, gain))
-        let (r, g, b) = display_bytes(linear, shot.look)
+        let (r, g, b) = display_bytes(linear, shot.look, shot.clay)
         let at = col * shot.channels
         out[at] = r
         out[at + 1] = g
@@ -594,7 +599,7 @@ pub fn render_view(b: Building, scene: RenderScene, width: u64, samples: u64) ->
     render_png(width, height, pixels.view_of())
 }
 
-pub struct Exposure { width: u64, height: u64, count: u64 = 0, row: u64 = 0, sum: Vec<f32>, gain: R3 = R3 { x: 1.0, y: 1.0, z: 1.0 }, vignette: f32 = 0.0, air: Option<RenderSky> = .None, look: f32 = 0.0 }
+pub struct Exposure { width: u64, height: u64, count: u64 = 0, row: u64 = 0, sum: Vec<f32>, gain: R3 = R3 { x: 1.0, y: 1.0, z: 1.0 }, vignette: f32 = 0.0, air: Option<RenderSky> = .None, look: f32 = 0.0, clay: bool = false }
 
 pub fn Exposure.new(width: u64, height: u64) -> Exposure fails { std.Malformed } {
     check_frame(width, height)?
@@ -641,6 +646,7 @@ pub fn expose_view(tree: RayIndex, scene: RenderScene, mut e: Exposure, clay: bo
     let .Some(air) = move slot else { return false }
     let shot = Shot { lens: camera_lens(scene, e.width)?, air: move air, width: e.width, height: e.height, samples: 1, channels: 3, clay, selected, fast: false }
     e.gain = r_scale(shot.air.balance, shot.air.exposure)
+    e.clay = clay
     e.vignette = shot.air.vignette
     let first = e.row
     let last = std.num.min(e.height, first + std.num.max(rows, 1u64))
@@ -664,6 +670,7 @@ pub fn Exposure.develop(e: Exposure) -> Vec<u8> needs { std.tasks.Tasks } {
     let gain = e.gain
     let strength = e.vignette
     let look = e.look
+    let clay = e.clay
     let height = e.height
     lanes_chunks(mut pixels.items.slice_mut(0, stride * e.height), stride, |row, mut out| {
         let y = row.to_f32() - height.to_f32() * 0.5
@@ -671,7 +678,7 @@ pub fn Exposure.develop(e: Exposure) -> Vec<u8> needs { std.tasks.Tasks } {
             let from = (row * width + col) * 3
             let fade = inv * vignette(col.to_f32() - width.to_f32() * 0.5, y, width.to_f32(), strength)
             let linear = r_mul(rgb3(sum[from], sum[from + 1], sum[from + 2]), r_scale(gain, fade))
-            let (r, g, b) = display_bytes(linear, look)
+            let (r, g, b) = display_bytes(linear, look, clay)
             out[col * 4] = r
             out[col * 4 + 1] = g
             out[col * 4 + 2] = b
