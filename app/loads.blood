@@ -1,0 +1,125 @@
+namespace app
+
+priv const CALM: u32 = 0x3E7C86FF
+priv const BUSY: u32 = 0xE0A93BFF
+priv const SPENT: u32 = 0xC8142AFF
+priv const GROUNDED: u32 = 0x34373BFF
+priv const GHOST: u32 = 0xD5D0C430
+priv const SHOWN_SHARE: f64 = 0.035
+priv const REACH: f64 = 7.0
+priv const LINE_SHARE: f64 = 0.0007
+priv const MOST_POINTS: u64 = 20000
+
+priv fn blend(a: u32, b: u32, t: f64) -> u32 {
+    let out: u32 = 255
+    for i in [8u32, 16, 24] {
+        let from = (a >> i & 255).to_f64()
+        out |= (from + ((b >> i & 255).to_f64() - from) * t).round().to_u32() << i
+    }
+    out
+}
+
+priv fn use_tone(use: f64) -> u32 { if use > 1.0 { SPENT } else { blend(CALM, BUSY, use) } }
+
+priv fn tone_in(strain: model.Strain, body: model.Body, id: u64, mut nth: u64) -> u32 {
+    let tone = GHOST
+    for work in body.work {
+        match work {
+            .Member { .. } => { nth += 1; if strain.member(id, nth) is .Some(p) { tone = use_tone(p.use) } },
+            .Support { .. } => if tone == GHOST { tone = GROUNDED },
+            _ => {},
+        }
+    }
+    tone
+}
+
+fn State.weigh(mut s: State) {
+    if !s.loads {
+        if s.strain is .Some(_) { s.strain = .None; s.doc.repaint() }
+        s.strained = NOT_YET
+        return
+    }
+    if s.strained != s.doc.revision && !s.doc.trying() {
+        s.strained = s.doc.revision
+        s.strain = s.doc.strain()
+        s.doc.repaint()
+    }
+    if s.strain is .Some(strain) { for w in strain.warnings { s.warnings.push(w.clone()) } }
+}
+
+priv fn span_of(doc: model.Doc) -> f64 { if doc.bounds() is .Some(b) { b.1.along(b.0, -1.0).size() } else { 1000.0 } }
+
+priv fn larger(doc: model.Doc, strain: model.Strain) -> f64 {
+    if strain.moved <= 0.0 { return 1.0 }
+    let scale = span_of(doc) * SHOWN_SHARE / strain.moved
+    if scale > 10.0 { (scale / 10.0).floor() * 10.0 } else { std.f64.max(scale.floor(), 1.0) }
+}
+
+fn State.loads_hint(s: State) -> str {
+    let .Some(strain) = s.strain else { return "No piece here says that it carries. Write member, support and load in its code" }
+    let .Some(worst) = strain.worst() else { return "Nothing can be worked out yet: see the warnings" }
+    "The most used is ${s.doc.element(worst.id).kind} ${worst.id}: ${told(worst)}. The lines show how it moves, ${model.decimals(larger(s.doc, strain), 0)} times larger"
+}
+
+priv fn told(p: model.Member) -> str {
+    if p.why == .Adrift { return "nothing holds it" }
+    "${model.decimals(p.use, 2)} of what is safe by ${p.why.said()}"
+}
+
+priv fn State.member_under(s: State, e: Eye, strain: model.Strain) -> Option<u64> {
+    let best: f64 = 1.0e18
+    let found: Option<u64> = .None
+    for i in 0..strain.members.len() {
+        let p = strain.members[i]
+        let .Some(a) = e.shows(p.a) else { continue }
+        let .Some(b) = e.shows(p.b) else { continue }
+        if s.pointer.gap(a, b) > REACH { continue }
+        let way = b.less(a)
+        let along = std.num.clamp(s.pointer.less(a).dot(way) / std.f64.max(way.dot(way), 0.000001), 0.0, 1.0)
+        let far = e.at.along(p.a.along(p.b.along(p.a, -1.0), along), -1.0).size()
+        if far < best { best = far; found = .Some(i) }
+    }
+    found
+}
+
+fn traced(doc: model.Doc, strain: model.Strain, id: u64) -> Vec<model.Body> {
+    let out: Vec<model.Body> = []
+    let points: u64 = 0
+    for p in strain.members { points += p.shape.len() }
+    let step = points / MOST_POINTS + 1
+    let (scale, wide) = (larger(doc, strain), span_of(doc) * LINE_SHARE)
+    let ring: Vec<model.V2> = [v2(0.0, wide), v2(-wide, -wide * 0.6), v2(wide, -wide * 0.6)]
+    let nth: u64 = 1
+    while strain.member(id, nth) is .Some(p) {
+        nth += 1
+        let cells: Vec<model.Cell> = []
+        let i: u64 = 0
+        while i + 1 < p.shape.len() {
+            let to = std.num.min(i + step, p.shape.len() - 1)
+            let a = p.shape[i].0.along(p.shape[i].1, scale)
+            let b = p.shape[to].0.along(p.shape[to].1, scale)
+            let f = model.Frame.world().along(a, b)
+            cells.append_move(model.prism(ring, 0.0, b.along(a, -1.0).size(), model.Frame { at: a, x: f.y, y: f.z, z: f.x }))
+            i = to
+        }
+        out.push(model.Body { cells: move cells, color: GROUNDED, material: model.NO_MATERIAL })
+    }
+    move out
+}
+
+fn load_label(s: State, mut v: ui.View<Msg>) {
+    let .Some(strain) = s.strain else { return }
+    if s.tool != "" || !(s.grab is .None) || s.covers(s.pointer) { return }
+    let .Some(e) = s.eye_at(s.pointer) else { return }
+    let .Some(i) = s.member_under(e, strain) else { return }
+    let p = strain.members[i]
+    let much = if p.why == .Adrift { "" } else { ", ${model.decimals(p.axial * 0.001, 2)} kN, ${model.decimals(p.moment * 0.000001, 2)} kN m, sags ${model.decimals(p.sag, 1)} mm" }
+    tag(mut v, e, "${s.doc.element(p.id).kind} ${p.id}: ${told(p)}$much", v2(s.pointer.x, s.pointer.y - 26.0), ink(0.88))
+}
+
+fn painted(strain: model.Strain, body: model.Body, id: u64, mut nth: u64, mut words: Vec<u32>, from: u64) {
+    let tone = tone_in(strain, body, id, mut nth)
+    let turned = tone >> 24 | (tone >> 8 & 0xFF00) | (tone << 8 & 0xFF0000) | tone << 24
+    let at = from + model.VERTEX_WORDS - 1
+    while at < words.len() { words[at] = turned; at += model.VERTEX_WORDS }
+}

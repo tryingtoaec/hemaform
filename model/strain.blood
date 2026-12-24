@@ -1,0 +1,649 @@
+namespace model
+
+pub const MARGIN: f64 = 1.67
+pub const SAG: f64 = 240.0
+pub const SLENDEREST: f64 = 200.0
+priv const SHEAR_SHARE: f64 = 0.6
+priv const PI2: f64 = 9.869604401089358
+priv const SAMPLES: u64 = 8
+priv const TURNS: u64 = 40
+priv const NOBODY: u64 = 18446744073709551615
+priv const HINGE: f64 = 1000.0
+priv const ADRIFT: f64 = 1.0
+priv const LOST: f64 = 10.0
+
+@derive(Copy, Eq)
+pub enum Why { Stress, Buckling, Shear, Slender, Sag, Adrift }
+
+pub struct Member {
+    pub id: u64,
+    pub nth: u64,
+    pub a: V3,
+    pub b: V3,
+    pub use: f64 = 0.0,
+    pub why: Why = .Stress,
+    pub under: u64 = 0,
+    pub axial: f64 = 0.0,
+    pub shear: f64 = 0.0,
+    pub moment: f64 = 0.0,
+    pub sag: f64 = 0.0,
+    pub folds_at: f64 = 1.0e18,
+    pub shape: Vec<(V3, V3)> = [],
+}
+
+@derive(Copy)
+pub struct Stand { pub id: u64, pub under: u64, pub force: V3, pub moment: V3 }
+
+pub struct Strain {
+    pub under: Vec<str> = [],
+    pub members: Vec<Member> = [],
+    pub stands: Vec<Stand> = [],
+    pub warnings: Vec<(u64, str)> = [],
+    pub moved: f64 = 0.0,
+    pub moved_id: u64 = 0,
+    pub moved_under: u64 = 0,
+    pub folds: f64 = 1.0e18,
+    pub folds_id: u64 = 0,
+    pub folds_under: u64 = 0,
+    pub idle: u64 = 0,
+    pub idle_weight: f64 = 0.0,
+    pub unweighed: u64 = 0,
+    priv first: Vec<u64> = [],
+}
+
+pub fn Strain.member(s: Strain, id: u64, nth: u64) -> Option<view Member> {
+    if id + 1 >= s.first.len() { return .None }
+    for i in s.first[id]..s.first[id + 1] { if s.members[i].nth == nth { return s.members.get_view(i) } }
+    .None
+}
+
+pub fn Strain.worst(s: Strain) -> Option<view Member> {
+    let best: u64 = 0
+    for i in 0..s.members.len() { if s.members[i].use > s.members[best].use { best = i } }
+    s.members.get_view(best)
+}
+
+@derive(Copy)
+priv struct End { joint: u64, spin: u64, arm: V3 }
+
+priv struct Strut { bone: u64, from: f64, long: f64, a: End, b: End, presses: Vec<Press> }
+
+@derive(Copy)
+priv struct Stiff { ea: f64, gj: f64, y: [f64; 4], z: [f64; 4] }
+
+@derive(Copy)
+priv struct Inner { axial: f64, shear: V2, moment: V2, moved: V3 }
+
+priv const STILL: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+
+priv fn inward(f: Frame, v: V3) -> V3 { V3 { x: v.dot(f.x), y: v.dot(f.y), z: v.dot(f.z) } }
+
+priv fn bending(ei: f64, long: f64) -> [f64; 4] { [12.0 * ei / (long * long * long), 6.0 * ei / (long * long), 4.0 * ei / long, 2.0 * ei / long] }
+
+priv fn pressed(n: f64, long: f64) -> [f64; 4] { [1.2 * n / long, 0.1 * n, 2.0 * n * long / 15.0, -n * long / 30.0] }
+
+priv fn bent(k: [f64; 4], v: f64, turn: f64, w: f64, other: f64) -> [f64; 4] {
+    let force = k[0] * (v - w) + k[1] * (turn + other)
+    [force, k[1] * (v - w) + k[2] * turn + k[3] * other, -force, k[1] * (v - w) + k[3] * turn + k[2] * other]
+}
+
+priv fn Bone.twist(b: Bone) -> f64 { 3.4 * b.iy * b.iz / (b.iy + b.iz) }
+
+priv fn Bone.hinge(b: Bone, m: Material) -> f64 { HINGE * m.stiff * b.twist() / b.long }
+
+priv fn stiff_of(b: Bone, m: Material, long: f64) -> Stiff {
+    Stiff { ea: m.stiff * b.area / long, gj: m.stiff / 2.6 * b.twist() / long, y: bending(m.stiff * b.iz, long), z: bending(m.stiff * b.iy, long) }
+}
+
+priv fn answer(f: Frame, k: Stiff, moves: [V3; 4]) -> [V3; 4] {
+    let u = inward(f, moves[0])
+    let s = inward(f, moves[1])
+    let v = inward(f, moves[2])
+    let t = inward(f, moves[3])
+    let pull = k.ea * (u.x - v.x)
+    let twist = k.gj * (s.x - t.x)
+    let y = bent(k.y, u.y, s.z, v.y, t.z)
+    let z = bent(k.z, u.z, -s.y, v.z, -t.y)
+    [f.turned(V3 { x: pull, y: y[0], z: z[0] }), f.turned(V3 { x: twist, y: -z[1], z: y[1] }), f.turned(V3 { x: -pull, y: y[2], z: z[2] }), f.turned(V3 { x: -twist, y: -z[3], z: y[3] })]
+}
+
+priv fn three(x: Vec<f64>, at: u64) -> V3 { V3 { x: x[at], y: x[at + 1], z: x[at + 2] } }
+
+priv fn put(mut x: Vec<f64>, at: u64, v: V3) {
+    x[at] += v.x
+    x[at + 1] += v.y
+    x[at + 2] += v.z
+}
+
+priv fn End.move_in(e: End, x: Vec<f64>) -> (V3, V3) { (three(x, e.joint * 6).along(three(x, e.joint * 6 + 3).cross(e.arm), 1.0), three(x, e.spin * 6 + 3)) }
+
+priv fn End.push(e: End, mut x: Vec<f64>, force: V3, moment: V3) {
+    put(mut x, e.joint * 6, force)
+    put(mut x, e.joint * 6 + 3, e.arm.cross(force))
+    put(mut x, e.spin * 6 + 3, moment)
+}
+
+priv fn moves_of(a: End, b: End, x: Vec<f64>) -> [V3; 4] {
+    let (u, s) = a.move_in(x)
+    let (v, t) = b.move_in(x)
+    [u, s, v, t]
+}
+
+priv fn push_ends(a: End, b: End, mut x: Vec<f64>, f: [V3; 4]) {
+    a.push(mut x, f[0], f[1])
+    b.push(mut x, f[2], f[3])
+}
+
+priv fn Strut.held(t: Strut, b: Bone, on: Vec<bool>) -> [V3; 4] {
+    let l = t.long
+    let out = [STILL; 4]
+    for e in b.evens {
+        if !on[e.case] { continue }
+        let turn = b.axes.x.cross(e.force).times(l * l / 12.0)
+        out[0] = out[0].along(e.force, l * 0.5)
+        out[1] = out[1].along(turn, 1.0)
+        out[2] = out[2].along(e.force, l * 0.5)
+        out[3] = out[3].along(turn, -1.0)
+    }
+    for p in t.presses {
+        if !on[p.case] { continue }
+        let near = p.at / l
+        let far = 1.0 - near
+        let along = b.axes.x.times(p.force.dot(b.axes.x))
+        let across = p.force.along(along, -1.0)
+        out[0] = out[0].along(along, far).along(across, far * far * (3.0 * near + far))
+        out[1] = out[1].along(b.axes.x.cross(across), l * near * far * far)
+        out[2] = out[2].along(along, near).along(across, near * near * (near + 3.0 * far))
+        out[3] = out[3].along(b.axes.x.cross(across), -l * near * near * far)
+    }
+    out
+}
+
+priv fn Strut.inner(t: Strut, b: Bone, stiff: f64, on: Vec<bool>, start: [V3; 4], moves: [V3; 4], x: f64) -> Inner {
+    let f = inward(b.axes, start[0])
+    let m = inward(b.axes, start[1])
+    let axial = -f.x
+    let shear = V2 { x: f.y, y: f.z }
+    let moment = V2 { x: -m.z + f.y * x, y: m.y + f.z * x }
+    let sag = V2 { x: -m.z * x * x / 2.0 + f.y * x * x * x / 6.0, y: m.y * x * x / 2.0 + f.z * x * x * x / 6.0 }
+    for e in b.evens {
+        if !on[e.case] { continue }
+        let w = inward(b.axes, e.force)
+        let across = V2 { x: w.y, y: w.z }
+        axial -= w.x * x
+        shear = shear.along(across, x)
+        moment = moment.along(across, x * x / 2.0)
+        sag = sag.along(across, x * x * x * x / 24.0)
+    }
+    for p in t.presses {
+        if !on[p.case] || p.at >= x { continue }
+        let w = inward(b.axes, p.force)
+        let across = V2 { x: w.y, y: w.z }
+        let far = x - p.at
+        axial -= w.x
+        shear = shear.along(across, 1.0)
+        moment = moment.along(across, far)
+        sag = sag.along(across, far * far * far / 6.0)
+    }
+    let u = inward(b.axes, moves[0])
+    let s = inward(b.axes, moves[1])
+    let v = inward(b.axes, moves[2])
+    let moved = V3 { x: u.x + (v.x - u.x) * x / t.long, y: u.y + s.z * x + sag.x / (stiff * b.iz), z: u.z - s.y * x + sag.y / (stiff * b.iy) }
+    Inner { axial, shear, moment, moved: b.axes.turned(moved) }
+}
+
+@derive(Copy)
+priv struct Hinge { joint: u64, spin: u64, way: V3, stiff: f64 }
+
+priv struct Rig { bones: Bones, struts: Vec<Strut>, hinges: Vec<Hinge>, stiffs: Vec<Stiff>, kinds: Vec<Material>, spins: u64 }
+
+priv fn holders(w: Bones) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(w.joints.len(), 0u64)
+    for f in w.feet { if !f.pinned { out[f.joint] = NOBODY } }
+    for b in w.bones { if !b.pinned { for stop in b.stops { out[stop.joint] = NOBODY } } }
+    for through in [true, false] {
+        for i in 0..w.bones.len() {
+            let b = w.bones[i]
+            for k in 0..b.stops.len() {
+                let ends = k == 0 || k + 1 == b.stops.len()
+                if b.pinned && out[b.stops[k].joint] == 0 && ends != through { out[b.stops[k].joint] = i + 1 }
+            }
+        }
+    }
+    move out
+}
+
+priv fn rolling(d: Doc, w: Bones, mut hinges: Vec<Hinge>) {
+    let ways: Vec<Option<Hinge>> = []
+    for _ in 0..w.joints.len() { ways.push(.None) }
+    for b in w.bones {
+        for stop in b.stops {
+            let own = Hinge { joint: stop.joint, spin: stop.joint, way: b.axes.x, stiff: b.hinge(d.code.materials[b.material]) }
+            if ways[stop.joint] is .Some(known) {
+                if known.way.dot(own.way).abs() < 0.99 { ways[stop.joint] = .Some(Hinge { stiff: 0.0, ..known }) }
+            } else { ways[stop.joint] = .Some(own) }
+        }
+    }
+    for f in w.feet { if f.pinned && ways[f.joint] is .Some(h) && h.stiff > 0.0 { hinges.push(h); ways[f.joint] = .None } }
+}
+
+priv fn strutted(d: Doc, move w: Bones) -> Rig {
+    let struts: Vec<Strut> = []
+    let stiffs: Vec<Stiff> = []
+    let hinges: Vec<Hinge> = []
+    let spins = w.joints.len()
+    let holder = holders(w)
+    for i in 0..w.bones.len() {
+        let b = w.bones[i]
+        let ends: Vec<End> = []
+        for stop in b.stops {
+            let spin = stop.joint
+            if b.pinned && holder[stop.joint] != i + 1 {
+                spin = spins
+                spins += 1
+                hinges.push(Hinge { joint: stop.joint, spin, way: b.axes.x, stiff: b.hinge(d.code.materials[b.material]) })
+            }
+            ends.push(End { joint: stop.joint, spin, arm: b.at(stop.at).along(w.joints[stop.joint].at, -1.0) })
+        }
+        for k in 1..b.stops.len() {
+            let long = b.stops[k].at - b.stops[k - 1].at
+            struts.push(Strut { bone: i, from: b.stops[k - 1].at, long, a: ends[k - 1], b: ends[k], presses: b.between(b.stops[k - 1].at, b.stops[k].at) })
+            stiffs.push(if ends[k - 1].joint == ends[k].joint { Stiff { ea: 0.0, gj: 0.0, y: [0.0; 4], z: [0.0; 4] } } else { stiff_of(b, d.code.materials[b.material], long) })
+        }
+    }
+    rolling(d, w, mut hinges)
+    Rig { bones: move w, struts: move struts, hinges: move hinges, stiffs: move stiffs, kinds: d.code.materials.clone(), spins }
+}
+
+priv fn pair(mut near: Vec<Vec<u64>>, a: u64, b: u64) {
+    if a == b || near[a].contains(b) { return }
+    near[a].push(b)
+    near[b].push(a)
+}
+
+priv fn Strut.slots(t: Strut) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for v in [t.a.joint, t.a.spin, t.b.joint, t.b.spin] { if !out.contains(v) { out.push(v) } }
+    move out
+}
+
+priv fn spot_in(slots: Vec<u64>, v: u64) -> u64 { slots.find_index({ q => q == v }) ?? 0 }
+
+priv fn Rig.matrix(w: Rig) -> Sparse {
+    let near: Vec<Vec<u64>> = []
+    for _ in 0..w.spins { near.push([]) }
+    for t in w.struts {
+        if t.a.joint == t.b.joint { continue }
+        let slots = t.slots()
+        for i in 0..slots.len() { for j in i + 1..slots.len() { pair(mut near, slots[i], slots[j]) } }
+    }
+    for h in w.hinges { pair(mut near, h.joint, h.spin) }
+    let s = Sparse.new(move near)
+    for v in w.bones.joints.len()..w.spins { for way in 0u64..3 { s.shut(v, way) } }
+    for f in w.bones.feet { for way in 0u64..(if f.pinned { 3 } else { 6 }) { s.shut(f.joint, way) } }
+    let x: Vec<f64> = Vec.filled(24, 0.0f64)
+    for i in 0..w.struts.len() {
+        let t = w.struts[i]
+        if t.a.joint == t.b.joint { continue }
+        let slots = t.slots()
+        let a = End { joint: spot_in(slots, t.a.joint), spin: spot_in(slots, t.a.spin), arm: t.a.arm }
+        let b = End { joint: spot_in(slots, t.b.joint), spin: spot_in(slots, t.b.spin), arm: t.b.arm }
+        for q in 0..slots.len() {
+            let blocks = [[0.0f64; 36]; 4]
+            for c in 0u64..6 {
+                if slots[q] >= w.bones.joints.len() && c < 3 { continue }
+                x[q * 6 + c] = 1.0
+                let f = answer(w.bones.bones[t.bone].axes, w.stiffs[i], moves_of(a, b, x))
+                x[q * 6 + c] = 0.0
+                let y: Vec<f64> = Vec.filled(24, 0.0f64)
+                push_ends(a, b, mut y, f)
+                for p in q..slots.len() { for r in 0u64..6 { blocks[p][r + c * 6] = y[p * 6 + r] } }
+            }
+            for p in q..slots.len() { s.add(slots[p], slots[q], blocks[p]) }
+        }
+    }
+    for h in w.hinges {
+        let along = [h.way.x, h.way.y, h.way.z]
+        let block = [0.0f64; 36]
+        for r in 0u64..3 { for c in 0u64..3 { block[r + 3 + (c + 3) * 6] = h.stiff * along[r] * along[c] } }
+        s.add(h.joint, h.joint, block)
+        if h.joint == h.spin { continue }
+        s.add(h.spin, h.spin, block)
+        for i in 0u64..36 { block[i] = -block[i] }
+        s.add(h.spin, h.joint, block)
+    }
+    s.factor()
+    move s
+}
+
+priv fn Rig.loaded(w: Rig, on: Vec<bool>) -> Vec<f64> {
+    let x: Vec<f64> = Vec.filled(w.spins * 6, 0.0f64)
+    for t in w.struts { push_ends(t.a, t.b, mut x, t.held(w.bones.bones[t.bone], on)) }
+    move x
+}
+
+priv fn dot(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..a.len() { sum += a[i] * b[i] }
+    sum
+}
+
+priv fn largest_root(alphas: Vec<f64>, betas: Vec<f64>) -> f64 {
+    let high: f64 = 0.0
+    let low: f64 = 0.0
+    for i in 0..alphas.len() {
+        let reach = betas[i].abs() + (if i > 0 { betas[i - 1].abs() } else { 0.0 })
+        high = std.f64.max(high, alphas[i] + reach)
+        low = std.f64.min(low, alphas[i] - reach)
+    }
+    for _ in 0..60 {
+        let middle = (low + high) * 0.5
+        let above = false
+        let q: f64 = 1.0
+        for i in 0..alphas.len() {
+            q = alphas[i] - middle - (if i > 0 { betas[i - 1] * betas[i - 1] / q } else { 0.0 })
+            if q.abs() < 1.0e-300 { q = 1.0e-300 }
+            if q > 0.0 { above = true; break }
+        }
+        if above { low = middle } else { high = middle }
+    }
+    (low + high) * 0.5
+}
+
+priv fn Rig.folding(w: Rig, s: Sparse, axials: Vec<f64>) -> (f64, u64) {
+    if !axials.any({ n => n < 0.0 }) { return (1.0e18, 0) }
+    let none = (1.0e18f64, 0u64)
+    let seed: u64 = 12345
+    let start: Vec<f64> = Vec.with_capacity(w.spins * 6)
+    for _ in 0..w.spins * 6 { seed = (seed * 1103515245 + 12345) % 2147483648; start.push(seed.to_f64() / 1073741824.0 - 1.0) }
+    let v = s.solve(start)
+    let held = w.pushed(axials, v)
+    let r = move held
+    v = s.solve(r)
+    let size = dot(v, r)
+    if size <= 0.0 { return none }
+    let vectors: Vec<Vec<f64>> = []
+    let alphas: Vec<f64> = []
+    let betas: Vec<f64> = []
+    let before: Vec<f64> = Vec.filled(r.len(), 0.0f64)
+    let beta = size.sqrt()
+    let best: f64 = 0.0
+    for turn in 0..TURNS {
+        for i in 0..v.len() { v[i] /= beta; r[i] /= beta }
+        let g = w.pushed(axials, v)
+        let alpha = dot(v, g)
+        let old = if turn == 0 { 0.0 } else { beta }
+        for i in 0..g.len() { g[i] -= alpha * r[i] + old * before[i] }
+        vectors.push(std.mem.replace(mut v, s.solve(g)))
+        before = std.mem.replace(mut r, move g)
+        let left = dot(v, r)
+        beta = std.f64.max(left, 0.0).sqrt()
+        alphas.push(alpha)
+        betas.push(beta)
+        let root = largest_root(alphas, betas)
+        let settled = turn > 6 && (root - best).abs() < root * 0.0005
+        best = root
+        if settled || beta < 1.0e-9 * best { break }
+    }
+    if best < 1.0e-9 { return none }
+    let mode: Vec<f64> = Vec.filled(r.len(), 0.0f64)
+    let (last, share) = (0.0f64, 1.0f64)
+    for i in 0..vectors.len() {
+        for k in 0..mode.len() { mode[k] += vectors[i][k] * share }
+        if betas[i] <= 0.0 { break }
+        let next = ((best - alphas[i]) * share - (if i > 0 { betas[i - 1] * last } else { 0.0 })) / betas[i]
+        last = share
+        share = next
+    }
+    (1.0 / best, w.farthest(mode).1)
+}
+
+priv fn Rig.pushed(w: Rig, axials: Vec<f64>, x: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(x.len(), 0.0f64)
+    for i in 0..w.struts.len() {
+        let t = w.struts[i]
+        if t.a.joint == t.b.joint { continue }
+        let k = pressed(-axials[i], t.long)
+        push_ends(t.a, t.b, mut out, answer(w.bones.bones[t.bone].axes, Stiff { ea: 0.0, gj: 0.0, y: k, z: k }, moves_of(t.a, t.b, x)))
+    }
+    move out
+}
+
+priv fn Rig.farthest(w: Rig, x: Vec<f64>) -> (f64, u64) {
+    let (best, id) = (0.0f64, 0u64)
+    for t in w.struts {
+        for end in [t.a, t.b] {
+            let size = end.move_in(x).0.size()
+            if size > best { best = size; id = w.bones.bones[t.bone].id }
+        }
+    }
+    (best, id)
+}
+
+priv fn off_line(p: (f64, V3), a: (f64, V3), b: (f64, V3), way: V3) -> f64 {
+    let t = if b.0 - a.0 < 1.0 { 0.0 } else { (p.0 - a.0) / (b.0 - a.0) }
+    let gap = p.1.along(a.1, -1.0).along(b.1.along(a.1, -1.0), -t)
+    gap.along(way, -gap.dot(way)).size()
+}
+
+priv fn first_of(mut groups: Vec<u64>, joint: u64) -> u64 {
+    let i = joint
+    while groups[i] != i { groups[i] = groups[groups[i]]; i = groups[i] }
+    i
+}
+
+priv fn Rig.adrift(w: Rig, s: Sparse, mut out: Strain) -> Vec<bool> {
+    let loose: Vec<bool> = Vec.filled(w.bones.bones.len(), false)
+    let .Some(x) = s.drift() else { return loose }
+    let groups = [i for i in 0..w.bones.joints.len()]
+    for t in w.struts { let from = first_of(mut groups, t.a.joint); groups[from] = first_of(mut groups, t.b.joint) }
+    let most: Vec<f64> = Vec.filled(groups.len(), ADRIFT)
+    let who: Vec<u64> = Vec.filled(groups.len(), 0u64)
+    for t in w.struts {
+        for end in [t.a, t.b] {
+            let far = end.move_in(x).0.size()
+            if far <= ADRIFT { continue }
+            loose[t.bone] = true
+            let group = first_of(mut groups, t.a.joint)
+            if far > most[group] { most[group] = far; who[group] = t.bone + 1 }
+        }
+    }
+    for i in 0..loose.len() { if loose[i] { out.members[i].worse(LOST, .Adrift, 0) } }
+    for i in who { if i > 0 { out.warnings.push((out.members[i - 1].id, out.reason(out.members[i - 1]))) } }
+    move loose
+}
+
+priv fn sagged(line: Vec<(f64, V3)>, held: Vec<(f64, V3)>, way: V3) -> (f64, f64) {
+    let (worst, much) = (0.0f64, 0.0f64)
+    if held.is_empty() || line.is_empty() { return (worst, much) }
+    let first = held[0]
+    let last = held[held.len() - 1]
+    for i in 0..held.len() {
+        let a = if i == 0 { first } else { held[i - 1] }
+        let b = if i == 0 { last } else { held[i] }
+        if b.0 - a.0 < 1.0 || i == 1 && held.len() == 2 { continue }
+        for p in line {
+            if p.0 <= a.0 || p.0 >= b.0 { continue }
+            let gap = off_line(p, a, b, way)
+            if gap * SAG / (b.0 - a.0) > worst { worst = gap * SAG / (b.0 - a.0); much = gap }
+        }
+    }
+    for (tip, root) in [(line[0], first), (line[line.len() - 1], last)] {
+        let long = (tip.0 - root.0).abs() * 2.0
+        if long < 2.0 { continue }
+        let gap = off_line(tip, first, last, way)
+        if gap * SAG / long > worst { worst = gap * SAG / long; much = gap }
+    }
+    (worst, much)
+}
+
+priv fn Member.worse(mut p: Member, use: f64, why: Why, under: u64) { if use > p.use { p.use = use; p.why = why; p.under = under } }
+
+priv fn Member.check(mut p: Member, b: Bone, m: Material, long: f64, at: Inner, under: u64) {
+    if at.axial.abs() > p.axial.abs() { p.axial = at.axial }
+    p.shear = std.f64.max(p.shear, at.shear.size())
+    p.moment = std.f64.max(p.moment, at.moment.size())
+    let lean = long / (std.f64.min(b.iy, b.iz) / b.area).sqrt()
+    let fold = PI2 * m.stiff / (lean * lean)
+    let share = m.strong / fold
+    let bears = if at.axial >= 0.0 { m.strong } else if share <= 2.25 { (share * -0.4185503184).exp() * m.strong } else { 0.877 * fold }
+    let straight = at.axial.abs() / (b.area * bears)
+    let bend = (at.moment.x.abs() * b.fibre.x / b.iz + at.moment.y.abs() * b.fibre.y / b.iy) / m.strong
+    p.worse(MARGIN * (straight + bend), if bears < m.strong * 0.9 && straight > bend { .Buckling } else { .Stress }, under)
+    p.worse(MARGIN * 2.0 * at.shear.size() / (b.area * SHEAR_SHARE * m.strong), .Shear, under)
+    if at.axial < -0.01 * m.strong * b.area { p.worse(lean / SLENDEREST, .Slender, under) }
+}
+
+priv fn Bones.used(w: Bones) -> Vec<bool> {
+    let used: Vec<bool> = Vec.filled(w.cases.len(), false)
+    used[0] = true
+    for b in w.bones {
+        for e in b.evens { used[e.case] = true }
+        for p in b.presses { used[p.case] = true }
+    }
+    move used
+}
+
+priv fn together(used: Vec<bool>) -> Vec<Vec<bool>> {
+    let dead = [i == 0 for i in 0..used.len()]
+    let out: Vec<Vec<bool>> = [dead.clone()]
+    if used[1] { out.push([i < 2 for i in 0..used.len()]) }
+    for k in 2..used.len() {
+        if !used[k] { continue }
+        out.push([i == 0 || i == k for i in 0..used.len()])
+        if used[1] { out.push([i < 2 || i == k for i in 0..used.len()]) }
+    }
+    move out
+}
+
+pub fn Doc.strain(mut d: Doc) -> Option<Strain> {
+    d.settle()
+    let bones = d.bones()
+    if bones.bones.is_empty() && bones.notes.is_empty() { return .None }
+    let out = Strain { idle: bones.idle, idle_weight: bones.idle_weight, unweighed: bones.unweighed, warnings: bones.notes.clone() }
+    if bones.bones.is_empty() { return .Some(move out) }
+    let on = together(bones.used())
+    for mix in on { out.under.push(std.text.join([bones.cases[i].clone() for i in 0..mix.len() if mix[i]], " + ")) }
+    for b in bones.bones {
+        while out.first.len() <= b.id { out.first.push(out.members.len()) }
+        out.members.push(Member { id: b.id, nth: b.nth, a: b.at(0.0), b: b.at(b.long) })
+    }
+    out.first.push(out.members.len())
+    let w = strutted(d, move bones)
+    let s = w.matrix()
+    let adrift = w.adrift(s, mut out)
+    let widest: Vec<f64> = []
+    for under in 0..on.len() {
+        let x = s.solve(w.loaded(on[under]))
+        let axials = w.weigh(mut out, on[under], under, x, adrift)
+        let (folds, id) = w.folding(s, axials)
+        if folds < out.folds { out.folds = folds; out.folds_id = id; out.folds_under = under }
+        if out.moved_under == under { widest = move x }
+    }
+    w.draw(mut out, on[out.moved_under], widest)
+    out.judge(d)
+    .Some(move out)
+}
+
+priv fn Rig.weigh(w: Rig, mut out: Strain, on: Vec<bool>, under: u64, x: Vec<f64>, adrift: Vec<bool>) -> Vec<f64> {
+    let axials: Vec<f64> = Vec.with_capacity(w.struts.len())
+    let forces: Vec<V3> = Vec.filled(w.bones.joints.len(), STILL)
+    let moments: Vec<V3> = Vec.filled(w.bones.joints.len(), STILL)
+    let line: Vec<(f64, V3)> = []
+    let held: Vec<(f64, V3)> = []
+    for i in 0..w.struts.len() {
+        let t = w.struts[i]
+        let b = w.bones.bones[t.bone]
+        let m = w.kinds[b.material]
+        let moves = moves_of(t.a, t.b, x)
+        let force = answer(b.axes, w.stiffs[i], moves)
+        let still = t.held(b, on)
+        for k in 0u64..4 { force[k] = force[k].along(still[k], -1.0) }
+        for (end, k) in [(t.a, 0u64), (t.b, 2u64)] {
+            if !w.bones.joints[end.joint].held { continue }
+            forces[end.joint] = forces[end.joint].along(force[k], 1.0)
+            moments[end.joint] = moments[end.joint].along(force[k + 1], 1.0).along(end.arm.cross(force[k]), 1.0)
+        }
+        axials.push(if adrift[t.bone] { 0.0 } else { t.inner(b, m.stiff, on, force, moves, t.long * 0.5).axial })
+        if t.a.joint != t.b.joint && !adrift[t.bone] { w.measure(mut out, i, on, under, force, moves, mut line, mut held) }
+        if i + 1 < w.struts.len() && w.struts[i + 1].bone == t.bone { continue }
+        let (use, sag) = sagged(line, held, b.axes.x)
+        out.members[t.bone].sag = std.f64.max(out.members[t.bone].sag, sag)
+        out.members[t.bone].worse(use, .Sag, under)
+        line.clear()
+        held.clear()
+    }
+    let done: Vec<u64> = []
+    for f in w.bones.feet {
+        if w.bones.joints[f.joint].bones == 0 || done.contains(f.joint) { continue }
+        done.push(f.joint)
+        out.stands.push(Stand { id: f.id, under, force: forces[f.joint], moment: if f.pinned { STILL } else { moments[f.joint] } })
+    }
+    move axials
+}
+
+priv fn Rig.measure(w: Rig, mut out: Strain, i: u64, on: Vec<bool>, under: u64, force: [V3; 4], moves: [V3; 4], mut line: Vec<(f64, V3)>, mut held: Vec<(f64, V3)>) {
+    let t = w.struts[i]
+    let b = w.bones.bones[t.bone]
+    let m = w.kinds[b.material]
+    let fold = PI2 * m.stiff * std.f64.min(b.iy, b.iz) / (t.long * t.long)
+    out.members[t.bone].folds_at = std.f64.min(out.members[t.bone].folds_at, fold)
+    for (end, at, k) in [(t.a, t.from, 0u64), (t.b, t.from + t.long, 2u64)] {
+        let joint = w.bones.joints[end.joint]
+        if (joint.held || joint.bones > 1) && (held.is_empty() || held[held.len() - 1].0 < at) { held.push((at, moves[k])) }
+    }
+    let spots = [t.long * k.to_f64() / SAMPLES.to_f64() for k in 0..=SAMPLES]
+    for p in t.presses { spots.push(p.at) }
+    spots.sort_by({ (a: f64, b: f64) -> Ordering => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } })
+    for spot in spots {
+        let at = t.inner(b, m.stiff, on, force, moves, spot)
+        out.members[t.bone].check(b, m, t.long, at, under)
+        line.push((t.from + spot, at.moved))
+        let size = at.moved.size()
+        if size > out.moved { out.moved = size; out.moved_id = b.id; out.moved_under = under }
+    }
+}
+
+priv fn Rig.draw(w: Rig, mut out: Strain, on: Vec<bool>, x: Vec<f64>) {
+    for i in 0..w.struts.len() {
+        let t = w.struts[i]
+        if out.members[t.bone].why == .Adrift { continue }
+        let b = w.bones.bones[t.bone]
+        let moves = moves_of(t.a, t.b, x)
+        let force = answer(b.axes, w.stiffs[i], moves)
+        let still = t.held(b, on)
+        for k in 0u64..4 { force[k] = force[k].along(still[k], -1.0) }
+        let steps = std.num.max(SAMPLES / (b.stops.len() - 1), 1)
+        let first: u64 = if t.from == 0.0 { 0 } else { 1 }
+        for k in first..=steps {
+            let at = t.long * k.to_f64() / steps.to_f64()
+            out.members[t.bone].shape.push((b.at(t.from + at), t.inner(b, w.kinds[b.material].stiff, on, force, moves, at).moved))
+        }
+    }
+}
+
+pub fn Why.said(w: Why) -> str {
+    match w { .Stress => "stress", .Buckling => "buckling", .Shear => "shear", .Slender => "slenderness", .Sag => "sag", .Adrift => "moves" }
+}
+
+pub fn Strain.reason(s: Strain, p: Member) -> str {
+    let under = "under ${s.under[p.under]}"
+    match p.why {
+        .Stress => "its material works at ${decimals(p.use, 2)} of what is safe $under",
+        .Buckling => "it is pressed to ${decimals(p.use, 2)} of what is safe before it buckles $under",
+        .Shear => "it is sheared to ${decimals(p.use, 2)} of what is safe $under",
+        .Slender => "it is ${decimals(p.use * SLENDEREST, 0)} times longer between joints than its section is stiff, and ${decimals(SLENDEREST, 0)} is the most for something pressed",
+        .Sag => "it sags ${decimals(p.sag, 1)} mm, ${decimals(p.use, 2)} of the most it should $under",
+        .Adrift => "nothing stops it from moving: it needs a support, or a joint that does not turn",
+    }
+}
+
+priv fn Strain.judge(mut s: Strain, d: Doc) {
+    let worst: Vec<u64> = Vec.filled(d.last() + 1, 0u64)
+    for i in 0..s.members.len() {
+        let id = s.members[i].id
+        if s.members[i].use > 1.0 && s.members[i].why != .Adrift && (worst[id] == 0 || s.members[worst[id] - 1].use < s.members[i].use) { worst[id] = i + 1 }
+    }
+    for id in 1..worst.len() { if worst[id] > 0 { s.warnings.push((id, s.reason(s.members[worst[id] - 1]))) } }
+    if s.folds < MARGIN { s.warnings.push((s.folds_id, "the whole gives way sideways at ${decimals(s.folds, 2)} times these loads and should hold ${decimals(MARGIN, 2)}, ${s.under[s.folds_under]}: it moves most here")) }
+}

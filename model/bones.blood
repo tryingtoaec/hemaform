@@ -1,0 +1,463 @@
+namespace model
+
+priv const CONTACT: f64 = 5.0
+priv const GRAVITY: f64 = 9.80665
+priv const RIM: f64 = 0.9
+priv const BINS: f64 = 12.0
+priv const LONGEST_STEP: f64 = 150.0
+priv const MOST_STEPS: f64 = 12.0
+const DEAD: str = "dead"
+const LIVE: str = "live"
+
+pub enum Work {
+    Member { a: V3, b: V3, pinned: bool },
+    Support { at: V3, pinned: bool },
+    Load { force: V3, name: str },
+    Push { at: V3, force: V3, name: str },
+}
+
+@derive(Copy)
+struct Even { case: u64, force: V3 }
+
+@derive(Copy)
+struct Press { case: u64, at: f64, force: V3 }
+
+@derive(Copy)
+struct Stop { at: f64, joint: u64 }
+
+struct Bone {
+    id: u64,
+    nth: u64,
+    pinned: bool,
+    axes: Frame,
+    long: f64,
+    area: f64,
+    iy: f64,
+    iz: f64,
+    low: V2,
+    high: V2,
+    fibre: V2,
+    material: u64,
+    evens: Vec<Even> = [],
+    presses: Vec<Press> = [],
+    stops: Vec<Stop> = [],
+}
+
+@derive(Copy)
+struct Foot { id: u64, at: V3, pinned: bool, joint: u64 }
+
+@derive(Copy)
+struct Joint { at: V3, known: bool = false, bones: u64 = 0, held: bool = false }
+
+@derive(Copy)
+priv struct Patch { at: V3, area: f64 }
+
+priv struct Deck { id: u64, cells: Vec<Cell>, normal: V3, patches: Vec<Patch>, loads: Vec<Even>, pushes: Vec<(V3, Even)>, near: Vec<u64> = [] }
+
+@derive(Copy, Eq)
+priv enum Sort { Bone, Deck, Foot }
+
+@derive(Copy)
+priv struct Room { low: V3, high: V3, sort: Sort, at: u64 }
+
+struct Bones {
+    bones: Vec<Bone> = [],
+    feet: Vec<Foot> = [],
+    joints: Vec<Joint> = [],
+    cases: Vec<str> = [DEAD, LIVE],
+    notes: Vec<(u64, str)> = [],
+    idle: u64 = 0,
+    idle_weight: f64 = 0.0,
+    unweighed: u64 = 0,
+    priv links: Vec<u64> = [],
+    priv decks: Vec<Deck> = [],
+    priv rooms: Vec<Room> = [],
+}
+
+priv fn shown(p: V3, from: Frame, to: Frame) -> V3 { to.out(from.seen(p)) }
+
+priv fn steered(v: V3, from: Frame, to: Frame) -> V3 { to.turned(V3 { x: v.dot(from.x), y: v.dot(from.y), z: v.dot(from.z) }) }
+
+fn Work.carried(w: Work, from: Frame, to: Frame) -> Work {
+    match w {
+        .Member { a, b, pinned } => .Member { a: shown(a, from, to), b: shown(b, from, to), pinned },
+        .Support { at, pinned } => .Support { at: shown(at, from, to), pinned },
+        .Load { force, name } => .Load { force: steered(force, from, to), name: name.clone() },
+        .Push { at, force, name } => .Push { at: shown(at, from, to), force: steered(force, from, to), name: name.clone() },
+    }
+}
+
+fn Bone.at(b: Bone, along: f64) -> V3 { b.axes.at.along(b.axes.x, along) }
+
+fn Bone.nearest(b: Bone, p: V3) -> f64 { std.num.clamp(p.along(b.axes.at, -1.0).dot(b.axes.x), 0.0, b.long) }
+
+priv fn Bone.reach(b: Bone, way: V3) -> f64 {
+    let y = way.dot(b.axes.y)
+    let z = way.dot(b.axes.z)
+    std.f64.max(y * b.low.x, y * b.high.x) + std.f64.max(z * b.low.y, z * b.high.y)
+}
+
+priv fn Bone.meets(b: Bone, along: f64, p: V3, more: f64) -> bool {
+    let gap = p.along(b.at(along), -1.0)
+    let size = gap.size()
+    size < 0.001 || size <= b.reach(gap.times(1.0 / size)) + more + CONTACT
+}
+
+priv fn Bone.touches(a: Bone, b: Bone, s: f64, t: f64) -> bool {
+    let q = b.at(t)
+    a.meets(s, q, b.reach(a.at(s).along(q, -1.0).unit()))
+}
+
+priv fn closest(a: Bone, b: Bone) -> (f64, f64) {
+    let r = a.axes.at.along(b.axes.at, -1.0)
+    let lean = a.axes.x.dot(b.axes.x)
+    let c = a.axes.x.dot(r)
+    let f = b.axes.x.dot(r)
+    let turn = 1.0 - lean * lean
+    let s = if turn < 0.000001 { 0.0 } else { std.num.clamp((lean * f - c) / turn, 0.0, a.long) }
+    let t = b.nearest(a.at(s))
+    (a.nearest(b.at(t)), t)
+}
+
+priv fn cut_across(cells: Vec<Cell>, f: Frame) -> Vec<Vec<V2>> {
+    let out: Vec<Vec<V2>> = []
+    for c in carried(cells.clone(), Frame { at: f.at, x: f.y, y: f.z, z: f.x }, Frame.world()) {
+        if c.section(0.0) is .Some(ring) { out.push([p.flat() for p in ring]) }
+    }
+    move out
+}
+
+priv fn boned(cells: Vec<Cell>, a: V3, b: V3) -> Option<Bone> {
+    let f = Frame.world().along(a, b)
+    let long = b.along(a, -1.0).size()
+    let rings = cut_across(cells, Frame { at: a.along(f.x, long * 0.5), ..f })
+    let area: f64 = 0.0
+    let first = V2 { x: 0.0, y: 0.0 }
+    let (yy, zz, yz) = (0.0f64, 0.0f64, 0.0f64)
+    for ring in rings {
+        for i in 1..ring.len() - 1 {
+            let (p, q, r) = (ring[0], ring[i], ring[i + 1])
+            let part = (q.less(p).cross(r.less(p)) * 0.5).abs()
+            let sum = p.plus(q).plus(r)
+            area += part
+            first = first.along(sum, part / 3.0)
+            yy += part * (p.x * p.x + q.x * q.x + r.x * r.x + sum.x * sum.x) / 12.0
+            zz += part * (p.y * p.y + q.y * q.y + r.y * r.y + sum.y * sum.y) / 12.0
+            yz += part * (p.x * p.y + q.x * q.y + r.x * r.y + sum.x * sum.y) / 12.0
+        }
+    }
+    if area < 0.01 { return .None }
+    let middle = first.times(1.0 / area)
+    yy -= area * middle.x * middle.x
+    zz -= area * middle.y * middle.y
+    yz -= area * middle.x * middle.y
+    let turn = if yz.abs() < 0.000001 * (yy + zz) { 0.0 } else { 0.5 * (-2.0 * yz).atan2(zz - yy) }
+    let along = V2 { x: turn.cos(), y: turn.sin() }
+    let y = f.y.times(along.x).along(f.z, along.y)
+    let (iz, iy) = (yy * along.x * along.x + zz * along.y * along.y + 2.0 * yz * along.x * along.y, yy * along.y * along.y + zz * along.x * along.x - 2.0 * yz * along.x * along.y)
+    let low = V2 { x: 1.0e12, y: 1.0e12 }
+    let high = V2 { x: -1.0e12, y: -1.0e12 }
+    for ring in rings { for p in ring { let at = V2 { x: p.dot(along), y: along.cross(p) }; low = low.lowest(at); high = high.highest(at) } }
+    let core = V2 { x: middle.dot(along), y: along.cross(middle) }
+    let fibre = V2 { x: std.f64.max(high.x - core.x, core.x - low.x), y: std.f64.max(high.y - core.y, core.y - low.y) }
+    .Some(Bone { id: 0, nth: 0, pinned: false, axes: Frame { at: a, x: f.x, y, z: f.x.cross(y) }, long, area, iy, iz, low, high, fibre, material: 0 })
+}
+
+priv fn patched(cells: Vec<Cell>) -> (V3, Vec<Patch>) {
+    let best: f64 = 0.0
+    let plane = Plane { normal: V3 { x: 0.0, y: 0.0, z: 1.0 }, shift: 0.0 }
+    for c in cells { for f in c.faces { let much = c.spread(f); if much > best { best = much; plane = f.plane } } }
+    let out: Vec<Patch> = []
+    for c in cells {
+        for f in c.faces {
+            if f.plane.normal.dot(plane.normal) < 0.9999 || (f.plane.shift - plane.shift).abs() > 1.0 { continue }
+            for i in 1..f.sides() - 1 { split_patch(c.corner(f, 0), c.corner(f, i), c.corner(f, i + 1), mut out) }
+        }
+    }
+    (plane.normal, move out)
+}
+
+priv fn Deck.rests_on(s: Deck, b: Bone) -> bool {
+    let (low, high) = around_cells(s.cells)
+    let middle = low.along(high, 1.0).times(0.5).along(b.axes.at, -1.0).dot(b.axes.x)
+    let half = high.along(low, -1.0).times(0.5)
+    let long = half.x * b.axes.x.x.abs() + half.y * b.axes.x.y.abs() + half.z * b.axes.x.z.abs()
+    let from = std.num.clamp(middle - long, 0.0, b.long)
+    let to = std.num.clamp(middle + long, 0.0, b.long)
+    let steps = ((to - from) / LONGEST_STEP).ceil() + 1.0
+    let side = b.axes.x.cross(s.normal).unit()
+    for k in 0..=steps.to_u64() {
+        let at = b.at(from + (to - from) * k.to_f64() / steps)
+        for off in [0.0f64, b.reach(side) * RIM, -b.reach(side.times(-1.0)) * RIM] {
+            for way in [s.normal, s.normal.times(-1.0)] {
+                let most = b.reach(way) + CONTACT
+                for c in s.cells { if c.struck(at.along(side, off), way) is .Some(found) && found.1 > 0.0 && found.0 <= most { return true } }
+            }
+        }
+    }
+    false
+}
+
+priv fn Cell.spread(c: Cell, f: Face) -> f64 {
+    let sum: f64 = 0.0
+    for i in 1..f.sides() - 1 { sum += spread(c.corner(f, 0), c.corner(f, i), c.corner(f, i + 1)) }
+    sum
+}
+
+priv fn spread(p: V3, q: V3, r: V3) -> f64 { q.along(p, -1.0).cross(r.along(p, -1.0)).size() * 0.5 }
+
+priv fn split_patch(p: V3, q: V3, r: V3, mut out: Vec<Patch>) {
+    let u = q.along(p, -1.0)
+    let v = r.along(p, -1.0)
+    let longest = std.f64.max(std.f64.max(u.size(), v.size()), u.along(v, -1.0).size())
+    let steps = std.num.clamp((longest / LONGEST_STEP).ceil(), 1.0, MOST_STEPS)
+    let n = steps.to_u64()
+    let area = spread(p, q, r) / (steps * steps)
+    for i in 0..n {
+        for j in 0..n - i {
+            let at = p.along(u, (i.to_f64() + 1.0 / 3.0) / steps).along(v, (j.to_f64() + 1.0 / 3.0) / steps)
+            out.push(Patch { at, area })
+            if i + j + 1 < n { out.push(Patch { at: at.along(u, 1.0 / (3.0 * steps)).along(v, 1.0 / (3.0 * steps)), area }) }
+        }
+    }
+}
+
+priv fn Bones.case(mut w: Bones, name: str) -> u64 {
+    if w.cases.find_index({ known => known == name }) is .Some(at) { return at }
+    w.cases.push(name.clone())
+    w.cases.len() - 1
+}
+
+priv fn Bones.link(mut w: Bones) -> u64 {
+    w.links.push(w.links.len())
+    w.links.len() - 1
+}
+
+priv fn Bones.root(mut w: Bones, at: u64) -> u64 {
+    let i = at
+    while w.links[i] != i { w.links[i] = w.links[w.links[i]]; i = w.links[i] }
+    i
+}
+
+priv fn Bones.tie(mut w: Bones, a: u64, b: u64) {
+    let from = w.root(a)
+    let to = w.root(b)
+    w.links[from] = to
+}
+
+priv fn Bones.join(mut w: Bones, i: u64, j: u64) {
+    let found: Vec<(f64, f64)> = []
+    let a = w.bones[i]
+    let b = w.bones[j]
+    let near = closest(a, b)
+    for pair in [near, (0.0, b.nearest(a.at(0.0))), (a.long, b.nearest(a.at(a.long))), (a.nearest(b.at(0.0)), 0.0), (a.nearest(b.at(b.long)), b.long)] {
+        if a.touches(b, pair.0, pair.1) { found.push(pair) }
+    }
+    for (s, t) in found {
+        let joint = w.link()
+        w.bones[i].stops.push(Stop { at: s, joint })
+        w.bones[j].stops.push(Stop { at: t, joint })
+    }
+}
+
+priv fn Bones.stand(mut w: Bones, foot: u64, bone: u64) {
+    let f = w.feet[foot]
+    let at = w.bones[bone].nearest(f.at)
+    if w.bones[bone].meets(at, f.at, 0.0) { w.bones[bone].stops.push(Stop { at, joint: f.joint }) }
+}
+
+priv fn overlap(a: Room, b: Room) -> bool { a.low.y <= b.high.y && b.low.y <= a.high.y && a.low.z <= b.high.z && b.low.z <= a.high.z }
+
+priv fn Bones.sweep(mut w: Bones) {
+    let rooms = std.mem.take(mut w.rooms)
+    rooms.sort_by({ (a: Room, b: Room) -> Ordering => if a.low.x < b.low.x { Ordering.Less } else if a.low.x > b.low.x { Ordering.Greater } else { Ordering.Equal } })
+    for i in 0..rooms.len() {
+        for j in i + 1..rooms.len() {
+            if rooms[j].low.x > rooms[i].high.x { break }
+            if !overlap(rooms[i], rooms[j]) { continue }
+            let (a, b) = if rooms[i].sort == .Bone { (rooms[i], rooms[j]) } else { (rooms[j], rooms[i]) }
+            if a.sort != .Bone { continue }
+            match b.sort {
+                .Bone => w.join(a.at, b.at),
+                .Deck => w.decks[b.at].near.push(a.at),
+                .Foot => w.stand(b.at, a.at),
+            }
+        }
+    }
+}
+
+priv fn Bones.lay(mut w: Bones) {
+    let decks = std.mem.take(mut w.decks)
+    for deck in decks {
+        for (at, load) in deck.pushes {
+            let best: f64 = 1.0e12
+            let found: Option<u64> = .None
+            for i in deck.near {
+                let gap = w.bones[i].at(w.bones[i].nearest(at)).along(at, -1.0).size()
+                if gap < best { best = gap; found = .Some(i) }
+            }
+            let .Some(i) = found else { w.notes.push((deck.id, "what pushes it goes nowhere: no member touches it")); continue }
+            w.bones[i].presses.push(Press { case: load.case, at: w.bones[i].nearest(at), force: load.force })
+        }
+        if deck.loads.is_empty() { continue }
+        let under = [i for i in deck.near if deck.rests_on(w.bones[i])]
+        if under.is_empty() { w.notes.push((deck.id, "its load goes nowhere: no member touches it")); continue }
+        for p in deck.patches {
+            let best: f64 = 1.0e12
+            let (bone, at) = (under[0], 0.0f64)
+            for i in under {
+                let along = w.bones[i].nearest(p.at)
+                let gap = w.bones[i].at(along).along(p.at, -1.0).size()
+                if gap < best { best = gap; bone = i; at = along }
+            }
+            for load in deck.loads { w.bones[bone].presses.push(Press { case: load.case, at, force: load.force.times(p.area) }) }
+        }
+    }
+}
+
+priv fn Bones.settle(mut w: Bones) {
+    for i in 0..w.bones.len() {
+        let stops = std.mem.take(mut w.bones[i].stops)
+        stops.sort_by({ (a: Stop, b: Stop) -> Ordering => if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else { Ordering.Equal } })
+        let b = w.bones[i]
+        let long = b.long
+        let close = std.f64.max(std.f64.min(b.high.x - b.low.x, b.high.y - b.low.y) * 0.5, CONTACT)
+        let kept: Vec<Stop> = []
+        for stop in stops {
+            let last = kept.len()
+            if last > 0 && stop.at - kept[last - 1].at <= close {
+                w.tie(stop.joint, kept[last - 1].joint)
+                if stop.at == long && last > 1 { kept[last - 1].at = long }
+            } else { kept.push(stop) }
+        }
+        w.bones[i].stops = move kept
+    }
+    let names: Vec<u64> = Vec.filled(w.links.len(), 0u64)
+    for f in 0..w.feet.len() {
+        let joint = w.name(mut names, w.feet[f].joint)
+        w.feet[f].joint = joint
+        if !w.joints[joint].known { w.joints[joint] = Joint { at: w.feet[f].at, known: !w.feet[f].pinned, held: true } }
+    }
+    for i in 0..w.bones.len() {
+        let seen: Vec<u64> = []
+        for k in 0..w.bones[i].stops.len() {
+            let stop = w.bones[i].stops[k]
+            let joint = w.name(mut names, stop.joint)
+            w.bones[i].stops[k].joint = joint
+            if !w.joints[joint].known { w.joints[joint] = Joint { at: w.bones[i].at(stop.at), known: true, held: w.joints[joint].held } }
+            if !seen.contains(joint) { seen.push(joint); w.joints[joint].bones += 1 }
+        }
+    }
+}
+
+priv fn Bones.name(mut w: Bones, mut names: Vec<u64>, link: u64) -> u64 {
+    let root = w.root(link)
+    if names[root] == 0 {
+        w.joints.push(Joint { at: V3 { x: 0.0, y: 0.0, z: 0.0 } })
+        names[root] = w.joints.len()
+    }
+    names[root] - 1
+}
+
+priv fn bunched(move presses: Vec<Press>, long: f64) -> Vec<Press> {
+    presses.sort_by({ (a: Press, b: Press) -> Ordering => if a.case < b.case || a.case == b.case && a.at < b.at { Ordering.Less } else if a.case == b.case && a.at == b.at { Ordering.Equal } else { Ordering.Greater } })
+    let out: Vec<Press> = []
+    for p in presses {
+        let last = out.len()
+        if last > 0 && out[last - 1].case == p.case && (out[last - 1].at / long * BINS).floor() == (p.at / long * BINS).floor() {
+            let q = out[last - 1]
+            let (old, new) = (q.force.size(), p.force.size())
+            if old + new > 0.0 { out[last - 1] = Press { case: p.case, at: (q.at * old + p.at * new) / (old + new), force: q.force.along(p.force, 1.0) } }
+        } else { out.push(p) }
+    }
+    move out
+}
+
+fn Bone.between(b: Bone, from: f64, to: f64) -> Vec<Press> {
+    let own: Vec<Press> = [Press { at: p.at - from, ..p } for p in b.presses if p.at >= from && (p.at < to || to == b.long)]
+    bunched(move own, to - from)
+}
+
+priv fn Bones.take(mut w: Bones, d: Doc, id: u64, body: Body, mut nth: u64) {
+    let density = if body.material == NO_MATERIAL { 0.0 } else { d.code.materials[body.material].weight }
+    let weight = volume(body.cells) * 0.000000001 * density * GRAVITY
+    let (low, high) = around_cells(body.cells)
+    let own: Option<u64> = .None
+    let loads: Vec<Even> = []
+    let pushes: Vec<(V3, Even)> = []
+    for work in body.work {
+        match work {
+            .Member { a, b, pinned } => {
+                nth += 1
+                let mark = if nth == 1 { "" } else { " (its member $nth)" }
+                if b.along(a, -1.0).size() < 1.0 { w.notes.push((id, "a member needs two different points$mark")); continue }
+                let .Some(bone) = boned(body.cells, a, b) else { w.notes.push((id, "there is nothing solid halfway between the ends of its member$mark")); continue }
+                if body.material == NO_MATERIAL || d.code.materials[body.material].stiff <= 0.0 || d.code.materials[body.material].strong <= 0.0 {
+                    w.notes.push((id, "a member needs a material that says how stiff and how strong it is$mark"))
+                    continue
+                }
+                if density <= 0.0 { w.notes.push((id, "its material does not say what it weighs$mark")) }
+                bone.id = id
+                bone.nth = nth
+                bone.pinned = pinned
+                bone.material = body.material
+                for at in [0.0f64, bone.long] { bone.stops.push(Stop { at, joint: w.link() }) }
+                bone.evens.push(Even { case: 0, force: V3 { x: 0.0, y: 0.0, z: -weight / bone.long } })
+                own = .Some(w.bones.len())
+                w.rooms.push(Room { low: low.lowest(a).lowest(b).along(CORNER, -CONTACT), high: high.highest(a).highest(b).along(CORNER, CONTACT), sort: .Bone, at: w.bones.len() })
+                w.bones.push(move bone)
+            },
+            .Support { at, pinned } => {
+                w.rooms.push(Room { low: at.along(CORNER, -CONTACT), high: at.along(CORNER, CONTACT), sort: .Foot, at: w.feet.len() })
+                w.feet.push(Foot { id, at, pinned, joint: w.link() })
+            },
+            .Load { force, name } => loads.push(Even { case: w.case(name), force: force.times(GRAVITY * 0.000001) }),
+            .Push { at, force, name } => pushes.push((at, Even { case: w.case(name), force: force.times(GRAVITY) })),
+        }
+    }
+    if loads.is_empty() && pushes.is_empty() { return }
+    if own is .Some(i) {
+        let area = largest_side(body.cells)
+        let long = w.bones[i].long
+        for load in loads { w.bones[i].evens.push(Even { case: load.case, force: load.force.times(area / long) }) }
+        for (at, load) in pushes { w.bones[i].presses.push(Press { case: load.case, at: w.bones[i].nearest(at), force: load.force }) }
+        return
+    }
+    let (normal, patches) = patched(body.cells)
+    let area: f64 = 0.0
+    for p in patches { area += p.area }
+    if area <= 0.0 { return }
+    if !loads.is_empty() {
+        loads.push(Even { case: 0, force: V3 { x: 0.0, y: 0.0, z: -weight / area } })
+        if density <= 0.0 { w.notes.push((id, "its material does not say what it weighs")) }
+    }
+    w.rooms.push(Room { low: low.along(CORNER, -CONTACT), high: high.along(CORNER, CONTACT), sort: .Deck, at: w.decks.len() })
+    w.decks.push(Deck { id, cells: body.cells.clone(), normal, patches: move patches, loads: move loads, pushes: move pushes })
+}
+
+priv const CORNER: V3 = V3 { x: 1.0, y: 1.0, z: 1.0 }
+
+fn Doc.bones(d: Doc) -> Bones {
+    let w = Bones {}
+    for id in 1..=d.last() {
+        let .Some(made) = d.made_of(id) else { continue }
+        let nth: u64 = 0
+        for body in made.uncut() { if !body.work.is_empty() && !body.cells.is_empty() { w.take(d, id, body, mut nth) } }
+    }
+    if w.bones.is_empty() { return w }
+    w.sweep()
+    w.lay()
+    w.settle()
+    for id in 1..=d.last() {
+        let .Some(made) = d.made_of(id) else { continue }
+        let (weight, unknown) = (0.0f64, false)
+        for body in made.uncut() {
+            if !body.work.is_empty() || body.cells.is_empty() { continue }
+            let density = if body.material == NO_MATERIAL { 0.0 } else { d.code.materials[body.material].weight }
+            if density <= 0.0 { unknown = true } else { weight += volume(body.cells) * 0.000000001 * density }
+        }
+        if weight > 0.0 { w.idle += 1; w.idle_weight += weight }
+        if unknown { w.unweighed += 1 }
+    }
+    move w
+}

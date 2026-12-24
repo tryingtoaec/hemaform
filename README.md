@@ -73,6 +73,8 @@ material steel = #4a5058 by weight 7850
 
 A material is measured by `volume` unless it says `piece`, `area` or `weight` with its kilograms in a cubic metre. A colour has six digits; eight make it see-through. Quantities come from the solids, after openings are taken out; each `add` or `prism` is one piece, even when it is cut. `use 0.02 of mortar` counts what is not drawn, with the last solid added.
 
+A material can also say what a cubic metre of it weighs in kilograms, how stiff it is and at what stress it gives, both in N/mm²: `material timber = #c08a4e weighs 550 stiff 9000 strong 18`. `by weight 7850` already says the first.
+
 `hema parts FILE` is the cut list. It names every kind of part, how many there are of each size, and what to buy: metres of each section, sheets of each thickness and how many are whole, kilograms of each tube. Write each board, stud and sheet as its own solid, also inside a loop, and it is counted by itself:
 
 ```
@@ -94,11 +96,29 @@ A size is length, width and thickness along the part itself, whichever way it li
 
 `detailed` is true when someone looks inside a piece and when quantities are counted. A piece draws one block while it is false and everything it is made of when it is true. While a piece is open, pointing at a part lights it up and says its name and size.
 
-`hema FILE` reads a building and prints each piece, its size, the lowest corner of the box it fills and what its notes say, every mistake with its line, what each one and all of them take to build, and the cut list. Volumes and weights under ten have three decimals, to compare with a calculation by hand. `hema open FILE` opens it in the browser and follows it: what an agent writes in the file appears in the drawing, and what a person draws is written to the file.
+## What carries
 
-`hemaform FILE` opens it in its own window instead, with no server or browser. `hemaform FILE --picture OUT.png [WIDE TALL]` draws the same view to a picture without opening anything, so an agent can look at what it built.
+A piece can say that its solids carry load. Each of these gives back the same solid, so they go inside `add` and can hold one another:
 
-With `HEMA_AGENT` set to the command of an agent, both show a row to ask it for changes. `hema ask FILE TEXT` does the same from a script, and `hemaform` uses the `hema` beside it. `HEMA_PAGES` is the folder with `guide.md`, a copy of this file for the agent to read.
+- `member(solid, a, b)` carries from one point to the other: `add member(rod(a, b, rect(100, 100), wall: 3), a, b) in steel`. Its section is what a cut through its middle shows, so it always is what is drawn. Its ends are rigid, like a weld; `member(solid, a, b, "pinned")` is free to bend where it meets others, like a bolt, though it cannot spin.
+- `support(solid, at)` is held by the ground at that point and cannot turn there. With `"pinned"` it holds the member by its middle line, and the member can bend there but not roll over.
+- `load(solid, 30)` rests on the members it touches, with its own weight and 30 kg on each square metre of its largest side. `load(solid, 0)` is only its weight. Each part of it goes to the nearest member.
+- `push(solid, at, (100, 0, 0))` is a force of 100 kg on the member it touches, or on itself when it is one.
+
+```
+piece beam(a: point, b: point, wide = 90, deep = 200, finish = timber) {
+    let long = length(b - a)
+    along a to b { add member(box(0, -wide / 2, -deep / 2, long, wide, deep), (0, 0, 0), (long, 0, 0)) in finish }
+}
+```
+
+A load or a push is `"live"` unless it ends with another name: `load(solid, (0, 0, 40), "wind")`. Three numbers instead of one are a push in any direction, turned with `along` like everything inside it. `"dead"` joins the weight of the pieces. The combinations are dead, dead and live, and each other name with dead and with both.
+
+Members join where their solids touch, within 5 mm, and nowhere else: a tube drawn 30 mm short of the next is not joined to it, and warns when nothing else holds it. A piece that says none of this is not counted, and `hema loads` tells how many there are and what they weigh.
+
+`hema loads FILE` prints each member with the share it uses of what is safe, its axial force, shear, bending and sag, and what each support takes. Above 1 it is a warning on its piece, also in `hema FILE` and, in the app, while Loads is on. There O colours each member by its use, red above 1, draws how it moves many times larger and says the numbers under the pointer.
+
+It is a first check, not a signed design. It takes 1.67 off the strength, off buckling between joints and off the whole giving way sideways, 1 in 240 for sag and 200 for slenderness, with steel in mind. It is linear, loads every floor at once, and does not look at joints, soil, earthquakes, reinforced concrete, or the twist of open sections like angles. For timber write the strength for loads that stay, not the one of the laboratory.
 
 ## Drawings
 
@@ -150,6 +170,14 @@ With a place the shadows follow a day and an hour, and the plan has a north arro
 `hema sun FILE 2026-06-21 door=1200,-500 table=3000,2000,750 @14` prints when the sun rises and sets, the hours of sun at each point and between which hours, the same over the top of piece 14, and the average through the year. A point is x, y and z in millimetres. The day from sunrise to sunset is looked at 64 times, so in Peru a time is right to about six minutes. Without a day it takes both solstices.
 
 `--sun 2026-06-21T08:00` at the end of `hemaform FILE --picture OUT.png` draws the shadows of that hour, and `--sun 2026-06-21` the hours of sun of that day.
+
+## From the terminal
+
+`hema FILE` reads a building and prints each piece, its size, the lowest corner of the box it fills and what its notes say, every mistake with its line, what each one and all of them take to build, and the cut list. Volumes and weights under ten have three decimals, to compare with a calculation by hand. `hema open FILE` opens it in the browser and follows it: what an agent writes in the file appears in the drawing, and what a person draws is written to the file.
+
+`hemaform FILE` opens it in its own window instead, with no server or browser. `hemaform FILE --picture OUT.png [WIDE TALL]` draws the same view to a picture without opening anything, so an agent can look at what it built. `--keys 3o` at the end presses those keys first: 3 for 3D, O for loads.
+
+With `HEMA_AGENT` set to the command of an agent, both show a row to ask it for changes. `hema ask FILE TEXT` does the same from a script, and `hemaform` uses the `hema` beside it. `HEMA_PAGES` is the folder with `guide.md`, a copy of this file for the agent to read.
 
 ## Parts
 
