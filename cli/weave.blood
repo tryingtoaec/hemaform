@@ -2,13 +2,14 @@ namespace cli
 
 const HALF_SHEET: f64 = 0.08
 priv const HUBER: f64 = 1.5
-priv const GAUGE: f64 = 0.004
+priv const GAUGE: f64 = 0.02
+priv const WHIRL: f64 = 0.03
 
 @derive(Copy)
 struct Body { turn: [f64; 9], centre: model.V3, speed: model.V3, push: model.V3, spin: model.V3 }
 
 @derive(Copy)
-struct Mount { turn: [f64; 9], arm: model.V3, late: f64, gauge: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 } }
+struct Mount { turn: [f64; 9], arm: model.V3, late: f64, gauge: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 }, whirl: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 } }
 
 @derive(Copy)
 struct Beam { shot: u32, u: f64, v: f64, late: f64 }
@@ -24,6 +25,9 @@ struct Fix { shot: u32, part: f64, at: model.V3, flat: f64, tall: f64 }
 
 @derive(Copy)
 struct Compass { yaw: f64, shift: model.V3 }
+
+@derive(Copy)
+struct Glass { f: f64, x: f64, y: f64, k1: f64, k2: f64, slow: f64 = 0.0 }
 
 struct Weave {
     shots: Vec<Body>,
@@ -46,6 +50,108 @@ struct Weave {
     gravity: f64 = 9.7803,
     flows: Vec<model.V3> = [],
     first: Vec<Body> = [],
+    pixels: Vec<(f64, f64)> = [],
+    corners: Vec<[f64; 8]> = [],
+    tall: f64 = 2160.0,
+    readout: f64 = 0.0,
+    glass: Glass = Glass { f: 1.0, x: 0.0, y: 0.0, k1: 0.0, k2: 0.0 },
+    base: Glass = Glass { f: 1.0, x: 0.0, y: 0.0, k1: 0.0, k2: 0.0 },
+    known: Glass = Glass { f: 1.0, x: 0.0, y: 0.0, k1: 0.0, k2: 0.0 },
+    open: bool = false,
+    rates: Vec<model.V3> = [],
+    sweeps: Vec<[model.V3; 9]> = [],
+}
+
+fn Glass.less(a: Glass, b: Glass) -> [f64; 6] { [a.f - b.f, a.x - b.x, a.y - b.y, a.k1 - b.k1, a.k2 - b.k2, a.slow - b.slow] }
+
+fn Glass.straight(g: Glass, u: f64, v: f64) -> (f64, f64) {
+    let (a, b) = ((u - g.x) / g.f, (v - g.y) / g.f)
+    let (x, y) = (a, b)
+    for _ in 0..12u64 {
+        let r2 = x * x + y * y
+        let k = 1.0 + r2 * (g.k1 + r2 * g.k2)
+        x = a / k
+        y = b / k
+    }
+    (x, y)
+}
+
+priv fn Glass.slopes(g: Glass, x: f64, y: f64) -> [f64; 10] {
+    let r2 = x * x + y * y
+    let k = 1.0 + r2 * (g.k1 + r2 * g.k2)
+    let c = 2.0 * g.k1 + 4.0 * g.k2 * r2
+    let (p, q, r) = (k + c * x * x, c * x * y, k + c * y * y)
+    let det = p * r - q * q
+    let right = [-x * k / g.f, -1.0 / g.f, 0.0, -x * r2, -x * r2 * r2]
+    let down = [-y * k / g.f, 0.0, -1.0 / g.f, -y * r2, -y * r2 * r2]
+    let out = [0.0f64; 10]
+    for i in 0..5u64 {
+        out[i] = (r * right[i] - q * down[i]) / det
+        out[5 + i] = (p * down[i] - q * right[i]) / det
+    }
+    out
+}
+
+fn Weave.refract(mut w: Weave) {
+    if w.pixels.is_empty() { return }
+    w.base = w.glass
+    w.rates.clear()
+    w.sweeps.clear()
+    if w.sensed() {
+        let half = 0.5 * w.readout * (1.0 + w.glass.slow)
+        for k in 0..w.shots.len() {
+            let sweep = w.sweep(k, half)
+            w.rates.push(sweep[8].along(sweep[0], -1.0).times(0.5 / half))
+            w.sweeps.push(sweep)
+        }
+    }
+    for i in 0..w.beams.len() { w.beams[i] = w.lit(w.beams[i].shot, w.pixels[i].0, w.pixels[i].1) }
+    for g in 0..w.glimpses.len() {
+        for c in 0..4u64 {
+            let b = w.lit(w.glimpses[g].shot, w.corners[g][c * 2], w.corners[g][c * 2 + 1])
+            w.glimpses[g].at[c * 3] = b.u
+            w.glimpses[g].at[c * 3 + 1] = b.v
+            w.glimpses[g].at[c * 3 + 2] = b.late
+        }
+    }
+}
+
+priv fn Weave.sweep(w: Weave, k: u64, half: f64) -> [model.V3; 9] {
+    let out: [model.V3; 9] = [model.V3 { x: 0.0, y: 0.0, z: 0.0 }; 9]
+    let middle = w.times[k] + w.mount.late
+    for way in [-1.0f64, 1.0] {
+        let r = UPRIGHT
+        let at = middle
+        let i = beat_before(w.beats.view_of(), at)
+        for node in 1..5u64 {
+            let to = middle + way * half * node.to_f64() / 4.0
+            for part in 0..2u64 {
+                let end = if part == 0 { 0.5 * (at + to) } else { to }
+                let t = 0.5 * (at + end)
+                let from = i
+                while from > 0 && w.beats[from].at > t { from -= 1 }
+                while from + 1 < w.beats.len() && w.beats[from + 1].at <= t { from += 1 }
+                let spin = trimmed(beat_at(w.beats.view_of(), from, t).spin, w.mount.whirl).along(w.shots[k].spin, -1.0)
+                r = product(r, spin_of(rotate(w.mount.turn, spin).times(end - at)))
+                at = end
+            }
+            let turn = turn_in(r)
+            if way < 0.0 { out[4 - node] = turn } else { out[4 + node] = turn }
+        }
+    }
+    out
+}
+
+priv fn Weave.lit(w: Weave, shot: u32, u: f64, v: f64) -> Beam {
+    let (x, y) = w.glass.straight(u, v)
+    if w.sweeps.is_empty() { return Beam { shot, u: x, v: y, late: 0.0 } }
+    let row = v / w.tall - 0.5
+    let at = std.f64.clamp((row + 0.5) * 8.0, 0.0, 7.999999)
+    let k = at.floor().to_u64()
+    let part = at - k.to_f64()
+    let sweep = w.sweeps[shot.to_u64()]
+    let p = rotate(spin_of(sweep[k].times(1.0 - part).along(sweep[k + 1], part)), v3(x, y, 1.0))
+    Beam { shot, u: p.x / p.z, v: p.y / p.z, late: row * w.readout * (1.0 + w.glass.slow) }
 }
 
 fn Weave.sensed(w: Weave) -> bool { !w.beats.is_empty() }
@@ -56,9 +162,11 @@ priv fn Weave.tile_node(w: Weave) -> u64 { w.shots.len() * w.stride() }
 
 priv fn Weave.mount_node(w: Weave) -> u64 { w.tile_node() + w.tiles.len() }
 
-priv fn Weave.compass_node(w: Weave) -> u64 { w.mount_node() + if w.sensed() { 2 } else { 0 } }
+priv fn Weave.compass_node(w: Weave) -> u64 { w.mount_node() + if w.sensed() { 3 } else { 0 } }
 
-fn Weave.nodes(w: Weave) -> u64 { w.compass_node() + if w.fixes.is_empty() { 0 } else { 1 } }
+priv fn Weave.glass_node(w: Weave) -> u64 { w.compass_node() + if w.fixes.is_empty() { 0 } else { 1 } }
+
+fn Weave.nodes(w: Weave) -> u64 { w.glass_node() + if w.open { 1 } else { 0 } }
 
 priv struct Sum { system: model.Sparse, right: Vec<f64>, diagonal: Vec<f64> }
 
@@ -96,15 +204,54 @@ priv fn bounded(e2: f64) -> f64 { if e2 <= HUBER * HUBER { e2 } else { HUBER * (
 priv fn bound_weight(e2: f64) -> f64 { if e2 <= HUBER * HUBER { 1.0 } else { HUBER / e2.sqrt() } }
 
 @inline(always)
-priv fn Weave.seen(w: Weave, b: Beam, x: model.V3) -> model.V3 {
+fn Weave.seen(w: Weave, b: Beam, x: model.V3) -> model.V3 {
     let s = w.shots[b.shot.to_u64()]
-    rotate(s.turn, x.along(s.centre, -1.0).along(w.flows[b.shot.to_u64()], -b.late))
+    rotate(s.turn, x.along(s.centre, -1.0).along(w.flows[b.shot.to_u64()], -b.late * (1.0 + w.glass.slow - w.base.slow)))
+}
+
+priv fn Weave.swept(w: Weave, b: Beam) -> (f64, f64) {
+    if w.rates.is_empty() { return (0.0, 0.0) }
+    let m = w.rates[b.shot.to_u64()].cross(v3(b.u, b.v, 1.0)).times(b.late)
+    (m.x - b.u * m.z, m.y - b.v * m.z)
+}
+
+priv fn Weave.glass_rows(w: Weave, b: Beam, q: Reach, grain: f64) -> [f64; 12] {
+    let l = w.base.slopes(b.u, b.v)
+    let out = [0.0f64; 12]
+    for i in 0..5u64 {
+        out[i] = -grain * l[i]
+        out[6 + i] = -grain * l[5 + i]
+    }
+    let (a, c) = w.swept(b)
+    let f = w.flows[b.shot.to_u64()].times(-b.late)
+    out[5] = v3(q.b[0], q.b[1], q.b[2]).dot(f) - grain * a
+    out[11] = v3(q.b[3], q.b[4], q.b[5]).dot(f) - grain * c
+    out
+}
+
+@inline(always)
+priv fn Weave.bent_ray(w: Weave, b: Beam) -> (f64, f64) {
+    if !w.open { return (b.u, b.v) }
+    let j = w.base.slopes(b.u, b.v)
+    let d = w.glass.less(w.base)
+    let (u, v) = (b.u, b.v)
+    for i in 0..5u64 {
+        u += j[i] * d[i]
+        v += j[5 + i] * d[i]
+    }
+    if d[5] != 0.0 {
+        let (a, c) = w.swept(b)
+        u += a * d[5]
+        v += c * d[5]
+    }
+    (u, v)
 }
 
 fn Weave.miss2(w: Weave, b: Beam, x: model.V3) -> f64 {
     let p = w.seen(b, x)
     if p.z <= 0.01 { return 1.0e8 }
-    let (a, c) = (p.x / p.z - b.u, p.y / p.z - b.v)
+    let (u, v) = w.bent_ray(b)
+    let (a, c) = (p.x / p.z - u, p.y / p.z - v)
     (a * a + c * c) * w.grain * w.grain
 }
 
@@ -117,7 +264,9 @@ priv fn emptied(mut j: Vec<f64>, size: u64) {
     for _ in 0..size { j.push(0.0) }
 }
 
-struct Slip { r: [f64; 9], turned: [f64; 9], fast: model.V3, far: model.V3, back: [f64; 9], error: [f64; 9], bend: model.V3 }
+struct Slip { r: [f64; 9], plain: [f64; 9], turned: [f64; 9], fast: model.V3, far: model.V3, back: [f64; 9], error: [f64; 9], bend: model.V3 }
+
+fn as_measured(v: model.V3, gauge: model.V3) -> model.V3 { v3(v.x / (1.0 - gauge.x), v.y / (1.0 - gauge.y), v.z / (1.0 - gauge.z)) }
 
 fn Weave.slip(w: Weave, i: u64, leap: Leap) -> Slip {
     let (a, b) = (w.shots[i], w.shots[i + 1])
@@ -133,13 +282,15 @@ fn Weave.slip(w: Weave, i: u64, leap: Leap) -> Slip {
     let g = v3(0.0, 0.0, -w.gravity)
     let fast = rotate(back, b.speed.along(a.speed, -1.0).along(g, -t))
     let far = rotate(back, pb.along(pa, -1.0).along(a.speed, -t).along(g, -0.5 * t * t))
-    let bend = rotate(leap.turn_by_spin, spin)
+    let whirl = w.mount.whirl.along(leap.whirl, -1.0)
+    let bend = rotate(leap.turn_by_spin, spin).along(rotate(leap.turn_by_whirl, whirl), 1.0)
     let turned = product(back, rb)
     let error = product(flipped(product(product(leap.turn, spin_of(bend)), spin_of(leap.late_turn.times(late)))), turned)
     let e = turn_in(error)
-    let ev = fast.along(leap.speed, -1.0).along(rotate(leap.speed_by_spin, spin), -1.0).along(rotate(leap.speed_by_push, push), -1.0).along(leap.late_speed, -late).along(rotate(leap.speed_by_gauge, w.mount.gauge), -1.0)
-    let ep = far.along(leap.shift, -1.0).along(rotate(leap.shift_by_spin, spin), -1.0).along(rotate(leap.shift_by_push, push), -1.0).along(leap.late_shift, -late).along(rotate(leap.shift_by_gauge, w.mount.gauge), -1.0)
-    Slip { r: [e.x, e.y, e.z, ev.x, ev.y, ev.z, ep.x, ep.y, ep.z], turned, fast, far, back, error, bend }
+    let ev = fast.along(leap.speed, -1.0).along(rotate(leap.speed_by_spin, spin), -1.0).along(rotate(leap.speed_by_push, push), -1.0).along(leap.late_speed, -late).along(rotate(leap.speed_by_gauge, w.mount.gauge), -1.0).along(rotate(leap.speed_by_whirl, whirl), -1.0)
+    let ep = far.along(leap.shift, -1.0).along(rotate(leap.shift_by_spin, spin), -1.0).along(rotate(leap.shift_by_push, push), -1.0).along(leap.late_shift, -late).along(rotate(leap.shift_by_gauge, w.mount.gauge), -1.0).along(rotate(leap.shift_by_whirl, whirl), -1.0)
+    let (sv, sp) = (as_measured(ev, w.mount.gauge), as_measured(ep, w.mount.gauge))
+    Slip { r: [e.x, e.y, e.z, sv.x, sv.y, sv.z, sp.x, sp.y, sp.z], plain: [e.x, e.y, e.z, ev.x, ev.y, ev.z, ep.x, ep.y, ep.z], turned, fast, far, back, error, bend }
 }
 
 priv fn whitened(white: [f64; 81], r: [f64; 9]) -> [f64; 9] {
@@ -161,7 +312,7 @@ priv fn set1(mut j: Vec<f64>, wide: u64, row: u64, column: u64, v: model.V3) {
 fn Weave.leap_rows(w: Weave, i: u64, mut j: Vec<f64>) -> [f64; 9] {
     let leap = w.leaps[i]
     let s = w.slip(i, leap)
-    let wide: u64 = 42
+    let wide: u64 = 48
     emptied(mut j, 9 * wide)
     let (a, b) = (w.shots[i], w.shots[i + 1])
     let to_body = flipped(w.mount.turn)
@@ -175,6 +326,7 @@ fn Weave.leap_rows(w: Weave, i: u64, mut j: Vec<f64>) -> [f64; 9] {
     set3(mut j, wide, 0, 18, grown(product(bent, to_body), -1.0))
     set3(mut j, wide, 0, 30, added(bent, round, -1.0))
     set3(mut j, wide, 0, 12, grown(product(product(bent, flipped(s.error)), product(right_bend(s.bend), leap.turn_by_spin)), -1.0))
+    set3(mut j, wide, 0, 42, grown(product(product(bent, flipped(s.error)), product(right_bend(s.bend), leap.turn_by_whirl)), -1.0))
     set1(mut j, wide, 0, 36, rotate(bent, unrotate(s.error, leap.late_turn)).times(-1.0))
     let sv = crossing_by(s.fast)
     set3(mut j, wide, 3, 0, grown(product(sv, to_body), -1.0))
@@ -184,6 +336,7 @@ fn Weave.leap_rows(w: Weave, i: u64, mut j: Vec<f64>) -> [f64; 9] {
     set3(mut j, wide, 3, 9, grown(leap.speed_by_push, -1.0))
     set3(mut j, wide, 3, 30, sv)
     set1(mut j, wide, 3, 36, leap.late_speed.times(-1.0))
+    set3(mut j, wide, 3, 42, grown(leap.speed_by_whirl, -1.0))
     set3(mut j, wide, 3, 37, grown(leap.speed_by_gauge, -1.0))
     let sp = crossing_by(s.far)
     let (ca, cb) = (product(s.back, from_a), product(s.back, from_b))
@@ -197,7 +350,14 @@ fn Weave.leap_rows(w: Weave, i: u64, mut j: Vec<f64>) -> [f64; 9] {
     set3(mut j, wide, 6, 30, sp)
     set3(mut j, wide, 6, 33, added(cb, ca, -1.0))
     set1(mut j, wide, 6, 36, leap.late_shift.times(-1.0))
+    set3(mut j, wide, 6, 42, grown(leap.shift_by_whirl, -1.0))
     set3(mut j, wide, 6, 37, grown(leap.shift_by_gauge, -1.0))
+    let by = [w.mount.gauge.x, w.mount.gauge.y, w.mount.gauge.z]
+    for row in 3..9u64 {
+        let k = 1.0 / (1.0 - by[row % 3])
+        for c in 0..wide { j[row * wide + c] *= k }
+        j[row * wide + 37 + row % 3] += s.plain[row] * k * k
+    }
     s.r
 }
 
@@ -243,10 +403,16 @@ fn Weave.cost(w: Weave) -> f64 {
     if w.sensed() {
         let (turn, arm, late) = w.leaning()
         let a = w.shots[0]
-        sum += turn.dot(turn) + arm.dot(arm) + late * late + w.mount.gauge.dot(w.mount.gauge) / (GAUGE * GAUGE) + a.push.dot(a.push) / 0.04 + a.spin.dot(a.spin) / 0.0004
+        sum += turn.dot(turn) + arm.dot(arm) + late * late + w.mount.gauge.dot(w.mount.gauge) / (GAUGE * GAUGE) + w.mount.whirl.dot(w.mount.whirl) / (WHIRL * WHIRL) + a.push.dot(a.push) / 0.04 + a.spin.dot(a.spin) / 0.0004
     }
+    if w.open { for x in w.glass_doubts() { sum += x * x } }
     let (moved, turned) = w.anchor()
     sum + moved.dot(moved) + turned.dot(turned)
+}
+
+priv fn Weave.glass_doubts(w: Weave) -> [f64; 6] {
+    let d = w.glass.less(w.known)
+    [d[0] / (0.02 * w.known.f), d[1] / 15.0, d[2] / 15.0, d[3] / 0.02, d[4] / 0.03, d[5] / 0.05]
 }
 
 priv fn Weave.anchor(w: Weave) -> (model.V3, model.V3) {
@@ -275,8 +441,8 @@ fn Weave.web(w: Weave) -> model.Sparse {
     for g in w.glimpses { linked(mut near, g.shot.to_u64() * stride, w.tile_node() + g.tile.to_u64()) }
     for i in 0..w.leaps.len() {
         let m = w.mount_node()
-        let all = [i * 3, i * 3 + 1, i * 3 + 2, i * 3 + 3, i * 3 + 4, m, m + 1]
-        for a in 0..7u64 { for b in 0..a { linked(mut near, all[a], all[b]) } }
+        let all = [i * 3, i * 3 + 1, i * 3 + 2, i * 3 + 3, i * 3 + 4, m, m + 1, m + 2]
+        for a in 0..8u64 { for b in 0..a { linked(mut near, all[a], all[b]) } }
         linked(mut near, i * 3 + 2, i * 3 + 5)
     }
     for f in w.fixes {
@@ -285,10 +451,16 @@ fn Weave.web(w: Weave) -> model.Sparse {
         linked(mut near, k, w.compass_node())
         linked(mut near, k + stride, w.compass_node())
     }
+    if w.open {
+        for k in 0..shots { linked(mut near, k * stride, w.glass_node()) }
+        for t in 0..w.tiles.len() { linked(mut near, w.tile_node() + t, w.glass_node()) }
+    }
     let s = model.Sparse.new(move near)
+    if w.open && !w.sensed() { s.shut(w.glass_node(), 5) }
     if w.sensed() {
         for k in 0..shots { for way in 3..6u64 { s.shut(k * 3 + 2, way) } }
         for way in 4..6u64 { s.shut(w.mount_node() + 1, way) }
+        for way in 3..6u64 { s.shut(w.mount_node() + 2, way) }
     }
     if !w.fixes.is_empty() { for way in 4..6u64 { s.shut(w.compass_node(), way) } }
     s
@@ -312,8 +484,9 @@ fn Weave.reach(w: Weave, b: Beam, x: model.V3, grain: f64) -> Reach {
     let a = 1.0 / p.z
     let (px, py) = (p.x * a, p.y * a)
     let k = grain
-    out.ex = (px - b.u) * k
-    out.ey = (py - b.v) * k
+    let (u, v) = w.bent_ray(b)
+    out.ex = (px - u) * k
+    out.ey = (py - v) * k
     out.weight = bound_weight(out.ex * out.ex + out.ey * out.ey)
     let s = a * k
     out.b = [s * (r[0] - px * r[6]), s * (r[1] - px * r[7]), s * (r[2] - px * r[8]), s * (r[3] - py * r[6]), s * (r[4] - py * r[7]), s * (r[5] - py * r[8])]
@@ -332,6 +505,7 @@ priv fn Weave.pull(w: Weave, j: u64, damp: f64, mut crosses: Vec<f64>, mut who: 
     let g = v3(0.0, 0.0, 0.0)
     crosses.clear()
     who.clear()
+    let through = [0.0f64; 18]
     for i in w.starts[j]..w.starts[j + 1] {
         if !w.kept[i] { continue }
         let q = w.reach(w.beams[i], x, w.grain)
@@ -350,8 +524,27 @@ priv fn Weave.pull(w: Weave, j: u64, damp: f64, mut crosses: Vec<f64>, mut who: 
             }
             s.block(node, node, block)
         }
+        if w.open {
+            let l = w.glass_rows(w.beams[i], q, w.grain)
+            for r in 0..6u64 { for c in 0..3u64 { through[r * 3 + c] += k * (l[r] * q.b[c] + l[6 + r] * q.b[3 + c]) } }
+            if adding {
+                let own = [0.0f64; 36]
+                let mixed = [0.0f64; 36]
+                for c in 0..6u64 {
+                    s.right[w.glass_node() * 6 + c] -= k * (l[c] * q.ex + l[6 + c] * q.ey)
+                    for r in 0..6u64 { own[r + c * 6] = k * (l[r] * l[c] + l[6 + r] * l[6 + c]) }
+                    for r in 0..6u64 { mixed[r + c * 6] = k * (q.a[r] * l[c] + q.a[6 + r] * l[6 + c]) }
+                }
+                s.block(w.glass_node(), w.glass_node(), own)
+                s.block(node, w.glass_node(), mixed)
+            }
+        }
     }
     if who.len() < 2 { return .None }
+    if w.open {
+        who.push(w.glass_node())
+        for x in through { crosses.push(x) }
+    }
     for r in 0..3u64 { v[r * 4] += damp * v[r * 4] + 0.000001 }
     let .Some(inverse) = invert3(v) else { return .None }
     .Some((inverse, g))
@@ -392,22 +585,28 @@ priv fn Weave.gather(w: Weave, damp: f64, mut s: Sum) {
     let stride = w.stride()
     for g in w.glimpses {
         let t = w.tiles[g.tile.to_u64()]
-        let nodes = [g.shot.to_u64() * stride, w.tile_node() + g.tile.to_u64()]
+        let nodes: Vec<u64> = [g.shot.to_u64() * stride, w.tile_node() + g.tile.to_u64()]
+        if w.open { nodes.push(w.glass_node()) }
+        let wide = nodes.len() * 6
         for k in 0..4u64 {
             let local = corner_of(k)
             let b = Beam { shot: g.shot, u: g.at[k * 3], v: g.at[k * 3 + 1], late: g.at[k * 3 + 2] }
             let q = w.reach(b, t.centre.along(rotate(t.turn, local), 1.0), w.tile_grain)
             if !q.good { continue }
-            emptied(mut j, 24)
+            emptied(mut j, 2 * wide)
             let spun = product(t.turn, crossing_by(local))
             for row in 0..2u64 {
-                for c in 0..6u64 { j[row * 12 + c] = q.a[row * 6 + c] }
+                for c in 0..6u64 { j[row * wide + c] = q.a[row * 6 + c] }
                 for c in 0..3u64 {
-                    j[row * 12 + 6 + c] = -(q.b[row * 3] * spun[c] + q.b[row * 3 + 1] * spun[3 + c] + q.b[row * 3 + 2] * spun[6 + c])
-                    j[row * 12 + 9 + c] = q.b[row * 3 + c]
+                    j[row * wide + 6 + c] = -(q.b[row * 3] * spun[c] + q.b[row * 3 + 1] * spun[3 + c] + q.b[row * 3 + 2] * spun[6 + c])
+                    j[row * wide + 9 + c] = q.b[row * 3 + c]
                 }
             }
-            s.rows(nodes, j.view_of(), [q.ex, q.ey], q.weight)
+            if w.open {
+                let l = w.glass_rows(b, q, w.tile_grain)
+                for row in 0..2u64 { for c in 0..6u64 { j[row * wide + 12 + c] = l[row * 6 + c] } }
+            }
+            s.rows(nodes.view_of(), j.view_of(), [q.ex, q.ey], q.weight)
         }
     }
 
@@ -415,14 +614,14 @@ priv fn Weave.gather(w: Weave, damp: f64, mut s: Sum) {
     for i in 0..w.leaps.len() {
         let leap = w.leaps[i]
         let r = whitened(leap.white, w.leap_rows(i, mut j))
-        emptied(mut white, 9 * 42)
+        emptied(mut white, 9 * 48)
         for row in 0..9u64 { for k in 0..=row {
             let by = leap.white[row * 9 + k]
             if by == 0.0 { continue }
-            for c in 0..42u64 { white[row * 42 + c] += by * j[k * 42 + c] }
+            for c in 0..48u64 { white[row * 48 + c] += by * j[k * 48 + c] }
         } }
         let m = w.mount_node()
-        s.rows([i * 3, i * 3 + 1, i * 3 + 2, i * 3 + 3, i * 3 + 4, m, m + 1], white.view_of(), r, 1.0)
+        s.rows([i * 3, i * 3 + 1, i * 3 + 2, i * 3 + 3, i * 3 + 4, m, m + 1, m + 2], white.view_of(), r, 1.0)
         let (a, b) = (w.shots[i], w.shots[i + 1])
         let dp = b.push.along(a.push, -1.0)
         let ds = b.spin.along(a.spin, -1.0)
@@ -453,8 +652,16 @@ priv fn Weave.gather(w: Weave, damp: f64, mut s: Sum) {
         j[0] = 100.0
         s.rows([m + 1], j.view_of(), [late], 1.0)
         s.lone(m + 1, 1, w.mount.gauge, 1.0 / (GAUGE * GAUGE))
+        s.lone(m + 2, 0, w.mount.whirl, 1.0 / (WHIRL * WHIRL))
         s.lone(1, 3, w.shots[0].push, 25.0)
         s.lone(2, 0, w.shots[0].spin, 2500.0)
+    }
+    if w.open {
+        let d = w.glass_doubts()
+        let over = [1.0 / (0.02 * w.known.f), 1.0 / 15.0, 1.0 / 15.0, 50.0, 1.0 / 0.03, 20.0]
+        emptied(mut j, 36)
+        for k in 0..6u64 { j[k * 7] = over[k] }
+        s.rows([w.glass_node()], j.view_of(), d, 1.0)
     }
     let (moved, turned) = w.anchor()
     s.lone(0, 3, moved.times(0.001), 1000000.0)
@@ -492,7 +699,7 @@ priv fn six(x: Vec<f64>, node: u64) -> (model.V3, model.V3) {
     (v3(x[k], x[k + 1], x[k + 2]), v3(x[k + 3], x[k + 4], x[k + 5]))
 }
 
-priv struct Shape { shots: Vec<Body>, points: Vec<model.V3>, tiles: Vec<Tile>, mount: Mount, compass: Compass }
+priv struct Shape { glass: Glass, shots: Vec<Body>, points: Vec<model.V3>, tiles: Vec<Tile>, mount: Mount, compass: Compass }
 
 priv fn Weave.moved(w: Weave, x: Vec<f64>, damp: f64, mut s: Sum) -> Shape {
     let stride = w.stride()
@@ -534,14 +741,20 @@ priv fn Weave.moved(w: Weave, x: Vec<f64>, damp: f64, mut s: Sum) -> Shape {
     if w.sensed() {
         let (turn, arm) = six(x, w.mount_node())
         let (late, rest) = six(x, w.mount_node() + 1)
-        mount = Mount { turn: squared_up(product(mount.turn, spin_of(turn))), arm: mount.arm.along(arm, 1.0), late: mount.late + late.x, gauge: mount.gauge.along(v3(late.y, late.z, rest.x), 1.0) }
+        let (whirl, _) = six(x, w.mount_node() + 2)
+        mount = Mount { turn: squared_up(product(mount.turn, spin_of(turn))), arm: mount.arm.along(arm, 1.0), late: mount.late + late.x, gauge: mount.gauge.along(v3(late.y, late.z, rest.x), 1.0), whirl: mount.whirl.along(whirl, 1.0) }
     }
     let compass = w.compass
     if !w.fixes.is_empty() {
         let (a, b) = six(x, w.compass_node())
         compass = Compass { yaw: compass.yaw + a.x, shift: compass.shift.along(v3(a.y, a.z, b.x), 1.0) }
     }
-    Shape { shots: move shots, points: move points, tiles: move tiles, mount, compass }
+    let glass = w.glass
+    if w.open {
+        let (a, b) = six(x, w.glass_node())
+        glass = Glass { f: glass.f + a.x, x: glass.x + a.y, y: glass.y + a.z, k1: glass.k1 + b.x, k2: glass.k2 + b.y, slow: glass.slow + b.z }
+    }
+    Shape { glass, shots: move shots, points: move points, tiles: move tiles, mount, compass }
 }
 
 priv fn Weave.swap(mut w: Weave, mut s: Shape) {
@@ -550,15 +763,22 @@ priv fn Weave.swap(mut w: Weave, mut s: Shape) {
     std.mem.swap(mut w.tiles, mut s.tiles)
     std.mem.swap(mut w.mount, mut s.mount)
     std.mem.swap(mut w.compass, mut s.compass)
+    std.mem.swap(mut w.glass, mut s.glass)
+}
+
+priv fn Weave.gliding(w: Weave, k: u64) -> model.V3 {
+    if w.rates.is_empty() { return w.shots[k].speed }
+    w.shots[k].speed.along(unrotate(w.shots[k].turn, w.rates[k].cross(w.mount.arm)), -1.0)
 }
 
 fn Weave.reflow(mut w: Weave) {
+    w.refract()
     w.leaps.clear()
     if w.times.is_empty() { return }
     w.flows.clear()
     for k in 0..w.shots.len() {
-        w.flows.push(if w.sensed() { w.shots[k].speed } else { w.drift(k) })
-        if w.sensed() && k + 1 < w.shots.len() { w.leaps.push(leap_between(w.beats.view_of(), w.times[k], w.times[k + 1], w.mount.late, w.shots[k].spin, w.shots[k].push, w.shake)) }
+        w.flows.push(if w.sensed() { w.gliding(k) } else { w.drift(k) })
+        if w.sensed() && k + 1 < w.shots.len() { w.leaps.push(leap_between(w.beats.view_of(), w.times[k], w.times[k + 1], w.mount.late, w.shots[k].spin, w.shots[k].push, w.mount.whirl, w.shake)) }
     }
 }
 
@@ -638,8 +858,54 @@ fn Doubt.of(d: Doubt, parts: [(u64, bool, model.V3)]) -> f64 {
     std.f64.max(sum, 0.0).sqrt()
 }
 
-fn Weave.strained(w: Weave) -> f64 {
-    let sum: f64 = 0.0
-    for i in 0..w.leaps.len() { for x in whitened(w.leaps[i].white, w.slip(i, w.leaps[i]).r) { sum += x * x } }
-    (sum / (w.leaps.len() * 9).to_f64()).sqrt()
+fn Weave.strained(w: Weave) -> (f64, f64, f64) {
+    let (turn, speed, shift) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0..w.leaps.len() {
+        let r = whitened(w.leaps[i].white, w.slip(i, w.leaps[i]).r)
+        turn += r[0] * r[0] + r[1] * r[1] + r[2] * r[2]
+        speed += r[3] * r[3] + r[4] * r[4] + r[5] * r[5]
+        shift += r[6] * r[6] + r[7] * r[7] + r[8] * r[8]
+    }
+    let n = (w.leaps.len() * 3).to_f64()
+    ((turn / n).sqrt(), (speed / n).sqrt(), (shift / n).sqrt())
+}
+
+fn Weave.thinned(w: Weave, need: u64) -> Weave {
+    let order: Vec<(u64, u64)> = []
+    for j in 0..w.starts.len() - 1 { order.push((w.starts[j + 1] - w.starts[j], j)) }
+    order.sort_by({ (a: (u64, u64), b: (u64, u64)) -> Ordering => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } })
+    let count: Vec<u64> = Vec.filled(w.shots.len(), 0u64)
+    let out = Weave {
+        shots: w.shots.clone(), times: w.times.clone(), points: [], starts: [0], beams: [], kept: [], grain: w.grain, tiles: w.tiles.clone(), glimpses: w.glimpses.clone(),
+        tile_grain: w.tile_grain, beats: w.beats.clone(), shake: w.shake, mount: w.mount, held: w.held, fixes: w.fixes.clone(), gravity: w.gravity,
+        corners: w.corners.clone(), tall: w.tall, readout: w.readout, glass: w.glass, base: w.base, known: w.known, open: w.open,
+    }
+    for (_, j) in order {
+        let wanted = false
+        for i in w.starts[j]..w.starts[j + 1] { if count[w.beams[i].shot.to_u64()] < need { wanted = true } }
+        if !wanted { continue }
+        for i in w.starts[j]..w.starts[j + 1] {
+            count[w.beams[i].shot.to_u64()] += 1
+            out.beams.push(w.beams[i])
+            out.pixels.push(w.pixels[i])
+            out.kept.push(true)
+        }
+        out.starts.push(out.beams.len())
+    }
+    out
+}
+
+fn Weave.follow(mut w: Weave, solved: Weave) {
+    w.shots = solved.shots.clone()
+    w.tiles = solved.tiles.clone()
+    w.first = solved.first.clone()
+    w.mount = solved.mount
+    w.compass = solved.compass
+    w.glass = solved.glass
+    w.grain = solved.grain
+    w.open = false
+    w.flows = solved.flows.clone()
+    w.reflow()
+    w.raise()
+    let _ = w.sift(4.0)
 }
