@@ -1,0 +1,1008 @@
+namespace cli
+
+priv const HOW_TO_JOIN: str = "hema join MAP TAKE...  brings takes into one map, each a folder with the frames/ and metres/ of hema poses and hema metres, like\nhema join field monday friday"
+priv const HOW_TO_UNJOIN: str = "hema unjoin MAP NAME  takes one take out of a map"
+priv const SEGMENT_PATH: f64 = 3.0
+priv const SEGMENT_SHOTS: u64 = 60
+priv const COARSE_SPACING: f64 = 2.0
+priv const FINE_SPACING: f64 = 0.8
+priv const WITHIN: u64 = 3
+priv const MOST_PAIRS: u64 = 6000
+priv const NEAR_GPS: f64 = 15.0
+priv const NEAR_VIEW: f64 = 4.0
+priv const AHEAD: f64 = 3.0
+priv const PARTNERS: u64 = 6
+priv const SAME_SHEET: f64 = 0.3
+priv const LEAST_AGREEING: u64 = 30
+priv const LEAST_SEEN: u64 = 100
+priv const LEAST_SHARED: u64 = 30
+priv const WIDEST_GAP: f64 = 0.15
+priv const INSIDE: f64 = 8.0
+priv const PAPER: f64 = 2.2
+
+struct Unjoined { why: str }
+
+struct Member {
+    name: str,
+    link: str,
+    folder: str,
+    date: str = "undated",
+    sensors: bool = false,
+    m: Recon = Recon {},
+    frame: Frame,
+    seen: Vec<Glimpsed> = [],
+    origin: Option<(f64, f64, f64)> = .None,
+    fixes: Vec<(u64, model.V3)> = [],
+    patches: Vec<Patch> = [],
+    patch_of: Vec<u64> = [],
+}
+
+struct Atlas { folder: str, members: Vec<Member> = [], anchor: str = "", yaw: f64 = 0.0, shift: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 }, home: Option<(f64, f64, f64)> = .None }
+
+priv struct Key { member: u64, shot: u64 }
+
+priv struct Outcome { seen: u64, pixels: f64, shared: u64, gap: f64, flat: f64, high: f64, moved: Vec<str> }
+
+priv fn whole_words(line: str) -> Vec<str> { [w.clone() for w in line.split(" ") if w != ""] }
+
+priv fn real_of(word: str) -> f64 fails { Unjoined } { std.num.parse_f64(word) catch { _ => fail Unjoined { why: "$word is not a number in a file of the map" } } }
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } fails { Unjoined } {
+    std.sys.Fs.read_text(path) catch { _ => fail Unjoined { why: "cannot read $path" } }
+}
+
+priv fn ran(program: str, args: [str]) -> str needs { std.sys.Process } fails { Unjoined } {
+    let cmd = std.sys.command(program.clone())
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    let done = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Unjoined { why: "$program would not start" } }
+    if !(done.status is .Code { code: 0 }) { fail Unjoined { why: "$program failed: ${done.stderr.trim()}" } }
+    "${done.stdout.trim()}"
+}
+
+priv fn two_digits(n: u64) -> str { "${n / 10 % 10}${n % 10}" }
+
+priv fn day_of(ms: u64) -> str {
+    let seconds = ms / 1000
+    let z = seconds / 86400 + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 }
+    "$year-${two_digits(month)}-${two_digits(day)} ${two_digits(seconds / 3600 % 24)}:${two_digits(seconds / 60 % 60)} UTC"
+}
+
+priv fn segments(m: Recon) -> (Vec<Patch>, Vec<u64>) {
+    let patch_of: Vec<u64> = []
+    let ends: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let path = 0.0
+    for k in 0..m.shots.len() {
+        if k > from {
+            path += model.V3.of(m.shots[k].centre()).along(model.V3.of(m.shots[k - 1].centre()), -1.0).size()
+            if (path > SEGMENT_PATH || k - from >= SEGMENT_SHOTS) && k - from >= 8 && m.shots.len() - k >= 8 {
+                ends.push((from, k))
+                from = k
+                path = 0.0
+            }
+        }
+    }
+    ends.push((from, m.shots.len()))
+    let patches: Vec<Patch> = []
+    for (a, b) in ends {
+        let sum = model.V3 { x: 0.0, y: 0.0, z: 0.0 }
+        for k in a..b {
+            sum = sum.along(model.V3.of(m.shots[k].centre()), 1.0 / (b - a).to_f64())
+            patch_of.push(patches.len())
+        }
+        patches.push(Patch.still(sum))
+    }
+    (move patches, move patch_of)
+}
+
+priv fn blended(patches: Vec<Patch>, patch_of: Vec<u64>, shot: u64, x: model.V3) -> (model.V3, [f64; 9]) {
+    let middles: Vec<f64> = Vec.filled(patches.len(), 0.0f64)
+    let counts: Vec<f64> = Vec.filled(patches.len(), 0.0f64)
+    for k in 0..patch_of.len() {
+        middles[patch_of[k]] += k.to_f64()
+        counts[patch_of[k]] += 1.0
+    }
+    for p in 0..patches.len() { middles[p] /= counts[p] }
+    let at = shot.to_f64()
+    let p: u64 = 0
+    while p + 2 < patches.len() && middles[p + 1] < at { p += 1 }
+    if patches.len() == 1 { return (patches[0].put(x), patches[0].turn) }
+    let share = std.f64.clamp((at - middles[p]) / (middles[p + 1] - middles[p]), 0.0, 1.0)
+    let (a, b) = (patches[p], patches[p + 1])
+    let turn = squared_up(added(grown(a.turn, 1.0 - share), b.turn, share))
+    (a.put(x).times(1.0 - share).along(b.put(x), share), turn)
+}
+
+priv fn Member.centre(member: Member, shot: u64) -> model.V3 { blended(member.patches, member.patch_of, shot, model.V3.of(member.m.shots[shot].centre())).0 }
+
+priv fn Member.gaze(member: Member, shot: u64) -> (model.V3, model.V3) {
+    let (at, turn) = blended(member.patches, member.patch_of, shot, model.V3.of(member.m.shots[shot].centre()))
+    let r = member.m.shots[shot].turn
+    let ahead = rotate(turn, model.V3 { x: r[6], y: r[7], z: r[8] })
+    let flat = model.V3 { x: ahead.x, y: ahead.y, z: 0.0 }.unit()
+    (at.along(flat, AHEAD), flat)
+}
+
+priv fn keys(m: Recon, spacing: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let last = model.V3 { x: 1.0e9, y: 0.0, z: 0.0 }
+    for k in 0..m.shots.len() {
+        let c = model.V3.of(m.shots[k].centre())
+        if c.along(last, -1.0).size() > spacing {
+            out.push(k)
+            last = c
+        }
+    }
+    out
+}
+
+priv fn Member.places(member: Member) -> Vec<Laid> {
+    let out: Vec<Laid> = []
+    for sheet in 1..=24u64 {
+        let looks: Vec<Look> = []
+        for g in member.seen {
+            if g.sheet != sheet { continue }
+            let ways = [member.m.ray(g.shot, g.at[0]), member.m.ray(g.shot, g.at[1]), member.m.ray(g.shot, g.at[2]), member.m.ray(g.shot, g.at[3])]
+            looks.push(Look { seen: g, centre: model.V3.of(member.m.shots[g.shot].centre()), ways })
+        }
+        if !looks.is_empty() { places(member.m, sheet, looks.view_of(), mut out) }
+    }
+    out
+}
+
+priv fn Member.in_map(member: Member, q: Square, shot: u64) -> model.V3 { blended(member.patches, member.patch_of, shot, q.centre).0 }
+
+priv fn Member.located(mut member: Member, recording: str) needs { std.sys.Fs } fails { Unjoined } {
+    let path = std.path.join(recording, "location.csv")
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    for line in text_of(path)?.lines() {
+        let f = [w.clone() for w in line.split(",")]
+        if f.len() < 8 || f[0] != "gps" { continue }
+        member.origin = .Some((real_of(f[3])?, real_of(f[4])?, real_of(f[5])?))
+        member.date = day_of(std.num.parse_u64(f[2]) ?? 0)
+        break
+    }
+    let r = Recording.read(recording) catch { Unrecorded { why } => fail Unjoined { why: why.clone() } }
+    let numbers = moments_of(std.path.join(member.folder, "frames"), member.m) catch { Unmeasured { why } => fail Unjoined { why: why.clone() } }
+    let times = [if numbers[k] < r.middles.len() { r.middles[numbers[k]] } else { -1.0 } for k in 0..member.m.shots.len()]
+    let k: u64 = 0
+    for (at, place, _, _) in r.fixes {
+        while k + 1 < times.len() && (times[k + 1] - at).abs() <= (times[k] - at).abs() { k += 1 }
+        if (times[k] - at).abs() < 0.6 { member.fixes.push((k, place)) }
+    }
+}
+
+priv fn loaded_take(folder: str, name: str, link: str, scratch: str) -> Member needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Unjoined, Unread, std.sys.IoError } {
+    let metres = std.path.join(folder, "metres")
+    let frames = std.path.join(folder, "frames")
+    for path in [metres.clone(), frames.clone()] { if !std.sys.Fs.exists(path)? { fail Unjoined { why: "$path is not there: a take is what hema poses and hema metres leave" } } }
+    let told = std.path.join(metres, "metres.txt")
+    let sensors = std.sys.Fs.exists(told)? && text_of(told)?.contains("misfit of the sensors")
+    let m = read_model(metres)?
+    let frame = Frame { scale: 1.0, turn: UPRIGHT, shift: [0.0, 0.0, 0.0] }
+    if !sensors {
+        let path = std.path.join(metres, "frame.txt")
+        if !std.sys.Fs.exists(path)? { fail Unjoined { why: "$metres has no sensors and no frame.txt: run hema sheets $metres $frames first" } }
+        frame = Frame.read(text_of(path)?, m.shots.len(), m.points.len())?
+        m.moved_to(frame)
+    }
+    let member = Member { name: name.clone(), link: link.clone(), folder: folder.clone(), sensors, frame, m: move m }
+    let dated = std.path.join(folder, "date.txt")
+    if std.sys.Fs.exists(dated)? { member.date = "${text_of(dated)?.trim()}" }
+    let (seen, _) = sheets_seen(member.m, scratch, frames, 1000000000) catch { Sheetless { why } => fail Unjoined { why: why.clone() } }
+    member.seen = seen
+    let recording = std.path.join(folder, "recording")
+    if std.sys.Fs.exists(recording)? { member.located(recording)? }
+    let (patches, patch_of) = segments(member.m)
+    member.patches = patches
+    member.patch_of = patch_of
+    member
+}
+
+priv fn pushed_reals(mut out: std.bytes.Bytes, values: [f64]) { for v in values { out.push_str(" $v") } }
+
+priv fn Member.written(member: Member) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("hema take 1\nfolder ${member.folder}\nlink ${member.link}\ndate ${member.date}\nsensors ${if member.sensors { 1u64 } else { 0u64 }}\nframe ${member.frame.scale}")
+    pushed_reals(mut out, member.frame.turn)
+    pushed_reals(mut out, member.frame.shift)
+    out.push_str("\n")
+    if member.origin is .Some((lat, lon, alt)) { out.push_str("origin $lat $lon $alt\n") }
+    for (shot, at) in member.fixes { out.push_str("fix $shot ${at.x} ${at.y} ${at.z}\n") }
+    for g in member.seen {
+        out.push_str("sheet ${g.shot} ${g.sheet}")
+        for p in g.at { out.push_str(" ${p.x} ${p.y}") }
+        out.push_str("\n")
+    }
+    for p in member.patches {
+        out.push_str("patch ${p.centre.x} ${p.centre.y} ${p.centre.z}")
+        pushed_reals(mut out, p.turn)
+        out.push_str(" ${p.place.x} ${p.place.y} ${p.place.z} ${p.scale}\n")
+    }
+    out
+}
+
+priv fn reals_from(words: Vec<str>, from: u64, count: u64) -> Vec<f64> fails { Unjoined } {
+    if words.len() < from + count { fail Unjoined { why: "a file of the map is cut short" } }
+    let out: Vec<f64> = []
+    for i in from..from + count { out.push(real_of(words[i])?) }
+    out
+}
+
+priv fn stored_member(folder: str, name: str) -> Member needs { std.sys.Fs } fails { Unjoined, Unread } {
+    let home = std.path.join(folder, name)
+    let text = text_of(std.path.join(home, "take.txt"))?
+    let member = Member { name: name.clone(), link: "", folder: "", frame: Frame { scale: 1.0, turn: UPRIGHT, shift: [0.0, 0.0, 0.0] } }
+    member.m = read_model(std.path.join(home, "source"))?
+    for line in text.lines() {
+        let w = whole_words(line)
+        if w.len() < 2 { continue }
+        let rest = "${line[w[0].len() + 1..line.len()]}"
+        match w[0] {
+            "folder" => member.folder = rest,
+            "link" => member.link = rest,
+            "date" => member.date = rest,
+            "sensors" => member.sensors = w[1] == "1",
+            "frame" => {
+                let v = reals_from(w, 1, 13)?
+                member.frame.scale = v[0]
+                for i in 0..9u64 { member.frame.turn[i] = v[1 + i] }
+                for i in 0..3u64 { member.frame.shift[i] = v[10 + i] }
+            },
+            "origin" => {
+                let v = reals_from(w, 1, 3)?
+                member.origin = .Some((v[0], v[1], v[2]))
+            },
+            "fix" => {
+                let v = reals_from(w, 1, 4)?
+                member.fixes.push((v[0].to_u64(), model.V3 { x: v[1], y: v[2], z: v[3] }))
+            },
+            "sheet" => {
+                let v = reals_from(w, 1, 10)?
+                let at = [model.V2 { x: v[2], y: v[3] }, model.V2 { x: v[4], y: v[5] }, model.V2 { x: v[6], y: v[7] }, model.V2 { x: v[8], y: v[9] }]
+                member.seen.push(Glimpsed { shot: v[0].to_u64(), sheet: v[1].to_u64(), at })
+            },
+            "patch" => {
+                let v = reals_from(w, 1, 16)?
+                let turn = [0.0f64; 9]
+                for i in 0..9u64 { turn[i] = v[3 + i] }
+                member.patches.push(Patch { centre: model.V3 { x: v[0], y: v[1], z: v[2] }, turn, place: model.V3 { x: v[12], y: v[13], z: v[14] }, scale: v[15] })
+            },
+            _ => {},
+        }
+    }
+    if !member.sensors { member.m.moved_to(member.frame) }
+    let (patches, patch_of) = segments(member.m)
+    if patches.len() != member.patches.len() { fail Unjoined { why: "$home does not match its model: take it out and join it again" } }
+    member.patch_of = patch_of
+    member
+}
+
+priv fn Atlas.open(folder: str) -> Atlas needs { std.sys.Fs } fails { Unjoined, Unread, std.sys.IoError } {
+    let atlas = Atlas { folder: folder.clone() }
+    let path = std.path.join(folder, "map.txt")
+    if !std.sys.Fs.exists(path)? { return atlas }
+    for line in text_of(path)?.lines() {
+        let w = whole_words(line)
+        if w.len() < 2 { continue }
+        match w[0] {
+            "take" => atlas.members.push(stored_member(folder, "${line[5..line.len()]}")?),
+            "anchor" => atlas.anchor = "${line[7..line.len()]}",
+            "compass" => {
+                let v = reals_from(w, 1, 4)?
+                atlas.yaw = v[0]
+                atlas.shift = model.V3 { x: v[1], y: v[2], z: v[3] }
+            },
+            "home" => {
+                let v = reals_from(w, 1, 3)?
+                atlas.home = .Some((v[0], v[1], v[2]))
+            },
+            _ => {},
+        }
+    }
+    atlas
+}
+
+priv fn Atlas.save(a: Atlas) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("hema map 1\n")
+    for member in a.members { out.push_str("take ${member.name}\n") }
+    out.push_str("anchor ${a.anchor}\ncompass ${a.yaw} ${a.shift.x} ${a.shift.y} ${a.shift.z}\n")
+    if a.home is .Some((lat, lon, alt)) { out.push_str("home $lat $lon $alt\n") }
+    std.sys.Fs.write_atomic(std.path.join(a.folder, "map.txt"), out.view_of())?
+}
+
+priv fn Atlas.local(a: Atlas, member: Member, at: model.V3) -> model.V3 {
+    let .Some((lat, lon, alt)) = member.origin else { return at }
+    let (lat0, lon0, alt0) = a.home ?? (lat, lon, alt)
+    let metre = std.f64.PI / 180.0 * 6371008.8
+    at.along(model.V3 { x: (lon - lon0) * metre * (lat0 * std.f64.PI / 180.0).cos(), y: (lat - lat0) * metre, z: alt - alt0 }, 1.0)
+}
+
+priv fn byte_at(b: Vec<u8>, at: u64, size: u64) -> u64 fails { Unjoined } {
+    if at + size > b.len() { fail Unjoined { why: "a model of the map is cut short" } }
+    let out: u64 = 0
+    for k in 0..size { out = out | b[at + k].to_u64() << (8 * k).to_u32() }
+    out
+}
+
+priv fn put_real(mut b: Vec<u8>, at: u64, x: f64) {
+    let bits = std.f64.to_bits(x)
+    for k in 0..8u64 { b[at + k] = (bits >> (8 * k).to_u32() & 255).to_u8() }
+}
+
+priv fn put_pose(mut b: Vec<u8>, at: u64, turn: [f64; 9], centre: model.V3) {
+    let q = quaternion(turn)
+    let t = rotate(turn, centre).times(-1.0)
+    for k in 0..4u64 { put_real(mut b, at + 8 * k, q[k]) }
+    put_real(mut b, at + 32, t.x)
+    put_real(mut b, at + 40, t.y)
+    put_real(mut b, at + 48, t.z)
+}
+
+priv fn Member.published(member: Member, atlas: str) needs { std.sys.Fs } fails { Unjoined, std.sys.IoError } {
+    let home = std.path.join(atlas, member.name)
+    let source = std.path.join(home, "source")
+    let model_folder = std.path.join(home, "model")
+    std.sys.Fs.make_dir_all(model_folder)?
+    let order: Map<str, u64> = Map.new()
+    for k in 0..member.m.shots.len() { order.insert(member.m.shots[k].name.clone(), k) }
+    let images = std.sys.Fs.read(std.path.join(source, "images.bin"))?
+    let frames = std.sys.Fs.read(std.path.join(source, "frames.bin"))?
+    let points = std.sys.Fs.read(std.path.join(source, "points3D.bin"))?
+    let poses: Map<u64, (model.V3, u64)> = Map.new()
+    let placed: Vec<([f64; 9], model.V3)> = Vec.filled(member.m.shots.len(), (UPRIGHT, model.V3 { x: 0.0, y: 0.0, z: 0.0 }))
+    for k in 0..member.m.shots.len() {
+        let (centre, turn) = blended(member.patches, member.patch_of, k, model.V3.of(member.m.shots[k].centre()))
+        placed[k] = (product(member.m.shots[k].turn, flipped(turn)), centre)
+    }
+    let owner: Map<u64, u64> = Map.new()
+    let at: u64 = 8
+    for _ in 0..byte_at(images, 0, 8)? {
+        let id = byte_at(images, at, 4)?
+        let pose = at + 4
+        at += 64
+        let name = std.bytes.Bytes.new()
+        while byte_at(images, at, 1)? != 0 {
+            name.push_byte(images[at])
+            at += 1
+        }
+        let name = name.to_str() ?? ""
+        let .Some(k) = order.lookup(name) else { fail Unjoined { why: "$name is in images.bin only" } }
+        put_pose(mut images, pose, placed[k].0, placed[k].1)
+        owner.insert(id, k)
+        let marks = byte_at(images, at + 1, 8)?
+        at += 9 + 24 * marks
+    }
+    at = 8
+    for _ in 0..byte_at(frames, 0, 8)? {
+        let parts = byte_at(frames, at + 64, 4)?
+        if parts != 1 { fail Unjoined { why: "a rig of several cameras is not read" } }
+        if owner.lookup(byte_at(frames, at + 76, 8)?) is .Some(k) { put_pose(mut frames, at + 8, placed[k].0, placed[k].1) }
+        at += 68 + 16 * parts
+    }
+    at = 8
+    for _ in 0..byte_at(points, 0, 8)? {
+        let x = model.V3 { x: std.f64.from_bits(byte_at(points, at + 8, 8)?), y: std.f64.from_bits(byte_at(points, at + 16, 8)?), z: std.f64.from_bits(byte_at(points, at + 24, 8)?) }
+        let length = byte_at(points, at + 43, 8)?
+        let shot = if length > 0 { owner.lookup(byte_at(points, at + 51, 4)?) ?? 0 } else { 0 }
+        let local = if member.sensors { x } else { member.frame.place(x) }
+        let y = blended(member.patches, member.patch_of, shot, local).0
+        put_real(mut points, at + 8, y.x)
+        put_real(mut points, at + 16, y.y)
+        put_real(mut points, at + 24, y.z)
+        at += 51 + 8 * length
+    }
+    for name in ["cameras.bin", "rigs.bin"] {
+        let bytes = std.sys.Fs.read(std.path.join(source, name))?
+        std.sys.Fs.write_atomic(std.path.join(model_folder, name), bytes.view_of())?
+    }
+    std.sys.Fs.write_atomic(std.path.join(model_folder, "images.bin"), images.view_of())?
+    std.sys.Fs.write_atomic(std.path.join(model_folder, "frames.bin"), frames.view_of())?
+    std.sys.Fs.write_atomic(std.path.join(model_folder, "points3D.bin"), points.view_of())?
+    std.sys.Fs.write_atomic(std.path.join(home, "take.txt"), member.written().view_of())?
+}
+
+priv fn Atlas.stored(a: Atlas, member: Member) needs { std.sys.Fs, std.sys.Process } fails { Unjoined, std.sys.IoError } {
+    let home = std.path.join(a.folder, member.name)
+    let source = std.path.join(home, "source")
+    std.sys.Fs.make_dir_all(source)?
+    for name in ["cameras.bin", "rigs.bin", "images.bin", "frames.bin", "points3D.bin"] {
+        let from = std.path.join(std.path.join(member.folder, "metres"), name)
+        if !std.sys.Fs.exists(from)? { fail Unjoined { why: "$from is not there: a take needs the binary model of COLMAP" } }
+        let bytes = std.sys.Fs.read(from)?
+        std.sys.Fs.write_atomic(std.path.join(source, name), bytes.view_of())?
+    }
+    let _ = ran("ln", ["-sfn", std.path.join(member.folder, "frames"), std.path.join(home, "frames")])?
+}
+
+priv struct Picture { member: u64, shot: u64, name: str }
+
+priv struct Lightbox { dark: Darkroom, pictures: Vec<Picture> = [], numbers: Map<str, u64>, extracted: Set<u64> }
+
+priv fn Lightbox.of(mut box: Lightbox, atlas: Atlas, member: u64, shot: u64) -> u64 {
+    let name = "${atlas.members[member].link}/${atlas.members[member].m.shots[shot].name}"
+    if box.numbers.lookup(name) is .Some(at) { return at }
+    let at = box.pictures.len()
+    box.numbers.insert(name.clone(), at)
+    box.pictures.push(Picture { member, shot, name })
+    at
+}
+
+priv fn Lightbox.matched(mut box: Lightbox, atlas: Atlas, pairs: [(u64, u64)]) needs { std.sys.Fs, std.sys.Process } fails { Unmatched, std.sys.IoError } {
+    let wanted: Vec<Vec<str>> = [[] for _ in 0..atlas.members.len()]
+    for (a, b) in pairs {
+        for i in [a, b] {
+            if box.extracted.insert(i) { wanted[box.pictures[i].member].push(atlas.members[box.pictures[i].member].m.shots[box.pictures[i].shot].name.clone()) }
+        }
+    }
+    for k in 0..atlas.members.len() {
+        if wanted[k].is_empty() { continue }
+        let member = atlas.members[k]
+        box.dark.features(member.link, wanted[k].view_of(), member.m.optics[0])?
+    }
+    box.dark.matching([(box.pictures[a].name.clone(), box.pictures[b].name.clone()) for (a, b) in pairs].view_of())?
+}
+
+priv fn within_pairs(mut box: Lightbox, atlas: Atlas, member: u64, chosen: Vec<u64>, mut pairs: Vec<(u64, u64)>) {
+    for i in 0..chosen.len() {
+        for j in i + 1..std.num.min(i + 1 + WITHIN, chosen.len()) { pairs.push((box.of(atlas, member, chosen[i]), box.of(atlas, member, chosen[j]))) }
+    }
+}
+
+priv fn coarse_pairs(mut box: Lightbox, atlas: Atlas, new: u64) -> Vec<(u64, u64)> {
+    let spacing = COARSE_SPACING
+    loop {
+        let pairs: Vec<(u64, u64)> = []
+        let fresh = atlas.members[new]
+        let mine = keys(fresh.m, spacing)
+        let cross: u64 = 0
+        for k in 0..atlas.members.len() {
+            if k == new { continue }
+            let other = atlas.members[k]
+            let theirs = keys(other.m, spacing)
+            within_pairs(mut box, atlas, k, theirs.clone(), mut pairs)
+            for a in mine {
+                for b in theirs {
+                    if nearest_fix(atlas, fresh, a) is .Some(p) && nearest_fix(atlas, other, b) is .Some(q) && p.along(q, -1.0).size() > NEAR_GPS { continue }
+                    pairs.push((box.of(atlas, new, a), box.of(atlas, k, b)))
+                    cross += 1
+                }
+            }
+        }
+        within_pairs(mut box, atlas, new, mine.clone(), mut pairs)
+        if cross <= MOST_PAIRS || spacing > 16.0 { return pairs }
+        spacing *= 1.3
+    }
+}
+
+priv fn nearest_fix(atlas: Atlas, member: Member, shot: u64) -> Option<model.V3> {
+    if member.fixes.is_empty() { return .None }
+    let best = member.fixes[0]
+    for (k, at) in member.fixes { if std.num.max(k, shot) - std.num.min(k, shot) < std.num.max(best.0, shot) - std.num.min(best.0, shot) { best = (k, at) } }
+    .Some(atlas.local(member, best.1))
+}
+
+priv fn fine_pairs(mut box: Lightbox, atlas: Atlas, new: u64) -> Vec<(u64, u64)> {
+    let pairs: Vec<(u64, u64)> = []
+    let fresh = atlas.members[new]
+    let mine = keys(fresh.m, FINE_SPACING)
+    let used: Vec<u64> = []
+    for k in 0..atlas.members.len() {
+        if k == new { continue }
+        let other = atlas.members[k]
+        let theirs = keys(other.m, FINE_SPACING)
+        let views = [other.gaze(b) for b in theirs]
+        let reached: Set<u64> = Set.new()
+        for a in mine {
+            let (spot, way) = fresh.gaze(a)
+            let near: Vec<(f64, u64)> = []
+            for i in 0..theirs.len() {
+                let (there, facing) = views[i]
+                let away = spot.along(there, -1.0).size()
+                if away < NEAR_VIEW && facing.dot(way) > 0.0 { near.push((away - facing.dot(way), theirs[i])) }
+            }
+            near.sort_by({ (x: (f64, u64), y: (f64, u64)) -> Ordering => if x.0 < y.0 { Ordering.Less } else if x.0 > y.0 { Ordering.Greater } else { x.1.cmp(y.1) } })
+            for i in 0..std.num.min(PARTNERS, near.len()) {
+                pairs.push((box.of(atlas, new, a), box.of(atlas, k, near[i].1)))
+                reached.insert(near[i].1)
+                if !used.contains(a) { used.push(a) }
+            }
+        }
+        within_pairs(mut box, atlas, k, [b for b in theirs if reached.contains(b)], mut pairs)
+    }
+    used.sort()
+    within_pairs(mut box, atlas, new, used, mut pairs)
+    pairs
+}
+
+priv fn on_paper(member: Member, shot: u64, p: model.V2, starts: Vec<u64>) -> bool {
+    let k = starts[shot]
+    while k < member.seen.len() && member.seen[k].shot == shot {
+        let q = member.seen[k].at
+        let middle = q[0].plus(q[1]).plus(q[2]).plus(q[3]).times(0.25)
+        let inside = true
+        for c in 0..4u64 {
+            let a = middle.along(q[c].less(middle), PAPER)
+            let b = middle.along(q[(c + 1) % 4].less(middle), PAPER)
+            let side = b.less(a)
+            let to = p.less(a)
+            if side.x * to.y - side.y * to.x < 0.0 { inside = false }
+        }
+        if inside { return true }
+        k += 1
+    }
+    false
+}
+
+priv fn first_seen(member: Member) -> Vec<u64> {
+    let starts: Vec<u64> = Vec.filled(member.m.shots.len(), member.seen.len())
+    for i in 0..member.seen.len() {
+        let shot = member.seen[member.seen.len() - 1 - i].shot
+        starts[shot] = member.seen.len() - 1 - i
+    }
+    starts
+}
+
+priv fn top(mut parents: Vec<u64>, at: u64) -> u64 {
+    let i = at
+    while parents[i] != i {
+        parents[i] = parents[parents[i]]
+        i = parents[i]
+    }
+    i
+}
+
+priv struct Strands { starts: Vec<u64>, pictures: Vec<u64>, spots: Vec<model.V2>, nodes: Vec<u64> }
+
+priv fn strands(box: Lightbox, atlas: Atlas, found: Vec<Matched>, points: Vec<Vec<model.V2>>, own: bool) -> Strands {
+    let base: Vec<u64> = [0]
+    for i in 0..points.len() { base.push(base[i] + points[i].len()) }
+    let parents = [i for i in 0..base[points.len()]]
+    let seen_starts = [first_seen(member) for member in atlas.members]
+    let papered: Vec<bool> = Vec.filled(base[points.len()], false)
+    for i in 0..points.len() {
+        let picture = box.pictures[i]
+        for k in 0..points[i].len() { papered[base[i] + k] = on_paper(atlas.members[picture.member], picture.shot, points[i][k], seen_starts[picture.member]) }
+    }
+    let touched: Vec<bool> = Vec.filled(base[points.len()], false)
+    for match_ in found {
+        let same = box.pictures[match_.one].member == box.pictures[match_.two].member
+        if own && !same { continue }
+        for c in match_.pairs {
+            if c.one >= points[match_.one].len() || c.two >= points[match_.two].len() { continue }
+            let (a, b) = (base[match_.one] + c.one, base[match_.two] + c.two)
+            if !own && (papered[a] || papered[b]) { continue }
+            touched[a] = true
+            touched[b] = true
+            let (x, y) = (top(mut parents, a), top(mut parents, b))
+            if x != y { parents[std.num.max(x, y)] = std.num.min(x, y) }
+        }
+    }
+    let groups: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..base[points.len()] {
+        if !touched[i] { continue }
+        let head = top(mut parents, i)
+        if groups.lookup(head) is .None { groups.insert(head, []) }
+        let group = groups.lookup(head) ?? []
+        group.push(i)
+        groups.insert(head, move group)
+    }
+    let out = Strands { starts: [0], pictures: [], spots: [], nodes: [] }
+    let heads = [k.clone() for k in groups.keys_view()]
+    for head in heads {
+        let group = groups.lookup(head) ?? []
+        if group.len() < 2 { continue }
+        let images: Vec<u64> = []
+        let takes: Set<u64> = Set.new()
+        let clean = true
+        for node in group {
+            let low: u64 = 0
+            let high = points.len()
+            while high - low > 1 {
+                let middle = (low + high) / 2
+                if base[middle] <= node { low = middle } else { high = middle }
+            }
+            if images.contains(low) { clean = false }
+            images.push(low)
+            takes.insert(box.pictures[low].member)
+        }
+        if !clean || !own && takes.len() < 2 { continue }
+        for k in 0..group.len() {
+            out.pictures.push(images[k])
+            out.spots.push(points[images[k]][group[k] - base[images[k]]])
+            out.nodes.push(group[k])
+        }
+        out.starts.push(out.pictures.len())
+    }
+    out
+}
+
+priv fn local_points(box: Lightbox, atlas: Atlas, s: Strands) -> Vec<(u64, model.V3)> {
+    let out: Vec<(u64, model.V3)> = []
+    for j in 0..s.starts.len() - 1 {
+        let rays: Vec<(model.V3, model.V3)> = []
+        for i in s.starts[j]..s.starts[j + 1] {
+            let picture = box.pictures[s.pictures[i]]
+            let member = atlas.members[picture.member]
+            rays.push((model.V3.of(member.m.shots[picture.shot].centre()), member.m.ray(picture.shot, s.spots[i])))
+        }
+        let widest = 1.0
+        for a in rays { for b in rays { widest = std.f64.min(widest, a.1.dot(b.1)) } }
+        if widest > 0.99985 { continue }
+        let .Some(x) = crossed(rays.view_of()) else { continue }
+        let sound = true
+        for i in s.starts[j]..s.starts[j + 1] {
+            let picture = box.pictures[s.pictures[i]]
+            let member = atlas.members[picture.member]
+            let .Some(p) = member.m.pixel(picture.shot, x) else { sound = false; break }
+            if p.less(s.spots[i]).dot(p.less(s.spots[i])) > 36.0 { sound = false; break }
+        }
+        if !sound { continue }
+        out.push((j, x))
+    }
+    out
+}
+
+priv fn fitted_turn(from: [model.V3], to: [model.V3], chosen: [u64]) -> (f64, f64, model.V3) {
+    let n = chosen.len.to_f64()
+    let a = model.V3 { x: 0.0, y: 0.0, z: 0.0 }
+    let b = model.V3 { x: 0.0, y: 0.0, z: 0.0 }
+    for i in chosen {
+        a = a.along(from[i], 1.0 / n)
+        b = b.along(to[i], 1.0 / n)
+    }
+    let (s, c, len) = (0.0f64, 0.0f64, 0.0f64)
+    for i in chosen {
+        let p = from[i].along(a, -1.0)
+        let q = to[i].along(b, -1.0)
+        s += p.x * q.y - p.y * q.x
+        c += p.x * q.x + p.y * q.y
+        len += p.dot(p)
+    }
+    let yaw = std.f64.atan2(s, c)
+    let turn = spin_of(model.V3 { x: 0.0, y: 0.0, z: yaw })
+    let along = 0.0
+    for i in chosen { along += rotate(turn, from[i].along(a, -1.0)).dot(to[i].along(b, -1.0)) }
+    let scale = if len > 1.0e-9 { along / len } else { 1.0 }
+    (scale, yaw, b.along(rotate(turn, a), -scale))
+}
+
+priv fn agreed(from: [model.V3], to: [model.V3]) -> (f64, f64, model.V3, u64) {
+    let none = (1.0f64, 0.0f64, model.V3 { x: 0.0, y: 0.0, z: 0.0 }, 0u64)
+    if from.len < 3 { return none }
+    let dice = std.rand.seeded(7)
+    let best: Vec<u64> = []
+    for _ in 0..4000 {
+        let a = dice.below(from.len)
+        let b = dice.below(from.len)
+        if from[a].along(from[b], -1.0).size() < 0.5 { continue }
+        let (scale, yaw, shift) = fitted_turn(from, to, [a, b])
+        if !(scale > 0.9 && scale < 1.1) { continue }
+        let turn = spin_of(model.V3 { x: 0.0, y: 0.0, z: yaw })
+        let inside: Vec<u64> = []
+        for i in 0..from.len { if rotate(turn, from[i]).times(scale).along(shift, 1.0).along(to[i], -1.0).size() < 0.35 { inside.push(i) } }
+        if inside.len() > best.len() { best = inside }
+    }
+    if best.len() < 3 { return none }
+    for _ in 0..3 {
+        let (scale, yaw, shift) = fitted_turn(from, to, best.view_of())
+        let turn = spin_of(model.V3 { x: 0.0, y: 0.0, z: yaw })
+        let inside: Vec<u64> = []
+        for i in 0..from.len { if rotate(turn, from[i]).times(scale).along(shift, 1.0).along(to[i], -1.0).size() < 0.25 { inside.push(i) } }
+        if inside.len() < 3 { break }
+        best = inside
+    }
+    let (scale, yaw, shift) = fitted_turn(from, to, best.view_of())
+    (scale, yaw, shift, best.len())
+}
+
+priv fn Atlas.guess(mut a: Atlas, box: Lightbox, found: Vec<Matched>, points: Vec<Vec<model.V2>>, new: u64) -> u64 needs { std.sys.Stdio } {
+    let own = strands(box, a, found, points, true)
+    let base: Vec<u64> = [0]
+    for i in 0..points.len() { base.push(base[i] + points[i].len()) }
+    let lifted: Map<u64, model.V3> = Map.new()
+    for (j, x) in local_points(box, a, own) {
+        for i in own.starts[j]..own.starts[j + 1] { lifted.insert(own.nodes[i], x) }
+    }
+    let from: Vec<model.V3> = []
+    let to: Vec<model.V3> = []
+    for match_ in found {
+        let one = box.pictures[match_.one]
+        let two = box.pictures[match_.two]
+        if one.member == two.member || one.member != new && two.member != new { continue }
+        for c in match_.pairs {
+            if c.one >= points[match_.one].len() || c.two >= points[match_.two].len() { continue }
+            let (mine, theirs) = if one.member == new { (base[match_.one] + c.one, base[match_.two] + c.two) } else { (base[match_.two] + c.two, base[match_.one] + c.one) }
+            let other = if one.member == new { two } else { one }
+            if lifted.lookup(mine) is .Some(x) && lifted.lookup(theirs) is .Some(y) {
+                let member = a.members[other.member]
+                from.push(x)
+                to.push(blended(member.patches, member.patch_of, other.shot, y).0)
+            }
+        }
+    }
+    let (scale, yaw, shift, agreeing_) = agreed(from.view_of(), to.view_of())
+    if agreeing_ >= LEAST_AGREEING {
+        let turn = spin_of(model.V3 { x: 0.0, y: 0.0, z: yaw })
+        for p in 0..a.members[new].patches.len() {
+            let c = a.members[new].patches[p].centre
+            a.members[new].patches[p] = Patch { centre: c, turn, place: rotate(turn, c).times(scale).along(shift, 1.0), scale }
+        }
+    }
+    let _ = print("${from.len()} points both saw, $agreeing_ agree on where the new take goes\n")
+    agreeing_
+}
+
+priv struct Cluster { sheet: u64, centre: model.V3, takes: Vec<(u64, u64)> }
+
+priv fn clustered(a: Atlas, places_of: Vec<Vec<Laid>>) -> Vec<Cluster> {
+    let out: Vec<Cluster> = []
+    for k in 0..a.members.len() {
+        for p in 0..places_of[k].len() {
+            let laid = places_of[k][p]
+            let middle = a.members[k].in_map(laid.square, laid.views[laid.views.len() / 2].shot)
+            let at: u64 = 0
+            while at < out.len() && !(out[at].sheet == laid.sheet && out[at].centre.along(middle, -1.0).size() < SAME_SHEET) { at += 1 }
+            if at == out.len() { out.push(Cluster { sheet: laid.sheet, centre: middle, takes: [] }) }
+            out[at].takes.push((k, p))
+        }
+    }
+    out
+}
+
+priv fn Atlas.stitched(a: Atlas, box: Lightbox, tracks: Strands, places_of: Vec<Vec<Laid>>) -> (Stitch, Vec<Cluster>) {
+    let s = Stitch { strips: [], points: [], starts: tracks.starts.clone(), glances: [], focal: a.members[0].m.optics[0].fx }
+    for member in a.members {
+        let eyes = [Eye { turn: shot.turn, centre: model.V3.of(shot.centre()) } for shot in member.m.shots]
+        let fixes: Vec<(u64, model.V3)> = []
+        for (shot, at) in member.fixes { fixes.push((shot, a.local(member, at))) }
+        s.strips.push(Strip { eyes, patch_of: member.patch_of.clone(), patches: member.patches.clone(), sensors: member.sensors, fixes: move fixes })
+    }
+    for k in 0..a.members.len() { if a.members[k].name == a.anchor { s.anchor = k } }
+    s.held = [s.strips[s.anchor].patches[0]]
+    for i in 0..tracks.pictures.len() {
+        let picture = box.pictures[tracks.pictures[i]]
+        let lens = a.members[picture.member].m.optics[a.members[picture.member].m.shots[picture.shot].optics]
+        let p = lens.straight(tracks.spots[i])
+        s.glances.push(Glance { strip: picture.member.to_u32(), eye: picture.shot.to_u32(), u: p.x, v: p.y })
+    }
+    let clusters = clustered(a, places_of)
+    for board in 0..clusters.len() {
+        let c = clusters[board]
+        let (k, p) = c.takes[0]
+        let square = places_of[k][p].square
+        let turn = blended(a.members[k].patches, a.members[k].patch_of, places_of[k][p].views[0].shot, square.centre).1
+        let right = rotate(turn, square.right)
+        let up = rotate(turn, square.up)
+        let out = right.cross(up)
+        s.boards.push(Tile { turn: [right.x, up.x, out.x, right.y, up.y, out.y, right.z, up.z, out.z], centre: c.centre })
+        for (member, place) in c.takes {
+            let lens = a.members[member].m.optics[0]
+            for g in places_of[member][place].views {
+                for corner in 0..4u64 {
+                    let p = lens.straight(g.at[corner])
+                    s.stamps.push(Stamp { strip: member.to_u32(), eye: g.shot.to_u32(), board: board.to_u32(), corner: corner.to_u32(), u: p.x, v: p.y })
+                }
+            }
+        }
+    }
+    let (yaw, shift) = guessed_compass(s)
+    s.yaw = if a.home is .None { yaw } else { a.yaw }
+    s.shift = if a.home is .None { shift } else { a.shift }
+    (s, clusters)
+}
+
+priv fn guessed_compass(s: Stitch) -> (f64, model.V3) {
+    let from: Vec<model.V3> = []
+    let to: Vec<model.V3> = []
+    for i in 0..s.strips.len() {
+        for (eye, at) in s.strips[i].fixes {
+            from.push(at)
+            to.push(s.eye_patch(i, eye).put(s.strips[i].eyes[eye].centre))
+        }
+    }
+    if from.len() < 3 { return (0.0, model.V3 { x: 0.0, y: 0.0, z: 0.0 }) }
+    let all = [i for i in 0..from.len()]
+    let (_, yaw, _) = fitted_turn(from.view_of(), to.view_of(), all.view_of())
+    let turn = spin_of(model.V3 { x: 0.0, y: 0.0, z: yaw })
+    let shift = model.V3 { x: 0.0, y: 0.0, z: 0.0 }
+    for i in 0..from.len() { shift = shift.along(to[i].along(rotate(turn, from[i]), -1.0), 1.0 / from.len().to_f64()) }
+    (yaw, shift)
+}
+
+priv fn middle_of(mut values: Vec<f64>) -> f64 {
+    if values.is_empty() { return 1.0e9 }
+    values.sort_by({ (a: f64, b: f64) -> Ordering => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } })
+    values[values.len() / 2]
+}
+
+priv fn take_fit(s: Stitch, new: u64) -> (u64, f64, u64, f64, f64, f64) {
+    let pixels: Vec<f64> = []
+    let gaps: Vec<f64> = []
+    let flats: Vec<f64> = []
+    let highs: Vec<f64> = []
+    for j in 0..s.points.len() {
+        let mine: Vec<(model.V3, model.V3)> = []
+        let theirs: Vec<(model.V3, model.V3)> = []
+        let near: Vec<f64> = []
+        for i in s.starts[j]..s.starts[j + 1] {
+            let e = s.miss_of(i, s.points[j])
+            if e > INSIDE { continue }
+            let g = s.glances[i]
+            let ray = s.ray(g.strip.to_u64(), g.eye.to_u64(), g.u, g.v)
+            if g.strip.to_u64() == new {
+                mine.push(ray)
+                near.push(e)
+            } else { theirs.push(ray) }
+        }
+        if mine.is_empty() || theirs.is_empty() { continue }
+        for e in near { pixels.push(e) }
+        if mine.len() < 2 || theirs.len() < 2 { continue }
+        if spread_of(mine) < 0.99985 && spread_of(theirs) < 0.99985 && crossed(mine.view_of()) is .Some(p) && crossed(theirs.view_of()) is .Some(q) {
+            let d = p.along(q, -1.0)
+            gaps.push(d.size())
+            flats.push(std.f64.hypot(d.x, d.y))
+            highs.push(d.z.abs())
+        }
+    }
+    let (seen, shared) = (pixels.len(), gaps.len())
+    (seen, middle_of(mut pixels), shared, middle_of(mut gaps), middle_of(mut flats), middle_of(mut highs))
+}
+
+priv fn spread_of(rays: Vec<(model.V3, model.V3)>) -> f64 {
+    let widest = 1.0
+    for a in rays { for b in rays { widest = std.f64.min(widest, a.1.dot(b.1)) } }
+    widest
+}
+
+priv fn Atlas.settle(mut a: Atlas, box: Lightbox, found: Vec<Matched>, points: Vec<Vec<model.V2>>, new: u64) -> Outcome {
+    let tracks = strands(box, a, found, points, false)
+    let places_of = [member.places() for member in a.members]
+    let (s, clusters) = a.stitched(box, tracks, places_of)
+    s.raise()
+    for wide in [60.0f64, 30.0, 15.0, 8.0, 5.0] {
+        s.settle(wide, 8)
+        if wide > 10.0 { s.raise() }
+    }
+    let (seen, pixels, shared, gap, flat, high) = take_fit(s, new)
+    let moved: Vec<str> = []
+    for c in clusters {
+        for d in clusters {
+            if c.sheet != d.sheet || !c.takes.any({ t => t.0 == new }) || d.takes.any({ t => t.0 == new }) { continue }
+            let away = c.centre.along(d.centre, -1.0).size()
+            moved.push("sheet ${c.sheet} is ${std.text.fmt_f64_fixed(away, 2)} m from where ${a.members[d.takes[0].0].name} saw it: taken as another sheet")
+        }
+    }
+    for k in 0..a.members.len() { a.members[k].patches = s.strips[k].patches.clone() }
+    a.yaw = s.yaw
+    a.shift = s.shift
+    Outcome { seen, pixels, shared, gap, flat, high, moved: move moved }
+}
+
+priv fn Atlas.weigh_in(mut a: Atlas, new: u64) -> Outcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Unjoined, Unmatched, std.sys.IoError } {
+    let dark = Darkroom { folder: std.path.join(a.folder, "match"), colmap: std.sys.Env.var("HEMA_COLMAP") ?? "colmap", models: std.sys.Env.var("HEMA_MODELS") ?? "" }
+    dark.open()?
+    for member in a.members {
+        let _ = ran("ln", ["-sfn", std.path.join(member.folder, "frames"), std.path.join(std.path.join(dark.folder, "img"), member.link)])?
+    }
+    let box = Lightbox { dark: move dark, numbers: Map.new(), extracted: Set.new() }
+    let start = std.perf.now_ns()
+    let first = coarse_pairs(mut box, a, new)
+    let _ = print("matching ${first.len()} pairs of pictures\n")
+    box.matched(a, first.view_of())?
+    let points: Vec<Vec<model.V2>> = [[] for _ in 0..box.pictures.len()]
+    box.dark.keypoints(box.numbers, mut points)?
+    let found = box.dark.found(box.numbers)?
+    let agreeing_ = a.guess(box, found, points, new)
+    if agreeing_ < LEAST_AGREEING { fail Unjoined { why: "${a.members[new].name} is left out: only $agreeing_ points agree on where it goes and it needs $LEAST_AGREEING. It does not overlap the map enough, or the pictures do not match" } }
+    let _ = print("first guess in ${seconds(std.perf.now_ns() - start)} s\n")
+    let outcome: Option<Outcome> = .None
+    for round in 0..2u64 {
+        let fine = fine_pairs(mut box, a, new)
+        let _ = print("matching ${fine.len()} pairs where they overlap\n")
+        box.matched(a, fine.view_of())?
+        let points: Vec<Vec<model.V2>> = [[] for _ in 0..box.pictures.len()]
+        box.dark.keypoints(box.numbers, mut points)?
+        let found = box.dark.found(box.numbers)?
+        let _ = print("pictures matched by ${seconds(std.perf.now_ns() - start)} s\n")
+        let solving = std.perf.now_ns()
+        outcome = .Some(a.settle(box, found, points, new))
+        let _ = print("round ${round + 1} adjusted in ${seconds(std.perf.now_ns() - solving)} s\n")
+    }
+    let .Some(outcome) = outcome else { fail Unjoined { why: "nothing was adjusted" } }
+    outcome
+}
+
+priv fn base_name(folder: str) -> str {
+    let trimmed = folder
+    while trimmed.ends_with("/") && trimmed.len() > 1 { trimmed = "${trimmed[0..trimmed.len() - 1]}" }
+    "${std.path.file_name(trimmed) ?? trimmed}"
+}
+
+priv fn Atlas.add(mut a: Atlas, folder: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Unjoined, Unread, Unmatched, std.sys.IoError } {
+    let full = ran("realpath", [folder.clone()])?
+    let name = base_name(full)
+    if name.contains(" ") || name == "match" { fail Unjoined { why: "$name: the folder of a take cannot have spaces in its name or be called match" } }
+    let at: u64 = 0
+    while at < a.members.len() && a.members[at].name != name { at += 1 }
+    if at < a.members.len() { let _ = a.members.remove(at) catch { std.NotFound { .. } => fail Unjoined { why: "$name is listed twice" } } }
+    let serial: u64 = 1
+    while std.sys.Fs.exists(std.path.join(std.path.join(a.folder, "match"), std.path.join("img", "$name.$serial")))? { serial += 1 }
+    let scratch = std.path.join(a.folder, "match")
+    std.sys.Fs.make_dir_all(scratch)?
+    let member = loaded_take(full, name, "$name.$serial", scratch)?
+    if a.home is .None && member.origin is .Some(o) && a.members.is_empty() { a.home = .Some(o) }
+    a.members.push(move member)
+    let new = a.members.len() - 1
+    let said = ""
+    if a.members.len() == 1 {
+        a.anchor = name.clone()
+        said.push("$name starts the map\n")
+    } else {
+        if a.anchor == name { a.anchor = a.members[0].name.clone() }
+        if a.members[new].sensors && !a.members.any({ x => x.sensors && x.name != name }) { a.anchor = name.clone() }
+        let outcome = a.weigh_in(new)?
+        for line in outcome.moved { said.push("$line\n") }
+        let figures = "${outcome.seen} sightings of points both saw, ${std.text.fmt_f64_fixed(outcome.pixels, 2)} px at the median; ${outcome.shared} points placed by each on its own, ${std.text.fmt_f64_fixed(outcome.gap * 100.0, 1)} cm apart at the median (${std.text.fmt_f64_fixed(outcome.flat * 100.0, 1)} across the ground, ${std.text.fmt_f64_fixed(outcome.high * 100.0, 1)} up)"
+        if outcome.seen < LEAST_SEEN || outcome.shared < LEAST_SHARED || outcome.gap > WIDEST_GAP {
+            fail Unjoined { why: "$name does not fit and is left out: $figures. It needs $LEAST_SEEN sightings, $LEAST_SHARED points and less than ${(WIDEST_GAP * 100.0).to_u64()} cm" }
+        }
+        said.push("$name fits: $figures\n")
+    }
+    a.stored(a.members[new])?
+    for member in a.members {
+        member.published(a.folder)?
+        said.push("  ${member.name}  ${member.date}  ${if member.sensors { "sensors" } else { "no sensors" }}  hema cloud ${std.path.join(a.folder, member.name)}/model ${std.path.join(a.folder, member.name)}/frames ${member.name}.ply\n")
+    }
+    a.save()?
+    said
+}
+
+fn join(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if args.len < 2 { std.sys.Stdio.eprintln(HOW_TO_JOIN); return 2 }
+    let code: u8 = 0
+    for i in 1..args.len {
+        try {
+            std.sys.Fs.make_dir_all(args[0])?
+            let atlas = Atlas.open(args[0])?
+            let said = atlas.add(args[i])?
+            std.sys.Stdio.write_out(std.bytes.of_str(said).view_of())?
+        } catch {
+            Unjoined { why } => { std.sys.Stdio.eprintln(why); code = 1 },
+            Unread { why } => { std.sys.Stdio.eprintln(why); code = 1 },
+            Unmatched { why } => { std.sys.Stdio.eprintln(why); code = 1 },
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot go on with $path"); code = 1 },
+        }
+    }
+    code
+}
+
+fn unjoin(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.len != 2 { std.sys.Stdio.eprintln(HOW_TO_UNJOIN); return 2 }
+    try {
+        let atlas = Atlas.open(args[0])?
+        let at: u64 = 0
+        while at < atlas.members.len() && atlas.members[at].name != args[1] { at += 1 }
+        if at == atlas.members.len() { std.sys.Stdio.eprintln("${args[1]} is not in ${args[0]}"); return 1 }
+        let member = atlas.members.remove(at) catch { std.NotFound { .. } => return 1 }
+        std.sys.Fs.remove_tree(std.path.join(atlas.folder, member.name))?
+        let link = std.path.join(std.path.join(atlas.folder, "match"), std.path.join("img", member.link))
+        if std.sys.Fs.exists(link)? { let _ = ran("rm", ["-f", link])? }
+        if atlas.anchor == member.name && !atlas.members.is_empty() { atlas.anchor = atlas.members[0].name.clone() }
+        atlas.save()?
+        print("${member.name} is out of ${args[0]}\n")
+    } catch {
+        Unjoined { why } => { std.sys.Stdio.eprintln(why); 1 },
+        Unread { why } => { std.sys.Stdio.eprintln(why); 1 },
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot go on with $path"); 1 },
+    }
+}

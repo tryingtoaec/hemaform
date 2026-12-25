@@ -1,0 +1,118 @@
+namespace cli
+
+priv const STRONG: u64 = 15
+
+struct Unmatched { why: str }
+
+struct Darkroom { folder: str, colmap: str, models: str }
+
+@derive(Copy)
+struct Couple { one: u64, two: u64 }
+
+struct Matched { one: u64, two: u64, pairs: Vec<Couple> }
+
+fn Darkroom.run(d: Darkroom, program: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Process } fails { Unmatched, std.sys.IoError } {
+    let cmd = std.sys.command(program.clone())
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    std.sys.in_dir(mut cmd, d.folder.clone())
+    let ran = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Unmatched { why: "$program would not start: joining takes needs COLMAP and sqlite3" } }
+    let said = std.bytes.Bytes.new()
+    said.push_str(ran.stderr)
+    if program == d.colmap { said.push_str(ran.stdout) }
+    append(std.path.join(d.folder, "colmap.log"), mut said)?
+    if !(ran.status is .Code { code: 0 }) { fail Unmatched { why: "${std.path.file_name(program) ?? program} ${args[0]} failed, ${std.path.join(d.folder, "colmap.log")} says why" } }
+    ran.stdout.clone()
+}
+
+fn Darkroom.asked(d: Darkroom, query: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Unmatched, std.sys.IoError } {
+    d.run("sqlite3", ["-separator", "\t", "pictures.db", query.clone()])?
+}
+
+fn Darkroom.open(d: Darkroom) needs { std.sys.Fs, std.sys.Process } fails { Unmatched, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(d.folder, "img"))?
+    if !std.sys.Fs.exists(std.path.join(d.folder, "pictures.db"))? {
+        let _ = d.run(d.colmap, ["database_creator", "--database_path", "pictures.db"])?
+    }
+}
+
+fn Darkroom.features(d: Darkroom, link: str, names: [str], lens: Optics) needs { std.sys.Fs, std.sys.Process } fails { Unmatched, std.sys.IoError } {
+    let list = std.bytes.Bytes.new()
+    for n in names { list.push_str("$link/$n\n") }
+    std.sys.Fs.write_atomic(std.path.join(d.folder, "list.txt"), list.view_of())?
+    let words: Vec<str> = ["feature_extractor", "--database_path", "pictures.db", "--image_path", "img", "--image_list_path", "list.txt",
+        "--ImageReader.single_camera", "1", "--ImageReader.camera_model", "RADIAL", "--ImageReader.camera_params", "${lens.fx},${lens.cx},${lens.cy},${lens.bend[0]},${lens.bend[1]}",
+        "--FeatureExtraction.type", "ALIKED_N16ROT", "--FeatureExtraction.max_image_size", "1600", "--FeatureExtraction.num_threads", "1",
+        "--AlikedExtraction.max_num_features", "2048", "--AlikedExtraction.min_score", "0.1"]
+    d.with_model(mut words, "--AlikedExtraction.n16rot_model_path", "aliked-n16rot.onnx")
+    let _ = d.run(d.colmap, words.view_of())?
+}
+
+priv fn Darkroom.with_model(d: Darkroom, mut words: Vec<str>, flag: str, file: str) {
+    if d.models == "" { return }
+    words.push(flag.clone())
+    words.push(std.path.join(d.models, file))
+}
+
+fn Darkroom.matching(d: Darkroom, pairs: [(str, str)]) needs { std.sys.Fs, std.sys.Process } fails { Unmatched, std.sys.IoError } {
+    if pairs.len == 0 { return }
+    let list = std.bytes.Bytes.new()
+    for (a, b) in pairs { list.push_str("$a $b\n") }
+    std.sys.Fs.write_atomic(std.path.join(d.folder, "pairs.txt"), list.view_of())?
+    let words: Vec<str> = ["matches_importer", "--database_path", "pictures.db", "--match_list_path", "pairs.txt", "--match_type", "pairs",
+        "--FeatureMatching.type", "ALIKED_LIGHTGLUE", "--FeatureMatching.num_threads", "4"]
+    d.with_model(mut words, "--AlikedMatching.lightglue_model_path", "aliked-lightglue.onnx")
+    let _ = d.run(d.colmap, words.view_of())?
+}
+
+priv fn hex_word(hex: str, at: u64) -> u32 {
+    let out: u32 = 0
+    for k in 0..4u64 {
+        let high = hex.byte(at + 2 * k)
+        let low = hex.byte(at + 2 * k + 1)
+        let byte = (if high >= 65 { high - 55 } else { high - 48 }).to_u32() << 4 | (if low >= 65 { low - 55 } else { low - 48 }).to_u32()
+        out = out | byte << (8 * k).to_u32()
+    }
+    out
+}
+
+priv fn row_fields(line: str) -> Vec<str> { [f.clone() for f in line.split("\t")] }
+
+priv fn row_count(text: str) -> u64 fails { Unmatched } {
+    std.num.parse_u64(text) catch { _ => fail Unmatched { why: "sqlite3 answered $text where a number goes" } }
+}
+
+fn Darkroom.keypoints(d: Darkroom, numbers: Map<str, u64>, mut out: Vec<Vec<model.V2>>) needs { std.sys.Fs, std.sys.Process } fails { Unmatched, std.sys.IoError } {
+    let text = d.asked("SELECT i.name, k.rows, k.cols, hex(k.data) FROM keypoints k JOIN images i ON i.image_id = k.image_id")?
+    for line in text.lines() {
+        let f = row_fields(line)
+        if f.len() < 4 { continue }
+        let .Some(at) = numbers.lookup(f[0]) else { continue }
+        let rows = row_count(f[1])?
+        let cols = row_count(f[2])?
+        let hex = f[3].clone()
+        let points: Vec<model.V2> = Vec.with_capacity(rows)
+        for r in 0..rows {
+            let x = std.f32.from_bits(hex_word(hex, r * cols * 8)).to_f64()
+            let y = std.f32.from_bits(hex_word(hex, r * cols * 8 + 8)).to_f64()
+            points.push(model.V2 { x, y })
+        }
+        out[at] = move points
+    }
+}
+
+fn Darkroom.found(d: Darkroom, numbers: Map<str, u64>) -> Vec<Matched> needs { std.sys.Fs, std.sys.Process } fails { Unmatched, std.sys.IoError } {
+    let text = d.asked("SELECT a.name, b.name, t.rows, hex(t.data) FROM two_view_geometries t JOIN images a ON a.image_id = t.pair_id / $PAIRS JOIN images b ON b.image_id = t.pair_id % $PAIRS WHERE t.rows >= $STRONG")?
+    let out: Vec<Matched> = []
+    for line in text.lines() {
+        let f = row_fields(line)
+        if f.len() < 4 { continue }
+        let .Some(one) = numbers.lookup(f[0]) else { continue }
+        let .Some(two) = numbers.lookup(f[1]) else { continue }
+        let rows = row_count(f[2])?
+        let hex = f[3].clone()
+        let pairs: Vec<Couple> = Vec.with_capacity(rows)
+        for r in 0..rows { pairs.push(Couple { one: hex_word(hex, r * 16).to_u64(), two: hex_word(hex, r * 16 + 8).to_u64() }) }
+        out.push(Matched { one, two, pairs: move pairs })
+    }
+    out
+}
