@@ -1,0 +1,189 @@
+namespace app
+
+@derive(Copy, Eq)
+pub enum Tone { Height, Slope, Relief, Plain }
+
+@derive(Copy)
+pub struct Toning { pub mode: u64 = 0, pub low: f64 = 0.0, pub high: f64 = 1000.0, pub step: f64 = 200.0 }
+
+priv const HEIGHTS: [u32; 6] = [0x7F9C93FF, 0xA9BA9AFF, 0xD8D1A6FF, 0xDFBE8EFF, 0xC4937AFF, 0x9F6E64FF]
+priv const SLOPES: [u32; 6] = [0xEFEBDDFF, 0xE8DCB6FF, 0xDEBF82FF, 0xCB935EFF, 0xA5644AFF, 0x6E3B38FF]
+const SLOPE_STEPS: [f64; 5] = [0.02, 0.05, 0.10, 0.20, 0.35]
+priv const BARE: u32 = 0xE3DDC9FF
+priv const STEPS: [f64; 8] = [50.0, 100.0, 200.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0]
+const INDEX: f64 = 5.0
+priv const MAIN_SHARE: f64 = 0.1
+priv const LONE: u32 = 4294967295
+
+struct Trail { high: f64, heavy: bool, sure: u8, line: Vec<model.V3>, low: model.V2, far: model.V2 }
+
+pub struct Field {
+    pub tone: Tone = .Height,
+    pub cloud: f64 = 0.0,
+    pub legend: bool = true,
+    priv seen: u64 = NOT_YET,
+    pub low: f64 = 0.0,
+    pub high: f64 = 0.0,
+    pub steep: f64 = 0.0,
+    pub every: f64 = 1000.0,
+    pub box: Option<(model.V3, model.V3)> = .None,
+    pub areas: [f64; 3] = [0.0, 0.0, 0.0],
+    pub trusted: bool = false,
+    trails: Vec<Trail> = [],
+    rim: Vec<(model.V2, model.V2)> = [],
+}
+
+priv fn wgsl_tones(name: str, tones: [u32]) -> str {
+    let each = [std.text.join(["${((tone >> shift & 255).to_f64() / 255.0).pow(2.2)}" for shift in [24u32, 16, 8]], ", ") for tone in tones]
+    "const $name = array(${std.text.join(["vec3f($tone)" for tone in each], ", ")});\n"
+}
+
+fn tones_code() -> str {
+    let bare = std.text.join(["${((BARE >> shift & 255).to_f64() / 255.0).pow(2.2)}" for shift in [24u32, 16, 8]], ", ")
+    "${wgsl_tones("HEIGHTS", HEIGHTS)}${wgsl_tones("SLOPES", SLOPES)}const HEIGHTS_LAST = ${HEIGHTS.len - 1}u;\nconst BARE = vec3f($bare);\nconst SLOPE_STEPS = vec4f(${SLOPE_STEPS[0]}, ${SLOPE_STEPS[1]}, ${SLOPE_STEPS[2]}, ${SLOPE_STEPS[3]});\nconst SLOPE_LAST = ${SLOPE_STEPS[4]};"
+}
+
+fn height_tone(at: f64) -> u32 {
+    let k = std.num.clamp(at, 0.0, 1.0) * (HEIGHTS.len - 1).to_f64()
+    let i = std.num.min(k.to_u64(), HEIGHTS.len - 2)
+    mixed(HEIGHTS[i], HEIGHTS[i + 1], k - i.to_f64())
+}
+
+fn slope_tone(i: u64) -> u32 { SLOPES[i] }
+
+fn slope_class(slope: f64) -> u64 { SLOPE_STEPS.view_of().filter({ step => slope > step }).len() }
+
+priv fn mixed(a: u32, b: u32, k: f64) -> u32 {
+    let out: u32 = 255
+    for shift in [24u32, 16, 8] {
+        let from = (a >> shift & 255).to_f64()
+        out = out | (from + ((b >> shift & 255).to_f64() - from) * k).round().to_u32() << shift
+    }
+    out
+}
+
+pub fn State.surveyed(s: State) -> Option<view model.Survey> {
+    for i in 0..s.doc.code.surveys.len() { if s.doc.surveyed(i) is .Some(_) { return s.doc.surveyed(i) } }
+    .None
+}
+
+priv fn main_body(s: model.Survey) -> (Vec<u32>, Vec<f64>) {
+    let names: Vec<u32> = Vec.filled(s.tris.len(), LONE)
+    let sizes: Vec<f64> = []
+    let todo: Vec<u32> = []
+    for t in 0..s.tris.len() {
+        if names[t] != LONE { continue }
+        let name = sizes.len().to_u32()
+        let size: f64 = 0.0
+        names[t] = name
+        todo.push(t.to_u32())
+        while todo.try_pop() is .Some(at) {
+            size += tile_area(s, at.to_u64())
+            for next in s.beside[at.to_u64()] { if next != LONE && names[next.to_u64()] == LONE { names[next.to_u64()] = name; todo.push(next) } }
+        }
+        sizes.push(size)
+    }
+    (move names, move sizes)
+}
+
+priv fn tile_area(s: model.Survey, t: u64) -> f64 {
+    let [a, b, c] = [s.spots[s.tris[t][0].to_u64()], s.spots[s.tris[t][1].to_u64()], s.spots[s.tris[t][2].to_u64()]]
+    ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) * 0.5
+}
+
+fn State.study_field(mut s: State) {
+    if s.field.seen == s.doc.grounds { return }
+    let Field { tone, cloud, legend, .. } = std.mem.take(mut s.field)
+    let f = Field { tone, cloud, legend, seen: s.doc.grounds }
+    for i in 0..s.doc.code.surveys.len() {
+        let .Some(survey) = s.doc.surveyed(i) else { continue }
+        f.study(survey, s.doc.code.surveys[i].every)
+        break
+    }
+    s.field = move f
+    s.chart.forget()
+}
+
+priv fn Field.study(mut f: Field, survey: model.Survey, every: f64) {
+    f.every = every
+    f.trusted = survey.has_trust()
+    let (names, sizes) = main_body(survey)
+    let largest: f64 = 0.0
+    for size in sizes { largest = std.f64.max(largest, size) }
+    let (low, high) = (v3(1.0e12, 1.0e12, 1.0e12), v3(-1.0e12, -1.0e12, -1.0e12))
+    let (rise, whole) = (0.0f64, 0.0f64)
+    for t in 0..survey.tris.len() {
+        let size = tile_area(survey, t)
+        f.areas[survey.sure[t].to_u64()] += size * 0.000001
+        for k in 0u64..3 {
+            let p = survey.spots[survey.tris[t][k].to_u64()].along(survey.at, 1.0)
+            if survey.beside[t][k] == LONE {
+                let a = survey.spots[survey.tris[t][(k + 1) % 3].to_u64()].along(survey.at, 1.0)
+                let b = survey.spots[survey.tris[t][(k + 2) % 3].to_u64()].along(survey.at, 1.0)
+                f.rim.push((a.flat(), b.flat()))
+            }
+            if sizes[names[t].to_u64()] < largest * MAIN_SHARE { continue }
+            low = low.lowest(p)
+            high = high.highest(p)
+        }
+        let n = survey.leans[survey.tris[t][0].to_u64()]
+        rise += n.flat().size() / std.f64.max(n.z, 0.01) * size
+        whole += size
+    }
+    if low.x > high.x { return }
+    f.low = low.z
+    f.high = high.z
+    f.steep = rise / std.f64.max(whole, 1.0)
+    f.box = .Some((low, high))
+    for c in move survey.contours(every) {
+        if c.line.len() < 2 { continue }
+        let (from, to) = (c.line[0].flat(), c.line[0].flat())
+        for p in c.line { from = from.lowest(p.flat()); to = to.highest(p.flat()) }
+        f.trails.push(Trail { high: c.high, heavy: ((c.high / every).round() % INDEX).abs() < 0.5, sure: c.sure, line: c.line.clone(), low: from, far: to })
+    }
+}
+
+fn State.toning(s: State) -> Toning {
+    if s.stage != .Land || s.field.box is .None { return Toning {} }
+    let mode: u64 = match s.field.tone { .Height => 1, .Slope => 2, .Relief => 3, .Plain => 4 }
+    Toning { mode, low: s.field.low, high: s.field.high, step: s.field.every }
+}
+
+fn next_tone(t: Tone) -> Tone { match t { .Height => .Slope, .Slope => .Relief, .Relief => .Plain, .Plain => .Height } }
+
+fn State.space_contours(mut s: State, up: bool) {
+    let now = s.field.every
+    let to = now
+    if up { for i in 0..STEPS.len { if STEPS[i] > now + 0.5 { to = STEPS[i]; break } } }
+    else { for step in STEPS { if step < now - 0.5 { to = step } } }
+    if to == now || s.doc.code.surveys.is_empty() { return }
+    let lines: Vec<str> = []
+    let done = false
+    for text in s.doc.source.split("\n") {
+        if done || !text.trim().starts_with("survey ") { lines.push(text.clone()); continue }
+        done = true
+        lines.push(spaced(text, to))
+    }
+    s.doc.rewrite(std.text.join(lines, "\n"))
+}
+
+priv fn spaced(line: str, every: f64) -> str {
+    let written = model.Value.Number(every).written()
+    let end = line.find("//") ?? line.len()
+    let head = std.text.trim_end("${line[0..end]}")
+    let note = if end < line.len() { " ${line[end..line.len()]}" } else { "" }
+    let at = head.find(" every ") ?? head.len()
+    "${head[0..at]} every $written$note"
+}
+
+fn square_metres(size: f64) -> str { "${grouped(size.round())} m²" }
+
+fn grouped(n: f64) -> str {
+    let digits = "${n.abs().round().to_u64()}"
+    let out = if n < 0.0 { "-" } else { "" }
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(" ") }
+        out.push("${digits[i..i + 1]}")
+    }
+    out
+}
