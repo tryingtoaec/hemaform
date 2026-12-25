@@ -137,62 +137,90 @@ fn seen(when: u32, p: vec2f, level: f32) -> f32 {
     return textureSampleLevel(anchor, smooth_, p / look.size, level).x;
 }
 
-var<private> tile: array<f32, COUNT>;
-var<private> slope: array<vec2f, COUNT>;
-var<private> other: array<f32, COUNT>;
-var<private> around: array<f32, 289>;
+struct Turn { x: vec4f, y: vec4f, z: vec4f }
+
+@group(0) @binding(13) var<storage, read> turn: Turn;
+
+const CREW = 64u;
+const FIELDS = 36u;
+const RING = 289u;
+
+var<workgroup> ring: array<f32, RING>;
+var<workgroup> parts: array<array<f32, FIELDS>, CREW>;
+var<workgroup> sums: array<f32, FIELDS>;
+var<private> me: u32;
+
+fn total(count: u32) {
+    workgroupBarrier();
+    if (me < count) {
+        var sum = 0.0;
+        for (var i = 0u; i < CREW; i++) { sum += parts[i][me]; }
+        sums[me] = sum;
+    }
+    workgroupBarrier();
+}
 
 struct Found { at: vec2f, good: bool }
 
 fn chase(old: u32, young: u32, start: vec2f, guess: vec2f, top: i32, low: i32) -> Found {
     var to = guess;
     var good = false;
+    let n = f32(COUNT);
     for (var l = top; l >= low; l--) {
         let level = f32(l);
         let unit = exp2(level);
-        var mean = 0.0;
-        var lean = vec2f(0.0);
-        for (var i = 0; i < AROUND * AROUND; i++) {
-            around[i] = seen(old, start + vec2f(f32(i % AROUND - REACH - 1), f32(i / AROUND - REACH - 1)) * unit, level);
+        workgroupBarrier();
+        for (var i = me; i < RING; i += CREW) {
+            ring[i] = seen(old, start + vec2f(f32(i32(i) % AROUND - REACH - 1), f32(i32(i) / AROUND - REACH - 1)) * unit, level);
         }
-        for (var i = 0; i < COUNT; i++) {
+        workgroupBarrier();
+        let base = ring[RING / 2u];
+        var slope: array<vec2f, 4>;
+        var a0 = vec4f(0.0);
+        var a1 = vec4f(0.0);
+        var a2 = 0.0;
+        for (var k = 0u; k < 4u; k++) {
+            let i = i32(me + k * CREW);
+            if (i >= COUNT) { break; }
             let at = (i / SIDE + 1) * AROUND + i % SIDE + 1;
-            tile[i] = around[at];
-            slope[i] = 0.5 * vec2f(around[at + 1] - around[at - 1], around[at + AROUND] - around[at - AROUND]);
-            mean += tile[i];
-            lean += slope[i];
+            let v = ring[at] - base;
+            let g = 0.5 * vec2f(ring[at + 1] - ring[at - 1], ring[at + AROUND] - ring[at - AROUND]);
+            slope[k] = g;
+            a0 += vec4f(v, v * v, g);
+            a1 += vec4f(g.x * g.x, g.x * g.y, g.y * g.y, g.x * v);
+            a2 += g.y * v;
         }
-        mean /= f32(COUNT);
-        lean /= f32(COUNT);
-        var a = 0.0;
-        var b = 0.0;
-        var c = 0.0;
-        var power = 0.0;
-        for (var i = 0; i < COUNT; i++) {
-            tile[i] -= mean;
-            slope[i] -= lean;
-            power += tile[i] * tile[i];
-            a += slope[i].x * slope[i].x;
-            b += slope[i].x * slope[i].y;
-            c += slope[i].y * slope[i].y;
+        for (var j = 0u; j < 4u; j++) {
+            parts[me][j] = a0[j];
+            parts[me][j + 4u] = a1[j];
         }
+        parts[me][8] = a2;
+        total(9u);
+        let mean = sums[0] / n;
+        let lean = vec2f(sums[2], sums[3]) / n;
+        let power = sums[1] - sums[0] * mean;
+        let a = sums[4] - n * lean.x * lean.x;
+        let b = sums[5] - n * lean.x * lean.y;
+        let c = sums[6] - n * lean.y * lean.y;
+        let held = vec2f(sums[7], sums[8]) - lean * sums[0];
         let det = a * c - b * b;
         let least = 0.5 * (a + c - sqrt((a - c) * (a - c) + 4.0 * b * b));
-        good = least > FAINT * 0.25 * f32(COUNT) && power > 0.0;
+        good = least > FAINT * 0.25 * n && power > 0.0;
         if (!good) { continue; }
         let fine = select(0.08, 0.02, l == 0);
-        for (var k = 0; k < 8; k++) {
-            var middle = 0.0;
-            for (var i = 0; i < COUNT; i++) {
-                other[i] = seen(young, to + vec2f(f32(i % SIDE - REACH), f32(i / SIDE - REACH)) * unit, level);
-                middle += other[i];
+        for (var turn_ = 0; turn_ < 8; turn_++) {
+            var o = vec4f(0.0);
+            for (var k = 0u; k < 4u; k++) {
+                let i = i32(me + k * CREW);
+                if (i >= COUNT) { break; }
+                let v = seen(young, to + vec2f(f32(i % SIDE - REACH), f32(i / SIDE - REACH)) * unit, level) - base;
+                o += vec4f(v, v * v, (slope[k] - lean) * v);
             }
-            middle /= f32(COUNT);
-            var force = 0.0;
-            for (var i = 0; i < COUNT; i++) { force += (other[i] - middle) * (other[i] - middle); }
+            for (var j = 0u; j < 4u; j++) { parts[me][j] = o[j]; }
+            total(4u);
+            let force = sums[1] - sums[0] * sums[0] / n;
             let gain = clamp(sqrt(power / max(force, 1e-9)), 0.33, 3.0);
-            var pull = vec2f(0.0);
-            for (var i = 0; i < COUNT; i++) { pull += slope[i] * ((other[i] - middle) * gain - tile[i]); }
+            let pull = vec2f(sums[2], sums[3]) * gain - held;
             let step = vec2f(c * pull.x - b * pull.y, a * pull.y - b * pull.x) / det;
             to -= clamp(step, vec2f(-4.0), vec2f(4.0)) * unit;
             if (dot(step, step) < fine * fine) { break; }
@@ -235,62 +263,76 @@ fn settle() {
     }
 }
 
-var<private> steep: array<array<f32, 6>, INNER>;
-var<private> kept: array<f32, INNER>;
-var<private> fresh: array<f32, INNER>;
+const SHARE = 6u;
 
 fn hold(slot: u32, start: vec2f, first: vec4f) -> Held {
     let across = 2 * HOLD + 1;
-    var mean = 0.0;
-    var lean: array<f32, 6>;
-    for (var i = 0; i < INNER; i++) {
+    let n = f32(INNER);
+    let base = patch_at(slot, 0, 0);
+    var kept: array<f32, SHARE>;
+    var steep: array<array<f32, 6>, SHARE>;
+    var part = array<f32, FIELDS>();
+    for (var k = 0u; k < SHARE; k++) {
+        let i = i32(me + k * CREW);
+        if (i >= INNER) { break; }
         let x = i % across - HOLD;
         let y = i / across - HOLD;
-        kept[i] = patch_at(slot, x, y);
+        let v = patch_at(slot, x, y) - base;
         let g = 0.5 * vec2f(patch_at(slot, x + 1, y) - patch_at(slot, x - 1, y), patch_at(slot, x, y + 1) - patch_at(slot, x, y - 1));
         let s = vec2f(f32(x), f32(y)) / f32(HOLD);
-        steep[i] = array<f32, 6>(g.x * s.x, g.x * s.y, g.y * s.x, g.y * s.y, g.x, g.y);
-        mean += kept[i];
-        for (var j = 0; j < 6; j++) { lean[j] += steep[i][j]; }
+        kept[k] = v;
+        steep[k] = array<f32, 6>(g.x * s.x, g.x * s.y, g.y * s.x, g.y * s.y, g.x, g.y);
+        part[0] += v;
+        part[1] += v * v;
+        var at = 14;
+        for (var j = 0; j < 6; j++) {
+            part[2 + j] += steep[k][j];
+            part[8 + j] += steep[k][j] * v;
+            for (var m = 0; m <= j; m++) {
+                part[at] += steep[k][j] * steep[k][m];
+                at++;
+            }
+        }
     }
-    mean /= f32(INNER);
-    var power = 0.0;
-    for (var i = 0; i < 6; i++) { for (var j = 0; j < 6; j++) { normal[i][j] = 0.0; } }
-    for (var i = 0; i < INNER; i++) {
-        kept[i] -= mean;
-        power += kept[i] * kept[i];
-        for (var j = 0; j < 6; j++) { steep[i][j] -= lean[j] / f32(INNER); }
-        for (var j = 0; j < 6; j++) { for (var k = 0; k <= j; k++) { normal[j][k] += steep[i][j] * steep[i][k]; } }
+    for (var j = 0u; j < 35u; j++) { parts[me][j] = part[j]; }
+    total(35u);
+    let mean = sums[0] / n;
+    let power = sums[1] - sums[0] * mean;
+    var lean: array<f32, 6>;
+    var held: array<f32, 6>;
+    var at = 14;
+    for (var j = 0; j < 6; j++) {
+        lean[j] = sums[2 + j] / n;
+        held[j] = sums[8 + j] - sums[2 + j] * mean;
+        for (var m = 0; m <= j; m++) {
+            normal[j][m] = sums[at] - sums[2 + j] * lean[m];
+            at++;
+        }
     }
     let trace = normal[4][4] + normal[5][5];
     for (var j = 0; j < 6; j++) { normal[j][j] += 0.001 * trace; }
     var out = Held(start, first, 0.0);
     if (!solve()) { return out; }
-    for (var turn = 0; turn < 10; turn++) {
+    for (var turn_ = 0; turn_ < 10; turn_++) {
         let warp = mat2x2f(out.warp.xy, out.warp.zw);
         let level = max(0.0, 0.5 * log2(max(abs(determinant(warp)), 1e-6)));
-        var middle = 0.0;
-        for (var i = 0; i < INNER; i++) {
-            let s = vec2f(f32(i % across - HOLD), f32(i / across - HOLD));
-            fresh[i] = seen(NOW, out.at + warp * s, level);
-            middle += fresh[i];
+        var f = vec3f(0.0);
+        var pull = array<f32, 6>();
+        for (var k = 0u; k < SHARE; k++) {
+            let i = i32(me + k * CREW);
+            if (i >= INNER) { break; }
+            let v = seen(NOW, out.at + warp * vec2f(f32(i % across - HOLD), f32(i / across - HOLD)), level) - base;
+            f += vec3f(v, v * v, v * kept[k]);
+            for (var j = 0; j < 6; j++) { pull[j] += (steep[k][j] - lean[j]) * v; }
         }
-        middle /= f32(INNER);
-        var force = 0.0;
-        var both = 0.0;
-        for (var i = 0; i < INNER; i++) {
-            fresh[i] -= middle;
-            force += fresh[i] * fresh[i];
-            both += fresh[i] * kept[i];
-        }
-        out.alike = both / sqrt(max(force * power, 1e-12));
-        if (turn == 9) { break; }
+        for (var j = 0; j < 3; j++) { parts[me][j] = f[j]; }
+        for (var j = 0; j < 6; j++) { parts[me][3 + j] = pull[j]; }
+        total(9u);
+        let force = sums[1] - sums[0] * sums[0] / n;
+        out.alike = (sums[2] - sums[0] * mean) / sqrt(max(force * power, 1e-12));
+        if (turn_ == 9) { break; }
         let gain = clamp(sqrt(power / max(force, 1e-9)), 0.33, 3.0);
-        for (var j = 0; j < 6; j++) { right[j] = 0.0; }
-        for (var i = 0; i < INNER; i++) {
-            let miss = fresh[i] * gain - kept[i];
-            for (var j = 0; j < 6; j++) { right[j] += steep[i][j] * miss; }
-        }
+        for (var j = 0; j < 6; j++) { right[j] = sums[3 + j] * gain - held[j]; }
         settle();
         let bend = mat2x2f(1.0 + right[0] / f32(HOLD), right[2] / f32(HOLD), right[1] / f32(HOLD), 1.0 + right[3] / f32(HOLD));
         let det = determinant(bend);
@@ -301,51 +343,64 @@ fn hold(slot: u32, start: vec2f, first: vec4f) -> Held {
         out.at -= step;
         out.warp = vec4f(turned[0], turned[1]);
         if (distance(out.at, start) > 8.0) { out.alike = 0.0; return out; }
-        if (dot(step, step) < 0.0004 && abs(right[0]) + abs(right[1]) + abs(right[2]) + abs(right[3]) < 0.01) { turn = 8; }
+        if (dot(step, step) < 0.0004 && abs(right[0]) + abs(right[1]) + abs(right[2]) + abs(right[3]) < 0.01) { turn_ = 8; }
     }
     return out;
 }
 
 fn inside(p: vec2f) -> bool { return all(p > vec2f(8.0)) && all(p < look.size - 8.0); }
 
-@compute @workgroup_size(16) fn follow(@builtin(global_invocation_id) id: vec3u) {
-    let slot = id.x;
+fn carried(p: vec2f) -> vec2f {
+    let q = vec3f(dot(turn.x.xyz, vec3f(p, 1.0)), dot(turn.y.xyz, vec3f(p, 1.0)), dot(turn.z.xyz, vec3f(p, 1.0)));
+    return q.xy / q.z;
+}
+
+fn found(slot: u32, home: vec2f, guess: vec2f, top: i32) -> Found {
+    let there = chase(ANCHOR, NOW, home, guess, top, 0);
+    if (!there.good || !inside(there.at)) { return Found(guess, false); }
+    let back = chase(NOW, ANCHOR, there.at, home, min(1, top), 0);
+    return Found(there.at, back.good && distance(back.at, home) < 0.8);
+}
+
+@compute @workgroup_size(64) fn follow(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) index: u32) {
+    let slot = group.x;
+    me = index;
     if (slot >= look.slots || tracks[slot].state == DEAD) { return; }
     var t = tracks[slot];
-    tracks[slot].state = DEAD;
-    let top = i32(look.levels) - 1;
-    var guess = t.at;
-    if (light.was_clear == 0u) { guess = chase(BEFORE, NOW, t.at, t.at, top, min(2, top)).at; }
-    if (!inside(guess)) { return; }
-    let there = chase(ANCHOR, NOW, t.home, guess, top, 0);
-    var good = there.good && inside(there.at);
-    if (good) {
-        let back = chase(NOW, ANCHOR, there.at, t.home, min(1, top), 0);
-        good = back.good && distance(back.at, t.home) < 0.8;
+    workgroupBarrier();
+    let deep = i32(look.levels) - 1;
+    let turned = carried(t.at);
+    let guess = turned + t.rest;
+    var out = t;
+    out.state = DEAD;
+    if (inside(guess)) {
+        var there = found(slot, t.home, guess, min(i32(turn.z.w), deep));
+        if (!there.good && i32(turn.z.w) < deep) { there = found(slot, t.home, turned, deep); }
+        out.age = t.age + 1u;
+        if (there.good) {
+            let held = hold(slot, there.at, t.warp);
+            let size = determinant(mat2x2f(held.warp.xy, held.warp.zw));
+            out.alike = held.alike;
+            out.state = ALIVE;
+            if (held.alike > 0.8 && distance(held.at, there.at) < 1.5 && size > 0.2 && size < 5.0 && inside(held.at)) {
+                out.at = held.at;
+                out.warp = held.warp;
+                out.coast = 0u;
+                if (light.clear == 1u && (size > 2.2 || size < 0.45)) { out.state = FRESH; }
+            } else {
+                out.at = there.at;
+                out.coast = t.coast + 1u;
+                if (out.coast > 6u && light.clear == 1u) { out.state = FRESH; }
+            }
+            out.rest = out.at - turned;
+        } else if (light.clear == 0u) {
+            out.state = ALIVE;
+            out.at = guess;
+            out.coast = t.coast + 1u;
+        }
     }
-    t.age += 1u;
-    if (!good) {
-        if (light.clear == 1u) { return; }
-        if (light.was_clear == 1u) { guess = chase(ANCHOR, NOW, t.home, guess, top, min(2, top)).at; }
-        t.at = guess;
-        t.coast += 1u;
-        tracks[slot] = t;
-        return;
-    }
-    let held = hold(slot, there.at, t.warp);
-    let size = determinant(mat2x2f(held.warp.xy, held.warp.zw));
-    t.alike = held.alike;
-    if (held.alike > 0.8 && distance(held.at, there.at) < 1.5 && size > 0.2 && size < 5.0 && inside(held.at)) {
-        t.at = held.at;
-        t.warp = held.warp;
-        t.coast = 0u;
-        if (light.clear == 1u && (size > 2.2 || size < 0.45)) { t.state = FRESH; }
-    } else {
-        t.at = there.at;
-        t.coast += 1u;
-        if (t.coast > 6u && light.clear == 1u) { t.state = FRESH; }
-    }
-    tracks[slot] = t;
+    workgroupBarrier();
+    if (me == 0u) { tracks[slot] = out; }
 }
 
 fn cell_of(p: vec2f) -> vec2i { return min(vec2i(p) / CELL, vec2i(look.cells) - 1); }
@@ -438,7 +493,7 @@ var<workgroup> best: array<vec2f, 64>;
         while (slot < look.slots && tracks[slot].state != DEAD) { slot++; }
         if (slot == look.slots) { return; }
         light.next += 1u;
-        tracks[slot] = Track(b.xy, light.next, FRESH, vec4f(1.0, 0.0, 0.0, 1.0), 1.0, 0u, 0u, 0u, b.xy, b.xy);
+        tracks[slot] = Track(b.xy, light.next, FRESH, vec4f(1.0, 0.0, 0.0, 1.0), 1.0, 0u, 0u, 0u, b.xy, vec2f(0.0));
         slot++;
     }
 }

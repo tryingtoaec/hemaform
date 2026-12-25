@@ -4,6 +4,7 @@ priv const CELL: u64 = 24
 priv const TRACK_BYTES: u64 = 64
 priv const PATCH_BYTES: u64 = 1764
 priv const LAG: u64 = 3
+priv const NEAR_LEVEL: f32 = 2.0
 priv const FINEST: u64 = 1920
 
 priv struct Step { kernel: Program, group: u64, x: u64, y: u64 }
@@ -16,6 +17,7 @@ struct Tracker {
     slots: u64,
     luma: u64,
     report: u64,
+    turn: u64,
     sides: Vec<Vec<Step>>,
     shelves: Vec<Shelfful>,
     fed: u64 = 0,
@@ -40,6 +42,7 @@ fn Tracker.open(move gpu: Gpu, wide: u64, tall: u64, slots: u64) -> Tracker need
         std.f32.to_bits(across.to_f32()), std.f32.to_bits(down.to_f32()), columns.to_u32(), rows.to_u32(),
         slots.to_u32(), shrink.to_u32(), levels.to_u32(), 0,
     ])
+    let turn = gpu.buffer(48)
     let tracks = gpu.buffer(slots * TRACK_BYTES)
     let patches = gpu.buffer(slots * PATCH_BYTES)
     let light = gpu.buffer(36)
@@ -79,7 +82,7 @@ fn Tracker.open(move gpu: Gpu, wide: u64, tall: u64, slots: u64) -> Tracker need
             let to = gpu.view(layers[i], FLOATS, l, 1)
             side.push(Step { kernel: halves, group: gpu.group(halves, [(2, Bind.View(from)), (4, Bind.Smooth), (10, Bind.View(to))]), x: ((across >> l.to_u32()) + 7) / 8, y: ((down >> l.to_u32()) + 7) / 8 })
         }
-        side.push(Step { kernel: follow, group: gpu.group(follow, [(0, Bind.Buffer(look)), (2, now), (3, before), (4, Bind.Smooth), (5, Bind.Buffer(tracks)), (6, Bind.Buffer(patches)), (7, Bind.Buffer(light)), (12, anchor)]), x: (slots + 15) / 16, y: 1 })
+        side.push(Step { kernel: follow, group: gpu.group(follow, [(0, Bind.Buffer(look)), (2, now), (3, before), (4, Bind.Smooth), (5, Bind.Buffer(tracks)), (6, Bind.Buffer(patches)), (7, Bind.Buffer(light)), (12, anchor), (13, Bind.Buffer(turn))]), x: slots, y: 1 })
         side.push(Step { kernel: empty, group: gpu.group(empty, [(0, Bind.Buffer(look)), (8, Bind.Buffer(cells))]), x: (columns * rows + 63) / 64, y: 1 })
         side.push(Step { kernel: claim, group: gpu.group(claim, [(0, Bind.Buffer(look)), (5, Bind.Buffer(tracks)), (8, Bind.Buffer(cells))]), x: (slots + 63) / 64, y: 1 })
         side.push(Step { kernel: thin, group: gpu.group(thin, [(0, Bind.Buffer(look)), (5, Bind.Buffer(tracks)), (8, Bind.Buffer(cells))]), x: (slots + 63) / 64, y: 1 })
@@ -96,15 +99,35 @@ fn Tracker.open(move gpu: Gpu, wide: u64, tall: u64, slots: u64) -> Tracker need
     }
     let shelves: Vec<Shelfful> = []
     for _ in 0..LAG { shelves.push(gpu.shelf((slots + 1) * 16)) }
-    Tracker { gpu: move gpu, wide, tall, shrink, slots, luma, report, sides: move sides, shelves: move shelves }
+    Tracker { gpu: move gpu, wide, tall, shrink, slots, luma, report, turn, sides: move sides, shelves: move shelves }
+}
+
+@derive(Copy)
+struct Spin { turn: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], focal: f64 = 1.0, x: f64 = 0.0, y: f64 = 0.0, known: bool = false }
+
+priv fn Spin.words(s: Spin, shrink: u64) -> [u32; 12] {
+    let k = 1.0 / shrink.to_f64()
+    let (f, x, y) = (s.focal * k, s.x * k, s.y * k)
+    let r = s.turn
+    let out = [0u32; 12]
+    for i in 0..3u64 {
+        let own = [r[i * 3], r[i * 3 + 1], r[i * 3 + 2]]
+        let far = [r[6], r[7], r[8]]
+        for c in 0..3u64 { own[c] = if i == 0 { f * own[c] + x * far[c] } else if i == 1 { f * own[c] + y * far[c] } else { far[c] } }
+        let row = [own[0] / f, own[1] / f, own[2] - (own[0] * x + own[1] * y) / f]
+        for c in 0..3u64 { out[i * 4 + c] = std.f32.to_bits(row[c].to_f32()) }
+    }
+    out[11] = std.f32.to_bits(if s.known { NEAR_LEVEL } else { 9.0 })
+    out
 }
 
 fn Tracker.waiting(t: Tracker) -> u64 { t.fed - t.read }
 
 fn Tracker.full(t: Tracker) -> bool { t.waiting() == LAG }
 
-fn Tracker.feed(mut t: Tracker, luma: [u8]) needs { Library } {
+fn Tracker.feed(mut t: Tracker, luma: [u8], turn: Spin) needs { Library } {
     assert !t.full()
+    t.gpu.write(t.turn, turn.words(t.shrink))
     t.gpu.paint(t.luma, t.wide, t.tall, luma)
     let batch = t.gpu.batch()
     for s in t.sides[t.fed % 2] { t.gpu.run(mut batch, s.kernel, s.group, s.x, s.y) }

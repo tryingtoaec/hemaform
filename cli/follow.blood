@@ -1,6 +1,6 @@
 namespace cli
 
-priv const HOW_TO_FOLLOW: str = "hema follow VIDEO FOLDER [LENS] [SPACING%]  the sharp frames of a video and where each corner goes in them, like\nhema follow walk.mp4 walk poco.txt 4%"
+priv const HOW_TO_FOLLOW: str = "hema follow VIDEO FOLDER [LENS] [RECORDING] [SPACING%]  the sharp frames of a video and where each corner goes in them, like\nhema follow walk.mp4 walk poco.txt 4%"
 priv const SLOTS: u64 = 6144
 
 @derive(Copy)
@@ -12,7 +12,7 @@ struct Unfilmed { why: str }
 
 struct Chosen { name: str, number: u64, second: f64, sharp: f64, corners: u64, linked: u64 }
 
-struct Walk { lens: Lens, optics: Optics, chosen: Vec<Chosen>, threads: Vec<Vec<Mark3>>, colors: Vec<u32>, teller: Teller }
+struct Walk { lens: Lens, optics: Optics, recording: Option<Recording>, chosen: Vec<Chosen>, threads: Vec<Vec<Mark3>>, colors: Vec<u32>, teller: Teller }
 
 priv struct Spent { reading: u64 = 0, sending: u64 = 0, waiting: u64 = 0, choosing: u64 = 0, writing: u64 = 0, saving: u64 = 0 }
 
@@ -53,6 +53,8 @@ priv fn frame_name(stem: str, second: f64) -> str {
 }
 
 struct Following {
+    lens: Optics,
+    recording: Option<Recording>,
     film: Film,
     stem: str,
     pictures: str,
@@ -121,6 +123,13 @@ priv fn Following.look(mut f: Following, mut encoder: std.sys.PipeChild) needs {
     if verdict == .Take { f.keep(mut encoder)? }
 }
 
+priv fn Following.spin(f: Following, number: u64) -> Spin {
+    if number == 0 { return Spin {} }
+    let .Some(r) = f.recording else { return Spin {} }
+    let .Some(turn) = r.seen_turn(number - 1, number) else { return Spin {} }
+    Spin { turn, focal: f.lens.fx, x: f.lens.cx, y: f.lens.cy, known: true }
+}
+
 priv fn Following.run(mut f: Following, video: str, mut encoder: std.sys.PipeChild) -> u64 needs { Library, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let size = f.film.wide * f.film.tall * 3 / 2
     let decoder = std.sys.spawn_stdout_raw(raw(["ffmpeg", "-v", "error", "-noautorotate", "-hwaccel", "auto", "-i", video.clone(), "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "nv12", "-fps_mode", "passthrough", "-"]), streaming())?
@@ -136,7 +145,7 @@ priv fn Following.run(mut f: Following, video: str, mut encoder: std.sys.PipeChi
         if f.tracker.full() { f.look(mut encoder)? }
         held.number = number
         let ready = std.perf.now_ns()
-        f.tracker.feed(held.pixels.view_of()[0..f.film.wide * f.film.tall])
+        f.tracker.feed(held.pixels.view_of()[0..f.film.wide * f.film.tall], f.spin(number))
         f.spent.sending += std.perf.now_ns() - ready
         f.waiting.push_back(move held)
         number += 1
@@ -163,13 +172,14 @@ fn follow(args: [str]) -> u8 needs { Library, std.sys.Env, std.sys.Fs, std.sys.P
     let .Some(w) = wanted(args) else { std.sys.Stdio.eprintln(HOW_TO_FOLLOW); return 2 }
     try { let _ = followed(move w)?; 0 } catch {
         Unfilmed { why } => { std.sys.Stdio.eprintln(why); 1 },
+        Unrecorded { why } => { std.sys.Stdio.eprintln(why); 1 },
         NoGpu { why } => { std.sys.Stdio.eprintln(why); 1 },
         std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot go on with $path"); 1 },
     }
 }
 
-fn followed(move w: Wanted) -> Walk needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Unfilmed, NoGpu, std.sys.IoError } {
-    let Wanted { video, folder, lens: lens_file, spacing, .. } = move w
+fn followed(move w: Wanted) -> Walk needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Unfilmed, NoGpu, Unrecorded, std.sys.IoError } {
+    let Wanted { video, folder, lens: lens_file, spacing, recording: take } = move w
     let start = std.perf.now_ns()
     let film = probe(video)?
     let lens = Lens.guess(film.wide, film.tall)
@@ -185,11 +195,13 @@ fn followed(move w: Wanted) -> Walk needs { Library, std.sys.Env, std.sys.Fs, st
     std.sys.Fs.make_dir_all(small)?
     let name = std.path.file_name(video) ?? video
     let stem = "${name[0..std.text.rfind(name, ".") ?? name.len()]}"
+    let recording: Option<Recording> = .None
+    if take != "" { recording = .Some(Recording.read(take)?) }
     let gpu = Gpu.open()?
     let focal = lens.focal
     let ledger = Ledger.open(folder, lens, film.wide, film.tall)?
     let f = Following {
-        film, stem, pictures: pictures.clone(), prefix,
+        lens: lens.optics(film.wide, film.tall), recording: move recording, film, stem, pictures: pictures.clone(), prefix,
         tracker: Tracker.open(move gpu, film.wide, film.tall, SLOTS),
         choice: Choice { rate: film.rate, spacing },
         ledger: move ledger, teller: Teller.start(folder), body: std.bytes.Bytes.new(), waiting: std.VecDeque.new(), log: std.bytes.Bytes.new(),
@@ -204,7 +216,7 @@ fn followed(move w: Wanted) -> Walk needs { Library, std.sys.Env, std.sys.Fs, st
         "-vf", "scale=$SMALL:-2:in_range=tv:out_range=pc", "-pix_fmt", "yuvj420p", "-q:v", "2", "-start_number", "0", std.path.join(small, "new-%06d.jpg")]), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
     let count = f.run(video, mut encoder) catch { std.sys.IoError { kind, path } => { std.sys.PipeChild.abort(move encoder); fail std.sys.IoError { kind, path } } }
     let last = std.perf.now_ns()
-    let Following { tracker, chosen, log, spent, ledger, teller, .. } = move f
+    let Following { tracker, chosen, log, spent, ledger, teller, recording, .. } = move f
     let done = std.sys.PipeChild.close_exit(move encoder)?
     if !(done is .Code { code: 0 }) { fail Unfilmed { why: "ffmpeg cannot write the frames in $pictures" } }
     for i in 0..chosen.len() {
@@ -229,5 +241,5 @@ fn followed(move w: Wanted) -> Walk needs { Library, std.sys.Env, std.sys.Fs, st
     in all            ${seconds(end - start)} s
 
     """)
-    Walk { optics: lens.optics(film.wide, film.tall), lens: move lens, chosen: move chosen, threads: move threads, colors: move colors, teller: move teller }
+    Walk { recording: move recording, optics: lens.optics(film.wide, film.tall), lens: move lens, chosen: move chosen, threads: move threads, colors: move colors, teller: move teller }
 }
