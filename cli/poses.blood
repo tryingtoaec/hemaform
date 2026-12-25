@@ -1,7 +1,9 @@
 namespace cli
 
 priv const HOW_TO_PLACE: str = "hema poses VIDEO FOLDER [LENS] [RECORDING] [SPACING%]  follows a video and places every chosen frame, in FOLDER/models/0"
+priv const HOW_TO_PLACE_AGAIN: str = "hema place FOLDER LENS RECORDING  places again the cameras of a video that hema poses already followed, in FOLDER/models/0"
 priv const STRIDE: f64 = 2.0
+priv const COMPARED: u64 = 4000
 priv const FAR_APART: f64 = 3.0
 priv const TRUSTED: u64 = 30
 priv const WEAK: u64 = 200
@@ -42,11 +44,11 @@ fn Desk3.done(mut d: Desk3, step: str, since: u64) -> u64 {
     now
 }
 
-priv fn sharpest(chosen: [Chosen]) -> Set<u64> {
+priv fn sharpest(chosen: [Chosen], stride: f64) -> Set<u64> {
     let keys: Set<u64> = Set.new()
     let best: u64 = 0
     for i in 0..chosen.len {
-        if (chosen[i].second / STRIDE).floor() != (chosen[best].second / STRIDE).floor() {
+        if (chosen[i].second / stride).floor() != (chosen[best].second / stride).floor() {
             keys.insert(best)
             best = i
         } else if chosen[i].sharp > chosen[best].sharp { best = i }
@@ -58,7 +60,12 @@ priv fn sharpest(chosen: [Chosen]) -> Set<u64> {
 priv fn barely(chosen: [Chosen], i: u64) -> bool { i > 0 && chosen[i].linked < WEAK || i + 1 < chosen.len && chosen[i + 1].linked < WEAK }
 
 priv fn ask_for_ties(folder: str, chosen: [Chosen]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let spread = sharpest(chosen)
+    let stride = STRIDE
+    let spread = sharpest(chosen, stride)
+    while spread.len() * spread.len() / 2 > COMPARED {
+        stride *= 1.25
+        spread = sharpest(chosen, stride)
+    }
     let keys = [i for i in 0..chosen.len if spread.contains(i) || barely(chosen, i)]
     let names = std.bytes.Bytes.new()
     for k in keys { names.push_str("${chosen[k].name}\n") }
@@ -154,7 +161,7 @@ fn Desk3.clear(d: Desk3) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(models)?
 }
 
-fn Desk3.place(mut d: Desk3, walk: Walk) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Unplaced, std.sys.IoError } {
+fn Desk3.place(mut d: Desk3, walk: Walk) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Unplaced, std.sys.IoError } {
     let lens = walk.lens
     let chosen = walk.chosen.view_of()
     let at = std.perf.now_ns()
@@ -163,6 +170,7 @@ fn Desk3.place(mut d: Desk3, walk: Walk) needs { std.sys.Fs, std.sys.Process, st
     at = d.done("importing         ", at)
 
     let pairs = ask_for_ties(d.folder, chosen)?
+    std.sys.Stdio.eprintln("no path from sensors: COLMAP compares $pairs pairs of frames and places them all, which can take many minutes")
     if pairs > 0 {
         d.teller.step("features", 0)
         d.colmap_run(["database_creator", "--database_path", "side.db"], "", "")?
@@ -202,23 +210,66 @@ priv fn Desk3.tell_placed(mut d: Desk3, chosen: [Chosen]) needs { std.sys.Fs, st
     d.teller.step("placed", 0)
 }
 
+priv fn walked_again(folder: str, lens_file: str, take: str) -> Walk needs { std.sys.Fs, std.sys.Process } fails { Unfilmed, Unrecorded, std.sys.IoError } {
+    let text = std.sys.Fs.read_text(std.path.join(folder, "motion.txt")) catch { std.Malformed { .. } => "", _ => ? }
+    let sharp: Map<str, (u64, f64)> = Map.new()
+    for line in text.lines() {
+        let w = line.split(" ")
+        if w.len() > 2 { sharp.insert(w[1].clone(), (std.num.parse_u64(w[0]) ?? 0, std.num.parse_f64(w[2]) ?? 0.0)) }
+    }
+    let chosen: Vec<Chosen> = []
+    let threads: Vec<Vec<Mark3>> = []
+    let marks = std.sys.Fs.read_text(std.path.join(folder, "tracks.txt")) catch { std.Malformed { .. } => "", _ => ? }
+    for line in marks.lines() {
+        if line.starts_with("frame ") {
+            let name = "${line[6..line.len()]}"
+            let from = std.num.min((std.text.rfind(name, "__") ?? 0) + 2, name.len())
+            let second = "${name[from..std.num.max(name.len(), from + 5) - 5]}"
+            while second.len() > 4 && second.starts_with("0") { second = "${second[1..second.len()]}" }
+            let .Some((number, clear)) = sharp.lookup(second) else { fail Unfilmed { why: "motion.txt has no second $second for $name" } }
+            chosen.push(Chosen { name, number, second: std.num.parse_f64(second) ?? 0.0, sharp: clear, corners: 0, linked: 0 })
+            continue
+        }
+        let w = line.split(" ")
+        let id = std.num.parse_u64(w[0]) ?? 0
+        while threads.len() <= id { threads.push([]) }
+        threads[id].push(Mark3 { shot: (chosen.len() - 1).to_u32(), u: (std.num.parse_f64(w[1]) ?? 0.0).to_f32(), v: (std.num.parse_f64(w[2]) ?? 0.0).to_f32() })
+    }
+    if chosen.is_empty() { fail Unfilmed { why: "$folder has no tracks.txt of hema poses" } }
+    let film = probe(std.path.join(folder, "frames/${chosen[0].name}"))?
+    let glass = std.sys.Fs.read_text(lens_file) catch { std.Malformed { .. } => "", _ => ? }
+    let .Some(lens) = Lens.read(glass, film.wide, film.tall) else { fail Unfilmed { why: "$lens_file is not the lens of a video of ${film.wide} x ${film.tall}" } }
+    let colors: Vec<u32> = Vec.filled(threads.len(), 0xC0C0C0u32)
+    Walk { optics: lens.optics(film.wide, film.tall), lens: move lens, recording: .Some(Recording.read(take)?), chosen: move chosen, threads: move threads, colors: move colors, teller: Teller.none() }
+}
+
+fn place(args: [str]) -> u8 needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    if args.len != 3 { std.sys.Stdio.eprintln(HOW_TO_PLACE_AGAIN); return 2 }
+    placed_cameras(Wanted { video: "", folder: args[0].clone(), lens: args[1].clone(), recording: args[2].clone() })
+}
+
 fn poses(args: [str]) -> u8 needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let .Some(w) = wanted(args) else { std.sys.Stdio.eprintln(HOW_TO_PLACE); return 2 }
-    let folder = w.folder.clone()
-    let take = w.recording.clone()
+    placed_cameras(w)
+}
+
+priv fn placed_cameras(w: Wanted) -> u8 needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let (folder, take) = (w.folder.clone(), w.recording.clone())
     let start = std.perf.now_ns()
     let d = Desk3 { folder: folder.clone(), colmap: std.sys.Env.var("HEMA_COLMAP") ?? "colmap", models: std.sys.Env.var("HEMA_MODELS") ?? "", teller: Teller.none() }
     try {
-        let walk = followed(move w)?
+        let again = w.video == ""
+        let walk = if again { walked_again(folder, w.lens, take)? } else { followed(w)? }
         d.teller = std.mem.replace(mut walk.teller, Teller.none())
-        d.spent.push(("following         ", std.perf.now_ns() - start))
+        d.spent.push((if again { "reading tracks    " } else { "following         " }, std.perf.now_ns() - start))
         d.clear()?
         let sensed = d.place_by_sensors(walk)?
+        if take != "" && !sensed { std.sys.Stdio.eprintln("the sensors of $take cannot start the path of this video") }
+        if again && !sensed { fail Unplaced { why: "nothing written" } }
         if !sensed { d.place(walk)? }
         d.tell_placed(walk.chosen.view_of())
-        if take != "" && !sensed { std.sys.Stdio.eprintln("the sensors could not start the path, so COLMAP placed the frames") }
         let steps = std.text.join(["    $step${seconds(ns)} s" for (step, ns) in d.spent.view_of()], "\n")
-        print("\n${if sensed { "${to_places(d.miss, 2)} px, " } else { "" }}${d.ties.len()} pairs of far frames tied them, the cameras are in ${std.path.join(folder, "models/0")}\n\n$steps\n    from video to poses ${seconds(std.perf.now_ns() - start)} s\n")
+        print("\n${if sensed { "${to_places(d.miss, 2)} px, " } else { "" }}${d.ties.len()} pairs of far frames tied them, the cameras are in ${std.path.join(folder, "models/0")}\n\n$steps\n    in all            ${seconds(std.perf.now_ns() - start)} s\n")
     } catch {
         Unfilmed { why } => { std.sys.Stdio.eprintln(why); 1 },
         Unrecorded { why } => { std.sys.Stdio.eprintln(why); 1 },
