@@ -4,8 +4,6 @@ pub const BLOCK_POINTS: u64 = 8192
 pub const BLOCK_WORDS: u64 = 8
 priv const FINE: f64 = 16383.0
 priv const HEAD_MOST: u64 = 65536
-priv const SIDE: f64 = 1024.0
-priv const SPREAD: f64 = 3.0
 priv const LISTENERS: u64 = 12
 
 @derive(Copy)
@@ -29,7 +27,7 @@ priv fn sizeof_ply(kind: str) -> u64 {
     }
 }
 
-priv fn unply(text: str) -> model.Fault { model.Fault { line: 0, text: text.clone() } }
+fn unply(text: str) -> model.Fault { model.Fault { line: 0, text: text.clone() } }
 
 pub fn PlyHead.read(bytes: [u8]) -> PlyHead fails { model.Fault } {
     let limit = std.num.min(bytes.len, HEAD_MOST)
@@ -73,6 +71,8 @@ pub fn PlyHead.dot(h: PlyHead, bytes: [u8], at: u64) -> Dot {
     Dot { at: model.V3 { x: h.axis(bytes, at, 0), y: h.axis(bytes, at, 1), z: h.axis(bytes, at, 2) }, color }
 }
 
+pub fn PlyHead.held(h: PlyHead, size: u64) -> u64 { if size <= h.start { 0 } else { std.num.min(h.count, (size - h.start) / h.stride) } }
+
 pub fn PlyHead.up(h: PlyHead, bytes: [u8], at: u64) -> f64 { if h.places[6] == NO_PLACE { 1.0 } else { h.axis(bytes, at, 6) } }
 
 pub fn Cloud.new() -> Cloud { Cloud {} }
@@ -81,6 +81,15 @@ pub fn Cloud.add(mut c: Cloud, dot: Dot) {
     if !whole(dot.at) { return }
     c.open.push(dot)
     if c.open.len() == BLOCK_POINTS { c.close() }
+}
+
+pub fn Cloud.join(mut c: Cloud, move more: Cloud) {
+    if more.count == 0 { return }
+    c.low = if c.count == 0 { more.low } else { c.low.lowest(more.low) }
+    c.high = if c.count == 0 { more.high } else { c.high.highest(more.high) }
+    c.count += more.count
+    c.blocks.append_move(std.mem.take(mut more.blocks))
+    c.words.append_move(std.mem.take(mut more.words))
 }
 
 pub fn Cloud.close(mut c: Cloud) {
@@ -106,7 +115,7 @@ pub fn Cloud.close(mut c: Cloud) {
     c.open.clear()
 }
 
-priv fn whole(p: model.V3) -> bool { p.x.is_finite() && p.y.is_finite() && p.z.is_finite() }
+fn whole(p: model.V3) -> bool { p.x.is_finite() && p.y.is_finite() && p.z.is_finite() }
 
 priv fn finely(size: f64) -> f64 { if size > 0.0 { FINE / size } else { 0.0 } }
 
@@ -154,125 +163,15 @@ pub fn Cloud.dot(c: Cloud, block: u64, nth: u64) -> Dot {
     Dot { at: place, color: (two >> 10 & 127) << 1 | (two >> 17 & 255) << 8 | (two >> 25) << 17 }
 }
 
+pub fn Block.of(words: [u32]) -> Block {
+    let v = [std.f32.from_bits(words[i]).to_f64() for i in 0u64..8]
+    Block { low: model.V3 { x: v[0], y: v[1], z: v[2] }, size: model.V3 { x: v[4], y: v[5], z: v[6] }, count: words[3].to_u64(), gap: v[7] }
+}
+
 pub fn Block.words(b: Block, mut out: Vec<u32>) {
     for v in [b.low.x, b.low.y, b.low.z] { out.push(std.f32.to_bits(v.to_f32())) }
     out.push(b.count.to_u32())
     for v in [b.size.x, b.size.y, b.size.z, b.gap] { out.push(std.f32.to_bits(v.to_f32())) }
-}
-
-@derive(Copy, Eq)
-priv enum Stage { Measuring, Keying, Counting, Moving, Closing, Done }
-
-pub struct Sorter {
-    pub head: PlyHead,
-    pub cloud: Cloud = Cloud {},
-    priv stage: Stage = .Measuring,
-    priv at: u64 = 0,
-    priv sum: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 },
-    priv square: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 },
-    priv low: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 },
-    priv finer: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 },
-    priv keys: Vec<u64> = [],
-    priv other: Vec<u64> = [],
-    priv starts: Vec<u64> = [],
-    priv round: u64 = 0,
-}
-
-pub fn Sorter.new(bytes: [u8]) -> Sorter fails { model.Fault } {
-    let head = PlyHead.read(bytes)?
-    head.count = std.num.min(head.count, (bytes.len - head.start) / head.stride)
-    if head.count == 0 { fail unply("there are no points in it") }
-    Sorter { head }
-}
-
-pub fn Sorter.share(s: Sorter) -> f64 {
-    let step: f64 = match s.stage { .Measuring => 0.0, .Keying => 1.0, .Counting | .Moving => 2.0 + s.round.to_f64(), .Closing => 5.0, .Done => 6.0 }
-    std.f64.min((step + s.at.to_f64() / s.head.count.to_f64()) / 6.0, 1.0)
-}
-
-priv fn spread(v: u64) -> u64 {
-    let x = v & 1023
-    x = (x | x << 16) & 0x030000FF
-    x = (x | x << 8) & 0x0300F00F
-    x = (x | x << 4) & 0x030C30C3
-    (x | x << 2) & 0x09249249
-}
-
-priv fn cell(v: f64, low: f64, k: f64) -> u64 { spread(std.f64.clamp((v - low) * k, 0.0, SIDE - 1.0).to_u64()) }
-
-priv fn reach_of(sum: f64, square: f64, count: f64) -> (f64, f64) {
-    let middle = sum / count
-    let wide = std.f64.max(square / count - middle * middle, 0.000001).sqrt() * SPREAD
-    (middle - wide, SIDE / (2.0 * wide))
-}
-
-pub fn Sorter.work(mut s: Sorter, bytes: [u8], most: u64) -> bool {
-    let count = s.head.count
-    let end = std.num.min(s.at + most, count)
-    match s.stage {
-        .Measuring => for i in s.at..end {
-            let p = s.head.dot(bytes, s.head.start + i * s.head.stride).at
-            if !whole(p) { continue }
-            s.sum = s.sum.along(p, 1.0)
-            s.square = s.square.along(model.V3 { x: p.x * p.x, y: p.y * p.y, z: p.z * p.z }, 1.0)
-        },
-        .Keying => for i in s.at..end {
-            let p = s.head.dot(bytes, s.head.start + i * s.head.stride).at
-            if whole(p) { s.keys.push((cell(p.x, s.low.x, s.finer.x) | cell(p.y, s.low.y, s.finer.y) << 1 | cell(p.z, s.low.z, s.finer.z) << 2) << 32 | i) }
-        },
-        .Counting => {
-            let digit = (32 + s.round * 10).to_u32()
-            for i in s.at..std.num.min(end, s.keys.len()) { s.starts[(s.keys[i] >> digit & 1023) + 1] += 1 }
-        },
-        .Moving => {
-            let digit = (32 + s.round * 10).to_u32()
-            for i in s.at..std.num.min(end, s.keys.len()) {
-                let d = s.keys[i] >> digit & 1023
-                s.other[s.starts[d]] = s.keys[i]
-                s.starts[d] += 1
-            }
-        },
-        .Closing => for i in s.at..std.num.min(end, s.keys.len()) { s.cloud.add(s.head.dot(bytes, s.head.start + (s.keys[i] & 0xFFFFFFFF) * s.head.stride)) },
-        .Done => return true,
-    }
-    s.at = end
-    if end < count { return false }
-    s.at = 0
-    s.stage = s.follow()
-    s.stage == .Done
-}
-
-pub fn Sorter.take(mut s: Sorter) -> Cloud { std.mem.replace(mut s.cloud, Cloud {}) }
-
-priv fn Sorter.follow(mut s: Sorter) -> Stage {
-    match s.stage {
-        .Measuring => {
-            let count = s.head.count.to_f64()
-            let (x, y, z) = (reach_of(s.sum.x, s.square.x, count), reach_of(s.sum.y, s.square.y, count), reach_of(s.sum.z, s.square.z, count))
-            s.low = model.V3 { x: x.0, y: y.0, z: z.0 }
-            s.finer = model.V3 { x: x.1, y: y.1, z: z.1 }
-            s.keys.reserve(s.head.count)
-            .Keying
-        },
-        .Keying => {
-            s.other = Vec.filled(s.keys.len(), 0u64)
-            s.starts = Vec.filled(1025, 0u64)
-            s.cloud.words.reserve(s.head.count * 2 + BLOCK_POINTS * 2)
-            .Counting
-        },
-        .Counting => {
-            for i in 1..s.starts.len() { s.starts[i] += s.starts[i - 1] }
-            .Moving
-        },
-        .Moving => {
-            let sorted = std.mem.take(mut s.other)
-            s.other = std.mem.replace(mut s.keys, move sorted)
-            s.starts = Vec.filled(1025, 0u64)
-            s.round += 1
-            if s.round < 3 { .Counting } else { s.other = []; .Closing }
-        },
-        _ => { s.cloud.close(); s.keys = []; .Done },
-    }
 }
 
 pub struct Pick { pub at: model.V3, pub off: f64 }
