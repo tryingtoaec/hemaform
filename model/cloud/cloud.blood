@@ -2,15 +2,18 @@ namespace cloud
 
 pub const BLOCK_POINTS: u64 = 8192
 pub const BLOCK_WORDS: u64 = 8
-priv const FINE: f64 = 16383.0
+priv const FINE: f64 = 4095.0
+priv const APART_BY: f64 = 0.94
+pub const LEVEL_STEPS: f64 = 62.0
+priv const UNKNOWN: u32 = 63
 priv const HEAD_MOST: u64 = 65536
 priv const LISTENERS: u64 = 12
 
 @derive(Copy)
-pub struct Dot { pub at: model.V3, pub color: u32 }
+pub struct Dot { pub at: model.V3, pub color: u32, pub wide: f32 = 0.0 }
 
 @derive(Copy)
-pub struct Block { pub low: model.V3, pub size: model.V3, pub count: u64, pub gap: f64 }
+pub struct Block { pub low: model.V3, pub size: model.V3, pub count: u64, pub gap: f64, pub loose: bool = false }
 
 pub struct Cloud { pub words: Vec<u32> = [], pub blocks: Vec<Block> = [], pub count: u64 = 0, pub low: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 }, pub high: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 }, priv open: Vec<Dot> = [], priv seed: u32 = 1 }
 
@@ -68,8 +71,11 @@ priv fn PlyHead.axis(h: PlyHead, bytes: [u8], at: u64, k: u64) -> f64 {
 pub fn PlyHead.dot(h: PlyHead, bytes: [u8], at: u64) -> Dot {
     let color: u32 = 0xC0C0C0
     if h.places[3] != NO_PLACE { color = bytes[at + h.places[3]].to_u32() | bytes[at + h.places[4]].to_u32() << 8 | bytes[at + h.places[5]].to_u32() << 16 }
-    Dot { at: model.V3 { x: h.axis(bytes, at, 0), y: h.axis(bytes, at, 1), z: h.axis(bytes, at, 2) }, color }
+    let steep = if h.places[6] == NO_PLACE { UNKNOWN } else { steepness(h.axis(bytes, at, 6)) }
+    Dot { at: model.V3 { x: h.axis(bytes, at, 0), y: h.axis(bytes, at, 1), z: h.axis(bytes, at, 2) }, color: color | steep << 24 }
 }
+
+priv fn steepness(up: f64) -> u32 { if up.is_finite() { (std.f64.min(up.abs(), 1.0).acos() * 2.0 / std.f64.PI * LEVEL_STEPS + 0.5).to_u32() } else { UNKNOWN } }
 
 pub fn PlyHead.held(h: PlyHead, size: u64) -> u64 { if size <= h.start { 0 } else { std.num.min(h.count, (size - h.start) / h.stride) } }
 
@@ -101,14 +107,17 @@ pub fn Cloud.close(mut c: Cloud) {
     let size = high.along(low, -1.0)
     c.low = if c.count == 0 { low } else { c.low.lowest(low) }
     c.high = if c.count == 0 { high } else { c.high.highest(high) }
-    c.blocks.push(Block { low, size, count: many, gap: gap_among(c.open) })
+    let gap = gap_among(c.open)
+    c.blocks.push(Block { low, size, count: many, gap })
     let (kx, ky, kz) = (finely(size.x), finely(size.y), finely(size.z))
     for d in c.open {
         let x = ((d.at.x - low.x) * kx + 0.5).to_u32()
         let y = ((d.at.y - low.y) * ky + 0.5).to_u32()
         let z = ((d.at.z - low.z) * kz + 0.5).to_u32()
-        c.words.push(x | y << 14 | (z & 15) << 28)
-        c.words.push(z >> 4 | (d.color >> 1 & 127) << 10 | (d.color >> 8 & 255) << 17 | (d.color >> 17 & 127) << 25)
+        let luck = c.luck()
+        let (r, g, b) = (coarser(d.color & 255, luck & 3, 2), coarser(d.color >> 8 & 255, luck >> 2 & 1, 1), coarser(d.color >> 16 & 255, luck >> 3 & 3, 2))
+        c.words.push(x | y << 12 | (z & 255) << 24)
+        c.words.push(z >> 8 | r << 4 | g << 10 | b << 17 | d.color >> 24 << 23 | sparser(d.wide.to_f64(), gap) << 29)
     }
     for _ in many..BLOCK_POINTS { c.words.push(0); c.words.push(0) }
     c.count += many
@@ -119,12 +128,20 @@ fn whole(p: model.V3) -> bool { p.x.is_finite() && p.y.is_finite() && p.z.is_fin
 
 priv fn finely(size: f64) -> f64 { if size > 0.0 { FINE / size } else { 0.0 } }
 
+priv fn sparser(wide: f64, gap: f64) -> u32 { if wide <= gap || gap <= 0.0 { 0 } else { std.num.min(((wide * APART_BY / gap).log2() * 2.0 + 0.5).to_u32(), 7) } }
+
+priv fn coarser(tone: u32, luck: u32, by: u32) -> u32 { std.num.min(tone + luck, 255) >> by }
+
 @overflow(wrap)
+priv fn Cloud.luck(mut c: Cloud) -> u32 {
+    c.seed = c.seed * 1664525 + 1013904223
+    c.seed >> 8
+}
+
 priv fn Cloud.shuffle(mut c: Cloud) {
     let i = c.open.len()
     while i > 1 {
-        c.seed = c.seed * 1664525 + 1013904223
-        let j = (c.seed >> 8).to_u64() % i
+        let j = c.luck().to_u64() % i
         i -= 1
         let held = c.open[i]
         c.open[i] = c.open[j]
@@ -156,31 +173,32 @@ pub fn Cloud.dot(c: Cloud, block: u64, nth: u64) -> Dot {
     let (one, two) = (c.words[at], c.words[at + 1])
     let k = 1.0 / FINE
     let place = model.V3 {
-        x: b.low.x + b.size.x * (one & 16383).to_f64() * k,
-        y: b.low.y + b.size.y * (one >> 14 & 16383).to_f64() * k,
-        z: b.low.z + b.size.z * (one >> 28 | (two & 1023) << 4).to_f64() * k,
+        x: b.low.x + b.size.x * (one & 4095).to_f64() * k,
+        y: b.low.y + b.size.y * (one >> 12 & 4095).to_f64() * k,
+        z: b.low.z + b.size.z * (one >> 24 | (two & 15) << 8).to_f64() * k,
     }
-    Dot { at: place, color: (two >> 10 & 127) << 1 | (two >> 17 & 255) << 8 | (two >> 25) << 17 }
+    Dot { at: place, color: (two >> 4 & 63) << 2 | (two >> 10 & 127) << 9 | (two >> 17 & 63) << 18 | (two >> 23 & 63) << 24 }
 }
 
 pub fn Block.of(words: [u32]) -> Block {
     let v = [std.f32.from_bits(words[i]).to_f64() for i in 0u64..8]
-    Block { low: model.V3 { x: v[0], y: v[1], z: v[2] }, size: model.V3 { x: v[4], y: v[5], z: v[6] }, count: words[3].to_u64(), gap: v[7] }
+    Block { low: model.V3 { x: v[0], y: v[1], z: v[2] }, size: model.V3 { x: v[4], y: v[5], z: v[6] }, count: (words[3] & 65535).to_u64(), gap: v[7], loose: words[3] >> 16 != 0 }
 }
 
 pub fn Block.words(b: Block, mut out: Vec<u32>) {
     for v in [b.low.x, b.low.y, b.low.z] { out.push(std.f32.to_bits(v.to_f32())) }
-    out.push(b.count.to_u32())
+    out.push(b.count.to_u32() | (if b.loose { 65536u32 } else { 0 }))
     for v in [b.size.x, b.size.y, b.size.z, b.gap] { out.push(std.f32.to_bits(v.to_f32())) }
 }
 
 pub struct Pick { pub at: model.V3, pub off: f64 }
 
-pub fn Cloud.pick(c: Cloud, from: model.V3, way: model.V3, wide: f64, spread: f64, most_high: f64) -> Option<Pick> {
+pub fn Cloud.pick(c: Cloud, from: model.V3, way: model.V3, wide: f64, spread: f64, keep: Keep) -> Option<Pick> {
     let best: Option<Pick> = .None
     let nearest: f64 = 1.0e30
     for b in 0..c.blocks.len() {
         let block = c.blocks[b]
+        if !keep.reaches(block) { continue }
         let round = block.size.size() * 0.5
         let middle = block.low.along(block.size, 0.5).along(from, -1.0)
         let ahead = middle.dot(way)
@@ -188,13 +206,12 @@ pub fn Cloud.pick(c: Cloud, from: model.V3, way: model.V3, wide: f64, spread: f6
         if middle.along(way, -ahead).size() > round + wide + spread * (ahead + round) { continue }
         for i in 0..block.count {
             let p = c.dot(b, i).at
-            if p.z > most_high { continue }
             let d = p.along(from, -1.0)
             let z = d.dot(way)
             if z <= 0.0 { continue }
             let room = wide + spread * z
             let off = d.along(way, -z).size()
-            if off > room { continue }
+            if off > room || !keep.holds(p) { continue }
             let rank = z + off * 4.0
             if rank < nearest { nearest = rank; best = .Some(Pick { at: p, off }) }
         }
