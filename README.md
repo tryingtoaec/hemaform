@@ -346,6 +346,14 @@ A point `X` of the model is at `scale * rotation * X + shift` metres. The origin
 
 Each line of `sheet-pairs.txt` is two image names (a space in a name is written `%20`), the number of the sheet, 1 if the model puts both sightings in the same place and 0 if not, then the four corners of the sheet in the first image and in the second, as x and y in pixels with the centre of the first pixel at 0.5.
 
+## Metres along a whole walk
+
+A model from pictures alone bends: its scale wanders as the walk goes on, and nothing says what is up. `hema metres MODEL FRAMES OUT [RECORDING]` bends it back. `RECORDING` is a folder of the camera of Hemaform, with the accelerometer and the gyroscope of the same video. It solves again for every camera and every point, so that they fit the pictures, the sensors, the 160 mm of each printed sheet and, loosely, the GPS. It undoes the rolling of the shutter with the gyroscope. The model has to come from `hema poses`, whose `motion.txt` says which frame of the video each picture is.
+
+`OUT` gets a COLMAP model of the same frames and points, in metres with z up, that `hema cloud` takes as it is. `metres.txt` says for each ten seconds how far the camera went, and how sure its scale and its vertical are. `misfit of the sensors` is 1 when they miss by what their noise explains; well above that, distrust the result. Nothing is written when the parts do not fit.
+
+Begin a video by turning the phone every way, keep walking, and pass the first sheets again at the end. Turning on the spot gives no scale. Without `RECORDING` only the sheets give metres: the scale is good near them and less so than it claims in between, and `hema sheets` still has to say what is up.
+
 ## Parts
 
 - `model` holds the pieces, the elements and one way to change them, an `Edit`. Drawing, typing, code, undo and files all go through it. `model/dxf` reads drawings.

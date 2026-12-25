@@ -1,0 +1,287 @@
+namespace cli
+
+priv const HOW_TO_METRES: str = "hema metres MODEL FRAMES OUT [RECORDING]  puts a model in metres with z up from its sheets and the sensors of its recording, like\nhema metres walk/models/0 walk/frames walk/metres takes/20261225-150000-zona1-toma3"
+priv const SHEET_PIXELS: f64 = 0.4
+priv const STRETCH: f64 = 10.0
+
+struct Unmeasured { why: str }
+
+@derive(Copy)
+priv struct Marked { shot: u64, u: f64, v: f64 }
+
+priv struct Album { images: Vec<u8>, frames: Vec<u8>, points: Vec<u8>, poses: Vec<(str, u64)>, spots: Vec<u64>, tracks: Vec<Vec<Marked>> }
+
+priv fn whole_at(b: Vec<u8>, at: u64, size: u64) -> u64 fails { Unmeasured } {
+    if at + size > b.len() { fail Unmeasured { why: "the model is cut short" } }
+    let out: u64 = 0
+    for k in 0..size { out = out | b[at + k].to_u64() << (8 * k).to_u32() }
+    out
+}
+
+priv fn real_at(b: Vec<u8>, at: u64) -> f64 fails { Unmeasured } { std.f64.from_bits(whole_at(b, at, 8)?) }
+
+priv fn write_real(mut b: Vec<u8>, at: u64, x: f64) {
+    let bits = std.f64.to_bits(x)
+    for k in 0..8u64 { b[at + k] = (bits >> (8 * k).to_u32() & 255).to_u8() }
+}
+
+priv fn loaded(folder: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { Unmeasured } {
+    let path = std.path.join(folder, name)
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Unmeasured { why: "cannot read $path; hema metres takes the binary model of COLMAP" } }
+}
+
+priv fn Album.open(folder: str, m: Recon) -> Album needs { std.sys.Fs } fails { Unmeasured } {
+    let a = Album { images: loaded(folder, "images.bin")?, frames: loaded(folder, "frames.bin")?, points: loaded(folder, "points3D.bin")?, poses: [], spots: [], tracks: [] }
+    let order: Map<str, u64> = Map.new()
+    for k in 0..m.shots.len() { order.insert(m.shots[k].name.clone(), k) }
+    let index: Map<u64, u64> = Map.new()
+    let at: u64 = 8
+    for i in 0..whole_at(a.points, 0, 8)? {
+        index.insert(whole_at(a.points, at, 8)?, i)
+        a.spots.push(at + 8)
+        a.tracks.push([])
+        at += 51 + 8 * whole_at(a.points, at + 43, 8)?
+    }
+    at = 8
+    for _ in 0..whole_at(a.images, 0, 8)? {
+        let pose = at + 4
+        at += 64
+        let name = std.bytes.Bytes.new()
+        while whole_at(a.images, at, 1)? != 0 { name.push_byte(a.images[at]); at += 1 }
+        let name = name.to_str() ?? ""
+        let .Some(k) = order.lookup(name) else { fail Unmeasured { why: "$name is in images.bin only" } }
+        let marks = whole_at(a.images, at + 1, 8)?
+        at += 9
+        for _ in 0..marks {
+            if index.lookup(whole_at(a.images, at + 16, 8)?) is .Some(point) {
+                a.tracks[point].push(Marked { shot: k, u: real_at(a.images, at)?, v: real_at(a.images, at + 8)? })
+            }
+            at += 24
+        }
+        a.poses.push((name.clone(), pose))
+    }
+    a
+}
+
+priv fn write_pose(mut b: Vec<u8>, at: u64, s: Body) {
+    let q = quaternion(s.turn)
+    let t = rotate(s.turn, s.centre).times(-1.0)
+    for k in 0..4u64 { write_real(mut b, at + 8 * k, q[k]) }
+    write_real(mut b, at + 32, t.x)
+    write_real(mut b, at + 40, t.y)
+    write_real(mut b, at + 48, t.z)
+}
+
+priv fn Album.save(mut a: Album, from: str, to: str, m: Recon, w: Weave, points: Vec<model.V3>) needs { std.sys.Fs } fails { Unmeasured, std.sys.IoError } {
+    let order: Map<str, u64> = Map.new()
+    for k in 0..m.shots.len() { order.insert(m.shots[k].name.clone(), k) }
+    let frame_of: Map<u64, u64> = Map.new()
+    for (name, at) in a.poses {
+        let k = order.lookup(name) ?? 0
+        frame_of.insert(whole_at(a.images, at - 4, 4)?, k)
+        write_pose(mut a.images, at, w.shots[k])
+    }
+    let at: u64 = 8
+    for _ in 0..whole_at(a.frames, 0, 8)? {
+        let parts = whole_at(a.frames, at + 64, 4)?
+        if parts != 1 { fail Unmeasured { why: "a rig of several cameras is not read" } }
+        if frame_of.lookup(whole_at(a.frames, at + 76, 8)?) is .Some(k) { write_pose(mut a.frames, at + 8, w.shots[k]) }
+        at += 68 + 16 * parts
+    }
+    for i in 0..points.len() {
+        write_real(mut a.points, a.spots[i], points[i].x)
+        write_real(mut a.points, a.spots[i] + 8, points[i].y)
+        write_real(mut a.points, a.spots[i] + 16, points[i].z)
+        let sum: f64 = 0.0
+        let count: f64 = 0.0
+        for b in w.starts[i]..w.starts[i + 1] {
+            if !w.kept[b] { continue }
+            sum += w.miss2(w.beams[b], points[i]).sqrt()
+            count += 1.0
+        }
+        if count > 0.0 { write_real(mut a.points, a.spots[i] + 27, sum / count / w.grain * m.optics[0].fx) }
+    }
+    std.sys.Fs.make_dir_all(to)?
+    for name in ["cameras.bin", "rigs.bin"] { std.sys.Fs.write_atomic(std.path.join(to, name), loaded(from, name)?.view_of())? }
+    std.sys.Fs.write_atomic(std.path.join(to, "images.bin"), a.images.view_of())?
+    std.sys.Fs.write_atomic(std.path.join(to, "frames.bin"), a.frames.view_of())?
+    std.sys.Fs.write_atomic(std.path.join(to, "points3D.bin"), a.points.view_of())?
+}
+
+priv fn moments_of(frames: str, m: Recon) -> Vec<u64> needs { std.sys.Fs } fails { Unmeasured } {
+    let path = std.path.join(std.path.parent(frames) ?? ".", "motion.txt")
+    let text = std.sys.Fs.read_text(path) catch { _ => fail Unmeasured { why: "$path, which hema poses writes, says which frame of the video each picture is, and it cannot be read" } }
+    let numbers: Map<str, u64> = Map.new()
+    for line in text.lines() {
+        let words = line.split(" ")
+        if words.len() > 1 { numbers.insert(words[1].clone(), std.num.parse_u64(words[0]) ?? 0) }
+    }
+    let out: Vec<u64> = []
+    for s in m.shots {
+        let from = std.text.rfind(s.name, "__") ?? 0
+        let second = "${s.name[std.num.min(from + 2, s.name.len())..std.num.max(s.name.len(), 5) - 5]}"
+        while second.len() > 4 && second.starts_with("0") { second = "${second[1..second.len()]}" }
+        let .Some(n) = numbers.lookup(second) else { fail Unmeasured { why: "motion.txt has no second $second for ${s.name}" } }
+        out.push(n)
+    }
+    out
+}
+
+priv fn Recon.body(m: Recon, k: u64) -> Body {
+    let none = v3(0.0, 0.0, 0.0)
+    let s = m.shots[k]
+    Body { turn: s.turn, centre: unrotate(s.turn, model.V3.of(s.shift)).times(-1.0), speed: none, push: none, spin: none }
+}
+
+priv fn woven(m: Recon, a: Album, seen: Vec<Glimpsed>, recording: Option<Recording>, numbers: Vec<u64>) -> Weave fails { Unmeasured } {
+    let lens = m.optics[0]
+    let guess = Mount { turn: [0.0, -1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -1.0], arm: v3(0.0, 0.0, 0.0), late: 0.0 }
+    let w = Weave { shots: [m.body(k) for k in 0..m.shots.len()], points: [], starts: [0], beams: [], kept: [], grain: lens.fx, tile_grain: lens.fx / SHEET_PIXELS, mount: guess, held: guess }
+    let rates: Vec<model.V3> = []
+    let slope: f64 = 0.0
+    if recording is .Some(r) {
+        slope = r.readout / (lens.tall.to_f64() / lens.fy)
+        for k in 0..m.shots.len() {
+            let t = if numbers[k] < r.middles.len() { r.middles[numbers[k]] } else { -1.0 }
+            if t < r.beats[0].at + 0.05 || t > r.beats[r.beats.len() - 1].at - 0.05 { fail Unmeasured { why: "${m.shots[k].name} has no sensor samples around it" } }
+            w.times.push(t)
+            rates.push(rotate(guess.turn, beat_at(r.beats.view_of(), beat_before(r.beats.view_of(), t), t).spin))
+        }
+        w.beats = r.beats.clone()
+        for (at, place, flat, tall) in r.fixes {
+            if at < w.times[0] || at >= w.times[w.times.len() - 1] { continue }
+            let k: u64 = 0
+            while w.times[k + 1] <= at { k += 1 }
+            w.fixes.push(Fix { shot: k.to_u32(), part: (at - w.times[k]) / (w.times[k + 1] - w.times[k]), at: place, flat: 5.0 * flat, tall: 5.0 * tall })
+        }
+        if w.fixes.len() < 10 { w.fixes.clear() }
+    }
+    for t in a.tracks {
+        for x in t {
+            let p = m.optics[m.shots[x.shot].optics].straight(model.V2 { x: x.u, y: x.v })
+            let b = Beam { shot: x.shot.to_u32(), u: p.x, v: p.y, late: 0.0 }
+            w.beams.push(if slope > 0.0 { unrolled(b, rates[x.shot], slope) } else { b })
+            w.kept.push(true)
+        }
+        w.starts.push(w.beams.len())
+    }
+    let numbered: Map<u64, u64> = Map.new()
+    for g in seen {
+        let tile = numbered.lookup(g.sheet) ?? w.tiles.len()
+        if tile == w.tiles.len() {
+            numbered.insert(g.sheet, tile)
+            w.tiles.push(Tile { turn: UPRIGHT, centre: v3(0.0, 0.0, 0.0) })
+        }
+        let at = [0.0f64; 12]
+        for c in 0..4u64 {
+            let p = m.optics[m.shots[g.shot].optics].straight(g.at[c])
+            let b = Beam { shot: g.shot.to_u32(), u: p.x, v: p.y, late: 0.0 }
+            let b = if slope > 0.0 { unrolled(b, rates[g.shot], slope) } else { b }
+            at[c * 3] = b.u
+            at[c * 3 + 1] = b.v
+            at[c * 3 + 2] = b.late
+        }
+        w.glimpses.push(Corners { shot: g.shot.to_u32(), tile: tile.to_u32(), at })
+    }
+    w
+}
+
+priv fn Weave.carry(w: Weave, m: Recon, a: Album) -> Vec<model.V3> {
+    let out: Vec<model.V3> = []
+    for j in 0..w.points.len() {
+        let kept: u64 = 0
+        for i in w.starts[j]..w.starts[j + 1] { if w.kept[i] { kept += 1 } }
+        if kept > 1 || a.tracks[j].is_empty() { out.push(w.points[j]); continue }
+        let (p, q) = (a.tracks[j][0].shot, a.tracks[j][a.tracks[j].len() - 1].shot)
+        let old = v3(m.points[j][0], m.points[j][1], m.points[j][2])
+        let apart = m.body(p).centre.along(m.body(q).centre, -1.0).size()
+        let k = if apart > 0.0 { w.shots[p].centre.along(w.shots[q].centre, -1.0).size() / apart } else { 1.0 }
+        let seen = rotate(m.shots[p].turn, old).along(model.V3.of(m.shots[p].shift), 1.0)
+        out.push(w.shots[p].centre.along(unrotate(w.shots[p].turn, seen.times(k)), 1.0))
+    }
+    out
+}
+
+priv fn to_places(x: f64, places: u64) -> str { std.text.fmt_f64_fixed(x, places) }
+
+priv fn Weave.told(w: Weave, m: Recon, error: f64, numbers: Vec<u64>) -> (str, f64, f64) {
+    let out = "${to_places(error * m.optics[0].fx, 2)} px over ${w.shots.len()} frames\n"
+    let d = w.doubt()
+    let n = w.shots.len()
+    let worst: f64 = 0.0
+    let lean: f64 = 0.0
+    let path: f64 = 0.0
+    for k in 1..n { path += w.shots[k].centre.along(w.shots[k - 1].centre, -1.0).size() }
+    out.push("path ${to_places(path, 2)} m\n\nfrom  to   metres  scale  up\n")
+    let a: u64 = 0
+    while a + 1 < n {
+        let b = a + 1
+        while b + 1 < n && (if w.times.is_empty() { b - a < 60 } else { w.times[b] - w.times[a] < STRETCH }) { b += 1 }
+        let way = w.shots[b].centre.along(w.shots[a].centre, -1.0)
+        let long = way.size()
+        let u = way.times(1.0 / std.f64.max(long, 0.000001))
+        let doubt = d.of([(a, false, u.times(-1.0)), (b, false, u)]) / std.f64.max(long, 0.000001)
+        let tilt: f64 = 0.0
+        if w.sensed() {
+            for axis in [v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0)] {
+                let s = d.of([(b, true, rotate(w.shots[b].turn, axis))])
+                tilt += s * s
+            }
+            tilt = tilt.sqrt() * 57.29578
+        }
+        if long > 1.0 { worst = std.f64.max(worst, doubt) }
+        lean = std.f64.max(lean, tilt)
+        out.push("${a}  ${b}  ${to_places(long, 2)}  ±${to_places(doubt * 100.0, 2)} %  ${if w.sensed() { "±${to_places(tilt, 3)}°" } else { "" }}\n")
+        a = b
+    }
+    if w.sensed() {
+        let s = w.shots[n / 2]
+        let turned = turn_in(product(flipped(w.held.turn), w.mount.turn)).times(57.29578)
+        out.push("\nphone: camera turned ${to_places(turned.x, 2)} ${to_places(turned.y, 2)} ${to_places(turned.z, 2)}°, ${to_places(w.mount.arm.x * 100.0, 1)} ${to_places(w.mount.arm.y * 100.0, 1)} ${to_places(w.mount.arm.z * 100.0, 1)} cm from the sensor, clock ${to_places(w.mount.late * 1000.0, 2)} ms\n")
+        out.push("sensor: accelerometer off ${to_places(s.push.x, 3)} ${to_places(s.push.y, 3)} ${to_places(s.push.z, 3)} m/s², scale ${to_places(w.mount.gauge.x * 100.0, 2)} ${to_places(w.mount.gauge.y * 100.0, 2)} ${to_places(w.mount.gauge.z * 100.0, 2)} %, gyroscope off ${to_places(s.spin.x * 57.29578, 3)} ${to_places(s.spin.y * 57.29578, 3)} ${to_places(s.spin.z * 57.29578, 3)}°/s\n")
+        out.push("misfit of the sensors: ${to_places(w.strained(), 2)}, where 1 is what their noise explains\n")
+    }
+    (out, worst, lean)
+}
+
+priv fn measured_in_metres(folder: str, frames: str, to: str, take: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Unread, Unmeasured, Unrecorded, Sheetless, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let m = read_model(folder)?
+    let a = Album.open(folder, m)?
+    let (seen, _) = sheets_seen(m, folder, frames, 1000000)?
+    let looked = std.perf.now_ns()
+    let recording: Option<Recording> = .None
+    let numbers: Vec<u64> = []
+    if take != "" {
+        recording = .Some(Recording.read(take)?)
+        numbers = moments_of(frames, m)?
+    }
+    let w = woven(m, a, seen, recording, numbers)?
+    if !w.sensed() && w.tiles.is_empty() { fail Unmeasured { why: "there is no sheet in the frames and no recording: nothing gives metres" } }
+    let read = std.perf.now_ns()
+    let error = w.solve()
+    if error < 0.0 { fail Unmeasured { why: "the sensors cannot give this model a scale: the camera has to travel and not only turn, and the recording has to be the one of this video. Nothing written" } }
+    if !(error * m.optics[0].fx < 10.0) { fail Unmeasured { why: "the frames do not fit together once in metres. Nothing written" } }
+    let strain = if w.sensed() { w.strained() } else { 0.0 }
+    if !(strain < 10.0) { fail Unmeasured { why: "the sensors miss the frames by ${to_places(strain, 0)} times their noise: is it the recording of this video? Nothing written" } }
+    let solved = std.perf.now_ns()
+    let (told, scale, up) = w.told(m, error, numbers)
+    let points = w.carry(m, a)
+    a.save(folder, to, m, w, points)?
+    let still = Frame { scale: 1.0, turn: UPRIGHT, shift: [0.0, 0.0, 0.0] }
+    if w.sensed() { std.sys.Fs.write_atomic(std.path.join(to, "frame.txt"), std.bytes.of_str("${still.written(m.shots.len(), m.points.len())}scale_doubt_percent ${to_places(scale * 100.0, 2)}\nup_doubt_degrees ${to_places(up, 3)}\n").view_of())? }
+    std.sys.Fs.write_atomic(std.path.join(to, "metres.txt"), std.bytes.of_str(told).view_of())?
+    let end = std.perf.now_ns()
+    let _ = print("$told\n${w.tiles.len()} sheets seen ${w.glimpses.len()} times, ${w.fixes.len()} positions\nwritten in $to${if w.sensed() { "" } else { "; without a recording nothing says what is up: run hema sheets on it" }}\nsheets ${seconds(looked - start)} s, reading ${seconds(read - looked)} s, solving ${seconds(solved - read)} s, writing ${seconds(end - solved)} s\n")
+}
+
+fn to_metres(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if args.len != 3 && args.len != 4 { std.sys.Stdio.eprintln(HOW_TO_METRES); return 2 }
+    try { measured_in_metres(args[0], args[1], args[2], if args.len == 4 { args[3] } else { "" })?; 0 } catch {
+        Unread { why } => { std.sys.Stdio.eprintln(why); 1 },
+        Unmeasured { why } => { std.sys.Stdio.eprintln(why); 1 },
+        Unrecorded { why } => { std.sys.Stdio.eprintln(why); 1 },
+        Sheetless { why } => { std.sys.Stdio.eprintln(why); 1 },
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot go on with $path"); 1 },
+    }
+}
