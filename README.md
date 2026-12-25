@@ -441,11 +441,19 @@ Frames are read one at a time and at most 97 stay on the card, so a longer video
 
 ## Cameras from a video
 
-`hema poses VIDEO FOLDER [LENS]` finds where the camera was in the sharp frames of a video of a walk. It follows corners through every frame on the graphics card, has a learned matcher join the frames that look back at a place already seen or that the corners barely cross, and has COLMAP place the cameras. The result is in `FOLDER/models/0`, the frames in `FOLDER/frames`, and each step says how long it took. `hema follow` stops after the corners and writes them to `FOLDER/tracks.txt`.
+`hema poses VIDEO FOLDER [LENS] [RECORDING]` finds where the camera was in the sharp frames of a video of a walk. It follows corners through every frame on the graphics card and places the cameras by them. The result is a COLMAP model in `FOLDER/models/0`, the frames are in `FOLDER/frames`, the same ones 1600 pixels wide in `FOLDER/small`, and each step says how long it took. `hema follow` stops after the corners and writes them to `FOLDER/tracks.txt`.
+
+`RECORDING` is the folder of the camera of Hemaform for the same video. Give it whenever there is one:
+
+- The gyroscope and the accelerometer give a first path in about a second, and one adjustment of pictures and sensors turns it into a placing in metres with z up. The rolling of the shutter is undone from the start.
+- That placing says which frames look at the same ground at different times. Only those are given to the learned matcher of COLMAP, 1.4 pairs for each second of video at most, and a second adjustment closes the walk on itself with them.
+- The scale comes from the accelerometer alone and was 2 % small on the one walk where it was checked. `hema metres` corrects it with the sheets.
+
+Without `RECORDING` there is no first path: every sharp frame is compared with all the others, which takes many times longer, and COLMAP places the cameras. The same happens when the sensors cannot start the path, and it says so.
 
 `SPACING%`, 4 unless you say it, is how far the picture moves between two chosen frames, as a part of its width.
 
-LENS is a text file with one value a line: `ancho` and `alto` (the size of the video in pixels), `f`, `cx`, `cy`, `k1`, `k2`, and `camara`, the folder its frames go to. Without it the lens is guessed and refined, and the cameras are less sure.
+`LENS` is a text file with one value a line: `ancho` and `alto` (the size of the video in pixels), `f`, `cx`, `cy`, `k1`, `k2`, and `camara`, the folder its frames go to. Without it the lens is guessed and refined, and the cameras are less sure.
 
 It needs `ffmpeg`, `ffprobe` and `sqlite3` on the PATH, `libwgpu_native.so` of wgpu-native 29 (at `HEMA_GPU`, or `~/.local/share/hemaform/wgpu-29/lib/`), and COLMAP 4.2 or newer (at `HEMA_COLMAP`, or on the PATH). `HEMA_MODELS` is a folder with `aliked-n16rot.onnx` and `aliked-lightglue.onnx`; without it COLMAP downloads them.
 
