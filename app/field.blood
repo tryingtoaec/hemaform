@@ -10,17 +10,23 @@ priv const HEIGHTS: [u32; 6] = [0x7F9C93FF, 0xA9BA9AFF, 0xD8D1A6FF, 0xDFBE8EFF, 
 priv const SLOPES: [u32; 6] = [0xEFEBDDFF, 0xE8DCB6FF, 0xDEBF82FF, 0xCB935EFF, 0xA5644AFF, 0x6E3B38FF]
 const SLOPE_STEPS: [f64; 5] = [0.02, 0.05, 0.10, 0.20, 0.35]
 priv const BARE: u32 = 0xE3DDC9FF
-priv const STEPS: [f64; 8] = [50.0, 100.0, 200.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0]
-const INDEX: f64 = 5.0
+priv const SPACINGS: [f64; 8] = [50.0, 100.0, 200.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0]
+pub const GRAIN_SIDE: u64 = 512
+priv const GRAIN: f64 = 100.0
+priv const SLOPE_REACH: f64 = 700.0
+priv const LEAN_STEPS: f64 = 4095.0
 priv const MAIN_SHARE: f64 = 0.1
 priv const LONE: u32 = 4294967295
 
 struct Trail { high: f64, heavy: bool, sure: u8, line: Vec<model.V3>, low: model.V2, far: model.V2 }
 
+@derive(std.Default)
 pub struct Field {
     pub tone: Tone = .Height,
     pub cloud: f64 = 0.0,
     pub legend: bool = true,
+    pub strip: bool = true,
+    pub lifted: f64 = 0.0,
     priv seen: u64 = NOT_YET,
     pub low: f64 = 0.0,
     pub high: f64 = 0.0,
@@ -31,6 +37,11 @@ pub struct Field {
     pub trusted: bool = false,
     trails: Vec<Trail> = [],
     rim: Vec<(model.V2, model.V2)> = [],
+    pub busy: bool = false,
+    priv ruler: Ruler = Ruler {},
+    priv row: u64 = 0,
+    priv words: Vec<u32> = [],
+    priv sent: bool = false,
 }
 
 priv fn wgsl_tones(name: str, tones: [u32]) -> str {
@@ -46,14 +57,12 @@ fn tones_code() -> str {
 fn height_tone(at: f64) -> u32 {
     let k = std.num.clamp(at, 0.0, 1.0) * (HEIGHTS.len - 1).to_f64()
     let i = std.num.min(k.to_u64(), HEIGHTS.len - 2)
-    mixed(HEIGHTS[i], HEIGHTS[i + 1], k - i.to_f64())
+    between_tones(HEIGHTS[i], HEIGHTS[i + 1], k - i.to_f64())
 }
 
 fn slope_tone(i: u64) -> u32 { SLOPES[i] }
 
-fn slope_class(slope: f64) -> u64 { SLOPE_STEPS.view_of().filter({ step => slope > step }).len() }
-
-priv fn mixed(a: u32, b: u32, k: f64) -> u32 {
+priv fn between_tones(a: u32, b: u32, k: f64) -> u32 {
     let out: u32 = 255
     for shift in [24u32, 16, 8] {
         let from = (a >> shift & 255).to_f64()
@@ -87,21 +96,23 @@ priv fn main_body(s: model.Survey) -> (Vec<u32>, Vec<f64>) {
 }
 
 priv fn tile_area(s: model.Survey, t: u64) -> f64 {
-    let [a, b, c] = [s.spots[s.tris[t][0].to_u64()], s.spots[s.tris[t][1].to_u64()], s.spots[s.tris[t][2].to_u64()]]
+    let (a, b, c) = (s.spots[s.tris[t][0].to_u64()], s.spots[s.tris[t][1].to_u64()], s.spots[s.tris[t][2].to_u64()])
     ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) * 0.5
 }
 
 fn State.study_field(mut s: State) {
     if s.field.seen == s.doc.grounds { return }
-    let Field { tone, cloud, legend, .. } = std.mem.take(mut s.field)
-    let f = Field { tone, cloud, legend, seen: s.doc.grounds }
+    let Field { tone, cloud, legend, strip, lifted, .. } = std.mem.take(mut s.field)
+    let f = Field { tone, cloud, legend, strip, lifted, seen: s.doc.grounds }
     for i in 0..s.doc.code.surveys.len() {
         let .Some(survey) = s.doc.surveyed(i) else { continue }
         f.study(survey, s.doc.code.surveys[i].every)
+        if f.trusted { f.lay_grain(survey) }
         break
     }
     s.field = move f
     s.chart.forget()
+    if s.on_land() { s.fit() }
 }
 
 priv fn Field.study(mut f: Field, survey: model.Survey, every: f64) {
@@ -143,6 +154,67 @@ priv fn Field.study(mut f: Field, survey: model.Survey, every: f64) {
     }
 }
 
+priv fn Field.lay_grain(mut f: Field, survey: model.Survey) {
+    let size = std.f64.max(survey.size.x, survey.size.y)
+    let step = std.f64.max(GRAIN, size / GRAIN_SIDE.to_f64())
+    f.ruler = Ruler { low: survey.at.flat(), step: v2(step, step), wide: std.num.min((survey.size.x / step).ceil().to_u64(), GRAIN_SIDE), tall: std.num.min((survey.size.y / step).ceil().to_u64(), GRAIN_SIDE) }
+    f.busy = f.ruler.wide > 0 && f.ruler.tall > 0
+    f.words = Vec.with_capacity(f.ruler.wide * f.ruler.tall * 2)
+}
+
+fn State.grain_step(mut s: State) {
+    let r = s.field.ruler
+    let y = r.low.y + (s.field.row.to_f64() + 0.5) * r.step.y
+    let row: Vec<u32> = Vec.with_capacity(r.wide * 2)
+    if s.surveyed() is .Some(survey) {
+        for i in 0..r.wide {
+            let p = v2(r.low.x + (i.to_f64() + 0.5) * r.step.x, y)
+            let sure: f64 = if survey.sure_at(p) is .Some(trust) { trust.sure.to_f64() } else { 3.0 }
+            let n = if survey.footing(p) is .Some(f) { f.normal } else { v3(0.0, 0.0, 1.0) }
+            let lean = ((n.x * 0.5 + 0.5) * LEAN_STEPS).round() * (LEAN_STEPS + 1.0) + ((n.y * 0.5 + 0.5) * LEAN_STEPS).round()
+            row.push(sure.to_u64().to_u32())
+            row.push(std.f32.to_bits(lean.to_f32()))
+        }
+    }
+    s.field.words.append_move(move row)
+    s.field.row += 1
+    s.field.busy = s.field.row < r.tall
+    if !s.field.busy { s.field.spread_slopes() }
+    s.field.sent = false
+}
+
+priv fn Field.spread_slopes(mut f: Field) {
+    let (wide, tall) = (f.ruler.wide, f.ruler.tall)
+    let across = wide + 1
+    let sums: Vec<model.V3> = Vec.filled(across * (tall + 1), v3(0.0, 0.0, 0.0))
+    for y in 0..tall { for x in 0..wide {
+        let i = (y * wide + x) * 2
+        let known = f.words[i] < 3
+        let lean = std.f32.from_bits(f.words[i + 1]).to_f64()
+        let east = (lean / (LEAN_STEPS + 1.0)).floor()
+        let here = if known { v3(east / LEAN_STEPS * 2.0 - 1.0, (lean - east * (LEAN_STEPS + 1.0)) / LEAN_STEPS * 2.0 - 1.0, 1.0) } else { v3(0.0, 0.0, 0.0) }
+        sums[(y + 1) * across + x + 1] = here.along(sums[y * across + x + 1], 1.0).along(sums[(y + 1) * across + x], 1.0).along(sums[y * across + x], -1.0)
+    } }
+    let reach = std.f64.max((SLOPE_REACH / f.ruler.step.x).round(), 1.0).to_u64()
+    for y in 0..tall { for x in 0..wide {
+        let (x0, x1) = (if x > reach { x - reach } else { 0 }, std.num.min(x + reach + 1, wide))
+        let (y0, y1) = (if y > reach { y - reach } else { 0 }, std.num.min(y + reach + 1, tall))
+        let sum = sums[y1 * across + x1].along(sums[y0 * across + x1], -1.0).along(sums[y1 * across + x0], -1.0).along(sums[y0 * across + x0], 1.0)
+        let lean = sum.flat().times(1.0 / std.f64.max(sum.z, 1.0)).size()
+        let slope = std.f64.min(lean / std.f64.max((1.0 - lean * lean).sqrt(), 0.1), 4.0)
+        let i = (y * wide + x) * 2
+        f.words[i] = std.f32.to_bits((f.words[i].to_f64() + 4.0 * (slope * 1000.0).round()).to_f32())
+    } }
+}
+
+fn State.land_grain(mut s: State) -> (Ruler, Vec<u32>) {
+    if s.field.busy || s.field.words.is_empty() { return (Ruler {}, []) }
+    let ruler = s.field.ruler
+    if s.field.sent { return (ruler, []) }
+    s.field.sent = true
+    (ruler, s.field.words.clone())
+}
+
 fn State.toning(s: State) -> Toning {
     if s.stage != .Land || s.field.box is .None { return Toning {} }
     let mode: u64 = match s.field.tone { .Height => 1, .Slope => 2, .Relief => 3, .Plain => 4 }
@@ -154,8 +226,8 @@ fn next_tone(t: Tone) -> Tone { match t { .Height => .Slope, .Slope => .Relief, 
 fn State.space_contours(mut s: State, up: bool) {
     let now = s.field.every
     let to = now
-    if up { for i in 0..STEPS.len { if STEPS[i] > now + 0.5 { to = STEPS[i]; break } } }
-    else { for step in STEPS { if step < now - 0.5 { to = step } } }
+    if up { for i in 0..SPACINGS.len { if SPACINGS[i] > now + 0.5 { to = SPACINGS[i]; break } } }
+    else { for step in SPACINGS { if step < now - 0.5 { to = step } } }
     if to == now || s.doc.code.surveys.is_empty() { return }
     let lines: Vec<str> = []
     let done = false
@@ -176,9 +248,9 @@ priv fn spaced(line: str, every: f64) -> str {
     "${head[0..at]} every $written$note"
 }
 
-fn square_metres(size: f64) -> str { "${grouped(size.round())} m²" }
+fn square_metres(size: f64) -> str { "${thousands(size.round())} m²" }
 
-fn grouped(n: f64) -> str {
+fn thousands(n: f64) -> str {
     let digits = "${n.abs().round().to_u64()}"
     let out = if n < 0.0 { "-" } else { "" }
     for i in 0..digits.len() {
