@@ -1,0 +1,258 @@
+namespace camera
+
+priv const BEATS: u64 = 5
+priv const SETTLE_EVERY: u64 = 2000000000
+priv const DRAW_EVERY: u64 = 200000000
+priv const MEMORY: u64 = 1200
+priv const KEEP: u64 = 240
+priv const LIVE_WIDE: u64 = 224
+priv const LIVE_TALL: u64 = 250
+priv const LIVE_METRES: f64 = 0.16
+priv const WHOLE_WIDE: u64 = 800
+priv const MARGIN: f64 = 4.0
+priv const HERE: f64 = 4.0
+pub const BAR_METRES: f64 = 10.0
+
+pub struct Known { pub id: str, pub survey: take.Survey }
+
+pub struct Mapping {
+    pub folder: str
+    pub known: Vec<Known> = []
+    pub track: take.Track = take.Track {}
+    cover: take.Cover
+    first: Option<u64> = .None
+    beats: u64 = 0
+    smeared: u64 = 0
+    settled_at: u64 = 0
+    drawn_at: u64 = 0
+    live: Option<Canvas> = .None
+    whole: Option<Canvas> = .None
+}
+
+pub fn surveys_folder(a: Activity) -> str needs { std.Unsafe } { std.path.join(a.internal(), "surveys") }
+
+pub fn zone_of(id: str) -> u64 {
+    for word in id.split("-") { if word.starts_with("zona") { return (try std.num.parse_u64("${word[4..word.len()]}")).ok() ?? 0 } }
+    0
+}
+
+pub fn Mapping.open(a: Activity) -> Mapping needs { std.sys.Fs, std.Unsafe } {
+    let m = Mapping { folder: surveys_folder(a), cover: take.Cover.new() }
+    m.load()
+    m
+}
+
+pub fn Mapping.load(mut m: Mapping) needs { std.sys.Fs } {
+    m.known.clear()
+    let found = std.sys.Fs.list(m.folder) catch { std.sys.IoError { .. } => return }
+    for e in found {
+        let text = (try std.sys.Fs.read_text(std.path.join(m.folder, e.name))).ok() ?? continue
+        if take.Survey.read(text) is .Some(survey) { m.known.push(Known { id: std.text.strip_suffix(e.name, ".txt") ?? e.name, survey }) }
+    }
+}
+
+pub fn Mapping.holds(m: Mapping, id: str) -> bool { m.known.any { k => k.id == id } }
+
+pub fn Mapping.begin(mut m: Mapping) {
+    let count = m.track.samples.len()
+    if count > KEEP { m.track.samples = m.track.samples.slice(count - KEEP, count) }
+    m.first = .Some(m.track.samples.len())
+    m.track.places.clear()
+    m.settled_at = 0
+}
+
+pub fn Mapping.recording(m: Mapping) -> bool { m.first is .Some(_) }
+
+pub fn Mapping.beat(mut m: Mapping, shared: Board, cue: take.Cue) needs { Droid, std.Unsafe } {
+    m.beats += 1
+    if cue == .Blur { m.smeared += 1 }
+    if m.beats < BEATS { return }
+    let sight: take.Sight = if m.first is .None { .Off } else if m.smeared * 2 > m.beats { .Smeared } else { .Clear }
+    m.beats = 0
+    m.smeared = 0
+    let count = m.track.samples.len()
+    if m.first is .None && count >= MEMORY { m.track.samples = m.track.samples.slice(count - MEMORY / 2, count) }
+    let down = take.tilt(shared.real(GRAVITY_X), shared.real(GRAVITY_Y), shared.real(GRAVITY_Z)).down
+    m.track.note(take.Moment { t: now_ns(BOOTTIME), yaw: shared.real(YAW), east: shared.real(WALKED_EAST), north: shared.real(WALKED_NORTH), steps: shared.read(STEPS), down, sight })
+}
+
+pub fn Mapping.fixes(mut m: Mapping, fixes: Vec<Fix>) {
+    for f in fixes { if f.provider == "gps" { m.track.fix(f.elapsed_ns, f.latitude, f.longitude) } }
+}
+
+priv fn Mapping.join_known(mut m: Mapping, zone: u64) {
+    for k in m.known {
+        if zone != 0 && k.survey.zone != zone { continue }
+        let (east, north) = m.track.origin.towards(k.survey.origin.latitude, k.survey.origin.longitude)
+        m.cover.join(k.survey.cells, east, north)
+    }
+}
+
+pub fn Mapping.settle(mut m: Mapping, zone: u64, now: u64) {
+    if now - m.settled_at < SETTLE_EVERY || !m.track.origin.known { return }
+    m.settled_at = now
+    m.track.settle()
+    m.cover.wipe()
+    m.join_known(zone)
+    m.cover.walk(m.track)
+    m.cover.finish()
+}
+
+pub fn Mapping.keep(mut m: Mapping, id: str, zone: u64) needs { Droid, std.sys.Fs } {
+    if m.first is .None { return }
+    m.first = .None
+    m.track.settle()
+    if m.track.turned && m.track.origin.known {
+        m.cover.wipe()
+        m.cover.walk(m.track)
+        let survey = take.Survey.from(m.track, m.cover, zone)
+        write_survey(m.folder, id, survey.text())
+        m.known.push(Known { id: id.clone(), survey })
+    }
+    for i in 0..m.track.samples.len() { m.track.samples[i].sight = .Off }
+    m.settled_at = 0
+}
+
+priv fn write_survey(folder: str, id: str, text: str) needs { Droid, std.sys.Fs } {
+    std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { .. } => { say("no folder for the maps"); return } }
+    std.sys.write_text(std.path.join(folder, "$id.txt"), text) catch { std.sys.IoError { .. } => say("cannot keep the map of $id") }
+}
+
+pub fn Mapping.me(m: Mapping) -> Option<take.Place> { if m.track.places.is_empty() { .None } else { .Some(m.track.places[m.track.places.len() - 1]) } }
+
+priv fn Mapping.start(m: Mapping) -> Option<take.Place> {
+    let first = m.first ?? return .None
+    if first < m.track.places.len() { .Some(m.track.places[first]) } else { .None }
+}
+
+pub fn Mapping.way_back(m: Mapping) -> str {
+    let me = m.me() ?? return ""
+    let start = m.start() ?? return ""
+    if !m.track.turned { return "" }
+    let (metres, degrees) = take.back_to(me, start.east, start.north)
+    if metres < HERE { return "✓ aquí" }
+    let arrows: [str; 8] = ["↑", "↗", "→", "↘", "↓", "↙", "←", "↖"]
+    let eighth = ((degrees + 360.0) / 45.0).round().to_u64() % 8
+    "${arrows[eighth]} ${metres.round().to_u64()} m"
+}
+
+pub fn Mapping.words(m: Mapping) -> str {
+    if !m.track.origin.known { "Buscando GPS…" } else if !m.track.turned { "Camina unos metros" } else { "" }
+}
+
+pub fn Mapping.guess(m: Mapping) -> u64 {
+    if m.track.places.is_empty() { return 0 }
+    let me = m.track.places[m.track.places.len() - 1]
+    let (best, zone) = (take.ZONE_REACH, 0u64)
+    for k in m.known {
+        if k.survey.zone == 0 { continue }
+        let (east, north) = m.track.origin.towards(k.survey.origin.latitude, k.survey.origin.longitude)
+        let far = k.survey.nearest(me.east - east, me.north - north)
+        if far < best { best = far; zone = k.survey.zone }
+    }
+    zone
+}
+
+pub fn Mapping.north_mark(m: Mapping) -> (f32, f32) {
+    let up = if m.me() is .Some(p) { p.heading } else { 0.0 }
+    (0.0 - std.f64.sin(up).to_f32(), 0.0 - std.f64.cos(up).to_f32())
+}
+
+pub fn Mapping.draw(mut m: Mapping, a: Activity, window: u64, f: Frame, now: u64) needs { Droid, Calls, std.Unsafe } {
+    if now - m.drawn_at < DRAW_EVERY || m.track.places.is_empty() { return }
+    m.drawn_at = now
+    if m.live is .None { m.live = Canvas.open(LIVE_WIDE, LIVE_TALL) }
+    let c = std.mem.take(mut m.live) ?? return
+    let me = m.track.places[m.track.places.len() - 1]
+    let up = if m.track.turned { me.heading } else { 0.0 }
+    let chart = take.Chart { wide: c.wide, tall: c.tall, metres: LIVE_METRES, east: me.east, north: me.north, up }
+    chart.cells(m.cover, mut c.ink)
+    if m.first is .Some(first) { for i in first..m.track.places.len() { chart.point(m.track.places[i], mut c.ink) } }
+    if m.start() is .Some(p) { chart.home(p.east, p.north, mut c.ink) }
+    if m.track.turned { chart.me(me, mut c.ink) }
+    chart.bar(BAR_METRES, mut c.ink)
+    c.show(a, window, f)
+    m.live = .Some(move c)
+}
+
+pub fn Mapping.areas(m: Mapping) -> (u64, u64, u64) { (m.cover.area(3), m.cover.area(2), m.cover.area(1)) }
+
+pub fn Mapping.draw_whole(mut m: Mapping, id: str, a: Activity, window: u64, f: Frame) -> f64 needs { Droid, Calls, std.Unsafe } {
+    let at = m.known.find_index { k => k.id == id } ?? return 0.0
+    let tall = (WHOLE_WIDE.to_f32() * f.tall / std.f32.max(f.wide, 1.0)).to_u64()
+    if m.whole is .None { m.whole = Canvas.open(WHOLE_WIDE, tall) }
+    let c = std.mem.take(mut m.whole) ?? return 0.0
+    let zone = m.known[at].survey.zone
+    let origin = m.known[at].survey.origin
+    m.cover.wipe()
+    for k in m.known {
+        if k.survey.zone != zone { continue }
+        let (east, north) = origin.towards(k.survey.origin.latitude, k.survey.origin.longitude)
+        m.cover.join(k.survey.cells, east, north)
+    }
+    m.cover.finish()
+    let (west, east, south, north) = m.cover.bounds()
+    let metres = std.f64.max(std.f64.max((east - west + 2.0 * MARGIN) / c.wide.to_f64(), (north - south + 3.0 * MARGIN) / c.tall.to_f64()), 0.04)
+    let chart = take.Chart { wide: c.wide, tall: c.tall, metres, east: (west + east) / 2.0, north: (south + north) / 2.0 + MARGIN / 2.0 }
+    chart.cells(m.cover, mut c.ink)
+    for p in m.known[at].survey.path { chart.point(p, mut c.ink) }
+    let path = m.known[at].survey.path
+    if !path.is_empty() {
+        chart.home(path[0].east, path[0].north, mut c.ink)
+        chart.me(path[path.len() - 1], mut c.ink)
+    }
+    chart.bar(BAR_METRES, mut c.ink)
+    c.show(a, window, f)
+    m.whole = .Some(move c)
+    m.settled_at = 0
+    BAR_METRES / metres / WHOLE_WIDE.to_f64()
+}
+
+pub fn Mapping.hide(mut m: Mapping, a: Activity, live: bool, whole: bool) needs { Calls, std.Unsafe } {
+    if live && std.mem.take(mut m.live) is .Some(c) { c.hide(a); m.live = .Some(move c) }
+    if whole && std.mem.take(mut m.whole) is .Some(c) { c.hide(a); m.whole = .Some(move c) }
+}
+
+pub fn Mapping.detach(mut m: Mapping, a: Activity) needs { Calls, std.Unsafe } {
+    if std.mem.take(mut m.live) is .Some(c) { c.detach(a); m.live = .Some(move c) }
+    if std.mem.take(mut m.whole) is .Some(c) { c.detach(a); m.whole = .Some(move c) }
+}
+
+pub fn Mapping.close(mut m: Mapping, a: Activity) needs { Droid, Calls, std.Unsafe } {
+    if std.mem.take(mut m.live) is .Some(c) { c.close(a) }
+    if std.mem.take(mut m.whole) is .Some(c) { c.close(a) }
+}
+
+pub fn Mapping.forget_track(mut m: Mapping) {
+    m.track = take.Track {}
+    m.first = .None
+    m.settled_at = 0
+}
+
+pub struct Chore { pub takes: str, pub surveys: str, pub board: Board }
+
+priv fn draw_missing(job: Chore) needs { Droid, std.sys.Fs, std.Unsafe } {
+    let found = std.sys.Fs.list(job.takes) catch { std.sys.IoError { .. } => return }
+    for e in found {
+        if (std.sys.Fs.exists(std.path.join(job.surveys, "${e.name}.txt")) ?? true) || !e.name.contains("-toma") { continue }
+        if job.board.read(FRAME_FD) != 0 { return }
+        let track = (try take.replay(std.path.join(job.takes, e.name))).ok() ?? continue
+        let cover = take.Cover.new()
+        cover.walk(track)
+        write_survey(job.surveys, e.name, take.Survey.from(track, cover, zone_of(e.name)).text())
+        job.board.write(MAPS_NEW, 1)
+    }
+}
+
+@c_fn("camera_map_thread")
+pub fn map_thread(box: u64) -> u64 {
+    let job = std.hot.box_take<Chore>(box)
+    provide { std.Unsafe } { provide { Droid, std.sys.Host } { draw_missing(job) } }
+    0
+}
+
+pub fn start_chore(move job: Chore) needs { Droid, Hooks, std.Unsafe } {
+    let box = std.hot.box_new_shared<Chore>(move job)
+    let id: Vec<u64> = [0]
+    if Droid.spawn(mut id, 0, Hooks.map_thread(), box) == 0 { let _ = Droid.leave(id[0]) }
+}

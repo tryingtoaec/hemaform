@@ -8,7 +8,6 @@ priv const SEND_EVERY: u64 = 20000000000
 priv const BUZZ_MS: u64 = 80
 priv const RATE: u64 = 6250000
 priv const DONE_SHOWN: u64 = 2000000000
-priv const SAME_WAY: f64 = 15.0
 priv const TRUSTED_FIX: f32 = 8.0
 priv const FIX_AGE: u64 = 3000000000
 priv const BACK_AFTER: u64 = 30
@@ -31,7 +30,7 @@ struct Running {
     free: u64 = 0
     heat: u64 = 0
     speed: f64 = 0.0
-    start_way: f64 = 0.0
+    mapping: Mapping
     stirred_at: u64 = 0
     said_at: u64 = 0
     pending: Notice = Notice {}
@@ -47,14 +46,14 @@ struct Running {
     shown: str = ""
 }
 
-priv fn way(r: Running) -> f64 needs { std.Unsafe } { take.heading(r.board.real(ROTATION_X), r.board.real(ROTATION_Y), r.board.real(ROTATION_Z), r.board.real(ROTATION_W)) }
-
-priv fn stop_recording(mut r: Running, why: str) needs { Droid, std.Unsafe } {
+priv fn stop_recording(mut r: Running, why: str) needs { Droid, std.sys.Fs, std.Unsafe } {
     if r.recording is .None || r.rig is .None { return }
     let c = std.mem.take(mut r.recording) ?? return
     let rig = std.mem.take(mut r.rig) ?? return
     let seconds = (now_ns(MONOTONIC) - c.started_ns) / SECOND
+    let id = std.path.file_name(c.folder) ?? ""
     rig.finish(move c, r.board)
+    r.mapping.keep(id, r.screen.zone)
     r.rig = .Some(move rig)
     r.screen.recording = false
     r.screen.stirring = .None
@@ -72,20 +71,22 @@ priv fn start_recording(mut r: Running) needs { Droid, Hooks, std.sys.Fs, std.sy
     r.rig = .Some(move rig)
     r.screen.recording = r.recording is .Some(_)
     r.screen.note = if r.screen.recording { "" } else { "No se pudo empezar a grabar." }
-    r.start_way = way(r)
+    if r.screen.recording { r.mapping.begin() }
     r.stirred_at = 0
 }
 
-priv fn close_camera(mut r: Running, why: str) needs { Droid, Calls, std.Unsafe } {
+priv fn close_camera(mut r: Running, why: str) needs { Droid, Calls, std.sys.Fs, std.Unsafe } {
     stop_recording(mut r, why)
     if std.mem.take(mut r.rig) is .Some(rig) { rig.close(r.activity) }
     r.screen.ready = false
 }
 
-fn pause(mut r: Running) needs { Droid, Calls, std.Unsafe } {
+fn pause(mut r: Running) needs { Droid, Calls, std.sys.Fs, std.Unsafe } {
     close_camera(mut r, "Se guardó la toma al salir de la cámara.")
     stop_sensors(r.board, r.sensors)
     r.sensors = 0
+    r.mapping.forget_track()
+    r.mapping.close(r.activity)
     if r.watching { r.activity.unwatch_location(); r.watching = false }
 }
 
@@ -140,11 +141,6 @@ priv fn stir(mut r: Running, now: u64) needs { Droid, std.Unsafe } {
     r.screen.stirring = .Some(if r.stirred_at != 0 { 1.0 } else { done })
 }
 
-priv fn start_words(off: f64) -> str {
-    let degrees = std.f64.abs(off).round().to_u64()
-    if off > SAME_WAY { "$degrees° →" } else if off < 0.0 - SAME_WAY { "← $degrees°" } else { "✓ de frente" }
-}
-
 priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
 
 priv fn look_around(mut r: Running, now: u64) needs { Droid, Calls, std.Unsafe } {
@@ -154,6 +150,11 @@ priv fn look_around(mut r: Running, now: u64) needs { Droid, Calls, std.Unsafe }
     let wide = picture(r.screen.width, r.screen.height).w
     let focal = if r.rig is .Some(rig) { (rig.video_focal_px() / std.f64.max(rig.eye.video.width.to_f64(), 1.0)).to_f32() * wide } else { 0.0 }
     r.screen.aim = Aim { down: t.down, roll: t.roll, focal, good: take.well_aimed(t.down) }
+    r.screen.map_words = r.mapping.words()
+    let (north_x, north_y) = r.mapping.north_mark()
+    r.screen.north_x = north_x
+    r.screen.north_y = north_y
+    r.screen.guess = if r.screen.zone == 0 { r.mapping.guess() } else { 0 }
     r.screen.cue = if r.screen.recording { take.cue(take.blur_px(c.turn, c.exposure_ns, c.focal_px)) } else { .Calm }
     let minutes = take.seconds_left(r.free, RATE) / 60
     r.screen.battery = if r.power.percent <= 30 { "batería ${r.power.percent}%" } else { "" }
@@ -161,24 +162,43 @@ priv fn look_around(mut r: Running, now: u64) needs { Droid, Calls, std.Unsafe }
     if r.recording is .Some(running) {
         let seconds = (now_ns(MONOTONIC) - running.started_ns) / SECOND
         r.screen.clock = "${two(seconds / 60)}:${two(seconds % 60)}"
-        let off = take.turn_to(way(r), r.start_way)
-        r.screen.start = if seconds < BACK_AFTER { "" } else { start_words(off) }
+        r.screen.start = if seconds < BACK_AFTER { "" } else { r.mapping.way_back() }
     }
     if r.said_at != 0 && now_ns(MONOTONIC) - r.said_at > SAID_FOR { r.said_at = 0; r.screen.note = "" }
     stir(mut r, now)
     speak(mut r, now)
 }
 
+priv fn scaled(f: ui.Rect, by: f32) -> Frame { Frame { x: f.x * by, y: f.y * by, wide: f.w * by, tall: f.h * by } }
+
+priv fn map_tick(mut r: Running, now: u64) needs { Droid, Calls, std.Unsafe } {
+    let window = r.board.read(WINDOW)
+    if window == 0 { return }
+    let scale = Droid.window_width(window).to_f32() / std.f32.max(r.screen.width, 1.0)
+    let here = r.screen.page == .Record && r.screen.ready && r.mapping.track.origin.known
+    if here { r.mapping.draw(r.activity, window, scaled(map_place(), scale), now) }
+    r.mapping.hide(r.activity, !here, r.screen.page != .Map)
+    if r.screen.page == .Map && r.screen.map_due {
+        r.screen.map_due = false
+        r.screen.bar = r.mapping.draw_whole(r.screen.mapped, r.activity, window, Frame { x: 0.0, y: 0.0, wide: r.screen.width * scale, tall: r.screen.height * scale }).to_f32() * r.screen.width
+        let (well, once, blurred) = r.mapping.areas()
+        r.screen.well = well
+        r.screen.once = once
+        r.screen.blurred = blurred
+        r.surface.inner.window.invalidate()
+    }
+}
+
 priv fn frame_tick(mut r: Running) needs { Droid, Calls, std.Unsafe } {
     let window = if r.screen.page == .Record { r.board.read(WINDOW) } else { 0 }
     let rig = std.mem.take(mut r.rig) ?? return
     if window == 0 {
-        rig.preview.hide(r.activity)
+        rig.preview.layer.hide(r.activity)
         let _ = rig.preview.drain()
     } else {
         let scale = Droid.window_width(window).to_f32() / std.f32.max(r.screen.width, 1.0)
         let frame = picture(r.screen.width, r.screen.height)
-        rig.preview.show(r.activity, window, frame.x * scale, frame.y * scale, frame.w * scale, frame.h * scale)
+        rig.preview.show(r.activity, window, scaled(frame, scale))
     }
     rig.meter(now_ns(MONOTONIC))
     r.rig = .Some(move rig)
@@ -240,7 +260,17 @@ priv fn save_address(mut r: Running, text: str) needs { std.sys.Fs, std.Unsafe }
     }
 }
 
-fn refresh_takes(mut r: Running) needs { std.sys.Fs, std.Unsafe } { r.screen.takes = list_takes(takes_folder(r.activity)) }
+fn refresh_takes(mut r: Running) needs { std.sys.Fs, std.Unsafe } {
+    r.screen.takes = list_takes(takes_folder(r.activity))
+    for i in 0..r.screen.takes.len() { r.screen.takes[i].mapped = r.mapping.holds(r.screen.takes[i].id) }
+}
+
+priv fn show_map(mut r: Running, i: u64) {
+    if i >= r.screen.takes.len() { return }
+    r.screen.mapped = r.screen.takes[i].id.clone()
+    r.screen.map_due = true
+    r.screen.page = .Map
+}
 
 priv fn release(mut r: Running, i: u64) needs { std.sys.Fs, std.Unsafe } {
     if i >= r.screen.takes.len() || !r.screen.takes[i].sent { return }
@@ -273,6 +303,7 @@ priv fn act(mut r: Running, msg: Msg) needs { Droid, Hooks, Calls, std.sys.Fs, s
         .SendNow => { r.halted = false; r.send_at = 0 },
         .Halt => { r.halted = true; r.board.write(SEND_STOP, 1) },
         .Free { take } => release(mut r, take),
+        .Map { take } => show_map(mut r, take),
         _ => {},
     }
 }
@@ -285,6 +316,8 @@ priv fn obey(mut r: Running) needs { Droid, Hooks, Calls, std.sys.Fs, std.sys.Cl
     for (name, page) in [("camera", Page.Record), ("takes", Page.Takes), ("address", Page.Address)] {
         if words[0] == name { r.screen.page = page; act(mut r, .Turn { to: page }) }
     }
+    if words[0] == "probe" { if r.rig is .Some(rig) { probe(r.activity, rig.preview) } }
+    if words[0] == "map" && r.screen.takes.len() > 0 { show_map(mut r, 0) }
     if words[0] == "zone" { r.screen.zone = (r.screen.zone + 1) % 6 }
     if words[0] == "buzz" {
         if r.recording is .Some(c) { c.note("vibration", BUZZ_MS) }
@@ -328,8 +361,9 @@ priv fn each_second(mut r: Running) needs { Droid, Hooks, Calls, std.sys.Fs, std
         r.screen.typed = bridge.address()
         r.screen.note = "Toca Guardar para enviar las tomas a esta PC."
     }
+    let fixes = if r.watching { r.activity.locations() } else { [] }
+    r.mapping.fixes(fixes)
     if r.recording is .Some(_) {
-        let fixes = if r.watching { r.activity.locations() } else { [] }
         r.speed = ground_speed(fixes, now_ns(BOOTTIME))
         let c = std.mem.take(mut r.recording) ?? return
         c.tick(fixes, r.heat, r.power.percent)
@@ -337,6 +371,16 @@ priv fn each_second(mut r: Running) needs { Droid, Hooks, Calls, std.sys.Fs, std
         if no_room(r.free) { stop_recording(mut r, "Se guardó: no queda espacio.") }
         else if r.power.percent <= take.EMPTY_BATTERY && !r.power.charging { stop_recording(mut r, "Se guardó: no queda batería.") }
     }
+}
+
+priv fn balance(mut r: Running) needs { Droid, std.Unsafe } {
+    let c = std.mem.take(mut r.recording) ?? return
+    let since = now_ns(MONOTONIC) - c.started_ns
+    if std.mem.take(mut r.rig) is .Some(rig) {
+        if rig.balance(r.board, since) { c.note("white_balance_locked", r.board.read(BALANCE_STATE)) }
+        r.rig = .Some(move rig)
+    }
+    r.recording = .Some(move c)
 }
 
 priv fn beat(mut r: Running, now: u64) needs { Droid, Hooks, Calls, std.sys.Fs, std.sys.Clock, std.Unsafe } {
@@ -348,6 +392,13 @@ priv fn beat(mut r: Running, now: u64) needs { Droid, Hooks, Calls, std.sys.Fs, 
         r.board.write(CAMERA_FAULT, 0)
         close_camera(mut r, "La cámara falló. La toma se guardó.")
     }
+    if r.sensors != 0 {
+        let c = conditions(r)
+        r.mapping.beat(r.board, take.cue(take.blur_px(c.turn, c.exposure_ns, c.focal_px)))
+        r.mapping.settle(r.screen.zone, now)
+    }
+    balance(mut r)
+    if r.board.read(MAPS_NEW) != 0 { r.board.write(MAPS_NEW, 0); r.mapping.load() }
     send_waiting(mut r, now)
     follow_sending(mut r)
     if r.screen.page == .Record { look_around(mut r, now) }
@@ -356,7 +407,7 @@ priv fn beat(mut r: Running, now: u64) needs { Droid, Hooks, Calls, std.sys.Fs, 
 priv fn face(s: Screen) -> str {
     let lean = "${(s.aim.down * 4.0).round().to_i64()} ${(s.aim.roll * 4.0).round().to_i64()} ${s.cue == .Near} ${s.cue == .Blur}"
     let stirred = if s.stirring is .Some(done) { (done * 40.0).to_u64() } else { 99u64 }
-    "${s.granted} ${s.recording} ${s.ready} ${s.clock} ${s.left} ${s.battery} ${s.start} ${s.status} ${s.note} ${s.address} ${s.typed} ${s.notice.text} ${s.takes.len()} ${s.part} ${s.sending} ${s.going} $stirred ${if s.page == .Record { lean } else { "" }}"
+    "${s.granted} ${s.recording} ${s.ready} ${s.clock} ${s.left} ${s.battery} ${s.start} ${s.status} ${s.note} ${s.address} ${s.typed} ${s.map_words} ${s.guess} ${(s.north_x * 40.0).to_i64()} ${(s.north_y * 40.0).to_i64()} ${s.notice.text} ${s.takes.len()} ${s.part} ${s.sending} ${s.going} $stirred ${if s.page == .Record { lean } else { "" }}"
 }
 
 fn turn(mut r: Running, handle: u64, kind: u32, mods: u32, a: i32, b: i32, now: u64) needs { Droid, Hooks, Calls, std.sys.Fs, std.sys.Clock, std.Unsafe, ui.WindowHost } {
@@ -379,6 +430,7 @@ fn turn(mut r: Running, handle: u64, kind: u32, mods: u32, a: i32, b: i32, now: 
             if seen != r.shown { r.shown = move seen; r.surface.inner.window.invalidate() }
         }
         frame_tick(mut r)
+        map_tick(mut r, now)
     }
     r.surface.frame(r.screen, handle)
 }

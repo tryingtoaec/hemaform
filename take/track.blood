@@ -1,0 +1,170 @@
+namespace take
+
+pub const EVERY_NS: u64 = 500000000
+priv const EARTH: f64 = 6371008.8
+priv const DEGREE: f64 = 0.017453292519943295
+priv const LATE: u64 = 2
+priv const KNOT: u64 = 60
+priv const WINDOW: f64 = 180.0
+priv const REACHED: f64 = 3.0
+priv const STEP_DOUBT: f64 = 0.3
+priv const STILL_DOUBT: f64 = 0.03
+priv const DRIFT: f64 = 2.0
+priv const DRIFT_LASTS: f64 = 80.0
+priv const FIX_DOUBT: f64 = 0.5
+priv const MOST: u64 = 7200
+
+@derive(Copy, Eq, Show)
+pub enum Sight { Off, Clear, Smeared }
+
+@derive(Copy)
+pub struct Moment {
+    pub t: u64
+    pub yaw: f64
+    pub east: f64
+    pub north: f64
+    pub steps: u64
+    pub down: f64
+    pub sight: Sight = .Off
+    pub fixed: bool = false
+    pub gps_east: f64 = 0.0
+    pub gps_north: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct Place { pub east: f64 = 0.0, pub north: f64 = 0.0, pub heading: f64 = 0.0 }
+
+@derive(Copy)
+pub struct Origin { pub latitude: f64 = 0.0, pub longitude: f64 = 0.0, pub known: bool = false }
+
+pub struct Track {
+    pub origin: Origin = Origin {}
+    pub samples: Vec<Moment> = []
+    pub places: Vec<Place> = []
+    pub turned: bool = false
+}
+
+pub fn Origin.towards(o: Origin, latitude: f64, longitude: f64) -> (f64, f64) {
+    ((longitude - o.longitude) * DEGREE * EARTH * std.f64.cos(o.latitude * DEGREE), (latitude - o.latitude) * DEGREE * EARTH)
+}
+
+pub fn Track.note(mut k: Track, s: Moment) {
+    if k.samples.len() >= MOST { return }
+    k.samples.push(s)
+}
+
+pub fn Track.fix(mut k: Track, t: u64, latitude: f64, longitude: f64) {
+    if !k.origin.known { k.origin = Origin { latitude, longitude, known: true } }
+    let (east, north) = k.origin.towards(latitude, longitude)
+    let i = k.samples.len()
+    while i > 0 && k.samples[i - 1].t > t { i -= 1 }
+    if i == 0 { return }
+    k.samples[i - 1].fixed = true
+    k.samples[i - 1].gps_east = east
+    k.samples[i - 1].gps_north = north
+}
+
+priv struct Bend { turn: f64, pace: f64, spread: f64 }
+
+priv fn bend_at(samples: Vec<Moment>, middle: u64) -> Bend {
+    let (weight, pe, pn, ge, gn) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let first = if middle > 720 { middle - 720 } else { LATE }
+    let last = std.num.min(samples.len(), middle + 720)
+    for i in std.num.max(first, LATE)..last {
+        if !samples[i].fixed { continue }
+        let off = (i.to_f64() - middle.to_f64()) / WINDOW
+        let w = std.f64.exp(-0.5 * off * off)
+        let p = samples[i - LATE]
+        weight += w
+        pe += w * p.east
+        pn += w * p.north
+        ge += w * samples[i].gps_east
+        gn += w * samples[i].gps_north
+    }
+    if weight <= 0.0 { return Bend { turn: 0.0, pace: 1.0, spread: 0.0 } }
+    let (along, across, own, far) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for i in std.num.max(first, LATE)..last {
+        if !samples[i].fixed { continue }
+        let off = (i.to_f64() - middle.to_f64()) / WINDOW
+        let w = std.f64.exp(-0.5 * off * off)
+        let (ax, ay) = (samples[i - LATE].east - pe / weight, samples[i - LATE].north - pn / weight)
+        let (bx, by) = (samples[i].gps_east - ge / weight, samples[i].gps_north - gn / weight)
+        along += w * (ax * bx + ay * by)
+        across += w * (ax * by - ay * bx)
+        own += w * (ax * ax + ay * ay)
+        far += w * (bx * bx + by * by)
+    }
+    let pace = if own > 0.0 { std.f64.clamp(std.f64.sqrt(along * along + across * across) / own, 0.8, 1.25) } else { 1.0 }
+    Bend { turn: std.f64.atan2(across, along), pace, spread: std.f64.sqrt(far / weight) }
+}
+
+priv fn near_turn(turn: f64, last: f64) -> f64 {
+    let whole = 2.0 * std.f64.PI
+    turn + whole * ((last - turn) / whole).round()
+}
+
+@derive(Copy)
+priv struct Guess { e: f64, n: f64, de: f64, dn: f64, a: f64, b: f64, c: f64 }
+
+pub fn Track.settle(mut k: Track) {
+    k.places.clear()
+    let count = k.samples.len()
+    let start = k.samples.find_index { s => s.fixed } ?? return
+    let bends: Vec<Bend> = []
+    let at: u64 = 0
+    while at < count + KNOT {
+        let bend = bend_at(k.samples, at)
+        if bends.len() > 0 { bend.turn = near_turn(bend.turn, bends[bends.len() - 1].turn) }
+        bends.push(bend)
+        at += KNOT
+    }
+    k.turned = bends.any { b => b.spread >= REACHED }
+    let keep = std.f64.exp(-1.0 / DRIFT_LASTS)
+    let ahead: Vec<Guess> = Vec.with_capacity(count)
+    let after: Vec<Guess> = Vec.with_capacity(count)
+    let g = Guess { e: k.samples[start].gps_east, n: k.samples[start].gps_north, de: 0.0, dn: 0.0, a: DRIFT * DRIFT + 1.0, b: 0.0, c: DRIFT * DRIFT }
+    for i in 0..count {
+        let s = k.samples[i]
+        let part = (i % KNOT).to_f64() / KNOT.to_f64()
+        let (from, to) = (i / KNOT, i / KNOT + 1)
+        let turn = bends[from].turn * (1.0 - part) + bends[to].turn * part
+        k.places.push(Place { heading: s.yaw - turn })
+        if i > 0 {
+            let before = k.samples[i - 1]
+            let pace = bends[from].pace * (1.0 - part) + bends[to].pace * part
+            let (e, n) = (s.east - before.east, s.north - before.north)
+            let (c, z) = (std.f64.cos(turn), std.f64.sin(turn))
+            let moved = STEP_DOUBT * STEP_DOUBT * (s.steps - before.steps).to_f64() + STILL_DOUBT * STILL_DOUBT
+            g = Guess {
+                e: g.e + if k.turned { pace * (e * c - n * z) } else { 0.0 }, n: g.n + if k.turned { pace * (e * z + n * c) } else { 0.0 },
+                de: g.de * keep, dn: g.dn * keep, a: g.a + moved, b: g.b * keep, c: g.c * keep * keep + DRIFT * DRIFT * (1.0 - keep * keep),
+            }
+        }
+        ahead.push(g)
+        if s.fixed {
+            let all = g.a + 2.0 * g.b + g.c + FIX_DOUBT
+            let (own, drift) = ((g.a + g.b) / all, (g.b + g.c) / all)
+            let (me, mn) = (s.gps_east - g.e - g.de, s.gps_north - g.n - g.dn)
+            g = Guess {
+                e: g.e + own * me, n: g.n + own * mn, de: g.de + drift * me, dn: g.dn + drift * mn,
+                a: g.a - own * (g.a + g.b), b: g.b - own * (g.b + g.c), c: g.c - drift * (g.b + g.c),
+            }
+        }
+        after.push(g)
+    }
+    let best = after[count - 1]
+    for back in 0..count {
+        let i = count - 1 - back
+        if back > 0 {
+            let (h, p) = (after[i], ahead[i + 1])
+            let size = p.a * p.c - p.b * p.b
+            let (bk, ck) = (h.b * keep, h.c * keep)
+            let (g11, g12) = ((h.a * p.c - bk * p.b) / size, (bk * p.a - h.a * p.b) / size)
+            let (g21, g22) = ((h.b * p.c - ck * p.b) / size, (ck * p.a - h.b * p.b) / size)
+            let (e, n, de, dn) = (best.e - p.e, best.n - p.n, best.de - p.de, best.dn - p.dn)
+            best = Guess { e: h.e + g11 * e + g12 * de, n: h.n + g11 * n + g12 * dn, de: h.de + g21 * e + g22 * de, dn: h.dn + g21 * n + g22 * dn, a: h.a, b: h.b, c: h.c }
+        }
+        k.places[i].east = best.e
+        k.places[i].north = best.n
+    }
+}

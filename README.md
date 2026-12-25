@@ -331,12 +331,30 @@ Hold the phone on its side, its top to the left. The picture fills the screen; a
 - The dashed line is the horizon, worked out from gravity. Between the two marks at the top the camera looks 10 to 20 degrees down, the line is green, and the ground ahead is in view. Outside them it says *más abajo* or *más arriba*.
 - For the first seconds it asks to turn the phone every way, which is what gives the sensors a scale.
 - The edge of the screen turns yellow and then red when turning smears the picture, from 3 pixels of 4K: `turning speed × exposure × focal length`. In the sun that is a fast turn; in the dark, almost any.
-- After half a minute *Vuelve al inicio* says how far to turn to face the way the take began. It knows the direction, not the place.
+- After half a minute *Inicio* points to where the take began and says how many metres away it is.
+- The small map fills in as he walks. See below.
 - Warnings about turning, walking faster than 1.5 m/s by GPS, darkness, space, battery and heat are also a vibration of 80 ms, at most one every four seconds. `events.csv` says when, because it shakes the sensors.
 
-It records 4K at 30 frames a second in HEVC at 50 Mbit/s, about 375 MB a minute, with a key frame each second. Exposure is manual: 1/120 s or shorter, more ISO before more exposure, and up to 1/60 s only when it is really dark. Focus stays at the hyperfocal distance the lens reports, the same in every take so the lens can be calibrated once. White balance is locked, and stabilisation, noise reduction, sharpening and distortion correction are off.
+It records 4K at 30 frames a second in HEVC at 50 Mbit/s, about 375 MB a minute, with a key frame each second. Exposure is manual: 1/120 s or shorter, more ISO before more exposure, and up to 1/60 s only when it is really dark. Focus stays at the hyperfocal distance the lens reports, the same in every take so the lens can be calibrated once. White balance settles on the scene for one or two seconds and is then locked. Stabilisation, noise reduction, sharpening and distortion correction are off.
 
 The recording is closed properly when space or battery run out, when the camera fails, and when another app or a call comes to the front.
+
+### The map of what was seen
+
+The map in the corner is turned the way he looks, with a white ring where he began and a bar of 10 m. It shows half-metre squares of ground:
+
+- green: seen from two directions 20 degrees apart or more, which is what a measurement needs,
+- yellow: seen from one side only,
+- red: only seen while the picture was smeared, so it does not count,
+- dark: not seen.
+
+Ground counts between 1.5 and 8 m in front of the camera. Takes of the same zone stay on the map, so the next day it shows what is missing; with no zone chosen it shows every take nearby. *Zona* turns yellow and proposes a zone when he stands within 15 m of one filmed before. *Mapa* in the list of takes shows it whole, north up, with the square metres of each colour.
+
+It is worked out on the phone from GPS, steps and the gyroscope, without the network, the compass or the pictures. The direction he looks in is only known after walking some metres: until then the map says so, and then paints what it had missed.
+
+It takes the ground as flat, the camera at 1.5 m, and knows nothing of walls or plants in the way. On a take of 306 s, 92 % of what it painted had been seen and it showed 90 % of what was, with the place 2.5 m off on average. GPS can move a whole take by some metres from one day to another, so do not trust a gap narrower than 3 m.
+
+Maps stay in the private storage of the app, also after *Liberar*, and are never sent.
 
 ### Send
 
@@ -350,11 +368,11 @@ A take is a folder called `DATE-TIME-zonaN-tomaN`, with 0 for no zone; on the PC
 |---|---|---|
 | `video.mp4` | | the frames |
 | `video.csv` | frame in the video | `frame,pts_us,bytes,key` |
-| `frames.csv` | frame taken by the camera | `frame,sensor_ns,exposure_ns,iso,skew_ns,focus_diopters,frame_duration_ns` |
+| `frames.csv` | frame taken by the camera | `frame,sensor_ns,exposure_ns,iso,skew_ns,focus_diopters,frame_duration_ns,awb_state,gain_red,gain_green_even,gain_green_odd,gain_blue` |
 | `sensors.csv` | sensor sample | `kind,t_ns,x,y,z,bias_x,bias_y,bias_z` |
 | `location.csv` | new position | `provider,elapsed_ns,utc_ms,latitude,longitude,altitude_m,accuracy_m,vertical_accuracy_m,speed_mps,bearing_deg` |
 | `clocks.csv` | second | `monotonic_ns,boottime_ns,realtime_ns,thermal_status,battery_percent` |
-| `events.csv` | vibration | `t_ns,event,value` |
+| `events.csv` | vibration, and the lock of the white balance | `t_ns,event,value` |
 | `take.txt` | | camera, lens, settings, clocks and zone |
 
 `kind` is `accel`, `gyro`, `mag` or `gravity`, and `accel_raw`, `gyro_raw` and `mag_raw` for the uncalibrated ones, whose bias columns hold what Android would take off. Units are m/s², rad/s and µT, in the axes of Android: x to the right of the phone held upright, y towards its top, z out of the screen.
@@ -363,7 +381,7 @@ A take is a folder called `DATE-TIME-zonaN-tomaN`, with 0 for no zone; on the PC
 
 ### Testing it on a phone
 
-`TEST=1 camera/build.sh` makes `hemaform-camera-test.apk`, which also obeys a word written in `order.txt` in the folder of the app: `record`, `stop`, `zone`, `camera`, `takes`, `address`, `buzz`, `now`, `pc ADDRESS`, `forget`. The build fails if that is found in the APK that is not for tests, and if `camera/ui.patch`, which lets the picture show under the interface, no longer applies.
+`TEST=1 camera/build.sh` makes `hemaform-camera-test.apk`, which also obeys a word written in `order.txt` in the folder of the app: `record`, `stop`, `zone`, `map`, `probe`, `camera`, `takes`, `address`, `buzz`, `now`, `pc ADDRESS`, `forget`. The build fails if that is found in the APK that is not for tests, and if `camera/ui.patch`, which lets the picture show under the interface, no longer applies.
 
 ## A dense cloud from a video
 
