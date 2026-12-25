@@ -375,11 +375,12 @@ The card finds a depth and a slope for every pixel of every frame by comparing i
 
 - A point seen from directions 4 degrees apart or more needs two other frames, from 2.5 degrees three, and from 1.5 degrees four. Below that it is left out, so what is far from the walk, or was only filmed turning on the spot, comes out thin or not at all.
 - Surfaces seen almost edge on, pixels with nothing to tell them apart (a clear sky, a blank wall), depths their neighbours do not share and pixels that touch bright sky are left out. Pure white paint can be taken for sky.
-- A surface already given by one frame is not given again by the next, so there is one layer of points. A place walked past twice more than 32 frames apart can still get two.
+- A surface already given by one frame is not given again by the next.
+- Where the walk saw a place more than once, the better view wins. The expected error of a point comes from how far it was, how wide apart the frames that found it stood, and how low they looked: seen from far and low, grass is its tips and not the ground. A point is given up when one with half its error or less lies on its own line of sight, within what it could be wrong by. Two views as good as each other both stay, so when the cameras are misplaced the ground still shows two layers.
 
-A phone reads a frame row by row, and a camera that turns meanwhile bends it: at 12 degrees a second, the last row of a frame 1200 pixels wide is 4 pixels off the first. `RECORDING`, the folder of the camera of Hemaform for the same video, undoes that turn with the gyroscope. It only goes with a model that `hema metres` solved with that recording, and is refused with any other, where it would do harm. Give it whenever there is one: on one walk of five minutes such a model kept 10.6 million points with it and 7.7 without. What the camera travels while a frame is read is not undone.
+A phone reads a frame row by row, and a camera that turns meanwhile bends it: at 12 degrees a second, the last row of a frame 1200 pixels wide is 4 pixels off the first. `RECORDING`, the folder of the camera of Hemaform for the same video, undoes that turn with the gyroscope, read as `metres.txt` says. It only goes with a model that `hema metres` solved with that recording, and is refused with any other, where it would do harm. Give it whenever there is one: on one walk of five minutes such a model kept 10.6 million points with it and 7.7 without. What the camera travels while a frame is read is not undone.
 
-Frames are read one at a time and at most 97 stay on the card, so a longer video takes longer but not more memory. The points are written as they are found.
+Frames are read one at a time and at most 97 stay on the card, so a longer video takes longer but no more of its memory. The points go to `OUT.ply.rough` as they are found, and `OUT.ply` is written from it at the end: for a moment the disk holds both.
 
 ## Cameras from a video
 
