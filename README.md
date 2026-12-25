@@ -43,7 +43,9 @@ Sizes are millimetres; `2.7m` and `15cm` also work. Inside a piece placed on ano
 - `move` and `turn` also take an outline, `inset` works on any shape, and `low(outline)` and `high(outline)` give its corners. A `ring` is a list of points, so `for p in edge` goes through it. `+` joins two lists, so a loop can draw an outline: `shape = shape + [(x, z)]`.
 - `min max abs floor ceil round sqrt sin cos tan length unit count`. Angles are degrees. A point has `.x .y .z`; a list is read with `[i]`.
 - `check CONDITION, "text"` warns when it is false. `guard SOLID, "text"` warns when an opening cuts into it. Text and numbers join with `+`, so a loop can name what it places: `pile((i * 3m, 0), name: "P" + i)`.
-- `note [a, b, c]` draws a line through points and `note "text" at point` writes a text; `from point` starts it there and `to point` ends it there. Notes are seen and printed but take no material. `weight 0.35` after a line is the pen in millimetres of paper, 0.18 unless you say it, and stays the same at any zoom. `size 250` after a text is the height of its letters in the building, 125 unless you say it: 2.5 mm on paper at 1:50. A text runs along x, so `along` turns it; `move` and `turn` do not carry notes.
+- `note [a, b, c]` draws a line through points and `note "text" at point` writes a text; `from point` starts it there and `to point` ends it there. Notes are seen and printed but take no material. `weight 0.35` after a line is the pen in millimetres of paper, 0.18 unless you say it, and stays the same at any zoom. `size 250` after a text is the height of its letters in the building, 125 unless you say it: 2.5 mm on paper at 1:50. A text runs along x, so `along` turns it; `move` and `turn` do not carry notes. `note circle(x, y, radius)` is a true circle, not a ring of short lines.
+- `scale` is how many times smaller the note is being drawn: 50 on the screen, and the scale of its view on paper. `size 2.5 * scale` is 2.5 mm on paper in every view.
+- `upright a to b { }` is `along` standing up: x runs towards `b`, y goes up and z comes out towards whoever sees `b` on the right. What is drawn flat for a plan is drawn the same way for a section.
 - `fixed(2.5, 3)` is the text `2.500`. `where(point)` is that point measured from the zero of the drawing, whatever `along` or `level:` it is inside.
 - `first(point)` is true for one of the pieces of this kind that meet there, so a shared column is built once.
 
@@ -58,8 +60,11 @@ The program knows none of these either: they are pieces of the library made with
 - `dimension(a, b, off: 500)` writes the length from `a` to `b` in metres. `off` is how far to the left of that line it is written, and a negative one puts it on the right. `places: 2` leaves two decimals. Along a slope it is the true length. An upright one is read looking along y, to the left of its line, and `swing: -90` turns it to be read looking along x.
 - `chain(at: [(0, 0), (1500, 0), (3000, 0)], off: 500)` is one dimension after another, measured along the line from the first point to the last.
 - `axis(a, b, name: "A")` ends in a bubble before `a`, `over` past both points.
+- `tag(at, text: "P1")` writes in a circle, with a line to what it names.
 - `label(at, text: "Pile")` points at `at` from `right` and `up` of it. With both at 0 it writes the text on the point.
-- `level(at, high: 620)` writes how high the point is, `+0.620`.
+- `level(at, high: 620)` writes how high the point is, `+0.620`. In a section it goes inside `upright`.
+
+`size` is the height of the letters in millimetres of paper, 2.5 unless you say it, so a dimension reads the same at 1:50 and at 1:10. `off`, `right` and `up` are in the building; multiply by `scale` to give them in paper. `reach` is the longest the side lines of a dimension go, also in paper.
 
 A dimension follows the pieces that have a point where it has one: move or stretch the wall and it says the new length. Dragging its own end only measures something else, and typing its length moves what it measures. In plan each floor shows its own notes, those with its `level`. A file made before these pieces existed can have them by copying them from `model/library.blood`.
 
@@ -174,7 +179,7 @@ A project is delivered on paper. A page and the views on it are pieces too, so a
 - `page SIZE as NAME by SCALE with ROWS` is a sheet of paper: `"A0"` to `"A4"` lying down, or its millimetres, like `(420, 594)`. `ROWS` is its strip of titles, a list of pairs of label and text.
 - `view SOLID toward DIRECTION as NAME on PAGE at PLACE by SCALE of KINDS` looks into a solid from outside it. The solid is not built: it is the space the view covers. The side it is looked at from is the cut, and its depth is how far one sees. A piece that starts within that depth is drawn whole.
 
-What comes after the first two values can be left out, in any order, except `on`. Without `at` the views share the page between them; `at (x, y)` puts the lower left corner of the view there, in millimetres of paper. Without `by` a view takes the scale of its page. `of "pile post"` draws only those kinds of piece.
+What comes after the first two values can be left out, in any order, except `on`. Without `at` the views share the page between them; `at (x, y)` puts the lower left corner of the box there, in millimetres of paper, and what is written around it stays out of the count: two views with the same `y` line up. Without `by` a view takes the scale of its page. `of "pile post"` draws only those kinds of piece, and `inside "pile"` draws those opened, with everything they are made of. What is buried in another part of its piece, like the steel in a pile, shows through it.
 
 These three are enough for a set of plans, sections and elevations. They are pieces like any other, so change them or write yours:
 
@@ -198,13 +203,62 @@ plan((-1m, -1m), (10m, 6m), name: "Ground floor", on_sheet: "S-01")
 section((3m, -1m), (3m, 6m), name: "Section A", on_sheet: "S-01")
 ```
 
-A section looks to the left of the line from `a` to `b`, with `a` on the left of the paper. When the line passes outside the building nothing is cut and it is an elevation. A plan has y up, and its arrow points to the north of `place`, or up without one.
+A section looks to the left of the line from `a` to `b`, with `a` on the left of the paper. When the line passes outside the building nothing is cut and it is an elevation. A plan has y up, and an arrow to the north when the file has a `place`.
 
-What is cut is drawn heavy and filled with the colour of its material, what lies beyond is drawn light, and what is behind something is not drawn. Two pieces side by side show the line between them; one piece made of several solids joined with `+` shows none. A turn of less than 16 degrees is taken as a curve and only its outline is drawn. Where two pieces go into each other the line where they meet is not drawn. A dimension, an axis or any other piece of notes is printed over the rest when all of it is inside the view and lies flat to the paper.
+What is cut is drawn heavy and filled with the colour of its material, what lies beyond is drawn light, and what is behind something is not drawn. Two pieces side by side show the line between them; one piece made of several solids joined with `+` shows none. A turn of less than 16 degrees is taken as a curve and only its outline is drawn. Where two pieces run into each other there is a line. A circle of 12 sides or more is drawn as a true circle, or as an arc where something hides part of it. A dimension, an axis or any other piece of notes is printed over the rest when it lies flat to the paper and inside the depth of the view, and is cut where the view ends.
 
 A section cuts the ground too, as it was measured less what was dug, and fills it. The ground beyond the cut is not drawn. A plan shows its contour lines where nothing covers them, every fifth one heavier and with its height.
 
-`hema draw FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has three layers, `steel`, `steel cut` and `steel fill`, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns when a view does not fit or its page does not exist.
+A material can be hatched where it is cut, with one line outside the pieces, below the material: `hatch concrete = "stones"`. The others are `"lines"`, `"cross"`, `"grain"`, `"dots"` and `"plain"`. The spacing is the same on paper at any scale.
+
+### What goes with a view
+
+Notes written after a `view`, in the same piece, are printed only on that view, wherever they are, and do not show in the model. There a piece can also ask what is built, so its dimensions follow the building:
+
+```
+piece pile_plan(name = "Piles", on_sheet = "S-01") {
+    view box(-1m, -1m, -2m, 11m, 8m, 2m) toward (0, 0, -1) as name on on_sheet by 25 of "pile"
+    let row = []
+    for p in all("pile") {
+        if p.at.y == 0 { row = row + [p.at] }
+        label(at: p.at, text: "Ø" + p.wide, right: 5 * scale, up: 5 * scale)
+    }
+    chain(at: sort(row, (1, 0)), off: -12 * scale)
+}
+```
+
+- `all("pile post")` is a list of the pieces of those kinds. `p.wide` reads a value of one, and `low(p)` and `high(p)` are the corners of the box it fills, measured in the building.
+- `sort(points, (1, 0))` puts points in order along a direction and leaves one of those at the same place.
+- `page_of("Section A")` is the name of the sheet that view is on, and `frame_of("Section A")` its four corners in the building, from the lower left one and round. A mark made with them cannot point to the wrong sheet: it moves with the section, and a name that does not exist is a warning. The title of the view says on which other sheets it is marked.
+
+```
+piece cut_mark(of = "Section A", name = "A", size = 3.5) {
+    let edge = frame_of(of)
+    let a = (edge[0].x, edge[0].y)
+    let b = (edge[1].x, edge[1].y)
+    let ahead = unit((a.y - b.y, b.x - a.x)) * size * scale
+    for p in [a - unit(b - a) * 3 * size * scale, b + unit(b - a) * 3 * size * scale] {
+        note circle(p.x, p.y, size * 1.7 * scale) weight 0.25
+        note name at p + (0, size * 0.75 * scale) size size * scale
+        note page_of(of) at p - (0, size * 0.75 * scale) size size * 0.55 * scale
+        note [p + ahead * 1.7, p + ahead * 3] weight 0.5
+    }
+}
+```
+
+`table ROWS as TITLE on PAGE at PLACE size 2.5` writes a list of rows, each one a list of texts and numbers. The first row is the head, `at` is the upper left corner, and what does not fit under it goes on beside it. Columns are as wide as they need. Three lists come from the building, with the same figures as `hema parts`:
+
+- `amounts()`: material, amount.
+- `parts()`: name, material, count, length, width, thickness, wall, round or not, metres, amount, how many are cut to shape.
+- `stock()`: `"length"`, `"sheet"` or `"unit"`, material, count, length, width, thickness, wall, round or not, metres, amount, how many are whole.
+
+```
+piece quantities(on_sheet = "S-01", at: point = (400, 380)) { table [["Material", "Amount"]] + amounts() as "Quantities" on on_sheet at at }
+```
+
+A solid cannot depend on any of these.
+
+`hema draw FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns when a view does not fit, when it lies over another, or when its page does not exist.
 
 ## The sun
 
