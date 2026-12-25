@@ -144,7 +144,7 @@ A cloud of points, like the one `hema cloud` makes, can lie where the building w
 - Click a point to read its x, y and height in the building. A second click gives the distance between the two, how much of it is level and how much is height. Esc clears them.
 - The wheel goes towards the point under the pointer. Cloud (8) hides and shows it.
 
-The points are sorted into blocks of 8,192, each one mixed so that its first points already cover it. The card leaves out the blocks that are out of view and takes from the far ones only as many points as their pixels can hold. `hemaform FILE --pace WIDE TALL` turns once around a file from three distances, without a window, and says how long a frame takes. With 10 million points on an RTX 5060 Ti it is 6 to 8 ms at 2560 x 1440 when nothing else is using the card. When frames come late while the view moves, the cloud is drawn at half its resolution until it stops. A cloud can have 16 million points.
+The points are sorted into blocks of 8,192, each one mixed so that its first points already cover it. The card leaves out the blocks that are out of view and takes from the far ones only as many points as their pixels can hold. `hemaform FILE --pace WIDE TALL` turns once around a file from three distances, without a window, and says how long a frame takes. With 7.6 million points on an RTX 5060 Ti it is 7 to 9 ms at 2560 x 1440 when nothing else is using the card. When frames come late while the view moves, the cloud is drawn at half its resolution until it stops. A cloud can have 16 million points.
 
 A cloud is only looked at: it is not printed on the sheets, the pointer does not draw on it, and it is not yet a survey.
 
