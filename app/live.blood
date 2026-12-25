@@ -1,0 +1,222 @@
+namespace app
+
+priv const PLAIN: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+priv const LOOPED: f64 = 5.0
+priv const DRIFT: f64 = 0.045
+priv const HOLD: f64 = 1.6
+priv const STEPS: [(str, str); 8] = [
+    ("follow", "Following corners"), ("features", "Reading key frames"), ("match", "Recognising places"), ("verify", "Checking the pairs"),
+    ("place", "Placing the cameras"), ("placed", "The cameras are placed"), ("metres", "Bending it into metres"), ("cloud", "Filling the cloud"),
+]
+priv const PLACING: [(str, str); 6] = [
+    ("=== Running rotation averaging", "finding which way each one looked"), ("=== Running track establishment", "joining the corners"),
+    ("=== Running global positioning", "finding where each one was"), ("=== Running iterative bundle adjustment", "adjusting them all together"),
+    ("=== Running iterative retriangulation", "adding points and adjusting again"), ("Extracting colors", "taking the colour of the points"),
+]
+
+pub struct Live {
+    pub r: Replay,
+    pub t: f64 = 0.0,
+    pub now: i64 = 0,
+    pub read: u64 = 0,
+    pub pinned: u64 = 0,
+    pub replaying: bool = false,
+    priv shown: f64 = 0.0,
+    priv loop_at: f64 = 0.0,
+    priv done: u64 = 0,
+    priv of: u64 = 0,
+    priv doing: str = "",
+    priv part: str = "",
+    priv step_at: i64 = 0,
+    priv placed_many: u64 = 0,
+    priv metric_many: u64 = 0,
+    priv land: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 },
+    priv spread: f64 = 0.0,
+}
+
+pub fn Live.open(move run: cloud.Run, size: model.V2) -> Live {
+    let l = Live { r: Replay.open(move run, size, 32.0) }
+    l.r.live = true
+    l.t = l.r.cues().ride
+    move l
+}
+
+pub fn Live.heard(mut l: Live) {
+    let (placed, metric) = (l.r.run.walk.poses.len(), l.r.run.metric.poses.len())
+    if placed != l.placed_many || metric != l.metric_many {
+        l.placed_many = placed
+        l.metric_many = metric
+        l.r.settle()
+        l.land = l.r.land
+        l.spread = l.r.spread
+        l.r.bent = -1.0
+    }
+    let last = l.last_step()
+    if last.1 != l.step_at { l.step_at = last.1; l.done = 0; l.of = 0; l.doing = "" }
+}
+
+pub fn Live.placed(l: Live) -> bool { !l.r.after.is_empty() }
+
+priv fn Live.last_step(l: Live) -> (str, i64) {
+    let many = l.r.run.steps.len()
+    if many == 0 { ("follow", l.r.run.started) } else { (l.r.run.steps[many - 1].name.clone(), l.r.run.steps[many - 1].at) }
+}
+
+pub fn Live.hear_log(mut l: Live, text: str) {
+    let step = l.last_step().0
+    for line in text.lines() {
+        for (name, words) in cloud.LOG_PARTS { if line.contains(words) { l.part = name.clone(); l.done = 0; l.of = 0; l.doing = "" } }
+        if l.part != step { continue }
+        if step == "place" { for (words, said) in PLACING { if line.contains(words) { l.doing = said.clone() } } }
+        else if cloud.counted(line) is .Some((done, of)) { l.done = done; l.of = of }
+    }
+}
+
+pub fn Live.see(mut l: Live, c: cloud.Cloud) {
+    let (low, high) = land_of(c)
+    l.r.dense = c.count
+    l.land = low.along(high, 1.0).times(0.5)
+    l.spread = high.along(low, -1.0).flat().size() * 0.5
+}
+
+priv fn Live.gate(l: Live) -> f64 {
+    let c = l.r.cues()
+    if l.replaying || l.r.run.ended && l.r.run.ply == "" { return c.end }
+    if l.r.run.ply != "" { return if l.r.run.ended { c.end } else { c.full - HOLD } }
+    if l.r.run.metric.poses.is_empty() { c.arrive } else { c.fill - 0.35 }
+}
+
+pub fn Live.tick(mut l: Live, seconds: f64) {
+    let dt = std.f64.clamp(seconds, 0.0, 0.25)
+    l.loop_at += dt * LOOPED
+    if !l.placed() { return }
+    let gate = l.gate()
+    if l.t < gate { l.t = std.f64.min(l.t + dt, gate) } else { l.r.drift += dt * DRIFT }
+    l.shown += (l.read.to_f64() - l.shown) * (1.0 - (-dt * 5.0).exp())
+    l.r.shown = std.num.min(l.shown.round().to_u64(), l.read)
+    let k = 1.0 - (-dt * 1.4).exp()
+    l.r.land = mixed3(l.r.land, l.land, k)
+    l.r.spread += (l.spread - l.r.spread) * k
+    if l.r.run.fused.len() > 0 { l.r.at_shot = l.r.run.fused[l.r.run.fused.len() - 1].shot }
+}
+
+pub fn Live.settle_now(mut l: Live) {
+    if !l.placed() { return }
+    l.t = l.gate()
+    l.shown = l.read.to_f64()
+    for _ in 0..40 { l.tick(0.25) }
+}
+
+pub fn Live.again(mut l: Live) {
+    if !l.placed() || !l.r.run.ended { return }
+    l.replaying = true
+    l.r.live = false
+    l.r.dense = l.read
+    l.r.run.video = ""
+    l.r.from = l.r.best_start()
+    l.t = 0.0
+    l.r.drift = 0.0
+}
+
+pub fn Live.over(mut l: Live) { if l.replaying && l.t >= l.r.cues().end { l.replaying = false; l.r.live = true } }
+
+pub fn Live.turn(mut l: Live, by: model.V2) {
+    l.r.drift -= by.x * 0.0055
+    l.r.lean = std.f64.clamp(l.r.lean + by.y * 0.004, -0.6, 0.85)
+}
+
+pub fn Live.zoom(mut l: Live, k: f64) { l.r.near = std.f64.clamp(l.r.near * k, 0.12, 4.0) }
+
+pub fn Live.back(mut l: Live) { l.r.lean = 0.0; l.r.near = 1.0 }
+
+pub fn Live.wants(l: Live) -> Option<u64> {
+    if l.r.run.shots.is_empty() { return .None }
+    if l.placed() { return l.r.picture_at(l.t) }
+    let last = l.r.run.shots.len() - 1
+    if l.last_step().0 == "follow" { return .Some(last) }
+    .Some(l.loop_at.to_u64() % l.r.run.shots.len())
+}
+
+pub fn Live.gusts(mut l: Live) -> Vec<Gust> { if l.placed() { l.r.gusts(l.t) } else { [] } }
+
+pub fn Live.cast(l: Live) -> Cast {
+    if l.placed() { return l.r.cast(l.t) }
+    let r = l.r
+    let lens = r.run.tall / r.run.focal * 0.5
+    let c = Cast { eye: eye_from(v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, -1.0, 0.0), lens, r.size), veil: 1.0 }
+    if l.pinned == 0 || l.pinned > r.run.shots.len() { return c }
+    let shot = l.pinned - 1
+    let p = r.stand(0.0)
+    c.hangs.push(Hang { key: l.pinned, corners: r.corners(p, 1.0), fade: 1.0, light: 0.62 })
+    if shot > 0 { r.trails(mut c.strokes, shot.to_f64() - 0.001, 1.0, 1.0, std.f64.min(r.size.x, r.size.y) / 1080.0) }
+    c
+}
+
+priv const COSTS: [(str, f64); 7] = [("features", 0.35), ("match", 0.056), ("verify", 0.025), ("place", 0.18), ("metres", 0.18), ("cloud", 0.07), ("follow", 0.02)]
+
+priv fn Live.left(l: Live) -> Option<f64> {
+    let (step, at) = l.last_step()
+    let spent = (l.now - at).to_f64() * 0.001
+    let shots = l.r.run.shots.len()
+    let (done, of) = l.progress()
+    if done >= 2 && of > 0 && spent > 4.0 { return .Some(spent / done.to_f64() * (of - done).to_f64()) }
+    let of = l.r.run.steps[std.num.max(l.r.run.steps.len(), 1) - 1].of
+    for (name, cost) in COSTS {
+        if name != step { continue }
+        let whole = cost * (if step == "match" { of } else { shots }).to_f64()
+        return if spent > whole { .None } else { .Some(whole - spent) }
+    }
+    .None
+}
+
+priv fn Live.progress(l: Live) -> (u64, u64) {
+    let shots = l.r.run.shots.len()
+    match l.last_step().0 {
+        "follow" => (if shots > 0 { l.r.run.shots[shots - 1].number } else { 0 }, l.r.run.frames),
+        "cloud" => if l.r.run.fused.len() > 0 { (l.r.run.fused[l.r.run.fused.len() - 1].shot + 1, l.r.run.walk.poses.len()) } else { (0, 0) },
+        _ => (l.done, l.of),
+    }
+}
+
+priv fn roughly(seconds: f64) -> str {
+    if seconds < 20.0 { "a few seconds left in this step" } else if seconds < 90.0 { "about ${(seconds / 10.0).round().to_u64() * 10} s left in this step" } else { "about ${(seconds / 60.0).round().to_u64()} min left in this step" }
+}
+
+priv fn Live.said(l: Live) -> (str, str) {
+    let run = l.r.run
+    let step = l.last_step().0
+    let (done, of) = l.progress()
+    let shots = run.shots.len()
+    let title = ""
+    for (name, words) in STEPS { if name == step { title = words.clone() } }
+    if run.ended { return ("${grouped(l.read)} points", "from ${grouped(shots)} frames, ${l.r.strolled()}") }
+    let said = match step {
+        "follow" => "${grouped(done)}${if of > 0 { " of ${grouped(of)}" } else { "" }} frames   ${grouped(if shots > 0 { run.shots[shots - 1].born } else { 0 })} corners",
+        "features" => if of > 0 { "$done of $of key frames" } else { "${grouped(shots)} frames" },
+        "match" => if of > 0 { "part $done of $of" } else { "" },
+        "verify" => if of > 0 { "part $done of $of   ${run.ties.len()} far frames recognised" } else { "" },
+        "place" => l.doing.clone(),
+        "placed" => "${grouped(shots)} frames   ${grouped(run.walk.seeds.len())} points   ${run.ties.len()} far frames recognised",
+        "metres" => if run.metric.poses.is_empty() { "asking the sensors and the sheets" } else { l.r.strolled() },
+        "cloud" => "${grouped(l.r.shown)} points   ${if of > 0 { "frame $done of $of" } else { "" }}",
+        _ => "",
+    }
+    (title, said)
+}
+
+pub fn told_live(l: Live, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if l.replaying { captions(l.r, mut v); return }
+        let size = l.r.size
+        let k = std.f64.max(std.f64.min(size.x, size.y) / 1080.0, 0.5)
+        let (left, foot) = (72.0 * k, size.y - 72.0 * k)
+        if l.r.run.shots.is_empty() { paint(mut v, "Waiting for the first frame", left, foot - 56.0 * k, size.x - left * 2.0, 56.0 * k, 40.0 * k, ui.FACE_MEDIUM, 0.8, .Left); return }
+        let (title, said) = l.said()
+        paint(mut v, title, left, foot - 104.0 * k, size.x - left * 2.0, 56.0 * k, 46.0 * k, ui.FACE_SEMIBOLD, 1.0, .Left)
+        paint(mut v, said, left, foot - 42.0 * k, size.x - left * 2.0, 44.0 * k, 32.0 * k, ui.FACE_REGULAR, 0.78, .Left)
+        let end = if l.r.run.ended { l.r.run.heard } else { l.now }
+        paint(mut v, spelled((end - l.r.run.started).to_f64() * 0.001), left, foot - 98.0 * k, size.x - left * 2.0, 44.0 * k, 32.0 * k, ui.FACE_REGULAR, 0.78, .Right)
+        let left_of = if l.r.run.ended { "Space plays it again" } else if l.left() is .Some(s) { roughly(s) } else { "" }
+        paint(mut v, left_of, left, foot - 42.0 * k, size.x - left * 2.0, 44.0 * k, 28.0 * k, ui.FACE_REGULAR, 0.6, .Right)
+    }
+}

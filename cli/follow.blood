@@ -4,7 +4,7 @@ priv const HOW_TO_FOLLOW: str = "hema follow VIDEO FOLDER [LENS] [SPACING%]  the
 priv const SLOTS: u64 = 6144
 
 @derive(Copy)
-priv struct Film { wide: u64, tall: u64, rate: f64 }
+priv struct Film { wide: u64, tall: u64, rate: f64, frames: u64 }
 
 priv struct Held { pixels: std.bytes.Bytes, sight: Sight, number: u64 = 0 }
 
@@ -12,19 +12,19 @@ struct Unfilmed { why: str }
 
 struct Chosen { name: str, second: f64, sharp: f64, corners: u64, linked: u64 }
 
-struct Walk { lens: Lens, chosen: Vec<Chosen> }
+struct Walk { lens: Lens, chosen: Vec<Chosen>, teller: Teller }
 
 priv struct Spent { reading: u64 = 0, sending: u64 = 0, waiting: u64 = 0, choosing: u64 = 0, writing: u64 = 0, saving: u64 = 0 }
 
 priv fn probe(path: str) -> Film needs { std.sys.Process } fails { Unfilmed } {
     let cmd = std.sys.command("ffprobe")
-    for a in ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,avg_frame_rate", "-of", "csv=p=0", path.clone()] { std.sys.arg(mut cmd, a) }
+    for a in ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,avg_frame_rate,nb_frames", "-of", "csv=p=0", path.clone()] { std.sys.arg(mut cmd, a) }
     let ran = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Unfilmed { why: "this needs ffmpeg and ffprobe on the PATH" } }
     let words = ran.stdout.trim().split(",")
     if words.len() < 3 { fail Unfilmed { why: "there is no video in $path" } }
     let parts = words[2].split("/")
     let rate = if parts.len() == 2 { (std.num.parse_f64(parts[0]) ?? 0.0) / (std.num.parse_f64(parts[1]) ?? 1.0) } else { 0.0 }
-    let f = Film { wide: std.num.parse_u64(words[0]) ?? 0, tall: std.num.parse_u64(words[1]) ?? 0, rate: if rate > 0.0 { rate } else { 30.0 } }
+    let f = Film { wide: std.num.parse_u64(words[0]) ?? 0, tall: std.num.parse_u64(words[1]) ?? 0, rate: if rate > 0.0 { rate } else { 30.0 }, frames: if words.len() > 3 { std.num.parse_u64(words[3]) ?? 0 } else { 0 } }
     if f.wide < 640 || f.tall < 360 || f.wide % 2 == 1 || f.tall % 2 == 1 { fail Unfilmed { why: "the video has to be 640 x 360 or larger, and this is ${f.wide} x ${f.tall}" } }
     f
 }
@@ -60,6 +60,8 @@ struct Following {
     tracker: Tracker,
     choice: Choice,
     ledger: Ledger,
+    teller: Teller,
+    body: std.bytes.Bytes,
     waiting: std.VecDeque<Held>,
     spare: Vec<Held> = [],
     best: Option<Held> = .None,
@@ -70,7 +72,7 @@ struct Following {
     spent: Spent = Spent {},
 }
 
-priv fn Following.keep(mut f: Following, mut encoder: std.sys.PipeChild) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn Following.keep(mut f: Following, mut encoder: std.sys.PipeChild) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let .Some(best) = std.mem.take(mut f.best) else { return }
     let start = std.perf.now_ns()
     encoder.write_all(best.pixels.view_of())?
@@ -78,6 +80,7 @@ priv fn Following.keep(mut f: Following, mut encoder: std.sys.PipeChild) needs {
     let second = best.number.to_f64() / f.film.rate
     let name = "${f.prefix}${frame_name(f.stem, second)}"
     let (corners, linked) = f.ledger.add(name, f.tracker, best.sight)?
+    f.tell(name, second, best, corners)
     f.chosen.push(Chosen { name, second, sharp: best.sight.sharp, corners, linked })
     f.choice.taken()
     f.anchor.clear()
@@ -87,7 +90,21 @@ priv fn Following.keep(mut f: Following, mut encoder: std.sys.PipeChild) needs {
     f.spent.writing += std.perf.now_ns() - sent
 }
 
-priv fn Following.look(mut f: Following, mut encoder: std.sys.PipeChild) needs { Library, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn Following.tell(mut f: Following, name: str, second: f64, best: Held, corners: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if f.teller.path == "" { return }
+    let shot = cloud.Shot { name: name.clone(), second, number: best.number, count: corners, born: 0, corners: [] }
+    for slot in 0..f.tracker.slots {
+        let m = f.tracker.mark(best.sight, slot)
+        shot.born = std.num.max(shot.born, m.id.to_u64())
+        if m.id != 0 && m.coast == 0 && cloud.kept_corner(m.id) { shot.corners.push(cloud.Corner { id: m.id, x: m.x, y: m.y }) }
+    }
+    f.body.clear()
+    shot.put(mut f.body, f.film.wide.to_f64(), f.film.tall.to_f64())
+    f.teller.hold(.Shot, now_ms(), f.body.view_of())
+    f.teller.say()
+}
+
+priv fn Following.look(mut f: Following, mut encoder: std.sys.PipeChild) needs { Library, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let .Some(held) = f.waiting.pop_front() else { return }
     let start = std.perf.now_ns()
     f.tracker.take(mut held.sight)
@@ -104,7 +121,7 @@ priv fn Following.look(mut f: Following, mut encoder: std.sys.PipeChild) needs {
     if verdict == .Take { f.keep(mut encoder)? }
 }
 
-priv fn Following.run(mut f: Following, video: str, mut encoder: std.sys.PipeChild) -> u64 needs { Library, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn Following.run(mut f: Following, video: str, mut encoder: std.sys.PipeChild) -> u64 needs { Library, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let size = f.film.wide * f.film.tall * 3 / 2
     let decoder = std.sys.spawn_stdout_raw(raw(["ffmpeg", "-v", "error", "-noautorotate", "-hwaccel", "auto", "-i", video.clone(), "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "nv12", "-fps_mode", "passthrough", "-"]), streaming())?
     defer std.sys.ReadPipeChild.abort(move decoder)
@@ -142,7 +159,7 @@ fn wanted(args: [str]) -> Option<Wanted> {
     .Some(Wanted { video: rest[0].clone(), folder: rest[1].clone(), lens: if rest.len() == 3 { rest[2].clone() } else { "" }, spacing })
 }
 
-fn follow(args: [str]) -> u8 needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn follow(args: [str]) -> u8 needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let .Some(w) = wanted(args) else { std.sys.Stdio.eprintln(HOW_TO_FOLLOW); return 2 }
     try { let _ = followed(move w)?; 0 } catch {
         Unfilmed { why } => { std.sys.Stdio.eprintln(why); 1 },
@@ -151,7 +168,7 @@ fn follow(args: [str]) -> u8 needs { Library, std.sys.Env, std.sys.Fs, std.sys.P
     }
 }
 
-fn followed(move w: Wanted) -> Walk needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Unfilmed, NoGpu, std.sys.IoError } {
+fn followed(move w: Wanted) -> Walk needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Unfilmed, NoGpu, std.sys.IoError } {
     let Wanted { video, folder, lens: lens_file, spacing } = move w
     let start = std.perf.now_ns()
     let film = probe(video)?
@@ -167,13 +184,16 @@ fn followed(move w: Wanted) -> Walk needs { Library, std.sys.Env, std.sys.Fs, st
     let name = std.path.file_name(video) ?? video
     let stem = "${name[0..std.text.rfind(name, ".") ?? name.len()]}"
     let gpu = Gpu.open()?
+    let focal = lens.focal
     let ledger = Ledger.open(folder, lens, film.wide, film.tall)?
     let f = Following {
         film, stem, pictures: pictures.clone(), prefix,
         tracker: Tracker.open(move gpu, film.wide, film.tall, SLOTS),
         choice: Choice { rate: film.rate, spacing },
-        ledger: move ledger, waiting: std.VecDeque.new(), log: std.bytes.Bytes.new(),
+        ledger: move ledger, teller: Teller.start(folder), body: std.bytes.Bytes.new(), waiting: std.VecDeque.new(), log: std.bytes.Bytes.new(),
     }
+    f.teller.hold(.Begin, now_ms(), begin_body(film.wide, film.tall, film.rate, focal, film.frames, std.sys.Fs.resolve(std.path.join(folder, "frames")) ?? "", std.sys.Fs.resolve(video) ?? "").view_of())
+    f.teller.step("follow", film.frames)
     f.spent.sending = std.perf.now_ns() - start
     let opened = f.spent.sending
     f.spent.sending = 0
@@ -181,7 +201,7 @@ fn followed(move w: Wanted) -> Walk needs { Library, std.sys.Env, std.sys.Fs, st
         "-vf", "scale=in_range=tv:out_range=pc", "-pix_fmt", "yuvj420p", "-q:v", "2", "-start_number", "0", std.path.join(pictures, "new-%06d.jpg")]), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
     let count = f.run(video, mut encoder) catch { std.sys.IoError { kind, path } => { std.sys.PipeChild.abort(move encoder); fail std.sys.IoError { kind, path } } }
     let last = std.perf.now_ns()
-    let Following { tracker, chosen, log, spent, ledger, .. } = move f
+    let Following { tracker, chosen, log, spent, ledger, teller, .. } = move f
     let done = std.sys.PipeChild.close_exit(move encoder)?
     if !(done is .Code { code: 0 }) { fail Unfilmed { why: "ffmpeg cannot write the frames in $pictures" } }
     for i in 0..chosen.len() {
@@ -204,5 +224,5 @@ fn followed(move w: Wanted) -> Walk needs { Library, std.sys.Env, std.sys.Fs, st
     in all            ${seconds(end - start)} s
 
     """)
-    Walk { lens: move lens, chosen: move chosen }
+    Walk { lens: move lens, chosen: move chosen, teller: move teller }
 }
