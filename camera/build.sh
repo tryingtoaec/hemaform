@@ -55,7 +55,7 @@ echo 'Workspace { members: ["take", "camera", "pkg/**"], toolchain: "0.0.20" }' 
 cd "$lane"
 "$blood" pkg lock --offline
 "$blood" build camera --release --target aarch64-unknown-linux-android28 --emit cdylib -o "$lane/libhemaform_camera.so"
-if [ -z "${TEST:-}" ] && grep -q order.txt "$lane/libhemaform_camera.so"; then
+if [ -z "${TEST:-}" ] && grep -qE "order.txt|cameras.txt|trial.csv" "$lane/libhemaform_camera.so"; then
     echo "the test orders are in a build that is not for tests" >&2
     exit 1
 fi
