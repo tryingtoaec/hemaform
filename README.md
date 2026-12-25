@@ -379,6 +379,54 @@ The card finds a depth and a slope for every pixel of every frame by comparing i
 
 Frames are read one at a time and at most 97 stay on the card, so a longer video takes longer but not more memory. The points are written as they are found.
 
+## Cameras from a video
+
+`hema poses VIDEO FOLDER [LENS]` finds where the camera was in the sharp frames of a video of a walk. It follows corners through every frame on the graphics card, has a learned matcher join the frames that look back at a place already seen or that the corners barely cross, and has COLMAP place the cameras. The result is in `FOLDER/models/0`, the frames in `FOLDER/frames`, and each step says how long it took. `hema follow` stops after the corners and writes them to `FOLDER/tracks.txt`.
+
+`SPACING%`, 4 unless you say it, is how far the picture moves between two chosen frames, as a part of its width.
+
+LENS is a text file with one value a line: `ancho` and `alto` (the size of the video in pixels), `f`, `cx`, `cy`, `k1`, `k2`, and `camara`, the folder its frames go to. Without it the lens is guessed and refined, and the cameras are less sure.
+
+It needs `ffmpeg`, `ffprobe` and `sqlite3` on the PATH, `libwgpu_native.so` of wgpu-native 29 (at `HEMA_GPU`, or `~/.local/share/hemaform/wgpu-29/lib/`), and COLMAP 4.2 or newer (at `HEMA_COLMAP`, or on the PATH). `HEMA_MODELS` is a folder with `aliked-n16rot.onnx` and `aliked-lightglue.onnx`; without it COLMAP downloads them.
+
+## Metres from printed sheets
+
+A model made from photos has a shape but no size and no up. `hema sheets MODEL FRAMES` gives it both from sheets of paper lying on the ground: AprilTags of the 36h11 family, numbers 1 to 24, each with a black square 160 mm wide and white around it. `MODEL` is a COLMAP model folder, text or binary, and `FRAMES` the folder of its images.
+
+It finds the sheets in every frame, places each one in the model from all the frames that see it, and writes two files into `MODEL`:
+
+- `frame.txt` puts the model in metres with z up. `hema cloud` applies it when it is there, and refuses it when it was made from another model.
+- `sheet-pairs.txt` lists pairs of frames far apart in time that see the same sheet, for closing loops.
+
+It prints each sheet with its side as measured, the angle it was seen across, and the distances between sheets. Sheets seen from wider angles weigh more, since a sheet glanced at from one spot has no certain depth. The scale comes with its uncertainty, which is how much the sheets disagree, those left out too: a model can grow or shrink along a long walk, and more sheets do not average that away. A number found in two places is reported as such, not averaged: a sheet was moved or printed twice, or the model drifted between the two visits. Up comes from the camera held level over the walk, the upright edges in the frames and, loosely, the sheets, since ground is uneven.
+
+To measure well, walk around each sheet: move a couple of metres sideways while it stays in view, and pass the first one again at the end. A sheet seen whole, sharp and at least 40 pixels wide is usually read, also lying flat and seen from standing height a few metres away.
+
+`frame.txt` is lines of words:
+
+```
+hema frame 1
+model 705 images 81624 points
+scale 4.238
+rotation r11 r12 r13 r21 r22 r23 r31 r32 r33
+shift x y z
+scale_doubt_percent 2.06
+up_doubt_degrees 0.67
+sheet 3 1 1 5 160.3  0.000 0.000 0.000  ...
+```
+
+A point `X` of the model is at `scale * rotation * X + shift` metres. The origin is the centre of the lowest numbered sheet and x points from it towards the next one. Each `sheet` line is its number, which of the places of that number it is, 1 if it counts for the scale, how many frames see it, its side in millimetres, its centre, and its corners in the order top left, top right, bottom right, bottom left of the printed page, all in metres.
+
+Each line of `sheet-pairs.txt` is two image names (a space in a name is written `%20`), the number of the sheet, 1 if the model puts both sightings in the same place and 0 if not, then the four corners of the sheet in the first image and in the second, as x and y in pixels with the centre of the first pixel at 0.5.
+
+## Metres along a whole walk
+
+A model from pictures alone bends: its scale wanders as the walk goes on, and nothing says what is up. `hema metres MODEL FRAMES OUT [RECORDING]` bends it back. `RECORDING` is a folder of the camera of Hemaform, with the accelerometer and the gyroscope of the same video. It solves again for every camera and every point, so that they fit the pictures, the sensors, the 160 mm of each printed sheet and, loosely, the GPS. It undoes the rolling of the shutter with the gyroscope. The model has to come from `hema poses`, whose `motion.txt` says which frame of the video each picture is.
+
+`OUT` gets a COLMAP model of the same frames and points, in metres with z up, that `hema cloud` takes as it is. `metres.txt` says for each ten seconds how far the camera went, and how sure its scale and its vertical are. It never claims better than 0.5 % and 0.04°, which is what an error of 0.5 % in the lens and the shocks of the steps cost in a simulated walk, nor better than 2.5 % with sheets alone. `misfit of the sensors` is about 0.5 when all is well; above 2, distrust the result. Nothing is written when the parts do not fit.
+
+Begin a video by turning the phone every way, keep walking, and pass the first sheets again at the end. Turning on the spot gives no scale. Without `RECORDING` only the sheets give metres: the scale is good near them and less so than it claims in between, and `hema sheets` still has to say what is up.
+
 ## Parts
 
 - `model` holds the pieces, the elements and one way to change them, an `Edit`. Drawing, typing, code, undo and files all go through it. `model/dxf` reads drawings.

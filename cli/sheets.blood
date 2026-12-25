@@ -1,0 +1,671 @@
+namespace cli
+
+priv const HOW_TO_SHEETS: str = "hema sheets MODEL FRAMES  finds the printed sheets and writes the metric frame of a model, like\nhema sheets walk/model walk/frames"
+priv const SIDE: f64 = 0.160
+priv const PRINT_DOUBT: f64 = 0.002
+priv const EDGE_FRAMES: u64 = 100
+priv const PAIR_TRIES: u64 = 300
+priv const AWAY: f64 = 5.0
+priv const APART: u64 = 20
+priv const PAIRS_A_VISIT: u64 = 3
+priv const PAIR_ANGLE: f64 = 0.8
+priv const LEAST_ANGLE: f64 = 1.5
+
+struct Sheetless { why: str }
+
+@derive(Copy)
+struct Glimpsed { shot: u64, sheet: u64, at: [model.V2; 4] }
+
+priv struct Reel { shots: Vec<u64>, wide: u64, tall: u64, list: str }
+
+priv struct Scanned { seen: Vec<Glimpsed> = [], segments: Vec<Segment> = [], why: str = "" }
+
+@derive(Copy)
+priv struct Look { seen: Glimpsed, centre: model.V3, ways: [model.V3; 4] }
+
+@derive(Copy)
+struct Square { centre: model.V3, right: model.V3, up: model.V3, side: f64, error: f64, doubt: f64 }
+
+struct Laid { sheet: u64, number: u64 = 0, angle: f64, square: Square, views: Vec<Glimpsed> }
+
+fn model.V3.of(p: [f64; 3]) -> model.V3 { model.V3 { x: p[0], y: p[1], z: p[2] } }
+
+priv fn Shot.facing(s: Shot, v: model.V3) -> model.V3 {
+    let r = s.turn
+    model.V3 { x: r[0] * v.x + r[3] * v.y + r[6] * v.z, y: r[1] * v.x + r[4] * v.y + r[7] * v.z, z: r[2] * v.x + r[5] * v.y + r[8] * v.z }
+}
+
+fn Recon.ray(m: Recon, shot: u64, pixel: model.V2) -> model.V3 {
+    let s = m.shots[shot]
+    let n = m.optics[s.optics].straight(pixel)
+    s.facing(model.V3 { x: n.x, y: n.y, z: 1.0 }).unit()
+}
+
+fn Recon.pixel(m: Recon, shot: u64, p: model.V3) -> Option<model.V2> {
+    let s = m.shots[shot]
+    let q = s.to_camera([p.x, p.y, p.z])
+    if q[2] <= 0.0 { return .None }
+    .Some(m.optics[s.optics].bent(model.V2 { x: q[0] / q[2], y: q[1] / q[2] }))
+}
+
+priv fn scanned(m: Recon, reel: Reel, frames: str, every: u64) -> Scanned needs { std.sys.Fs, std.sys.Process } {
+    let out = Scanned {}
+    try {
+        let list = std.bytes.Bytes.new()
+        for i in reel.shots {
+            let path = std.path.join(frames, m.shots[i].name)
+            if !std.sys.Fs.exists(path)? { out.why = "${m.shots[i].name} is not in $frames"; return out }
+            list.push_str("file 'file:${path.replace("'", "'\\''")}'\n")
+        }
+        std.sys.write_text(reel.list, list.to_str() ?? "")?
+        let decoder = std.sys.spawn_stdout_raw(raw(["ffmpeg", "-v", "error", "-nostdin", "-noautorotate", "-f", "concat", "-safe", "0", "-i", reel.list.clone(),
+            "-vf", "extractplanes=y", "-f", "rawvideo", "-pix_fmt", "gray", "-fps_mode", "passthrough", "-"]), streaming())?
+        defer std.sys.ReadPipeChild.abort(move decoder)
+        let size = reel.wide * reel.tall
+        let frame = std.bytes.Bytes.with_capacity(size + 131072)
+        let rest = std.bytes.Bytes.new()
+        let finder = Finder.new()
+        let liner = Liner {}
+        let found: Vec<Sighting> = []
+        for i in reel.shots {
+            if !read_frame(mut decoder, mut rest, mut frame, size)? { out.why = "ffmpeg cannot decode ${std.path.join(frames, m.shots[i].name)}"; break }
+            finder.find(frame.view_of(), m.optics[m.shots[i].optics], mut found)
+            for s in found { out.seen.push(Glimpsed { shot: i, sheet: s.sheet, at: s.at }) }
+            if i % every == 0 { liner.find(frame.view_of(), reel.wide, reel.tall, i, mut out.segments) }
+        }
+    } catch { std.sys.IoError { path, .. } => out.why = "cannot go on with $path" }
+    std.sys.Fs.remove(reel.list) catch { std.sys.IoError { .. } => {} }
+    out
+}
+
+priv fn reels_for(m: Recon, folder: str, width: u64) -> Vec<Reel> {
+    let sizes: Vec<(u64, u64)> = []
+    for o in m.optics { if !sizes.contains((o.wide, o.tall)) { sizes.push((o.wide, o.tall)) } }
+    let reels: Vec<Reel> = []
+    for (wide, tall) in sizes {
+        let shots: Vec<u64> = []
+        for i in 0..m.shots.len() {
+            let o = m.optics[m.shots[i].optics]
+            if o.wide == wide && o.tall == tall { shots.push(i) }
+        }
+        let parts = std.num.max((width * shots.len() + m.shots.len() / 2) / m.shots.len(), 1)
+        let many = std.num.max((shots.len() + parts - 1) / parts, 1)
+        let from: u64 = 0
+        while from < shots.len() {
+            let list = std.path.join(folder, "sheets-${reels.len()}.frames")
+            reels.push(Reel { shots: shots.view_of()[from..std.num.min(from + many, shots.len())].to_vec(), wide, tall, list })
+            from += many
+        }
+    }
+    reels
+}
+
+priv fn solved(mut a: Vec<f64>, mut b: Vec<f64>) -> bool {
+    let n = b.len()
+    for c in 0..n {
+        let best = c
+        for r in c + 1..n { if a[r * n + c].abs() > a[best * n + c].abs() { best = r } }
+        if a[best * n + c].abs() < 1e-18 { return false }
+        if best != c {
+            for k in 0..n {
+                let keep = a[c * n + k]
+                a[c * n + k] = a[best * n + k]
+                a[best * n + k] = keep
+            }
+            let keep = b[c]
+            b[c] = b[best]
+            b[best] = keep
+        }
+        for r in 0..n {
+            if r == c { continue }
+            let f = a[r * n + c] / a[c * n + c]
+            for k in c..n { a[r * n + k] -= f * a[c * n + k] }
+            b[r] -= f * b[c]
+        }
+    }
+    for i in 0..n { b[i] /= a[i * n + i] }
+    true
+}
+
+priv fn met(looks: [Look], chosen: [u64], corner: u64) -> Option<model.V3> {
+    let a: Vec<f64> = Vec.filled(9, 0.0)
+    let b: Vec<f64> = Vec.filled(3, 0.0)
+    for i in chosen {
+        let d = looks[i].ways[corner]
+        let c = looks[i].centre
+        let way = [d.x, d.y, d.z]
+        let from = [c.x, c.y, c.z]
+        for r in 0..3u64 {
+            for k in 0..3u64 {
+                let part = (if r == k { 1.0 } else { 0.0 }) - way[r] * way[k]
+                a[r * 3 + k] += part
+                b[r] += part * from[k]
+            }
+        }
+    }
+    if !solved(mut a, mut b) { return .None }
+    .Some(model.V3 { x: b[0], y: b[1], z: b[2] })
+}
+
+priv fn missed(m: Recon, s: Look, corners: [model.V3; 4]) -> f64 {
+    let sum = 0.0
+    for k in 0..4u64 {
+        let .Some(p) = m.pixel(s.seen.shot, corners[k]) else { return 1e9 }
+        let e = p.less(s.seen.at[k])
+        sum += e.dot(e)
+    }
+    (sum / 4.0).sqrt()
+}
+
+priv fn squared(corners: [model.V3; 4]) -> bool {
+    let mean = 0.0
+    for k in 0..4u64 { mean += corners[(k + 1) % 4].along(corners[k], -1.0).size() / 4.0 }
+    for k in 0..4u64 { if (corners[(k + 1) % 4].along(corners[k], -1.0).size() / mean - 1.0).abs() > 0.2 { return false } }
+    for k in 0..2u64 { if (corners[k + 2].along(corners[k], -1.0).size() / mean / 1.4142135623730951 - 1.0).abs() > 0.2 { return false } }
+    true
+}
+
+priv fn middle_way(s: Look) -> model.V3 { s.ways[0].along(s.ways[1], 1.0).along(s.ways[2], 1.0).along(s.ways[3], 1.0).unit() }
+
+priv fn widest(looks: [Look], chosen: [u64]) -> f64 {
+    let least = 1.0
+    for i in chosen {
+        let a = middle_way(looks[i])
+        for j in chosen { least = std.f64.min(least, a.dot(middle_way(looks[j]))) }
+    }
+    std.f64.acos(std.f64.clamp(least, -1.0, 1.0)) * 180.0 / std.f64.PI
+}
+
+priv fn corners_of(looks: [Look], chosen: [u64]) -> Option<[model.V3; 4]> {
+    let out: [model.V3; 4] = [model.V3 { x: 0.0, y: 0.0, z: 0.0 }; 4]
+    for k in 0..4u64 {
+        let .Some(p) = met(looks, chosen, k) else { return .None }
+        out[k] = p
+    }
+    .Some(out)
+}
+
+priv fn agreeing(m: Recon, looks: [Look], left: [u64], corners: [model.V3; 4], slack: f64) -> (Vec<u64>, f64) {
+    let inside: Vec<u64> = []
+    let sum = 0.0
+    for i in left {
+        let e = missed(m, looks[i], corners)
+        if e < slack {
+            inside.push(i)
+            sum += e
+        }
+    }
+    (inside, sum)
+}
+
+priv fn Square.corner(q: Square, k: u64) -> model.V3 {
+    let across = if k == 1 || k == 2 { 0.5 } else { -0.5 }
+    let up = if k < 2 { 0.5 } else { -0.5 }
+    q.centre.along(q.right, across * q.side).along(q.up, up * q.side)
+}
+
+priv fn spun(v: model.V3, turn: model.V3) -> model.V3 {
+    let angle = turn.size()
+    if angle < 1e-15 { return v }
+    let a = turn.times(1.0 / angle)
+    v.times(angle.cos()).along(a.cross(v), angle.sin()).along(a, a.dot(v) * (1.0 - angle.cos()))
+}
+
+priv fn Square.nudged(q: Square, p: [f64]) -> Square {
+    let turn = model.V3 { x: p[3], y: p[4], z: p[5] }
+    Square {
+        centre: q.centre.along(model.V3 { x: p[0], y: p[1], z: p[2] }, q.side),
+        right: spun(q.right, turn), up: spun(q.up, turn), side: q.side * std.f64.exp(p[6]), error: q.error, doubt: q.doubt,
+    }
+}
+
+priv fn misses(m: Recon, looks: [Look], views: [u64], q: Square, mut out: Vec<f64>) {
+    out.clear()
+    for i in views {
+        for k in 0..4u64 {
+            let seen = looks[i].seen.at[k]
+            if m.pixel(looks[i].seen.shot, q.corner(k)) is .Some(p) {
+                out.push(p.x - seen.x)
+                out.push(p.y - seen.y)
+            } else {
+                out.push(1000.0)
+                out.push(1000.0)
+            }
+        }
+    }
+}
+
+priv fn huber(r: f64) -> f64 { if r.abs() < 1.5 { 1.0 } else { 1.5 / r.abs() } }
+
+priv fn cost(r: [f64]) -> f64 {
+    let sum = 0.0
+    for x in r { sum += if x.abs() < 1.5 { x * x } else { 3.0 * x.abs() - 2.25 } }
+    sum
+}
+
+priv fn normal_equations(m: Recon, looks: [Look], views: [u64], q: Square, at: [f64], mut jacobian: Vec<f64>, mut normal: Vec<f64>, mut right: Vec<f64>, mut scratch: Vec<f64>) {
+    jacobian.clear()
+    for _ in 0..at.len * 7 { jacobian.push(0.0) }
+    for j in 0..7u64 {
+        let step: [f64; 7] = [0.0; 7]
+        step[j] = 1e-6
+        misses(m, looks, views, q.nudged(step), mut scratch)
+        for i in 0..at.len { jacobian[i * 7 + j] = (scratch[i] - at[i]) / 1e-6 }
+    }
+    normal.clear()
+    right.clear()
+    for _ in 0..49u64 { normal.push(0.0) }
+    for _ in 0..7u64 { right.push(0.0) }
+    for i in 0..at.len {
+        let w = huber(at[i])
+        for a in 0..7u64 {
+            right[a] -= w * jacobian[i * 7 + a] * at[i]
+            for b in 0..7u64 { normal[a * 7 + b] += w * jacobian[i * 7 + a] * jacobian[i * 7 + b] }
+        }
+    }
+}
+
+priv fn fitted(m: Recon, looks: [Look], views: [u64], corners: [model.V3; 4]) -> Square {
+    let centre = corners[0].along(corners[1], 1.0).along(corners[2], 1.0).along(corners[3], 1.0).times(0.25)
+    let right = corners[1].along(corners[0], -1.0).along(corners[2], 1.0).along(corners[3], -1.0).unit()
+    let rise = corners[0].along(corners[3], -1.0).along(corners[1], 1.0).along(corners[2], -1.0)
+    let up = rise.along(right, -rise.dot(right)).unit()
+    let side = 0.0
+    for k in 0..4u64 { side += corners[(k + 1) % 4].along(corners[k], -1.0).size() / 4.0 }
+    let q = Square { centre, right, up, side, error: 0.0, doubt: 0.0 }
+    let at: Vec<f64> = []
+    let tried: Vec<f64> = []
+    let scratch: Vec<f64> = []
+    let jacobian: Vec<f64> = []
+    let normal: Vec<f64> = []
+    let pull: Vec<f64> = []
+    misses(m, looks, views, q, mut at)
+    let damping = 1e-3
+    for _ in 0..40 {
+        normal_equations(m, looks, views, q, at.view_of(), mut jacobian, mut normal, mut pull, mut scratch)
+        for a in 0..7u64 { normal[a * 7 + a] *= 1.0 + damping }
+        if !solved(mut normal, mut pull) { break }
+        let next = q.nudged(pull.view_of())
+        misses(m, looks, views, next, mut tried)
+        if cost(tried.view_of()) < cost(at.view_of()) {
+            q = next
+            std.mem.swap(mut at, mut tried)
+            damping *= 0.3
+            let size = 0.0
+            for x in pull { size += x.abs() }
+            if size < 1e-9 { break }
+        } else {
+            damping = std.f64.max(damping * 10.0, 1e-6)
+            if damping > 1e6 { break }
+        }
+    }
+    normal_equations(m, looks, views, q, at.view_of(), mut jacobian, mut normal, mut pull, mut scratch)
+    let weights = 0.0
+    let sum = 0.0
+    for r in at {
+        weights += huber(r)
+        sum += huber(r) * r * r
+    }
+    let variance = sum / std.f64.max(weights - 7.0, 1.0)
+    let unit: Vec<f64> = Vec.filled(7, 0.0)
+    unit[6] = 1.0
+    q.doubt = if solved(mut normal, mut unit) { (std.f64.max(unit[6], 0.0) * variance).sqrt() } else { 1.0 }
+    q.error = (sum / weights * 2.0).sqrt()
+    q
+}
+
+priv fn places(m: Recon, sheet: u64, looks: [Look], mut out: Vec<Laid>) {
+    let left = [i for i in 0..looks.len]
+    let slack = 0.0025 * m.optics[0].wide.to_f64()
+    let groups: Vec<Vec<u64>> = []
+    let squares: Vec<Square> = []
+    while left.len() >= 2 {
+        let pairs = left.len() * (left.len() - 1) / 2
+        let stride = std.num.max(pairs / PAIR_TRIES, 1)
+        let best: Vec<u64> = []
+        let best_sum = 0.0
+        if widest(looks, left.view_of()) >= LEAST_ANGLE && corners_of(looks, left.view_of()) is .Some(corners) && squared(corners) {
+            let (inside, sum) = agreeing(m, looks, left.view_of(), corners, slack)
+            best = inside
+            best_sum = sum
+        }
+        let seen: u64 = 0
+        for a in 0..left.len() {
+            for b in a + 1..left.len() {
+                seen += 1
+                if seen % stride != 0 { continue }
+                let two = [left[a], left[b]]
+                if widest(looks, two) < PAIR_ANGLE { continue }
+                let .Some(corners) = corners_of(looks, two) else { continue }
+                if !squared(corners) { continue }
+                let (inside, sum) = agreeing(m, looks, left.view_of(), corners, slack)
+                if inside.len() > best.len() || inside.len() == best.len() && sum < best_sum {
+                    best = inside
+                    best_sum = sum
+                }
+            }
+        }
+        if best.len() < 2 { break }
+        let .Some(corners) = corners_of(looks, best.view_of()) else { break }
+        let (again, _) = agreeing(m, looks, left.view_of(), corners, slack)
+        if again.len() >= best.len() { best = again }
+        if !groups.is_empty() && best.len() < 3 || widest(looks, best.view_of()) < LEAST_ANGLE { break }
+        let .Some(corners) = corners_of(looks, best.view_of()) else { break }
+        let square = fitted(m, looks, best.view_of(), corners)
+        let rest: Vec<u64> = []
+        for i in left { if !best.contains(i) { rest.push(i) } }
+        left = rest
+        let at: u64 = 0
+        while at < squares.len() && square.centre.along(squares[at].centre, -1.0).size() > squares[at].side { at += 1 }
+        if at == squares.len() {
+            groups.push(move best)
+            squares.push(square)
+            continue
+        }
+        for i in best { groups[at].push(i) }
+        if corners_of(looks, groups[at].view_of()) is .Some(joined) { squares[at] = fitted(m, looks, groups[at].view_of(), joined) }
+    }
+    for k in 0..groups.len() {
+        out.push(Laid { sheet, number: k + 1, angle: widest(looks, groups[k].view_of()), square: squares[k], views: [looks[i].seen for i in groups[k]] })
+    }
+}
+
+priv fn middle(values: [f64], weights: [f64]) -> f64 {
+    let order = [(values[i], weights[i]) for i in 0..values.len]
+    order.sort_by({ (a: (f64, f64), b: (f64, f64)) -> Ordering => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } })
+    let half = 0.0
+    for w in weights { half += 0.5 * w }
+    let passed = 0.0
+    for i in 0..order.len() {
+        passed += order[i].1
+        if passed > half * 1.000001 { return order[i].0 }
+        if passed >= half * 0.999999 && i + 1 < order.len() { return 0.5 * (order[i].0 + order[i + 1].0) }
+    }
+    order[order.len() - 1].0
+}
+
+struct Measure { scale: f64, doubt: f64, used: Vec<bool> }
+
+fn measured(squares: [Square], angles: [f64]) -> Option<Measure> {
+    let each: Vec<f64> = []
+    let weights: Vec<f64> = []
+    let doubts: Vec<f64> = []
+    let sound: Vec<bool> = []
+    for i in 0..squares.len {
+        let q = squares[i]
+        sound.push(q.doubt < 0.05 && q.error < 4.0 && q.side > 0.0)
+        if !sound[i] { continue }
+        let opening = std.f64.min(angles[i], 30.0) * std.f64.PI / 180.0
+        each.push(SIDE / q.side)
+        weights.push(opening.sin() * opening.sin())
+        doubts.push(q.doubt)
+    }
+    if each.is_empty() { return .None }
+    let centre = middle(each.view_of(), weights.view_of())
+    let offs = [(x / centre - 1.0).abs() for x in each]
+    let spread = 1.4826 * middle(offs.view_of(), weights.view_of())
+    let used: Vec<bool> = []
+    let total = 0.0
+    let sum = 0.0
+    let at: u64 = 0
+    for i in 0..squares.len {
+        if !sound[i] {
+            used.push(false)
+            continue
+        }
+        let keep = (each[at] / centre - 1.0).abs() < 3.0 * std.f64.hypot(std.f64.max(spread, 0.01), squares[i].doubt)
+        used.push(keep)
+        if keep {
+            total += weights[at]
+            sum += weights[at] * each[at]
+        }
+        at += 1
+    }
+    if total == 0.0 { return .None }
+    let scale = sum / total
+    let scatter = 0.0
+    let weighed = 0.0
+    for i in 0..each.len() {
+        let off = each[i] / scale - 1.0
+        scatter += weights[i] * off * off
+        weighed += weights[i]
+    }
+    let doubt = std.f64.hypot((scatter / weighed).sqrt(), middle(doubts.view_of(), weights.view_of()))
+    .Some(Measure { scale, doubt: std.f64.hypot(doubt, PRINT_DOUBT), used })
+}
+
+priv fn framing(squares: [Square], sheets: [u64], up: model.V3, scale: f64) -> Frame {
+    let first: u64 = 0
+    for i in 0..squares.len { if sheets[i] < sheets[first] { first = i } }
+    let next = first
+    for i in 0..squares.len {
+        if sheets[i] == sheets[first] { continue }
+        if next == first || sheets[i] < sheets[next] { next = i }
+    }
+    let toward = if next == first { squares[first].right } else { squares[next].centre.along(squares[first].centre, -1.0) }
+    let x = toward.along(up, -toward.dot(up)).unit()
+    let y = up.cross(x)
+    let turn = [x.x, x.y, x.z, y.x, y.y, y.z, up.x, up.y, up.z]
+    let at = squares[first].centre
+    Frame { scale, turn, shift: [-scale * x.dot(at), -scale * y.dot(at), -scale * up.dot(at)] }
+}
+
+@derive(Copy)
+priv struct Moment { film: u64, second: f64 }
+
+priv fn moments(m: Recon) -> Vec<Moment> {
+    let films: Vec<str> = []
+    let out: Vec<Moment> = []
+    for i in 0..m.shots.len() {
+        let name = m.shots[i].name
+        let parts = name.split("__")
+        let second = i.to_f64() * AWAY / APART.to_f64()
+        let film = ""
+        if parts.len() >= 2 {
+            let tail = parts[parts.len() - 1]
+            if tail.ends_with("s.jpg") {
+                let t = std.num.parse_f64("${tail[0..tail.len() - 5]}") catch { std.Malformed { .. } => -1.0 }
+                if t >= 0.0 {
+                    second = t
+                    film = "${name[0..name.len() - tail.len()]}"
+                }
+            }
+        }
+        let number: u64 = 0
+        while number < films.len() && films[number] != film { number += 1 }
+        if number == films.len() { films.push(film) }
+        out.push(Moment { film: number, second })
+    }
+    out
+}
+
+priv fn area(at: [model.V2; 4]) -> f64 {
+    let sum = 0.0
+    for k in 0..4u64 { sum += at[k].x * at[(k + 1) % 4].y - at[(k + 1) % 4].x * at[k].y }
+    0.5 * sum.abs()
+}
+
+priv struct Visit { place: u64, best: Vec<Glimpsed> }
+
+priv fn visits(when: Vec<Moment>, found: Vec<Laid>, sheet: u64) -> Vec<Visit> {
+    let all: Vec<(u64, u64, Glimpsed)> = []
+    for p in 0..found.len() {
+        if found[p].sheet != sheet { continue }
+        for g in found[p].views { all.push((g.shot, p, g)) }
+    }
+    all.sort_by({ (a: (u64, u64, Glimpsed), b: (u64, u64, Glimpsed)) -> Ordering => a.0.cmp(b.0) })
+    let out: Vec<Visit> = []
+    let last: Option<Moment> = .None
+    for (shot, place, g) in all {
+        let now = when[shot]
+        let same = if last is .Some(t) { t.film == now.film && now.second - t.second <= AWAY } else { false }
+        if !same || out[out.len() - 1].place != place { out.push(Visit { place, best: [] }) }
+        let k = out.len() - 1
+        out[k].best.push(g)
+        last = .Some(now)
+    }
+    for i in 0..out.len() {
+        out[i].best.sort_by({ (a: Glimpsed, b: Glimpsed) -> Ordering => if area(a.at) > area(b.at) { Ordering.Less } else if area(a.at) < area(b.at) { Ordering.Greater } else { a.shot.cmp(b.shot) } })
+        out[i].best.truncate(PAIRS_A_VISIT)
+    }
+    out
+}
+
+priv fn pixels(mut out: std.bytes.Bytes, at: [model.V2; 4]) {
+    for p in at { out.push_str(" ${std.text.fmt_f64_fixed(p.x, 2)} ${std.text.fmt_f64_fixed(p.y, 2)}") }
+}
+
+priv fn paired(m: Recon, found: Vec<Laid>) -> (std.bytes.Bytes, u64) {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# hema sheet pairs: frame frame sheet same, then the corners TL TR BR BL of the sheet in the first frame and in the second, in pixels\n")
+    let when = moments(m)
+    let count: u64 = 0
+    for sheet in 1..=24u64 {
+        let list = visits(when, found, sheet)
+        for a in 0..list.len() {
+            for b in a + 1..list.len() {
+                let same = list[a].place == list[b].place
+                for k in 0..std.num.min(list[a].best.len(), list[b].best.len()) {
+                    let (one, two) = (list[a].best[k], list[b].best[k])
+                    let (from, to) = (when[one.shot], when[two.shot])
+                    if from.film == to.film && std.f64.abs(to.second - from.second) <= AWAY { continue }
+                    out.push_str("${m.shots[one.shot].name.replace(" ", "%20")} ${m.shots[two.shot].name.replace(" ", "%20")} $sheet ${if same { 1u64 } else { 0u64 }}")
+                    pixels(mut out, one.at)
+                    pixels(mut out, two.at)
+                    out.push_str("\n")
+                    count += 1
+                }
+            }
+        }
+    }
+    (out, count)
+}
+
+priv fn millimetres(x: f64) -> str { std.text.fmt_f64_fixed(1000.0 * x, 1) }
+
+priv fn metres_of(p: model.V3) -> str { "${std.text.fmt_f64_fixed(p.x, 3)} ${std.text.fmt_f64_fixed(p.y, 3)} ${std.text.fmt_f64_fixed(p.z, 3)}" }
+
+priv fn percent(x: f64) -> str { std.text.fmt_f64_fixed(100.0 * x, 2) }
+
+priv fn degrees(x: f64) -> str { std.text.fmt_f64_fixed(x, 2) }
+
+fn sheets_seen(m: Recon, folder: str, frames: str, every: u64) -> (Vec<Glimpsed>, Vec<Segment>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Sheetless } {
+    let reels = reels_for(m, folder, std.tasks.Tasks.width())
+    let done = std.tasks.par_map(reels.view_of(), { j => scanned(m, j, frames, every) })
+    let seen: Vec<Glimpsed> = []
+    let segments: Vec<Segment> = []
+    for part in done {
+        if part.why != "" { fail Sheetless { why: part.why.clone() } }
+        for g in part.seen { seen.push(g) }
+        for s in part.segments { segments.push(s) }
+    }
+    seen.sort_by({ (a: Glimpsed, b: Glimpsed) -> Ordering => if a.shot != b.shot { a.shot.cmp(b.shot) } else { a.sheet.cmp(b.sheet) } })
+    (move seen, move segments)
+}
+
+priv fn measure_sheets(model_folder: str, frames: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Unread, Sheetless, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let m = read_model(model_folder)?
+    let every = std.num.max((m.shots.len() + EDGE_FRAMES - 1) / EDGE_FRAMES, 1)
+    let (seen, segments) = sheets_seen(m, model_folder, frames, every)?
+    let looked = std.perf.now_ns()
+
+    let found: Vec<Laid> = []
+    let numbers: u64 = 0
+    for sheet in 1..=24u64 {
+        let looks: Vec<Look> = []
+        for g in seen {
+            if g.sheet != sheet { continue }
+            let ways = [m.ray(g.shot, g.at[0]), m.ray(g.shot, g.at[1]), m.ray(g.shot, g.at[2]), m.ray(g.shot, g.at[3])]
+            looks.push(Look { seen: g, centre: model.V3.of(m.shots[g.shot].centre()), ways })
+        }
+        if looks.is_empty() { continue }
+        numbers += 1
+        let before = found.len()
+        places(m, sheet, looks.view_of(), mut found)
+        if found.len() == before { let _ = print("sheet $sheet: seen in ${looks.len()} frames, but never from two sides that agree; not placed\n") }
+    }
+    let _ = print("${m.shots.len()} frames, $numbers sheets seen ${seen.len()} times, ${found.len()} places\n")
+    if found.is_empty() { fail Sheetless { why: "no sheet could be placed: nothing written" } }
+    let squares = [p.square for p in found]
+    let angles = [p.angle for p in found]
+    let .Some(measure) = measured(squares.view_of(), angles.view_of()) else { fail Sheetless { why: "no sheet is measured well enough to give a scale: nothing written" } }
+
+    let normals: Vec<model.V3> = []
+    let numbers_of: Vec<u64> = []
+    for i in 0..found.len() {
+        numbers_of.push(found[i].sheet)
+        if measure.used[i] { normals.push(found[i].square.right.cross(found[i].square.up)) }
+    }
+    let rights: Vec<model.V3> = []
+    let downs: Vec<model.V3> = []
+    for s in m.shots {
+        rights.push(model.V3 { x: s.turn[0], y: s.turn[1], z: s.turn[2] })
+        downs.push(model.V3 { x: s.turn[3], y: s.turn[4], z: s.turn[5] })
+    }
+    let edges: Vec<Plumb> = []
+    for s in segments {
+        let normal = m.ray(s.shot, s.from).cross(m.ray(s.shot, s.to))
+        if normal.size() > 1e-9 { edges.push(Plumb { normal: normal.unit(), long: s.from.less(s.to).dot(s.from.less(s.to)).sqrt(), from: s.shot / every }) }
+    }
+    let up = upright(rights.view_of(), downs.view_of(), normals.view_of(), edges.view_of())
+    let frame = framing(squares.view_of(), numbers_of.view_of(), up.up, measure.scale)
+
+    let text = std.bytes.Bytes.new()
+    text.push_str(frame.written(m.shots.len(), m.points.len()))
+    text.push_str("scale_doubt_percent ${percent(measure.doubt)}\nup_doubt_degrees ${degrees(up.doubt)}\n")
+    text.push_str("# sheet number place used frames side_mm, then centre and corners TL TR BR BL in metres\n")
+    let report = std.bytes.Bytes.new()
+    for i in 0..found.len() {
+        let p = found[i]
+        let q = p.square
+        let centre = frame.place(q.centre)
+        let side = q.side * measure.scale
+        text.push_str("sheet ${p.sheet} ${p.number} ${if measure.used[i] { 1u64 } else { 0u64 }} ${p.views.len()} ${millimetres(side)}  ${metres_of(centre)}")
+        for k in 0..4u64 { text.push_str("  ${metres_of(frame.place(q.corner(k)))}") }
+        text.push_str("\n")
+        let normal = frame.turned(q.right.cross(q.up))
+        let tilt = std.f64.acos(std.f64.clamp(normal.z, -1.0, 1.0)) * 180.0 / std.f64.PI
+        report.push_str("sheet ${p.sheet}: ${p.views.len()} frames over ${degrees(p.angle)}°, ${std.text.fmt_f64_fixed(q.error, 2)} px, side ${millimetres(side)} mm (${percent(side / SIDE - 1.0)} % ±${percent(q.doubt)} %${if measure.used[i] { "" } else { ", not used" }}), at ${metres_of(centre)} m, tilted ${degrees(tilt)}°\n")
+    }
+    for i in 0..found.len() {
+        for j in i + 1..found.len() {
+            if found[i].sheet != found[j].sheet { continue }
+            let apart = found[i].square.centre.along(found[j].square.centre, -1.0).size() * measure.scale
+            report.push_str("sheet ${found[i].sheet} is in two places ${std.text.fmt_f64_fixed(apart, 2)} m apart: it was moved or printed twice, or the model drifted between the two visits\n")
+        }
+    }
+    for i in 0..found.len() {
+        if found[i].number != 1 { continue }
+        let apart: Vec<str> = []
+        for j in i + 1..found.len() {
+            if found[j].number != 1 { continue }
+            apart.push("${std.text.fmt_f64_fixed(found[i].square.centre.along(found[j].square.centre, -1.0).size() * measure.scale, 3)} m to ${found[j].sheet}")
+        }
+        if !apart.is_empty() { report.push_str("from sheet ${found[i].sheet}: ${std.text.join(apart, ", ")}\n") }
+    }
+    let used: u64 = 0
+    for u in measure.used { if u { used += 1 } }
+    report.push_str("scale: ${measure.scale} m per unit, ±${percent(measure.doubt)} %, from $used of ${found.len()} places${if used == 1 { "; one sheet alone, so nothing checks it" } else { "" }}\n")
+    let from_edges = if up.edges == 0 { "no upright edges to lean on" } else { "${up.edges} upright edges in the frames (±${degrees(up.edge_doubt)}°)" }
+    report.push_str("up: ±${degrees(up.doubt)}°, from the camera held level (rolled ${degrees(up.roll)}° at the median), ${normals.len()} sheets (off by ${degrees(up.sheets_off)}° on average) and $from_edges\n")
+
+    let (pairs, count) = paired(m, found)
+    let at = std.path.join(model_folder, FRAME_FILE)
+    std.sys.Fs.write_atomic(at, text.view_of())?
+    let links = std.path.join(model_folder, "sheet-pairs.txt")
+    std.sys.Fs.write_atomic(links, pairs.view_of())?
+    report.push_str("$at written; $links has $count pairs of frames that see one sheet at different times\n")
+    let end = std.perf.now_ns()
+    report.push_str("frames ${seconds(looked - start)} s, the rest ${seconds(end - looked)} s\n")
+    std.sys.Stdio.write_out(report.view_of())?
+}
+
+fn sheets(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if args.len != 2 { std.sys.Stdio.eprintln(HOW_TO_SHEETS); return 2 }
+    try { measure_sheets(args[0], args[1])?; 0 } catch {
+        Unread { why } => { std.sys.Stdio.eprintln(why); 1 },
+        Sheetless { why } => { std.sys.Stdio.eprintln(why); 1 },
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot go on with $path"); 1 },
+    }
+}

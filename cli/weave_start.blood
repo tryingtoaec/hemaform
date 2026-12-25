@@ -1,0 +1,254 @@
+namespace cli
+
+fn unrolled(b: Beam, rate: model.V3, slope: f64) -> Beam {
+    let late = b.v * slope
+    let p = rotate(spin_of(rate.times(late)), v3(b.u, b.v, 1.0))
+    Beam { shot: b.shot, u: p.x / p.z, v: p.y / p.z, late }
+}
+
+priv fn Weave.meeting(w: Weave, from: u64, upto: u64) -> Option<model.V3> {
+    let h = [0.0f64; 9]
+    let g = v3(0.0, 0.0, 0.0)
+    for i in from..upto {
+        if !w.kept[i] { continue }
+        let b = w.beams[i]
+        let s = w.shots[b.shot.to_u64()]
+        let c = s.centre.along(w.flows[b.shot.to_u64()], b.late)
+        let d = unrotate(s.turn, v3(b.u, b.v, 1.0)).unit()
+        let m = [1.0 - d.x * d.x, -d.x * d.y, -d.x * d.z, -d.y * d.x, 1.0 - d.y * d.y, -d.y * d.z, -d.z * d.x, -d.z * d.y, 1.0 - d.z * d.z]
+        h = added(h, m, 1.0)
+        g = g.along(rotate(m, c), 1.0)
+    }
+    let .Some(inverse) = invert3(h) else { return .None }
+    let x = rotate(inverse, g)
+    for _ in 0..4u64 {
+        let v = [0.0f64; 9]
+        let g = v3(0.0, 0.0, 0.0)
+        for i in from..upto {
+            if !w.kept[i] { continue }
+            let q = w.reach(w.beams[i], x, w.grain)
+            if !q.good { return .None }
+            for r in 0..3u64 { for c in 0..3u64 { v[r * 3 + c] += q.weight * (q.b[r] * q.b[c] + q.b[3 + r] * q.b[3 + c]) } }
+            g = g.along(v3(q.b[0], q.b[1], q.b[2]), q.weight * q.ex).along(v3(q.b[3], q.b[4], q.b[5]), q.weight * q.ey)
+        }
+        for r in 0..3u64 { v[r * 4] *= 1.0001 }
+        let .Some(inverse) = invert3(v) else { return .None }
+        x = x.along(rotate(inverse, g), -1.0)
+    }
+    if x.x.is_finite() && x.y.is_finite() && x.z.is_finite() { .Some(x) } else { .None }
+}
+
+fn Weave.raise(mut w: Weave) {
+    let points: Vec<model.V3> = Vec.with_capacity(w.starts.len())
+    for j in 0..w.starts.len() - 1 {
+        let found = w.meeting(w.starts[j], w.starts[j + 1])
+        if found is .Some(x) { points.push(x); continue }
+        points.push(v3(0.0, 0.0, 0.0))
+        for i in w.starts[j]..w.starts[j + 1] { w.kept[i] = false }
+    }
+    w.points = move points
+}
+
+fn Weave.drift(w: Weave, k: u64) -> model.V3 {
+    let a = if k == 0 { 0 } else { k - 1 }
+    let b = std.num.min(k + 1, w.shots.len() - 1)
+    w.shots[b].centre.along(w.shots[a].centre, -1.0).times(1.0 / (w.times[b] - w.times[a]))
+}
+
+priv fn Weave.carried(mut w: Weave, turn: [f64; 9], scale: f64) {
+    for k in 0..w.shots.len() {
+        w.shots[k].centre = rotate(turn, w.shots[k].centre).times(scale)
+        w.shots[k].turn = product(w.shots[k].turn, flipped(turn))
+    }
+    w.first = [w.shots[0]]
+}
+
+fn turn_from(a: model.V3, b: model.V3) -> [f64; 9] {
+    let axis = a.unit().cross(b.unit())
+    let s = axis.size()
+    let c = a.unit().dot(b.unit())
+    if s < 0.000001 { return if c > 0.0 { UPRIGHT } else { [1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0] } }
+    spin_of(axis.times(std.f64.atan2(s, c) / s))
+}
+
+priv fn Weave.spin_bias(w: Weave) -> model.V3 {
+    let h = [0.0f64; 9]
+    let g = v3(0.0, 0.0, 0.0)
+    for i in 0..w.leaps.len() {
+        let e = w.slip(i, w.leaps[i]).r
+        let r = v3(e[0], e[1], e[2])
+        if r.size() > 0.05 { continue }
+        let j = w.leaps[i].turn_by_spin
+        h = added(h, product(flipped(j), j), 1.0)
+        g = g.along(unrotate(j, r), 1.0)
+    }
+    let .Some(inverse) = invert3(h) else { return v3(0.0, 0.0, 0.0) }
+    rotate(inverse, g)
+}
+
+priv fn solved_dense(mut a: Vec<f64>, mut b: Vec<f64>) -> bool {
+    let n = b.len()
+    for i in 0..n {
+        for j in 0..=i {
+            let sum = a[i * n + j]
+            for k in 0..j { sum -= a[i * n + k] * a[j * n + k] }
+            if i == j {
+                if !(sum > 0.0) { return false }
+                a[i * n + i] = sum.sqrt()
+            } else { a[i * n + j] = sum / a[j * n + j] }
+        }
+    }
+    for i in 0..n {
+        for k in 0..i { b[i] -= a[i * n + k] * b[k] }
+        b[i] /= a[i * n + i]
+    }
+    for back in 0..n {
+        let i = n - 1 - back
+        for k in i + 1..n { b[i] -= a[k * n + i] * b[k] }
+        b[i] /= a[i * n + i]
+    }
+    true
+}
+
+fn Weave.stand(mut w: Weave) -> bool {
+    w.reflow()
+    let spin = w.spin_bias()
+    for k in 0..w.shots.len() { w.shots[k].spin = spin }
+    w.reflow()
+    let a: Vec<f64> = Vec.filled(49, 0.0f64)
+    let b: Vec<f64> = Vec.filled(7, 0.0f64)
+    let row = [0.0f64; 21]
+    let square: f64 = 0.0
+    for i in 0..w.leaps.len() - 1 {
+        let (p, q) = (w.leaps[i], w.leaps[i + 1])
+        let ri = product(flipped(w.shots[i].turn), w.mount.turn)
+        let rj = product(flipped(w.shots[i + 1].turn), w.mount.turn)
+        let bend = w.shots[i + 2].centre.along(w.shots[i + 1].centre, -1.0).times(1.0 / q.long).along(w.shots[i + 1].centre.along(w.shots[i].centre, -1.0), -1.0 / p.long)
+        let by = added(product(ri, added(p.speed_by_push, p.shift_by_push, -1.0 / p.long)), product(rj, q.shift_by_push), 1.0 / q.long)
+        let told = rotate(ri, p.speed.along(p.shift, -1.0 / p.long)).along(rotate(rj, q.shift), 1.0 / q.long)
+        let half = -0.5 * (p.long + q.long)
+        for r in 0..3u64 {
+            row[r * 7] = if r == 0 { bend.x } else if r == 1 { bend.y } else { bend.z }
+            for c in 0..3u64 {
+                row[r * 7 + 1 + c] = if r == c { half } else { 0.0 }
+                row[r * 7 + 4 + c] = -by[r * 3 + c]
+            }
+            let t = if r == 0 { told.x } else if r == 1 { told.y } else { told.z }
+            square += t * t
+            for m in 0..7u64 {
+                b[m] += row[r * 7 + m] * t
+                for n in 0..7u64 { a[m * 7 + n] += row[r * 7 + m] * row[r * 7 + n] }
+            }
+        }
+    }
+    for k in 4..7u64 { a[k * 8] += 1.0 }
+    let whole = a.clone()
+    let doubt: Vec<f64> = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let left = square
+    let pulled = b.clone()
+    if !solved_dense(mut a, mut b) || !solved_dense(mut whole, mut doubt) { return false }
+    for k in 0..7u64 { left -= pulled[k] * b[k] }
+    let g = v3(b[1], b[2], b[3])
+    if g.size() < 5.0 || g.size() > 15.0 { return false }
+    let scale = b[0] * w.gravity / g.size()
+    let spread = (doubt[0] * std.f64.max(left, 0.0) / (3 * w.leaps.len()).to_f64()).sqrt()
+    if w.measured_by_sheets() is .Some(known) { scale = known } else if b[0] < 5.0 * spread { return false }
+    w.carried(turn_from(g, v3(0.0, 0.0, -1.0)), scale)
+    for k in 0..w.shots.len() { w.shots[k].speed = w.drift(k) }
+    true
+}
+
+priv fn sheet_seen_as(at: [f64; 12]) -> Tile {
+    let q = warp_to([model.V2 { x: at[0], y: at[1] }, model.V2 { x: at[3], y: at[4] }, model.V2 { x: at[6], y: at[7] }, model.V2 { x: at[9], y: at[10] }])
+    let side = 2.0 * HALF_SHEET
+    let x = v3(q.a, q.d, q.g).times(1.0 / side)
+    let y = v3(q.b, q.e, q.h).times(-1.0 / side)
+    let middle = v3(0.5 * q.a + 0.5 * q.b + q.c, 0.5 * q.d + 0.5 * q.e + q.f, 0.5 * q.g + 0.5 * q.h + 1.0)
+    let scale = 2.0 / (x.size() + y.size())
+    let right = x.unit()
+    let up = y.along(right, -y.dot(right)).unit()
+    let out = right.cross(up)
+    Tile { turn: [right.x, up.x, out.x, right.y, up.y, out.y, right.z, up.z, out.z], centre: middle.times(scale) }
+}
+
+priv fn Weave.visit(w: Weave, tile: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..w.glimpses.len() {
+        if w.glimpses[i].tile.to_u64() != tile { continue }
+        if out.len() > 0 && w.glimpses[i].shot - w.glimpses[out[out.len() - 1]].shot > 20 { break }
+        out.push(i)
+    }
+    out
+}
+
+fn Weave.measured_by_sheets(w: Weave) -> Option<f64> {
+    let ratios: Vec<f64> = []
+    for t in 0..w.tiles.len() {
+        let here = w.visit(t)
+        for x in here { for y in here {
+            let (a, b) = (w.glimpses[x], w.glimpses[y])
+            if b.shot < a.shot + 4 { continue }
+            let (p, q) = (sheet_seen_as(a.at), sheet_seen_as(b.at))
+            let ca = unrotate(w.shots[a.shot.to_u64()].turn, p.centre)
+            let cb = unrotate(w.shots[b.shot.to_u64()].turn, q.centre)
+            let real = ca.along(cb, -1.0).size()
+            let ours = w.shots[a.shot.to_u64()].centre.along(w.shots[b.shot.to_u64()].centre, -1.0).size()
+            if real > 0.2 && ours > 0.0 { ratios.push(real / ours) }
+        } }
+    }
+    if ratios.is_empty() { return .None }
+    ratios.sort_unstable()
+    .Some(ratios[ratios.len() / 2])
+}
+
+fn Weave.lay(mut w: Weave) {
+    for t in 0..w.tiles.len() {
+        let here = w.visit(t)
+        let best = here[here.len() / 2]
+        let s = w.shots[w.glimpses[best].shot.to_u64()]
+        let p = sheet_seen_as(w.glimpses[best].at)
+        w.tiles[t] = Tile { turn: product(flipped(s.turn), p.turn), centre: s.centre.along(unrotate(s.turn, p.centre), 1.0) }
+    }
+}
+
+priv fn Weave.orient(mut w: Weave) {
+    let n = w.fixes.len().to_f64()
+    if w.fixes.is_empty() { return }
+    let a = v3(0.0, 0.0, 0.0)
+    let b = v3(0.0, 0.0, 0.0)
+    for f in w.fixes {
+        a = a.along(f.at, 1.0 / n)
+        b = b.along(w.shots[f.shot.to_u64()].centre, 1.0 / n)
+    }
+    let (s, c) = (0.0f64, 0.0f64)
+    for f in w.fixes {
+        let p = f.at.along(a, -1.0)
+        let q = w.shots[f.shot.to_u64()].centre.along(b, -1.0)
+        s += p.x * q.y - p.y * q.x
+        c += p.x * q.x + p.y * q.y
+    }
+    let yaw = std.f64.atan2(s, c)
+    let (s, c) = yaw.sin_cos()
+    w.compass = Compass { yaw, shift: b.along(v3(c * a.x - s * a.y, s * a.x + c * a.y, a.z), -1.0) }
+}
+
+fn Weave.solve(mut w: Weave) -> f64 {
+    let none = v3(0.0, 0.0, 0.0)
+    w.flows = [none for _ in 0..w.shots.len()]
+    w.first = [w.shots[0]]
+    if w.sensed() {
+        if !w.stand() { return -1.0 }
+    } else if w.measured_by_sheets() is .Some(scale) { w.carried(UPRIGHT, scale) }
+    w.lay()
+    w.orient()
+    w.reflow()
+    w.raise()
+    let _ = w.sift(6.0)
+    for round in 0..5u64 {
+        w.reflow()
+        let _ = w.settle(if round < 2 { 10 } else { 40 })
+        let _ = w.sift(4.0)
+    }
+    w.reflow()
+    1.0 / w.grain
+}

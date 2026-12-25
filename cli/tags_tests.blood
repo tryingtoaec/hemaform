@@ -1,0 +1,250 @@
+namespace cli
+
+priv const LIKE_PRINTED: [u64; 24] = [
+    0x92d18fe9b, 0x7089014bb, 0x193979e27, 0x44153d3d7, 0x35cd5b8cf, 0xa10ba56a0, 0x2b874a608, 0xb57fb8d44,
+    0x4e20b5a64, 0x61d897f2c, 0xab3469ffc, 0x594ca45c2, 0xfa1c2d2e2, 0x97c24b972, 0x75928624a, 0x1caafe99a,
+    0x3236ddc16, 0x884e527d6, 0x5771a8c7e, 0xf52925b81, 0x2e59cc1a1, 0x7fa58ab31, 0xeb43384f9, 0x3913d5345,
+]
+priv const PICTURE_WIDE: u64 = 320
+priv const PICTURE_TALL: u64 = 240
+priv const SAMPLES: u64 = 4
+
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.real(mut d: Dice) -> f64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    (d.state >> 11).to_f64() / 9007199254740992.0
+}
+
+priv fn Dice.between(mut d: Dice, low: f64, high: f64) -> f64 { low + d.real() * (high - low) }
+
+priv struct Card { ink: [bool; 36], inverse: [f64; 9], corners: [model.V2; 4] }
+
+priv fn inverted(m: [f64; 9]) -> [f64; 9] {
+    [
+        m[4] * m[8] - m[5] * m[7], m[2] * m[7] - m[1] * m[8], m[1] * m[5] - m[2] * m[4],
+        m[5] * m[6] - m[3] * m[8], m[0] * m[8] - m[2] * m[6], m[2] * m[3] - m[0] * m[5],
+        m[3] * m[7] - m[4] * m[6], m[1] * m[6] - m[0] * m[7], m[0] * m[4] - m[1] * m[3],
+    ]
+}
+
+priv fn card(mut d: Dice, code: u64, wide: f64) -> Card {
+    let turn = d.between(0.0, 6.283)
+    let tilt = d.between(0.0, 1.05)
+    let axis = d.between(0.0, 6.283)
+    let focal = 700.0
+    let depth = focal / wide
+    let middle = model.V2 { x: d.between(120.0, 200.0), y: d.between(100.0, 140.0) }
+    let columns: [model.V3; 3] = [model.V3 { x: 0.0, y: 0.0, z: 0.0 }; 3]
+    for (k, p) in [(0u64, model.V3 { x: turn.cos(), y: turn.sin(), z: 0.0 }), (1u64, model.V3 { x: -turn.sin(), y: turn.cos(), z: 0.0 })] {
+        let a = model.V3 { x: axis.cos(), y: axis.sin(), z: 0.0 }
+        columns[k] = p.times(tilt.cos()).along(a.cross(p), tilt.sin()).along(a, a.dot(p) * (1.0 - tilt.cos()))
+    }
+    let (u, v) = (columns[0], columns[1])
+    let centre = model.V3 { x: (middle.x - 160.0) / focal * depth, y: (middle.y - 120.0) / focal * depth, z: depth }
+    let origin = centre.along(u, -0.5).along(v, -0.5)
+    let h: [f64; 9] = [
+        focal * u.x + 160.0 * u.z, focal * v.x + 160.0 * v.z, focal * origin.x + 160.0 * origin.z,
+        focal * u.y + 120.0 * u.z, focal * v.y + 120.0 * v.z, focal * origin.y + 120.0 * origin.z,
+        u.z, v.z, origin.z,
+    ]
+    let corners: [model.V2; 4] = [middle; 4]
+    for (k, at) in [(0u64, (0.0f64, 0.0f64)), (1u64, (1.0f64, 0.0f64)), (2u64, (1.0f64, 1.0f64)), (3u64, (0.0f64, 1.0f64))] {
+        let w = h[6] * at.0 + h[7] * at.1 + h[8]
+        corners[k] = model.V2 { x: (h[0] * at.0 + h[1] * at.1 + h[2]) / w, y: (h[3] * at.0 + h[4] * at.1 + h[5]) / w }
+    }
+    let ink: [bool; 36] = [false; 36]
+    for i in 0..36u64 { ink[i] = code >> (35 - i).to_u32() & 1 == 0 }
+    Card { ink, inverse: inverted(h), corners }
+}
+
+priv fn Card.shade(c: Card, x: f64, y: f64, ground: f64) -> f64 {
+    let m = c.inverse
+    let w = m[6] * x + m[7] * y + m[8]
+    let u = (m[0] * x + m[1] * y + m[2]) / w
+    let v = (m[3] * x + m[4] * y + m[5]) / w
+    if u < -0.156 || u > 1.156 || v < -0.14 || v > 1.7 { return ground }
+    if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 { return 0.75 }
+    let i = std.num.min((u * 8.0).to_u64(), 7)
+    let j = std.num.min((v * 8.0).to_u64(), 7)
+    if i == 0 || i == 7 || j == 0 || j == 7 || c.ink[(j - 1) * 6 + i - 1] { 0.04 } else { 0.75 }
+}
+
+priv struct Shot_ { blur: f64, smear: model.V2, light: f64, noise: f64 }
+
+priv fn blurred(source: [f64], ways: [(model.V2, f64)]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(PICTURE_WIDE * PICTURE_TALL, 0.0)
+    for y in 0..PICTURE_TALL {
+        for x in 0..PICTURE_WIDE {
+            let sum = 0.0
+            for (way, weight) in ways {
+                let p = std.f64.clamp(x.to_f64() + way.x, 0.0, (PICTURE_WIDE - 1).to_f64() - 0.001)
+                let q = std.f64.clamp(y.to_f64() + way.y, 0.0, (PICTURE_TALL - 1).to_f64() - 0.001)
+                let (i, j) = (p.to_u64(), q.to_u64())
+                let (a, b) = (p - i.to_f64(), q - j.to_f64())
+                let at = j * PICTURE_WIDE + i
+                let top = source[at] * (1.0 - a) + source[at + 1] * a
+                let low = source[at + PICTURE_WIDE] * (1.0 - a) + source[at + PICTURE_WIDE + 1] * a
+                sum += weight * (top * (1.0 - b) + low * b)
+            }
+            out[y * PICTURE_WIDE + x] = sum
+        }
+    }
+    out
+}
+
+priv fn taken_picture(mut d: Dice, cards: [Card], shot: Shot_) -> Vec<u8> {
+    let grain: Vec<f64> = []
+    for _ in 0..1271u64 { grain.push(d.between(0.05, 0.45)) }
+    let fine: Vec<f64> = []
+    for _ in 0..19481u64 { fine.push(d.between(-0.08, 0.08)) }
+    let scene: Vec<f64> = Vec.filled(PICTURE_WIDE * PICTURE_TALL, 0.0)
+    for y in 0..PICTURE_TALL {
+        for x in 0..PICTURE_WIDE {
+            let ground = std.f64.max(grain[y / 8 * 41 + x / 8] + fine[y / 2 * 161 + x / 2], 0.02)
+            let sum = 0.0
+            for j in 0..SAMPLES {
+                for i in 0..SAMPLES {
+                    let px = x.to_f64() + (i.to_f64() + 0.5) / SAMPLES.to_f64()
+                    let py = y.to_f64() + (j.to_f64() + 0.5) / SAMPLES.to_f64()
+                    let value = ground
+                    for c in cards { value = c.shade(px, py, value) }
+                    sum += value
+                }
+            }
+            scene[y * PICTURE_WIDE + x] = sum / (SAMPLES * SAMPLES).to_f64()
+        }
+    }
+    let ways: Vec<(model.V2, f64)> = []
+    let total = 0.0
+    for j in 0..7u64 {
+        for i in 0..7u64 {
+            let (a, b) = (i.to_f64() - 3.0, j.to_f64() - 3.0)
+            let w = std.f64.exp(-(a * a + b * b) / (2.0 * shot.blur * shot.blur))
+            total += w
+            ways.push((model.V2 { x: a, y: b }, w))
+        }
+    }
+    for i in 0..ways.len() { ways[i] = (ways[i].0, ways[i].1 / total) }
+    let soft = blurred(scene.view_of(), ways.view_of())
+    let smear: Vec<(model.V2, f64)> = []
+    for k in 0..9u64 { smear.push((shot.smear.times(k.to_f64() / 8.0 - 0.5), 1.0 / 9.0)) }
+    let moved = blurred(soft.view_of(), smear.view_of())
+    let out: Vec<u8> = Vec.with_capacity(PICTURE_WIDE * PICTURE_TALL)
+    for v in moved {
+        let gray = 255.0 * std.f64.exp(std.f64.ln(std.f64.max(v * shot.light, 1e-6)) / 2.2)
+        let jitter = (d.real() + d.real() + d.real() + d.real() - 2.0) * 1.732 * shot.noise
+        out.push(std.f64.clamp(gray + jitter + 0.5, 0.0, 255.0).to_u8())
+    }
+    out
+}
+
+priv fn any_shot(mut d: Dice) -> Shot_ {
+    let way = d.between(0.0, 6.283)
+    let long = d.between(0.0, 3.0)
+    Shot_ { blur: d.between(0.5, 1.2), smear: model.V2 { x: long * way.cos(), y: long * way.sin() }, light: d.between(0.2, 1.0), noise: d.between(1.0, 3.5) }
+}
+
+priv fn shortest(q: [model.V2; 4]) -> f64 {
+    let least = 1e9
+    for k in 0..4u64 { least = std.f64.min(least, q[(k + 1) % 4].less(q[k]).dot(q[(k + 1) % 4].less(q[k])).sqrt()) }
+    least
+}
+
+test "tilted, blurred, dim and noisy sheets keep their number and their corners" {
+    let d = Dice { state: 7 }
+    let finder = Finder.new()
+    let found: Vec<Sighting> = []
+    let errors = 0.0
+    let worst = 0.0
+    let corners: u64 = 0
+    let missed: u64 = 0
+    let wrong: u64 = 0
+    let shown: u64 = 0
+    for trial in 0..120u64 {
+        let id = trial % 24
+        let c = card(mut d, LIKE_PRINTED[id], d.between(48.0, 110.0))
+        let inside = true
+        for p in c.corners { if p.x <= 12.0 || p.y <= 12.0 || p.x >= 308.0 || p.y >= 228.0 { inside = false } }
+        if !inside || shortest(c.corners) < 24.0 { continue }
+        let shot = any_shot(mut d)
+        let picture = taken_picture(mut d, [c.clone()], shot)
+        finder.find(picture.view_of(), Optics.flat_lens(PICTURE_WIDE, PICTURE_TALL), mut found)
+        shown += 1
+        if found.is_empty() { missed += 1 }
+        for s in found {
+            if s.sheet != id + 1 { wrong += 1; continue }
+            for k in 0..4u64 {
+                let e = s.at[k].less(c.corners[k])
+                let off = e.dot(e).sqrt()
+                errors += off * off
+                worst = std.f64.max(worst, off)
+                corners += 1
+            }
+        }
+    }
+    let rms = (errors / corners.to_f64()).sqrt()
+    assert shown >= 60
+    assert wrong == 0
+    assert missed * 20 <= shown
+    assert rms < 0.2
+    assert worst < 1.0
+}
+
+test "pictures without a sheet of ours give none, also with other tags in them" {
+    let d = Dice { state: 91 }
+    let finder = Finder.new()
+    let found: Vec<Sighting> = []
+    let seen: u64 = 0
+    for trial in 0..300u64 {
+        let code = (d.real() * 68719476736.0).to_u64()
+        if trial % 3 == 1 { code = LIKE_PRINTED[trial % 24] ^ 0x1fu64 << (trial % 31).to_u32() }
+        let cards: Vec<Card> = []
+        cards.push(card(mut d, code, d.between(40.0, 120.0)))
+        cards.push(card(mut d, code ^ 0x3c3c3c3c3, d.between(30.0, 70.0)))
+        if trial % 3 == 2 { for i in 0..36u64 { cards[0].ink[i] = false } }
+        let shot = any_shot(mut d)
+        let picture = taken_picture(mut d, cards.view_of(), shot)
+        finder.find(picture.view_of(), Optics.flat_lens(PICTURE_WIDE, PICTURE_TALL), mut found)
+        seen += found.len()
+    }
+    assert seen == 0
+}
+
+test "a lens bends a point and straight undoes it" {
+    let o = Optics { wide: 3840, tall: 2160, fx: 2791.2, fy: 2791.2, cx: 1916.5, cy: 1098.1 }
+    o.bend[0] = 0.0608
+    o.bend[1] = -0.0658
+    for x in [-0.7f64, -0.2f64, 0.0f64, 0.45f64, 0.68f64] {
+        for y in [-0.39f64, 0.0f64, 0.31f64] {
+            let p = model.V2 { x, y }
+            assert o.straight(o.bent(p)).less(p).dot(o.straight(o.bent(p)).less(p)) < 1e-16
+        }
+    }
+}
+
+test "large sheets, steeply tilted and smeared by a moving camera, are still found" {
+    let d = Dice { state: 23 }
+    let finder = Finder.new()
+    let found: Vec<Sighting> = []
+    let shown: u64 = 0
+    let hit: u64 = 0
+    for trial in 0..48u64 {
+        let c = card(mut d, LIKE_PRINTED[trial % 24], d.between(110.0, 170.0))
+        let inside = true
+        for p in c.corners { if p.x <= 6.0 || p.y <= 6.0 || p.x >= 314.0 || p.y >= 234.0 { inside = false } }
+        if !inside { continue }
+        let way = d.between(0.0, 6.283)
+        let shot = Shot_ { blur: 0.8, smear: model.V2 { x: 8.0 * way.cos(), y: 8.0 * way.sin() }, light: 0.8, noise: 2.0 }
+        let picture = taken_picture(mut d, [c.clone()], shot)
+        finder.find(picture.view_of(), Optics.flat_lens(PICTURE_WIDE, PICTURE_TALL), mut found)
+        shown += 1
+        for s in found {
+            assert s.sheet == trial % 24 + 1
+            hit += 1
+        }
+    }
+    assert shown >= 30
+    assert hit == shown
+}
