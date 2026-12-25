@@ -398,11 +398,11 @@ Maps stay in the private storage of the app, also after *Liberar*, and are never
 
 ### Send
 
-Recording never looks for the network. When the app is open, nothing is being recorded and the PC answers, takes go by themselves, the oldest first, and carry on where they stopped. Each one says *Solo en el teléfono*, *Enviando 40 %* or *En la PC, comprobado*. Only then does *Liberar* appear, and it deletes the take from the phone when it is tapped twice. Nothing else is ever deleted.
+Recording never looks for the network. When the app is open, nothing is being recorded and the PC answers, takes go by themselves, the oldest first, and carry on where they stopped. Each one says *Solo en el teléfono*, *Enviando 40 %* or *En la PC, comprobado*. That is said only when the PC holds every file, whole and under its own name. Only then does *Liberar* appear, and it deletes the take from the phone when it is tapped twice. Nothing else is ever deleted.
 
 ### A recording
 
-A take is a folder called `DATE-TIME-zonaN-tomaN`, with 0 for no zone; on the PC its files arrive as `TAKE.FILE`. Each CSV but `video.csv` begins with a `#` line about its clock, then come the names of the columns. They are written as the recording goes, four times a second for the sensors, so an interrupted one is good up to its last whole line. The video is a fragmented MP4, good up to its last whole second.
+A take is a folder called `DATE-TIME-zonaN-tomaN`, with 0 for no zone; on the PC its files arrive as `TAKE.FILE`. Each CSV but `video.csv` begins with a `#` line with the name of the take and a word about its clock, then come the names of the columns. They are written as the recording goes, four times a second for the sensors, so an interrupted one is good up to its last whole line. The video is a fragmented MP4, good up to its last whole second.
 
 | File | A line for each | Columns |
 |---|---|---|
@@ -413,15 +413,15 @@ A take is a folder called `DATE-TIME-zonaN-tomaN`, with 0 for no zone; on the PC
 | `location.csv` | new position | `provider,elapsed_ns,utc_ms,latitude,longitude,altitude_m,accuracy_m,vertical_accuracy_m,speed_mps,bearing_deg` |
 | `clocks.csv` | second | `monotonic_ns,boottime_ns,realtime_ns,thermal_status,battery_percent` |
 | `events.csv` | vibration, and the lock of the white balance | `t_ns,event,value` |
-| `take.txt` | | camera, lens, settings, clocks and zone |
+| `take.txt` | | name of the take, camera, lens, settings, clocks and zone |
 
 `kind` is `accel`, `gyro`, `mag` or `gravity`, and `accel_raw`, `gyro_raw` and `mag_raw` for the uncalibrated ones, whose bias columns hold what Android would take off. Units are m/s², rad/s and µT, in the axes of Android: x to the right of the phone held upright, y towards its top, z out of the screen.
 
-`sensors.csv`, `location.csv` and `events.csv` use `CLOCK_BOOTTIME`. `frames.csv` uses the clock of the camera, which is the same one when `take.txt` says `timestamp_source: realtime`. `pts_us` in `video.csv` is `CLOCK_MONOTONIC`, which stops while the phone sleeps: add `boottime_ns - monotonic_ns` from `clocks.csv` to find its line in `frames.csv`. The MP4 counts from its first frame. Join the two by time and not by number, since the last frame may be missing from one of them. `skew_ns` is the time to read every row of the sensor, 3472 on a POCO M5s. The 16:9 video holds only 2601 of them, so its rows take `skew_ns × 2601 / 3472`: 21.1 ms of 28.2.
+`sensors.csv`, `location.csv` and `events.csv` use `CLOCK_BOOTTIME`. `frames.csv` uses the clock of the camera, which is the same one when `take.txt` says `timestamp_source: realtime`. `pts_us` in `video.csv` is `CLOCK_MONOTONIC`, which stops while the phone sleeps: add `boottime_ns - monotonic_ns` from `clocks.csv` to find its line in `frames.csv`. The MP4 counts from its first frame. Its colours are BT.601, limited range, as a POCO M5s gives them. Takes made before version 0.1.61 say BT.709 by mistake; begin the filters of ffmpeg with `setparams=colorspace=bt470bg:color_primaries=bt470bg` to read them right. Join the two by time and not by number, since the last frame may be missing from one of them. `skew_ns` is the time to read every row of the sensor, 3472 on a POCO M5s. The 16:9 video holds only 2601 of them, so its rows take `skew_ns × 2601 / 3472`: 21.1 ms of 28.2.
 
 ### Testing it on a phone
 
-`TEST=1 camera/build.sh` makes `hemaform-camera-test.apk`, which also obeys a word written in `order.txt` in the folder of the app: `record`, `stop`, `zone`, `map TAKE`, `probe` (writes the picture the camera gives), `demo` (puts on the map the walk in the folder `demo`), `camera`, `takes`, `address`, `buzz`, `now`, `pc ADDRESS`, `forget`. The build fails if that is found in the APK that is not for tests, and if `camera/ui.patch`, which lets the picture show under the interface, no longer applies.
+`TEST=1 camera/build.sh` makes `hemaform-camera-test.apk`, which also obeys a word written in `order.txt` in the folder of the app: `record`, `stop`, `zone`, `map TAKE`, `probe` (writes the picture the camera gives), `demo` (puts on the map the walk in the folder `demo`), `camera`, `takes`, `address`, `buzz`, `now`, `pc ADDRESS`, `forget`. To learn what the cameras can do, `hold` stops sending, `rest` and `wake` close and open the main camera, `cameras` writes `cameras.txt` with every id that answers, `other ID WIDTH HEIGHT SECONDS` records with that camera into the folder `trial`, `other 5+0+3 WIDTH HEIGHT SECONDS` asks logical camera 5 for two of its physical ones, and `other photo` or `other plain` keep the JPEG or the plain picture of the camera beside the video, in five tints. The build fails if that is found in the APK that is not for tests, and if `camera/ui.patch`, which lets the picture show under the interface, no longer applies.
 
 ## A dense cloud from a video
 

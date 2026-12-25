@@ -1,0 +1,276 @@
+namespace camera
+
+priv const PHYSICAL_IDS: u32 = 0x1a0000
+priv const FLASH_MODE: u32 = 0x40002
+priv const TORCH: u8 = 2
+priv const TINTS: [(f32, f32, f32); 5] = [(1.8, 1.0, 1.9), (1.0, 2.0, 1.0), (3.5, 1.0, 3.8), (3.5, 1.0, 1.0), (1.0, 1.0, 4.0)]
+priv const CORRECTION: u32 = 0x0
+priv const BRIGHT: take.Exposure = take.Exposure { ns: 33000000, iso: 3200, dark: true }
+priv const JPEG: i32 = 0x100
+priv const CPU_READS: u64 = 3
+priv const SYNC_KIND: u32 = 0x1a0001
+priv const TRIED_IDS: [str; 18] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "20", "21", "60", "61", "100", "101", "120"]
+priv const TRIAL_EXPOSURE: take.Exposure = take.Exposure { ns: 8333333, iso: 400, dark: false }
+
+struct Trial { manager: u64, id: str, size: Size, seconds: u64, folder: str, main: Board, heat: Thermometer, log: u64 = 0 }
+
+priv fn c_id(id: str) -> u64 needs { Droid, std.Unsafe } {
+    let packed: u64 = 0
+    for k in 0..id.len() { packed = packed | id.byte(k).to_u64() << (k * 8) }
+    words([packed])
+}
+
+priv fn answer(status: i32) -> str {
+    let names: [str; 15] = ["unknown", "invalid parameter", "camera disconnected", "not enough memory", "metadata not found", "camera device", "camera service", "session closed",
+        "invalid operation", "stream configure fail", "camera in use", "max cameras in use", "camera disabled", "permission denied", "unsupported operation"]
+    let past = (-10000 - status).to_u32().to_u64()
+    if status == 0 { "ok" } else if past < names.len { "$status (${names[past]})" } else { "$status" }
+}
+
+priv fn java_ids(a: Activity, mut out: Vec<str>) needs { Calls, std.Unsafe } {
+    let j = a.java()
+    j.enter()
+    provide { std.mem.Arena } {
+        let manager = j.object(a.object(), "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", [j.text("camera")])
+        let listed = j.object(manager, "getCameraIdList", "()[Ljava/lang/String;", [0])
+        out.push("ids in the framework list: ${j.read(j.static_object("java/util/Arrays", "toString", "([Ljava/lang/Object;)Ljava/lang/String;", [listed]))}")
+        let together = j.object(manager, "getConcurrentCameraIds", "()Ljava/util/Set;", [0])
+        out.push("sets that may stream at once: ${j.read(j.object(together, "toString", "()Ljava/lang/String;", [0]))}")
+    }
+    j.leave()
+}
+
+pub fn list_cameras(a: Activity, manager: u64) needs { Droid, Calls, std.sys.Fs, std.Unsafe } {
+    if !TEST_BUILD { return }
+    let out: Vec<str> = []
+    java_ids(a, mut out)
+    out.push("ids in the NDK list:")
+    each_camera(manager) { _, id, _ => out.push("  $id") }
+    for id in TRIED_IDS {
+        let name = c_id(id)
+        let metadata: Vec<u64> = [0]
+        let status = Droid.characteristics(manager, name, mut metadata)
+        if status != 0 || metadata[0] == 0 { out.push("camera $id: ${answer(status)}"); continue }
+        describe(metadata[0], read_eye(metadata[0], id, name), mut out)
+        let physical = std.text.join([if v == 0.0 { " " } else { "${v.to_u64() - 48}" } for v in values(metadata[0], PHYSICAL_IDS)], "")
+        out.push("  physical ids: ${if physical == "" { "none" } else { physical }}, sync ${list(values(metadata[0], SYNC_KIND))}")
+        Droid.drop_metadata(metadata[0])
+    }
+    std.sys.write_text(std.path.join(a.external(), "cameras.txt"), std.text.join(out, "\n")) catch { std.sys.IoError { .. } => say("cannot write the camera list") }
+}
+
+priv fn Trial.note(t: Trial, text: str) needs { Droid } { let _ = write_all(t.log, std.bytes.of_str("$text\n").view_of()) }
+
+priv fn run_trial(mut t: Trial) needs { Droid, Hooks, Calls, std.sys.Clock, std.Unsafe } {
+    let own = Board.make()
+    t.log = csv(t.folder, "trial.csv", "camera ${t.id} at ${t.size.width}x${t.size.height}; main is the camera the app records with", "second,main_frames,main_encoded,frames,encoded,fault,thermal_status")
+    let name = c_id(t.id)
+    let metadata: Vec<u64> = [0]
+    let known = Droid.characteristics(t.manager, name, mut metadata)
+    t.note("# characteristics: ${answer(known)}")
+    if known != 0 { return }
+    let eye = Eye { video: t.size, ..read_eye(metadata[0], t.id, name) }
+    Droid.drop_metadata(metadata[0])
+    let hooks = hook_table(own)
+    let device: Vec<u64> = [0]
+    let opened = Droid.open_camera(t.manager, name, hooks, mut device)
+    t.note("# open: ${answer(opened)}")
+    if opened == 0 {
+        let shot = Shot { device: device[0], hooks }
+        if Encoder.make(.Hevc, t.size) is .Some(encoder) {
+            stream(t, mut shot, eye, encoder, own)
+        } else {
+            t.note("# no encoder for this size")
+        }
+        shot.close()
+    } else {
+        for second in 0..3u64 { watch(t, own, second) }
+    }
+    let _ = Droid.close(t.log.to_u32().to_i32())
+}
+
+priv fn watch(t: Trial, own: Board, second: u64) needs { Droid, Calls, std.sys.Clock, std.Unsafe } {
+    t.note("$second,${t.main.read(FRAMES)},${t.main.read(ENCODED)},${own.read(FRAMES)},${own.read(ENCODED)},${own.read(CAMERA_FAULT)},${t.heat.read()}")
+    std.sys.Clock.sleep(std.time.seconds(1))
+}
+
+priv fn stream(t: Trial, mut shot: Shot, eye: Eye, encoder: Encoder, own: Board) needs { Droid, Hooks, Calls, std.sys.Clock, std.Unsafe } {
+    let started = Droid.start(encoder.codec)
+    if started != 0 { t.note("# encoder start: $started"); encoder.drop(); return }
+    let thread = start_drain(Drain { codec: encoder.codec, kind: encoder.kind, size: t.size, video: std.path.join(t.folder, "video.mp4"), index: std.path.join(t.folder, "video.csv"), board: own })
+    let frames = csv(t.folder, "frames.csv", "sensor_ns is the camera timestamp of each frame, clock in take.txt", take.FRAMES_HEAD)
+    own.write(FRAME_FD, frames)
+    let streaming = shot.start(encoder.window, 0)
+    t.note("# session: ${if streaming { "asked for" } else { "refused, see the log" }}")
+    if streaming {
+        shot.apply(Settings { exposure: TRIAL_EXPOSURE, locked: true }, eye)
+        for second in 0..t.seconds + 1 { watch(t, own, second) }
+    }
+    shot.stop()
+    let _ = Droid.end_of_stream(encoder.codec)
+    own.write(ENCODER_STOP, 1)
+    let _ = Droid.join(thread, 0)
+    own.write(FRAME_FD, 0)
+    let _ = Droid.stop(encoder.codec)
+    encoder.drop()
+    let _ = Droid.close(frames.to_u32().to_i32())
+}
+
+@c_fn("camera_trial_thread")
+pub fn trial_thread(box: u64) -> u64 {
+    if !TEST_BUILD { return 0 }
+    let trial = std.hot.box_take<Trial>(box)
+    provide { std.Unsafe } { provide { Droid, Hooks, Calls, std.sys.Host } { if trial.id == "photo" || trial.id == "plain" { run_photo(mut trial) } else if trial.id.contains("+") { run_joint(mut trial) } else { run_trial(mut trial) } } }
+    0
+}
+
+priv fn whole(text: str) -> u64 { (try std.num.parse_u64(text)).ok() ?? 0 }
+
+pub fn start_trial(a: Activity, manager: u64, main: Board, heat: Thermometer, words: [str]) needs { Droid, Hooks, std.sys.Fs, std.Unsafe } {
+    if !TEST_BUILD || words.len != 5 { return }
+    let folder = std.path.join(std.path.join(a.external(), "trial"), "${words[1]}-${words[2]}x${words[3]}-${now_ns(BOOTTIME) / 1000000000}")
+    std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { .. } => return }
+    let trial = Trial { manager, id: words[1].clone(), size: Size { width: whole(words[2]), height: whole(words[3]) }, seconds: whole(words[4]), folder, main, heat }
+    let box = std.hot.box_new_shared<Trial>(move trial)
+    let id: Vec<u64> = [0]
+    let _ = Droid.spawn(mut id, 0, Hooks.trial_thread(), box)
+}
+
+priv struct Lens { encoder: Encoder, thread: u64, board: Board }
+
+priv fn Lens.make(t: Trial, id: str, size: Size) -> Option<Lens> needs { Droid, Hooks, std.Unsafe } {
+    let encoder = Encoder.make(.Hevc, size) ?? return .None
+    let board = Board.make()
+    let _ = Droid.start(encoder.codec)
+    let thread = start_drain(Drain { codec: encoder.codec, kind: encoder.kind, size, video: std.path.join(t.folder, "$id.mp4"), index: std.path.join(t.folder, "$id.csv"), board })
+    .Some(Lens { encoder, thread, board })
+}
+
+priv fn Lens.finish(l: Lens) needs { Droid, std.Unsafe } {
+    let _ = Droid.end_of_stream(l.encoder.codec)
+    l.board.write(ENCODER_STOP, 1)
+    let _ = Droid.join(l.thread, 0)
+    let _ = Droid.stop(l.encoder.codec)
+    l.encoder.drop()
+}
+
+priv fn join_streams(t: Trial, parts: Vec<str>, mut shot: Shot, own: Board, first: Lens, second: Lens) needs { Droid, Calls, std.sys.Clock, std.Unsafe } {
+    let out: Vec<u64> = [0]
+    let _ = Droid.outputs(mut out)
+    shot.outputs = out[0]
+    let make = Droid.symbol(Droid.library(c"libcamera2ndk.so", 2), c"ACaptureSessionPhysicalOutput_create")
+    let slot = words([0])
+    let windows = [first.encoder.window, second.encoder.window]
+    for i in 0..2u64 {
+        let id = parts[i + 1].clone()
+        t.note("# physical stream $id: ${answer(Calls.get3(make, windows[i], c_id(id), slot).to_u32().to_i32())}")
+        out[0] = word(slot)
+        t.note("# added: ${answer(Droid.add_output(shot.outputs, out[0]))}")
+    }
+    t.note("# request: ${answer(Droid.request(shot.device, TEMPLATE_RECORD, mut out))}")
+    shot.request = out[0]
+    for window in windows {
+        let _ = Droid.output_target(window, mut out)
+        t.note("# target: ${answer(Droid.aim(shot.request, out[0]))}")
+    }
+    let status = Droid.session(shot.device, shot.outputs, shot.hooks + 24, mut out)
+    t.note("# session: ${answer(status)}")
+    if status != 0 { return }
+    shot.session = out[0]
+    let sequence: Vec<i32> = [0]
+    t.note("# repeating: ${answer(Droid.repeat(shot.session, shot.hooks + PREVIEW_CALLBACKS, 1, [shot.request], mut sequence))}")
+    for second_no in 0..t.seconds + 1 {
+        t.note("$second_no,${first.board.read(ENCODED)},${second.board.read(ENCODED)},${own.read(CAMERA_FAULT)}")
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+}
+
+priv fn run_joint(mut t: Trial) needs { Droid, Hooks, Calls, std.sys.Clock, std.Unsafe } {
+    let parts = t.id.split("+")
+    t.log = csv(t.folder, "trial.csv", "logical camera ${parts[0]}, physical ${parts[1]} at 3840x2160 and ${parts[2]} at ${t.size.width}x${t.size.height}", "second,first_encoded,second_encoded,fault")
+    let own = Board.make()
+    let hooks = hook_table(own)
+    let device: Vec<u64> = [0]
+    let opened = Droid.open_camera(t.manager, c_id(parts[0]), hooks, mut device)
+    t.note("# open: ${answer(opened)}")
+    if opened == 0 {
+        let shot = Shot { device: device[0], hooks }
+        let first = Lens.make(t, parts[1], Size { width: 3840, height: 2160 })
+        let second = Lens.make(t, parts[2], t.size)
+        if first is .Some(a) && second is .Some(b) {
+            join_streams(t, parts, mut shot, own, a, b)
+            shot.stop()
+            a.finish()
+            b.finish()
+        } else {
+            t.note("# no encoders for these sizes")
+        }
+        shot.close()
+    }
+    let _ = Droid.close(t.log.to_u32().to_i32())
+}
+
+priv fn keep_photo(t: Trial, reader: u64, pictures: u64) needs { Droid, std.sys.Fs, std.Unsafe } {
+    let image: Vec<u64> = [0]
+    if Droid.latest_image(reader, mut image) != 0 || image[0] == 0 { return }
+    let at: Vec<i64> = [0]
+    let data: Vec<u64> = [0]
+    let length: Vec<i32> = [0]
+    let _ = Droid.image_time(image[0], mut at)
+    if t.id == "plain" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("probe ${at[0]} ${t.size.width} ${t.size.height}\n")
+        for index in [0i32, 1, 2] { plane_bytes(image[0], index, mut out) }
+        std.sys.Fs.write(std.path.join(t.folder, "plain-$pictures-${at[0]}.yuv"), out.view_of().to_vec()) catch { std.sys.IoError { .. } => t.note("# cannot write the picture") }
+    } else if Droid.plane(image[0], 0, mut data, mut length) == 0 {
+        let size = length[0].to_u32().to_u64()
+        let out = std.bytes.Bytes.with_capacity(size)
+        out.resize(size, 0)
+        let _ = Droid.copy(mut out.slice_mut(0, size), data[0], size)
+        std.sys.Fs.write(std.path.join(t.folder, "photo-$pictures-${at[0]}.jpg"), out.view_of().to_vec()) catch { std.sys.IoError { .. } => t.note("# cannot write the photo") }
+    }
+    Droid.drop_image(image[0])
+}
+
+priv fn run_photo(mut t: Trial) needs { Droid, Hooks, std.sys.Fs, std.sys.Clock, std.Unsafe } {
+    t.log = csv(t.folder, "trial.csv", "the photo path and the video path of camera 0 in one request, torch on", "second,encoded,fault")
+    let name = c_id("0")
+    let metadata: Vec<u64> = [0]
+    let device: Vec<u64> = [0]
+    if Droid.characteristics(t.manager, name, mut metadata) != 0 { return }
+    let eye = read_eye(metadata[0], "0", name)
+    Droid.drop_metadata(metadata[0])
+    let reader: Vec<u64> = [0]
+    let window: Vec<u64> = [0]
+    let _ = Droid.images(t.size.width.to_u32().to_i32(), t.size.height.to_u32().to_i32(), if t.id == "photo" { JPEG } else { YUV }, CPU_READS, 3, mut reader)
+    let _ = Droid.image_window(reader[0], mut window)
+    let hooks = hook_table(Board.make())
+    let opened = Droid.open_camera(t.manager, name, hooks, mut device)
+    t.note("# open: ${answer(opened)}")
+    if opened == 0 && window[0] != 0 {
+        let shot = Shot { device: device[0], hooks }
+        if Lens.make(t, "video", t.size) is .Some(lens) {
+            if shot.start(window[0], lens.encoder.window) {
+                u8s(shot.request, FLASH_MODE, TORCH)
+                shot.apply(Settings { exposure: BRIGHT, locked: true, focus: 1.0 }, eye)
+                t.note("# boottime ${now_ns(BOOTTIME)}, monotonic ${now_ns(MONOTONIC)}")
+                for second in 0..t.seconds {
+                    let sequence: Vec<i32> = [0]
+                    let (red, green, blue) = TINTS[second % TINTS.len]
+                    u8s(shot.request, AWB_MODE, OFF)
+                    u8s(shot.request, CORRECTION, OFF)
+                    let _ = Droid.set_f32(shot.request, GAINS, 4, [red, green, green, blue])
+                    let _ = Droid.repeat(shot.session, shot.hooks + PREVIEW_CALLBACKS, 1, [shot.request], mut sequence)
+                    std.sys.Clock.sleep(std.time.seconds(2))
+                    keep_photo(t, reader[0], second)
+                    t.note("$second,${lens.board.read(ENCODED)},0")
+                }
+            }
+            shot.stop()
+            lens.finish()
+        }
+        shot.close()
+    }
+    Droid.drop_images(reader[0])
+    let _ = Droid.close(t.log.to_u32().to_i32())
+}
