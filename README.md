@@ -359,7 +359,7 @@ A take is a folder called `DATE-TIME-zonaN-tomaN`, with 0 for no zone; on the PC
 
 `kind` is `accel`, `gyro`, `mag` or `gravity`, and `accel_raw`, `gyro_raw` and `mag_raw` for the uncalibrated ones, whose bias columns hold what Android would take off. Units are m/s², rad/s and µT, in the axes of Android: x to the right of the phone held upright, y towards its top, z out of the screen.
 
-`sensors.csv`, `location.csv` and `events.csv` use `CLOCK_BOOTTIME`. `frames.csv` uses the clock of the camera, which is the same one when `take.txt` says `timestamp_source: realtime`. `pts_us` in `video.csv` is `CLOCK_MONOTONIC`, which stops while the phone sleeps: add `boottime_ns - monotonic_ns` from `clocks.csv` to find its line in `frames.csv`. The MP4 counts from its first frame. Join the two by time and not by number, since the last frame may be missing from one of them. `sensor_ns` is the start of the exposure of the first row, and the last row starts `skew_ns` later.
+`sensors.csv`, `location.csv` and `events.csv` use `CLOCK_BOOTTIME`. `frames.csv` uses the clock of the camera, which is the same one when `take.txt` says `timestamp_source: realtime`. `pts_us` in `video.csv` is `CLOCK_MONOTONIC`, which stops while the phone sleeps: add `boottime_ns - monotonic_ns` from `clocks.csv` to find its line in `frames.csv`. The MP4 counts from its first frame. Join the two by time and not by number, since the last frame may be missing from one of them. `skew_ns` is the time to read every row of the sensor, 3472 on a POCO M5s. The 16:9 video holds only 2601 of them, so its rows take `skew_ns × 2601 / 3472`: 21.1 ms of 28.2.
 
 ### Testing it on a phone
 
