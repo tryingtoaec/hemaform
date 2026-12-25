@@ -129,6 +129,25 @@ The pointer takes its ends, middles, centres and crossings as it takes those of 
 
 `underlay` is a piece like the others. What it is made of is `trace(file, corner, right, up, layers, low, high)`: `corner` is where the zero of the drawing goes, `right` and `up` are where one of its millimetres points, and the last three can be left out. `low` and `high` are two corners of the part to show, in the millimetres of the file.
 
+## Point clouds beside the building
+
+```
+cloud field = "field.ply" from (12m, 3.5m, -1.2m) turn 15
+```
+
+A cloud of points, like the one `hema cloud` makes, can lie where the building will stand. It stays in its own file, in the same folder, and this line outside the pieces puts it there. `from` is the place of the cloud where the building has its (0, 0, 0), and `turn` turns the cloud around that place, in degrees; both can be left out. The file is a binary little endian PLY in metres with z up, with `x`, `y` and `z` and, if it has them, `red`, `green` and `blue`. When it changes, the cloud does too.
+
+`hemaform field.ply` opens a cloud in a window with no more to do. It writes `field.hema` beside it, with that line and the usual pieces, and never touches the PLY.
+
+- It shows in its colours in plan, in 3D and in the views from the side. In plan it lies under the pieces; in 3D it hides what is behind it. Cut (K) opens it at the height of the plan.
+- Points grow as you come closer and hollows are shaded, so a bank or a tree stands out without lights.
+- Click a point to read its x, y and height in the building. A second click gives the distance between the two, how much of it is level and how much is height. Esc clears them.
+- The wheel goes towards the point under the pointer. Cloud (8) hides and shows it.
+
+The points are sorted into blocks of 8,192, each one mixed so that its first points already cover it. The card leaves out the blocks that are out of view and takes from the far ones only as many points as their pixels can hold. `hemaform FILE --pace WIDE TALL` turns once around a file from three distances, without a window, and says how long a frame takes. With 10 million points on an RTX 5060 Ti it is 6 to 8 ms at 2560 x 1440 when nothing else is using the card. A cloud can have 16 million points.
+
+A cloud is only looked at: it is not printed on the sheets, the pointer does not draw on it, and it is not yet a survey.
+
 ## Materials and quantities
 
 ```
@@ -389,6 +408,22 @@ LENS is a text file with one value a line: `ancho` and `alto` (the size of the v
 
 It needs `ffmpeg`, `ffprobe` and `sqlite3` on the PATH, `libwgpu_native.so` of wgpu-native 29 (at `HEMA_GPU`, or `~/.local/share/hemaform/wgpu-29/lib/`), and COLMAP 4.2 or newer (at `HEMA_COLMAP`, or on the PATH). `HEMA_MODELS` is a folder with `aliked-n16rot.onnx` and `aliked-lightglue.onnx`; without it COLMAP downloads them.
 
+## Seeing how it goes
+
+`hemaform walk`, with the folder given to `hema poses`, shows in a window how the work is going: the frame being followed with its corners and where they came from, then the path of the camera over the land with its points, the frames that recognise an earlier place joined by an arc, the moment it goes into metres, and the dense cloud as it fills. It can be opened late or closed at any time. Drag to turn, the wheel to come closer, F to go back. When all is done, Space plays it again.
+
+It says the step, its counts and the time since the start. While COLMAP works it shows the counters of its log, and in the step that has none, what the log says it is doing. The time left is of this step only, from its own pace once there is one and from other runs before that; when neither holds, it says nothing. Without metres it shows no metres.
+
+`hema poses`, `hema follow`, `hema metres` and `hema cloud` tell what they do in `walk/progress.hemarun`, a line of small records that is only added to. `metres` and `cloud` add to it when it is beside the folder of the frames, and otherwise write nothing. If it cannot be written the work goes on without it. It holds the paths of the video and the frames. Telling took 0.14 % of the time of `follow` and 0.03 % of `cloud`; the window uses the card too, some 20 frames a second.
+
+`hema progress walk walk/progress.hemarun walk/metres walk.ply walk.mp4` makes that file for a run from before it existed, from what it left. The hours are those of its files and its log. Instead of `walk/metres` it takes a `frame.txt`.
+
+### A film of it
+
+`hemaform walk --film OUT.mp4 [WIDE TALL] [SECONDSs] [--from SECOND]` makes a film to share of a finished run: 32 seconds at 1920 x 1080 and 60 frames a second unless you say another thing. `1080 1920` is for a phone. It rides the video at twice its speed, from `SECOND` or from where the camera looks farthest, leaves it, places the path, bends it into metres, fills the cloud and ends on all of it. `--at SECOND` writes one picture of the film as PNG instead.
+
+It writes no names of files, coordinates or places, but it does show the video: look for people, plates and houses before sharing it. It needs `ffmpeg` on the `PATH`, and the frames, the cloud and, for a smooth ride, the video where they were.
+
 ## Metres from printed sheets
 
 A model made from photos has a shape but no size and no up. `hema sheets MODEL FRAMES` gives it both from sheets of paper lying on the ground: AprilTags of the 36h11 family, numbers 1 to 24, each with a black square 160 mm wide and white around it. `MODEL` is a COLMAP model folder, text or binary, and `FRAMES` the folder of its images.
@@ -429,8 +464,8 @@ Begin a video by turning the phone every way, keep walking, and pass the first s
 
 ## Parts
 
-- `model` holds the pieces, the elements and one way to change them, an `Edit`. Drawing, typing, code, undo and files all go through it. `model/dxf` reads drawings.
-- `app` is the program: tools, cameras, interface and shader. It does not know where it runs. A file that sits beside the building comes through `Beside`: add its name in `State.siblings`, and `beside.take(name)` gives its bytes once, each time they arrive or change. Each host only answers `beside.next()`.
+- `model` holds the pieces, the elements and one way to change them, an `Edit`. Drawing, typing, code, undo and files all go through it. `model/dxf` reads drawings, and `model/cloud` point clouds and the progress of a run.
+- `app` is the program: tools, cameras, interface and shader. It does not know where it runs. `mist` paints clouds with compute shaders, `replay` and `live` show a run. A file that sits beside the building comes through `Beside`: add its name in `State.siblings`, and `beside.take(name)` gives its bytes once, each time they arrive or change. Each host only answers `beside.next()`.
 - `cli` is `hema`, for agents and scripts.
 - `web` puts it in a browser.
 - `phone` is the page of `hema bridge`.
