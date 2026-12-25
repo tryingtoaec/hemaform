@@ -296,8 +296,8 @@ The points are in the coordinates of the model, so they have its scale and its u
 
 The card finds a depth and a slope for every pixel of every frame by comparing it with up to eight of the 32 frames on each side, then keeps a point where other frames find the same surface:
 
-- A point near enough to be seen from two clearly different directions needs two other frames. A farther one, which a walk can never see from two directions, needs four and is less exact.
-- Surfaces seen almost edge on, pixels with nothing to tell them apart (a clear sky, a blank wall) and depths their neighbours do not share are left out.
+- A point seen from directions 4 degrees apart or more needs two other frames, from 2.5 degrees three, and from 1.5 degrees four. Below that it is left out, so what is far from the walk, or was only filmed turning on the spot, comes out thin or not at all.
+- Surfaces seen almost edge on, pixels with nothing to tell them apart (a clear sky, a blank wall), depths their neighbours do not share and pixels that touch bright sky are left out. White paint next to an edge can be taken for sky.
 - A surface already given by one frame is not given again by the next, so there is one layer of points. A place walked past twice more than 32 frames apart can still get two.
 
 Frames are read one at a time and at most 97 stay on the card, so a longer video takes longer but not more memory. The points are written as they are found.
