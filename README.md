@@ -288,6 +288,36 @@ With `HEMA_AGENT` set to the command of an agent, both show a row to ask it for 
 
 `STATE/token` holds the word in the address, 16 letters or more. Nothing can be listed or read back, and nothing more is taken when less than `KEEP_GB` would be left on the disk. `HEMA_PAGES` is the folder that `phone/build.sh` makes, `dist/phone`. The traffic is plain HTTP, so use it on a network you trust. The page speaks Spanish.
 
+## Metres from printed sheets
+
+A model made from photos has a shape but no size and no up. `hema sheets MODEL FRAMES` gives it both from sheets of paper lying on the ground: AprilTags of the 36h11 family, numbers 1 to 24, each with a black square 160 mm wide and white around it. `MODEL` is a COLMAP model folder, text or binary, and `FRAMES` the folder of its images.
+
+It finds the sheets in every frame, places each one in the model from all the frames that see it, and writes two files into `MODEL`:
+
+- `frame.txt` puts the model in metres with z up. `hema cloud` applies it when it is there, and refuses it when it was made from another model.
+- `sheet-pairs.txt` lists pairs of frames far apart in time that see the same sheet, for closing loops.
+
+It prints each sheet with its side as measured, the angle it was seen across, and the distances between sheets. Sheets seen from wider angles weigh more, since a sheet glanced at from one spot has no certain depth. The scale comes with its uncertainty, which is how much the sheets disagree, those left out too: a model can grow or shrink along a long walk, and more sheets do not average that away. A number found in two places is reported as such, not averaged: a sheet was moved or printed twice, or the model drifted between the two visits. Up comes from the camera held level over the walk, the upright edges in the frames and, loosely, the sheets, since ground is uneven.
+
+To measure well, walk around each sheet: move a couple of metres sideways while it stays in view, and pass the first one again at the end. A sheet seen whole, sharp and at least 40 pixels wide is usually read, also lying flat and seen from standing height a few metres away.
+
+`frame.txt` is lines of words:
+
+```
+hema frame 1
+model 705 images 81624 points
+scale 4.238
+rotation r11 r12 r13 r21 r22 r23 r31 r32 r33
+shift x y z
+scale_doubt_percent 2.06
+up_doubt_degrees 0.67
+sheet 3 1 1 5 160.3  0.000 0.000 0.000  ...
+```
+
+A point `X` of the model is at `scale * rotation * X + shift` metres. The origin is the centre of the lowest numbered sheet and x points from it towards the next one. Each `sheet` line is its number, which of the places of that number it is, 1 if it counts for the scale, how many frames see it, its side in millimetres, its centre, and its corners in the order top left, top right, bottom right, bottom left of the printed page, all in metres.
+
+Each line of `sheet-pairs.txt` is two image names (a space in a name is written `%20`), the number of the sheet, 1 if the model puts both sightings in the same place and 0 if not, then the four corners of the sheet in the first image and in the second, as x and y in pixels with the centre of the first pixel at 0.5.
+
 ## Parts
 
 - `model` holds the pieces, the elements and one way to change them, an `Edit`. Drawing, typing, code, undo and files all go through it. `model/dxf` reads drawings.
