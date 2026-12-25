@@ -288,6 +288,20 @@ With `HEMA_AGENT` set to the command of an agent, both show a row to ask it for 
 
 `STATE/token` holds the word in the address, 16 letters or more. Nothing can be listed or read back, and nothing more is taken when less than `KEEP_GB` would be left on the disk. `HEMA_PAGES` is the folder that `phone/build.sh` makes, `dist/phone`. The traffic is plain HTTP, so use it on a network you trust. The page speaks Spanish.
 
+## A dense cloud from a video
+
+`hema cloud MODEL FRAMES OUT.ply [PIXELS]` turns the frames of a video, and where the camera was for each of them, into a cloud of coloured points. `MODEL` is a COLMAP model, binary or text, and `FRAMES` the folder its image names are read from. Pinhole, radial and OpenCV lenses are read. `PIXELS` is the width the frames are matched at, 1200 if it is left out and 2048 at most. It needs `ffmpeg` on the `PATH` and a graphics card that wgpu can compute with; `HEMA_GPU` names the `libwgpu_native.so` when it is not in `~/.local/share/hemaform/wgpu-29/lib`.
+
+The points are in the coordinates of the model, so they have its scale and its up, which are arbitrary until something measured is put in. Each one has its place, its normal and its colour, in a binary PLY that CloudCompare, MeshLab and Blender open.
+
+The card finds a depth and a slope for every pixel of every frame by comparing it with up to eight of the 32 frames on each side, then keeps a point where other frames find the same surface:
+
+- A point near enough to be seen from two clearly different directions needs two other frames. A farther one, which a walk can never see from two directions, needs four and is less exact.
+- Surfaces seen almost edge on, pixels with nothing to tell them apart (a clear sky, a blank wall) and depths their neighbours do not share are left out.
+- A surface already given by one frame is not given again by the next, so there is one layer of points. A place walked past twice more than 32 frames apart can still get two.
+
+Frames are read one at a time and at most 97 stay on the card, so a longer video takes longer but not more memory. The points are written as they are found.
+
 ## Parts
 
 - `model` holds the pieces, the elements and one way to change them, an `Edit`. Drawing, typing, code, undo and files all go through it. `model/dxf` reads drawings.

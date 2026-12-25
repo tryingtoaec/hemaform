@@ -1,13 +1,12 @@
 namespace cli
 
 priv const HOW_TO_CLOUD: str = "hema cloud MODEL FRAMES OUT.ply [PIXELS]  the coloured dense cloud of a COLMAP model and its frames, like\nhema cloud walk/model walk/frames walk.ply 1200"
-priv const AGREE: u64 = 2
 priv const NARROWEST: u64 = 320
 priv const WIDEST: u64 = 2048
 
 struct Uncloudy { why: str }
 
-priv struct Times { model: u64 = 0, card: u64 = 0, decoding: u64 = 0, sending: u64 = 0, fusing: u64 = 0, writing: u64 = 0 }
+priv struct Times { model: u64 = 0, card: u64 = 0, decoding: u64 = 0, sending: u64 = 0, writing: u64 = 0 }
 
 priv struct Ply { bytes: std.bytes.Bytes, points: u64 = 0 }
 
@@ -36,20 +35,6 @@ priv fn Ply.add(mut p: Ply, dots: [u32]) {
 priv fn Ply.spill(mut p: Ply, file: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write_all(file, p.bytes.view_of())?
     p.bytes.clear()
-}
-
-priv fn pack(bytes: [u8], mut words: Vec<u32>) {
-    words.clear()
-    let r = std.bytes.Reader.new(bytes)
-    while r.u32_le() is .Some(w) { words.push(w) }
-}
-
-priv fn lens_words(from: Optics, to: Pinhole, decoded: (u64, u64), size: (u64, u64), mut words: Vec<u32>) {
-    words.clear()
-    let k = from.scaled(decoded.0, decoded.1)
-    for x in [k.fx, k.fy, k.cx, k.cy, to.fx, to.fy, to.cx, to.cy] { words.push(std.f32.to_bits(x.to_f32())) }
-    for x in from.bend { words.push(std.f32.to_bits(x.to_f32())) }
-    for x in [decoded.0, decoded.1, size.0, size.1] { words.push(x.to_u32()) }
 }
 
 priv fn decoded_size(from: Optics, wide: u64) -> (u64, u64, u64) {
@@ -94,10 +79,7 @@ priv fn clouded(model: str, frames: str, out: str, wide: u64) needs { Library, s
     times.model = std.perf.now_ns() - start
 
     let opening = std.perf.now_ns()
-    let count = m.shots.len()
-    let kept = std.num.min(count, 3 * WINDOW + 1)
-    let luma = across * down
-    let s = Stereo.open(Gpu.open()?, wide, tall, luma + luma / 2, kept)
+    let w = Sweep.open(Gpu.open()?, m.shots.len(), wide, tall, (across, down))
     let ply = Ply { bytes: std.bytes.Bytes.with_capacity(CHUNK * 2) }
     let file = std.sys.Fs.open(out, .Truncate)?
     defer std.sys.Fs.close_quiet(move file)
@@ -107,46 +89,30 @@ priv fn clouded(model: str, frames: str, out: str, wide: u64) needs { Library, s
     let decoder = std.sys.spawn_stdout_raw(raw(["ffmpeg", "-v", "error", "-nostdin", "-noautorotate", "-lowres", "$halvings", "-f", "concat", "-safe", "0", "-i", list.clone(),
         "-vf", "scale=$across:$down:flags=area:out_range=pc", "-f", "rawvideo", "-pix_fmt", "yuvj420p", "-fps_mode", "passthrough", "-"]), streaming())?
     defer std.sys.ReadPipeChild.abort(move decoder)
-    let size = luma + luma / 2
+    let size = across * down * 3 / 2
     let frame = std.bytes.Bytes.with_capacity(size + 131072)
     let rest = std.bytes.Bytes.new()
-    let pixels: Vec<u32> = []
-    let words: Vec<u32> = []
-    let loaded: u64 = 0
-    let slots: Vec<u64> = []
-
-    for i in 0..count + WINDOW {
-        if i < count && views[i].near > 0.0 {
-            while loaded < std.num.min(count, i + WINDOW + 1) {
-                admit(mut s, m, views, loaded, frames, mut decoder, mut rest, mut frame, size, (across, down), mut pixels, mut words, mut times)?
-                loaded += 1
-            }
-            slots.clear()
-            for j in views[i].sources { slots.push(j % kept) }
-            let prior: Option<u64> = if i > 0 && views[i - 1].near > 0.0 { .Some(i - 1) } else { .None }
-            parameters(m, views, i, prior, wide, tall, AGREE, mut words)
-            let before: Option<u64> = if prior is .Some(p) { .Some(p % kept) } else { .None }
-            s.depth(i % kept, slots.view_of(), before, words.view_of(), views[i].seeds.view_of())
+    loop {
+        let asked = std.perf.now_ns()
+        let want = w.next(m, views)
+        times.card += std.perf.now_ns() - asked
+        match want {
+            .Frame(at) => {
+                let start = std.perf.now_ns()
+                if !read_frame(mut decoder, mut rest, mut frame, size)? { fail Uncloudy { why: "ffmpeg cannot decode ${std.path.join(frames, m.shots[at].name)}" } }
+                let got = std.perf.now_ns()
+                w.admit(m, views, frame.view_of())
+                times.decoding += got - start
+                times.sending += std.perf.now_ns() - got
+            },
+            .Points => {
+                let start = std.perf.now_ns()
+                ply.add(w.card.dots.view_of())
+                if ply.bytes.len() >= CHUNK { ply.spill(file)? }
+                times.writing += std.perf.now_ns() - start
+            },
+            .Done => break,
         }
-        let fused: Option<u64> = if i >= WINDOW && i - WINDOW < count && views[i - WINDOW].near > 0.0 { .Some(i - WINDOW) } else { .None }
-        if fused is .Some(k) {
-            slots.clear()
-            for j in views[k].sources { slots.push(j % kept) }
-            parameters(m, views, k, .None, wide, tall, AGREE, mut words)
-            s.fuse(k % kept, slots.view_of(), words.view_of())
-        }
-        if loaded < std.num.min(count, i + WINDOW + 2) {
-            admit(mut s, m, views, loaded, frames, mut decoder, mut rest, mut frame, size, (across, down), mut pixels, mut words, mut times)?
-            loaded += 1
-        }
-        if fused is .None { continue }
-        let waiting = std.perf.now_ns()
-        let found = s.collect()
-        let writing = std.perf.now_ns()
-        times.fusing += writing - waiting
-        if found > 0 { ply.add(s.dots.view_of()) }
-        if ply.bytes.len() >= CHUNK { ply.spill(file)? }
-        times.writing += std.perf.now_ns() - writing
     }
 
     let closing = std.perf.now_ns()
@@ -156,27 +122,14 @@ priv fn clouded(model: str, frames: str, out: str, wide: u64) needs { Library, s
     let end = std.perf.now_ns()
     times.writing += end - closing
     let _ = print("""
-    $out: ${ply.points} points from $count views at $wide x $tall
+    $out: ${ply.points} points from ${m.shots.len()} views at $wide x $tall
 
     model and views   ${seconds(times.model)} s
-    opening the card  ${seconds(times.card)} s
     decoding          ${seconds(times.decoding)} s
     sending           ${seconds(times.sending)} s
-    on the card       ${seconds(times.fusing)} s
+    on the card       ${seconds(times.card)} s
     writing           ${seconds(times.writing)} s
     in all            ${seconds(end - start)} s
 
     """)
-}
-
-priv fn admit(mut s: Stereo, m: Recon, views: Vec<View>, at: u64, frames: str, mut decoder: std.sys.ReadPipeChild, mut rest: std.bytes.Bytes, mut frame: std.bytes.Bytes, size: u64,
-    decoded: (u64, u64), mut pixels: Vec<u32>, mut words: Vec<u32>, mut times: Times) needs { Library, std.sys.Process } fails { Uncloudy, std.sys.IoError } {
-    let start = std.perf.now_ns()
-    if !read_frame(mut decoder, mut rest, mut frame, size)? { fail Uncloudy { why: "ffmpeg cannot decode ${std.path.join(frames, m.shots[at].name)}" } }
-    let got = std.perf.now_ns()
-    pack(frame.view_of(), mut pixels)
-    lens_words(m.optics[m.shots[at].optics], views[at].lens, decoded, (s.wide, s.tall), mut words)
-    s.load(at % s.slots.len(), words.view_of(), pixels.view_of())
-    times.decoding += got - start
-    times.sending += std.perf.now_ns() - got
 }
