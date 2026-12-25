@@ -1,9 +1,7 @@
 namespace app
 
-priv const DOTS_A_STEP: u64 = 60000
 priv const CROWD: f64 = 4.0
 priv const REACH_OF_PICK: f64 = 5.0
-priv const SAMPLE: u64 = 16
 
 priv struct Swath {
     file: str,
@@ -13,13 +11,15 @@ priv struct Swath {
     bytes: Vec<u8> = [],
     sorter: Option<cloud.Sorter> = .None,
     held: cloud.Cloud,
-    sent: u64 = 0,
+    told: u64 = 0,
+    many: u64 = 0,
+    reading: bool = false,
     low: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 },
     high: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 },
     fault: str = "",
 }
 
-pub struct Scans { priv all: Vec<Swath> = [], priv numbers: u64 = 0, priv gusts: Vec<Gust> = [], pub busy: bool = false, pub hidden: bool = false, pub marks: Vec<model.V3> = [] }
+pub struct Scans { priv all: Vec<Swath> = [], priv awaited: bool = false, priv numbers: u64 = 0, priv gusts: Vec<Gust> = [], pub busy: bool = false, pub hidden: bool = false, pub thinned: bool = false, pub marks: Vec<model.V3> = [] }
 
 priv fn spun(p: model.V3, turn: f64) -> model.V3 {
     let (sin, cos) = (turn * std.f64.PI / 180.0).sin_cos()
@@ -33,7 +33,7 @@ priv fn Swath.into(c: Swath, p: model.V3) -> model.V3 { spun(p, -c.turn).along(c
 fn State.scan(mut s: State) {
     let lines = s.doc.code.clouds
     if lines.is_empty() && s.scans.all.is_empty() { return }
-    for c in s.scans.all { if !lines.any({ line => line.file == c.file }) { s.scans.gusts.push(Gust { number: c.number, from: 0, words: [], boxes: [], blocks: 0 }) } }
+    for c in s.scans.all { if !lines.any({ line => line.file == c.file }) { s.scans.gusts.push(gone(c.number)) } }
     s.scans.all.retain({ c => lines.any({ line => line.file == c.file }) })
     for line in lines {
         let at = s.scans.all.find_index({ c => c.file == line.file }) ?? s.scans.all.len()
@@ -41,70 +41,117 @@ fn State.scan(mut s: State) {
         if s.scans.all[at].turn != line.turn || s.scans.all[at].from.along(line.from, -1.0).size() > 0.0 { s.scans.marks = [] }
         s.scans.all[at].from = line.from
         s.scans.all[at].turn = line.turn
-        if s.beside.take(line.file) is .Some(bytes) { s.scans.start(at, move bytes) }
+        if s.beside.take(line.file) is .Some(bytes) { s.start(line.file, move bytes) }
     }
 }
 
-priv fn Scans.start(mut c: Scans, at: u64, move bytes: Vec<u8>) {
-    let old = c.all[at].number
-    if old != 0 { c.gusts.push(Gust { number: old, from: 0, words: [], boxes: [], blocks: 0 }) }
+pub fn State.is_cloud(s: State, file: str) -> bool { s.doc.code.clouds.any({ line => line.file == file }) }
+
+pub fn Scans.begin(mut c: Scans, file: str) -> u64 {
+    let at = c.all.find_index({ one => one.file == file }) ?? return 0
     c.numbers += 1
     c.marks = []
-    let sorter = try cloud.Sorter.new(bytes)
+    if c.all[at].number != 0 { c.gusts.push(gone(c.all[at].number)) }
     c.all[at].number = c.numbers
-    c.all[at].sent = 0
+    c.all[at].told = 0
+    c.all[at].many = 0
     c.all[at].held = cloud.Cloud.new()
+    c.all[at].sorter = .None
+    c.all[at].reading = true
+    c.all[at].fault = ""
+    c.heed()
+    c.numbers
+}
+
+priv fn Scans.heed(mut c: Scans) { c.busy = c.awaited || c.all.any({ one => one.reading || one.told < one.held.blocks.len() }) }
+
+priv fn gone(number: u64) -> Gust { Gust { number, from: 0, words: [], boxes: [], blocks: 0 } }
+
+priv fn Scans.at(c: Scans, number: u64) -> Option<u64> { c.all.find_index({ one => one.number == number }) }
+
+pub fn State.cloud_opened(mut s: State, number: u64, many: u64, grid: cloud.Grid) {
+    let at = s.scans.at(number) ?? return
+    s.scans.all[at].many = many
+    s.scans.all[at].held.words.reserve((many + many / 16 + cloud.BLOCK_POINTS) * 2)
+    let fresh = s.scans.all[at].low.along(s.scans.all[at].high, -1.0).size() == 0.0
+    s.scans.all[at].low = grid.low
+    s.scans.all[at].high = grid.high
+    if fresh && s.doc.bounds() is .None { s.fit() }
+}
+
+pub fn Scans.hear(mut c: Scans, number: u64, move piece: cloud.Cloud) {
+    let at = c.at(number) ?? return
+    c.all[at].held.join(move piece)
+}
+
+pub fn Scans.done(mut c: Scans, number: u64, why: str) {
+    let at = c.at(number) ?? return
+    c.all[at].reading = false
+    if why != "" { c.all[at].fault = "${c.all[at].file}: $why" }
+    c.heed()
+}
+
+priv fn State.start(mut s: State, file: str, move bytes: Vec<u8>) {
+    let number = s.scans.begin(file)
+    let at = s.scans.at(number) ?? return
+    let sorter = try cloud.Sorter.new(bytes)
     match move sorter {
         .Ok(made) => {
-            c.all[at].fault = ""
-            c.all[at].sorter = .Some(move made)
-            c.all[at].bytes = move bytes
-            c.busy = true
+            s.cloud_opened(number, made.head.count, made.grid)
+            s.scans.all[at].sorter = .Some(move made)
+            s.scans.all[at].bytes = move bytes
         },
-        .Err(fault) => { c.all[at].fault = "${c.all[at].file}: ${fault.text}"; c.all[at].sorter = .None },
+        .Err(fault) => s.scans.done(number, fault.text),
     }
 }
 
 fn State.scan_step(mut s: State) {
-    let at = s.scans.all.find_index({ c => c.sorter is .Some(_) }) ?? s.scans.all.len()
-    if at == s.scans.all.len() { s.scans.busy = false; return }
+    let at = s.scans.all.find_index({ c => c.sorter is .Some(_) }) ?? return
     let .Some(sorter) = std.mem.take(mut s.scans.all[at].sorter) else { return }
-    if !sorter.work(s.scans.all[at].bytes, DOTS_A_STEP) {
+    if sorter.work(s.scans.all[at].bytes) is .Some(piece) {
+        s.scans.all[at].held.join(move piece)
         s.scans.all[at].sorter = .Some(move sorter)
         return
     }
-    let made = sorter.take()
     s.scans.all[at].bytes = []
-    s.scans.gusts.push(gust_of(s.scans.all[at].number, made, 0))
-    let (low, high) = land_of(made)
-    s.scans.all[at].low = low
-    s.scans.all[at].high = high
-    s.scans.all[at].held = move made
-    if s.doc.bounds() is .None { s.fit() }
+    s.scans.done(s.scans.all[at].number, "")
 }
 
-fn land_of(c: cloud.Cloud) -> (model.V3, model.V3) {
-    let (xs, ys, zs): (Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [])
-    for b in 0..c.blocks.len() {
-        for i in 0..std.num.min(c.blocks[b].count, SAMPLE) {
-            let p = c.dot(b, i).at
-            xs.push(p.x)
-            ys.push(p.y)
-            zs.push(p.z)
+fn State.sorting(s: State) -> bool { s.scans.all.any({ c => c.sorter is .Some(_) }) }
+
+pub fn Scans.bring(mut c: Scans, wanted: Vec<Want>) {
+    c.awaited = !wanted.is_empty()
+    c.heed()
+    let from: u64 = 0
+    while from < wanted.len() {
+        let number = wanted[from].number
+        let to = from
+        while to < wanted.len() && wanted[to].number == number { to += 1 }
+        if c.at(number) is .Some(at) {
+            let words: Vec<u32> = Vec.with_capacity((to - from) * PAGE * 2)
+            for w in wanted.view_of()[from..to] {
+                let first = (w.block * cloud.BLOCK_POINTS + w.nth * PAGE) * 2
+                for word in c.all[at].held.words.view_of()[first..first + PAGE * 2] { words.push(word) }
+            }
+            c.gusts.push(Gust { number, from: 0, words: move words, boxes: [], blocks: c.all[at].held.blocks.len(), pages: wanted.slice(from, to) })
         }
+        from = to
     }
-    let (x, y, z) = (middling(mut xs), middling(mut ys), middling(mut zs))
-    (v3(x.0, y.0, z.0), v3(x.1, y.1, z.1))
 }
 
-priv fn middling(mut v: Vec<f64>) -> (f64, f64) {
-    v.sort_by({ (a: f64, b: f64) -> Ordering => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } })
-    (v[v.len() * 4 / 100], v[v.len() * 96 / 100])
+fn Scans.part(c: Scans) -> Vec<Gust> { [gone(one.number) for one in c.all if one.number != 0] }
+
+fn Scans.send(mut c: Scans) -> Vec<Gust> {
+    for one in mut c.all {
+        let many = one.held.blocks.len()
+        if one.told == many { continue }
+        let boxes: Vec<u32> = []
+        for b in one.told..many { one.held.blocks[b].words(mut boxes) }
+        c.gusts.push(Gust { number: one.number, from: one.told, words: [], boxes: move boxes, blocks: many })
+        one.told = many
+    }
+    std.mem.take(mut c.gusts)
 }
-
-fn Scans.part(c: Scans) -> Vec<Gust> { [Gust { number: one.number, from: 0, words: [], boxes: [], blocks: 0 } for one in c.all if one.number != 0] }
-
-fn Scans.send(mut c: Scans) -> Vec<Gust> { std.mem.take(mut c.gusts) }
 
 fn Scans.drifts(c: Scans) -> Vec<Drift> {
     if c.hidden { return [] }
@@ -125,7 +172,7 @@ fn Scans.bounds(c: Scans) -> Option<(model.V3, model.V3)> {
 }
 
 fn State.scan_reading(s: State) -> str {
-    for c in s.scans.all { if c.sorter is .Some(sorter) { return "Reading ${c.file}, ${(sorter.share() * 100.0).to_u64()} %" } }
+    for c in s.scans.all { if c.reading { return "Reading ${c.file}${if c.many > 0 { ", ${c.held.count * 100 / c.many} %" } else { "" }}" } }
     ""
 }
 
