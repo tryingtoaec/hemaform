@@ -57,7 +57,7 @@ Side 0 of a wall is the one on your right going from `a` to `b`, side 2 the one 
 
 The bar has four places, and Tab goes to the next one. Each shows only what it needs.
 
-- **Land** is the ground as a survey sheet: contours, slopes, profiles, areas and volumes. A file that has nothing but land opens there.
+- **Land** is the ground as a survey sheet: contours, slopes, profiles, areas and volumes. A file with land and nothing built on it opens there.
 - **Existing** is for drawing what already stands, with the cloud under the pointer. What is drawn there is written with `existing: true`.
 - **Project** is for what will be built. What exists is grey in it, and the cloud is put away.
 - **Sheets** are the drawings to print.
