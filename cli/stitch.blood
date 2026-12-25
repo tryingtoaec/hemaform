@@ -1,0 +1,483 @@
+namespace cli
+
+priv const PICTURE_PIXELS: f64 = 3.0
+priv const SHEET_POINT_PIXELS: f64 = 1.5
+priv const FLAT_FIX: f64 = 3.0
+priv const TALL_FIX: f64 = 8.0
+
+@derive(Copy)
+struct Patch { centre: model.V3, turn: [f64; 9], place: model.V3, scale: f64 }
+
+@derive(Copy)
+struct Eye { turn: [f64; 9], centre: model.V3 }
+
+struct Strip { eyes: Vec<Eye>, patch_of: Vec<u64>, patches: Vec<Patch>, sensors: bool, fixes: Vec<(u64, model.V3)> = [] }
+
+@derive(Copy)
+struct Glance { strip: u32, eye: u32, u: f64, v: f64 }
+
+@derive(Copy)
+struct Stamp { strip: u32, eye: u32, board: u32, corner: u32, u: f64, v: f64 }
+
+struct Stitch {
+    strips: Vec<Strip>,
+    points: Vec<model.V3>,
+    starts: Vec<u64>,
+    glances: Vec<Glance>,
+    boards: Vec<Tile> = [],
+    stamps: Vec<Stamp> = [],
+    focal: f64,
+    yaw: f64 = 0.0,
+    shift: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 },
+    held: Vec<Patch> = [],
+    anchor: u64 = 0,
+}
+
+struct System { wide: u64, matrix: Vec<f64>, pull: Vec<f64> }
+
+fn Patch.still(centre: model.V3) -> Patch { Patch { centre, turn: UPRIGHT, place: centre, scale: 1.0 } }
+
+fn Patch.put(p: Patch, x: model.V3) -> model.V3 { p.place.along(rotate(p.turn, x.along(p.centre, -1.0)), p.scale) }
+
+fn Patch.back(p: Patch, x: model.V3) -> model.V3 { p.centre.along(unrotate(p.turn, x.along(p.place, -1.0)), 1.0 / p.scale) }
+
+priv fn Stitch.patch_start(s: Stitch, strip: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..strip { out += s.strips[i].patches.len() }
+    out
+}
+
+priv fn Stitch.patch_count(s: Stitch) -> u64 { s.patch_start(s.strips.len()) }
+
+priv fn Stitch.wide(s: Stitch) -> u64 { s.patch_count() * 7 + s.boards.len() * 6 + 4 }
+
+fn Stitch.eye_patch(s: Stitch, strip: u64, eye: u64) -> Patch { s.strips[strip].patches[s.strips[strip].patch_of[eye]] }
+
+@derive(Copy)
+priv struct Seen { miss: model.V2, by_point: [f64; 6], by_patch: [f64; 14] }
+
+priv fn Stitch.looked(s: Stitch, strip: u64, eye: u64, x: model.V3, u: f64, v: f64, sigma: f64) -> Option<Seen> {
+    let p = s.eye_patch(strip, eye)
+    let e = s.strips[strip].eyes[eye]
+    let local = p.back(x)
+    let q = rotate(e.turn, local.along(e.centre, -1.0))
+    if q.z < 0.05 { return .None }
+    let k = s.focal / sigma
+    let (a, b) = (q.x / q.z, q.y / q.z)
+    let projection = [k / q.z, 0.0, -k * a / q.z, 0.0, k / q.z, -k * b / q.z]
+    let into = product(e.turn, flipped(p.turn))
+    let by_x = grown(into, 1.0 / p.scale)
+    let by_turn = grown(product(into, crossing_by(x.along(p.place, -1.0))), 1.0 / p.scale)
+    let by_scale = rotate(e.turn, local.along(p.centre, -1.0)).times(-1.0)
+    let out = Seen { miss: model.V2 { x: (a - u) * k, y: (b - v) * k }, by_point: [0.0; 6], by_patch: [0.0; 14] }
+    for r in 0..2u64 {
+        for c in 0..3u64 {
+            let along = projection[r * 3] * by_x[c] + projection[r * 3 + 1] * by_x[3 + c] + projection[r * 3 + 2] * by_x[6 + c]
+            out.by_point[r * 3 + c] = along
+            out.by_patch[r * 7 + c] = -along
+            out.by_patch[r * 7 + 3 + c] = projection[r * 3] * by_turn[c] + projection[r * 3 + 1] * by_turn[3 + c] + projection[r * 3 + 2] * by_turn[6 + c]
+        }
+        out.by_patch[r * 7 + 6] = projection[r * 3] * by_scale.x + projection[r * 3 + 1] * by_scale.y + projection[r * 3 + 2] * by_scale.z
+    }
+    .Some(out)
+}
+
+priv fn System.add(mut s: System, parts: [(u64, u64)], rows: [f64], stride: u64, miss: [f64], weight: f64) {
+    let columns: [u64; 32] = [0; 32]
+    let slots: [u64; 32] = [0; 32]
+    let n: u64 = 0
+    let column: u64 = 0
+    for (at, count) in parts {
+        for k in 0..count {
+            columns[n] = at + k
+            slots[n] = column + k
+            n += 1
+        }
+        column += count
+    }
+    for a in 0..n {
+        let sum: f64 = 0.0
+        for r in 0..miss.len { sum += rows[r * stride + slots[a]] * miss[r] }
+        s.pull[columns[a]] += weight * sum
+        for b in 0..n {
+            let part: f64 = 0.0
+            for r in 0..miss.len { part += rows[r * stride + slots[a]] * rows[r * stride + slots[b]] }
+            s.matrix[columns[a] * s.wide + columns[b]] += weight * part
+        }
+    }
+}
+
+priv fn robust(e2: f64, scale: f64) -> (f64, f64) {
+    let k = e2 / (scale * scale)
+    (scale * scale * (1.0 + k).ln(), 1.0 / (1.0 + k))
+}
+
+priv fn Stitch.reach_of(s: Stitch, strip: u64) -> f64 { if s.strips[strip].sensors { 0.02 } else { 0.03 } }
+
+priv fn Stitch.lean_of(s: Stitch, strip: u64) -> f64 {
+    if s.strips[strip].sensors { 0.002 } else if s.strips.any({ other => other.sensors }) { 0.05 } else { 0.012 }
+}
+
+priv fn Stitch.growth_of(s: Stitch, strip: u64) -> f64 { if s.strips[strip].sensors { 0.06 } else { 0.04 } }
+
+priv fn anchors(s: Strip, k: u64) -> [model.V3; 4] {
+    let last: u64 = 0
+    for i in 0..s.eyes.len() { if s.patch_of[i] == k { last = i } }
+    let b = s.eyes[last].centre
+    [b, b.along(model.V3 { x: 2.0, y: 0.0, z: 0.0 }, 1.0), b.along(model.V3 { x: 0.0, y: 2.0, z: 0.0 }, 1.0), b.along(model.V3 { x: 0.0, y: 0.0, z: 2.0 }, 1.0)]
+}
+
+priv fn Stitch.fix_miss(s: Stitch, strip: u64, eye: u64, at: model.V3) -> model.V3 {
+    let here = s.eye_patch(strip, eye).put(s.strips[strip].eyes[eye].centre)
+    let (sine, cosine) = s.yaw.sin_cos()
+    let wanted = model.V3 { x: cosine * at.x - sine * at.y, y: sine * at.x + cosine * at.y, z: at.z }.along(s.shift, 1.0)
+    let d = here.along(wanted, -1.0)
+    model.V3 { x: d.x / FLAT_FIX, y: d.y / FLAT_FIX, z: d.z / TALL_FIX }
+}
+
+fn Stitch.cost(s: Stitch, wide: f64) -> f64 {
+    let sum: f64 = 0.0
+    for j in 0..s.points.len() {
+        for i in s.starts[j]..s.starts[j + 1] {
+            let g = s.glances[i]
+            let seen = s.looked(g.strip.to_u64(), g.eye.to_u64(), s.points[j], g.u, g.v, PICTURE_PIXELS)
+            let e2 = if seen is .Some(q) { q.miss.dot(q.miss) } else { 1.0e6 }
+            sum += robust(e2, wide / PICTURE_PIXELS).0
+        }
+    }
+    for m in s.stamps {
+        let t = s.boards[m.board.to_u64()]
+        let x = t.centre.along(rotate(t.turn, corner_of(m.corner.to_u64())), 1.0)
+        let seen = s.looked(m.strip.to_u64(), m.eye.to_u64(), x, m.u, m.v, SHEET_POINT_PIXELS)
+        let e2 = if seen is .Some(q) { q.miss.dot(q.miss) } else { 1.0e6 }
+        sum += robust(e2, 2.0 * wide / PICTURE_PIXELS).0
+    }
+    let first: u64 = 0
+    for i in 0..s.strips.len() {
+        let strip = s.strips[i]
+        let reach = s.reach_of(i)
+        let lean = s.lean_of(i)
+        for k in 0..strip.patches.len() {
+            let p = strip.patches[k]
+            let up = rotate(p.turn, model.V3 { x: 0.0, y: 0.0, z: 1.0 })
+            sum += (up.x * up.x + up.y * up.y) / (lean * lean)
+            let grew = p.scale.ln() / s.growth_of(i)
+            sum += grew * grew
+            if k + 1 < strip.patches.len() {
+                for a in anchors(strip, k) {
+                    let d = p.put(a).along(strip.patches[k + 1].put(a), -1.0).times(1.0 / reach)
+                    sum += d.dot(d)
+                }
+            }
+        }
+        for (eye, at) in strip.fixes {
+            let m = s.fix_miss(i, eye, at)
+            sum += 4.0 * (1.0 + m.dot(m) / 4.0).ln()
+        }
+        first += strip.patches.len()
+    }
+    let a = s.strips[s.anchor].patches[0]
+    let b = s.held[0]
+    let moved = a.place.along(b.place, -1.0).times(1000.0)
+    let turned = turn_in(product(a.turn, flipped(b.turn))).z * 1000.0
+    sum + moved.dot(moved) + turned * turned
+}
+
+priv fn Stitch.gather(s: Stitch, wide: f64, damp: f64, mut system: System, mut inverses: Vec<[f64; 9]>, mut pulls: Vec<model.V3>, mut crosses: Vec<Vec<(u64, [f64; 21])>>) {
+    let n = system.wide
+    for i in 0..n * n { system.matrix[i] = 0.0 }
+    for i in 0..n { system.pull[i] = 0.0 }
+    inverses.clear()
+    pulls.clear()
+    crosses.clear()
+    let patches = s.patch_count()
+    let starts = [s.patch_start(i) for i in 0..s.strips.len()]
+    for j in 0..s.points.len() {
+        let v = [0.0f64; 9]
+        let g = model.V3 { x: 0.0, y: 0.0, z: 0.0 }
+        let linked: Vec<(u64, [f64; 21])> = []
+        for i in s.starts[j]..s.starts[j + 1] {
+            let o = s.glances[i]
+            let strip = o.strip.to_u64()
+            let .Some(q) = s.looked(strip, o.eye.to_u64(), s.points[j], o.u, o.v, PICTURE_PIXELS) else { continue }
+            let w = robust(q.miss.dot(q.miss), wide / PICTURE_PIXELS).1
+            let node = starts[strip] + s.strips[strip].patch_of[o.eye.to_u64()]
+            for r in 0..3u64 { for c in 0..3u64 { v[r * 3 + c] += w * (q.by_point[r] * q.by_point[c] + q.by_point[3 + r] * q.by_point[3 + c]) } }
+            g = g.along(model.V3 { x: q.by_point[0], y: q.by_point[1], z: q.by_point[2] }, w * q.miss.x).along(model.V3 { x: q.by_point[3], y: q.by_point[4], z: q.by_point[5] }, w * q.miss.y)
+            system.add([(node * 7, 7u64)], q.by_patch, 7, [q.miss.x, q.miss.y], w)
+            let cross: [f64; 21] = [0.0; 21]
+            for r in 0..3u64 { for c in 0..7u64 { cross[r * 7 + c] = w * (q.by_point[r] * q.by_patch[c] + q.by_point[3 + r] * q.by_patch[7 + c]) } }
+            let at: u64 = 0
+            while at < linked.len() && linked[at].0 != node { at += 1 }
+            if at == linked.len() { linked.push((node, cross)) } else {
+                let have = linked[at].1
+                for k in 0..21u64 { have[k] += cross[k] }
+                linked[at] = (node, have)
+            }
+        }
+        for r in 0..3u64 { v[r * 4] += damp * v[r * 4] + 1e-6 }
+        let inverse = invert3(v) ?? [0.0; 9]
+        for a in 0..linked.len() {
+            let (p, left) = linked[a]
+            let half: [f64; 21] = [0.0; 21]
+            for r in 0..3u64 { for c in 0..7u64 { half[r * 7 + c] = inverse[r * 3] * left[c] + inverse[r * 3 + 1] * left[7 + c] + inverse[r * 3 + 2] * left[14 + c] } }
+            let carried = rotate(inverse, g)
+            for c in 0..7u64 { system.pull[p * 7 + c] -= left[c] * carried.x + left[7 + c] * carried.y + left[14 + c] * carried.z }
+            for b in 0..linked.len() {
+                let (q, right) = linked[b]
+                for c in 0..7u64 {
+                    for d in 0..7u64 { system.matrix[(q * 7 + d) * n + p * 7 + c] -= right[d] * half[c] + right[7 + d] * half[7 + c] + right[14 + d] * half[14 + c] }
+                }
+            }
+        }
+        inverses.push(inverse)
+        pulls.push(g)
+        crosses.push(move linked)
+    }
+
+    let boards = patches * 7
+    for m in s.stamps {
+        let t = s.boards[m.board.to_u64()]
+        let arm = rotate(t.turn, corner_of(m.corner.to_u64()))
+        let strip = m.strip.to_u64()
+        let .Some(q) = s.looked(strip, m.eye.to_u64(), t.centre.along(arm, 1.0), m.u, m.v, SHEET_POINT_PIXELS) else { continue }
+        let w = robust(q.miss.dot(q.miss), 2.0 * wide / PICTURE_PIXELS).1
+        let node = starts[strip] + s.strips[strip].patch_of[m.eye.to_u64()]
+        let rows: [f64; 26] = [0.0; 26]
+        let spun = crossing_by(arm)
+        for r in 0..2u64 {
+            for c in 0..7u64 { rows[r * 13 + c] = q.by_patch[r * 7 + c] }
+            for c in 0..3u64 {
+                rows[r * 13 + 7 + c] = q.by_point[r * 3 + c]
+                rows[r * 13 + 10 + c] = -(q.by_point[r * 3] * spun[c] + q.by_point[r * 3 + 1] * spun[3 + c] + q.by_point[r * 3 + 2] * spun[6 + c])
+            }
+        }
+        system.add([(node * 7, 7u64), (boards + m.board.to_u64() * 6, 6u64)], rows, 13, [q.miss.x, q.miss.y], w)
+    }
+
+    let compass = boards + s.boards.len() * 6
+    for i in 0..s.strips.len() {
+        let strip = s.strips[i]
+        let reach = 1.0 / s.reach_of(i)
+        let lean = 1.0 / s.lean_of(i)
+        for k in 0..strip.patches.len() {
+            let p = strip.patches[k]
+            let at = (starts[i] + k) * 7
+            let up = rotate(p.turn, model.V3 { x: 0.0, y: 0.0, z: 1.0 })
+            let by = crossing_by(up)
+            let rows: [f64; 14] = [0.0; 14]
+            for c in 0..3u64 {
+                rows[3 + c] = -by[c] * lean
+                rows[10 + c] = -by[3 + c] * lean
+            }
+            system.add([(at, 7u64)], rows, 7, [up.x * lean, up.y * lean], 1.0)
+            let stiff = 1.0 / s.growth_of(i)
+            let grew: [f64; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, stiff]
+            system.add([(at, 7u64)], grew, 7, [p.scale.ln() * stiff], 1.0)
+            if k + 1 == strip.patches.len() { continue }
+            let next = strip.patches[k + 1]
+            for a in anchors(strip, k) {
+                let d = p.put(a).along(next.put(a), -1.0).times(reach)
+                let one = rotate(p.turn, a.along(p.centre, -1.0)).times(p.scale)
+                let two = rotate(next.turn, a.along(next.centre, -1.0)).times(next.scale)
+                let (s1, s2) = (crossing_by(one), crossing_by(two))
+                let joined: [f64; 42] = [0.0; 42]
+                let (v1, v2) = ([one.x, one.y, one.z], [two.x, two.y, two.z])
+                for r in 0..3u64 {
+                    joined[r * 14 + r] = reach
+                    joined[r * 14 + 7 + r] = -reach
+                    for c in 0..3u64 {
+                        joined[r * 14 + 3 + c] = -s1[r * 3 + c] * reach
+                        joined[r * 14 + 10 + c] = s2[r * 3 + c] * reach
+                    }
+                    joined[r * 14 + 6] = v1[r] * reach
+                    joined[r * 14 + 13] = -v2[r] * reach
+                }
+                system.add([(at, 7u64), (at + 7, 7u64)], joined, 14, [d.x, d.y, d.z], 1.0)
+            }
+        }
+        for (eye, fix) in strip.fixes {
+            let m = s.fix_miss(i, eye, fix)
+            let k = strip.patch_of[eye]
+            let p = strip.patches[k]
+            let one = rotate(p.turn, strip.eyes[eye].centre.along(p.centre, -1.0)).times(p.scale)
+            let spun = crossing_by(one)
+            let (sine, cosine) = s.yaw.sin_cos()
+            let turning = [-sine * fix.x - cosine * fix.y, cosine * fix.x - sine * fix.y, 0.0]
+            let v1 = [one.x, one.y, one.z]
+            let over = [1.0 / FLAT_FIX, 1.0 / FLAT_FIX, 1.0 / TALL_FIX]
+            let rows: [f64; 33] = [0.0; 33]
+            for r in 0..3u64 {
+                rows[r * 11 + r] = over[r]
+                for c in 0..3u64 { rows[r * 11 + 3 + c] = -spun[r * 3 + c] * over[r] }
+                rows[r * 11 + 6] = v1[r] * over[r]
+                rows[r * 11 + 7] = -turning[r] * over[r]
+                rows[r * 11 + 8 + r] = -over[r]
+            }
+            system.add([((starts[i] + k) * 7, 7u64), (compass, 4u64)], rows, 11, [m.x, m.y, m.z], 1.0 / (1.0 + m.dot(m) / 4.0))
+        }
+    }
+
+    let a = s.strips[s.anchor].patches[0]
+    let b = s.held[0]
+    let moved = a.place.along(b.place, -1.0)
+    let turned = turn_in(product(a.turn, flipped(b.turn))).z
+    let at = starts[s.anchor] * 7
+    for (c, miss) in [(0u64, moved.x), (1u64, moved.y), (2u64, moved.z), (5u64, turned)] {
+        system.matrix[(at + c) * n + at + c] += 1.0e6
+        system.pull[at + c] += 1.0e6 * miss
+    }
+    for c in 0..n { system.matrix[c * n + c] += damp * system.matrix[c * n + c] + 1e-9 }
+}
+
+priv fn cholesky(mut a: Vec<f64>, mut b: Vec<f64>) -> bool {
+    let n = b.len()
+    for i in 0..n {
+        for j in 0..=i {
+            let sum = a[i * n + j]
+            let left = a.view_of()[i * n..i * n + j]
+            let right = a.view_of()[j * n..j * n + j]
+            for k in 0..j { sum -= left[k] * right[k] }
+            if i == j {
+                if !(sum > 0.0) { return false }
+                a[i * n + i] = sum.sqrt()
+            } else { a[i * n + j] = sum / a[j * n + j] }
+        }
+    }
+    for i in 0..n {
+        for k in 0..i { b[i] -= a[i * n + k] * b[k] }
+        b[i] /= a[i * n + i]
+    }
+    for back in 0..n {
+        let i = n - 1 - back
+        for k in i + 1..n { b[i] -= a[k * n + i] * b[k] }
+        b[i] /= a[i * n + i]
+    }
+    true
+}
+
+priv fn Stitch.moved(s: Stitch, x: [f64], inverses: Vec<[f64; 9]>, pulls: Vec<model.V3>, crosses: Vec<Vec<(u64, [f64; 21])>>) -> (Vec<Vec<Patch>>, Vec<Tile>, Vec<model.V3>, f64, model.V3) {
+    let out: Vec<Vec<Patch>> = []
+    let at: u64 = 0
+    for strip in s.strips {
+        let patches: Vec<Patch> = []
+        for p in strip.patches {
+            let place = p.place.along(model.V3 { x: x[at], y: x[at + 1], z: x[at + 2] }, -1.0)
+            let turn = squared_up(product(spin_of(model.V3 { x: -x[at + 3], y: -x[at + 4], z: -x[at + 5] }), p.turn))
+            patches.push(Patch { centre: p.centre, turn, place, scale: p.scale * std.f64.exp(-x[at + 6]) })
+            at += 7
+        }
+        out.push(move patches)
+    }
+    let boards: Vec<Tile> = []
+    for t in s.boards {
+        let centre = t.centre.along(model.V3 { x: x[at], y: x[at + 1], z: x[at + 2] }, -1.0)
+        boards.push(Tile { turn: squared_up(product(spin_of(model.V3 { x: -x[at + 3], y: -x[at + 4], z: -x[at + 5] }), t.turn)), centre })
+        at += 6
+    }
+    let points: Vec<model.V3> = Vec.with_capacity(s.points.len())
+    for j in 0..s.points.len() {
+        let g = pulls[j]
+        for (node, cross) in crosses[j] {
+            for c in 0..7u64 { g = g.along(model.V3 { x: cross[c], y: cross[7 + c], z: cross[14 + c] }, -x[node * 7 + c]) }
+        }
+        points.push(s.points[j].along(rotate(inverses[j], g), -1.0))
+    }
+    (move out, move boards, move points, s.yaw - x[at], s.shift.along(model.V3 { x: x[at + 1], y: x[at + 2], z: x[at + 3] }, -1.0))
+}
+
+fn Stitch.settle(mut s: Stitch, wide: f64, turns: u64) {
+    let n = s.wide()
+    let system = System { wide: n, matrix: Vec.filled(n * n, 0.0f64), pull: Vec.filled(n, 0.0f64) }
+    let inverses: Vec<[f64; 9]> = []
+    let pulls: Vec<model.V3> = []
+    let crosses: Vec<Vec<(u64, [f64; 21])>> = []
+    let damp = 1e-4
+    let held = s.cost(wide)
+    let taken: u64 = 0
+    for _ in 0..3 * turns {
+        if taken == turns || damp > 1000000.0f64 { break }
+        s.gather(wide, damp, mut system, mut inverses, mut pulls, mut crosses)
+        let factor = system.matrix.clone()
+        let x = system.pull.clone()
+        if !cholesky(mut factor, mut x) { damp *= 10.0; continue }
+        let (patches, boards, points, yaw, shift) = s.moved(x.view_of(), inverses, pulls, crosses)
+        let before_patches = [strip.patches.clone() for strip in s.strips]
+        let before_boards = s.boards.clone()
+        let before_points = s.points.clone()
+        let (before_yaw, before_shift) = (s.yaw, s.shift)
+        for i in 0..s.strips.len() { s.strips[i].patches = patches[i].clone() }
+        s.boards = move boards
+        s.points = move points
+        s.yaw = yaw
+        s.shift = shift
+        let got = s.cost(wide)
+        if got < held {
+            let small = held - got < 1e-6 * held
+            held = got
+            damp = std.f64.max(damp * 0.2, 1e-7)
+            taken += 1
+            if small { break }
+        } else {
+            for i in 0..s.strips.len() { s.strips[i].patches = before_patches[i].clone() }
+            s.boards = move before_boards
+            s.points = move before_points
+            s.yaw = before_yaw
+            s.shift = before_shift
+            damp *= 10.0
+        }
+    }
+}
+
+fn Stitch.ray(s: Stitch, strip: u64, eye: u64, u: f64, v: f64) -> (model.V3, model.V3) {
+    let p = s.eye_patch(strip, eye)
+    let e = s.strips[strip].eyes[eye]
+    let way = rotate(p.turn, unrotate(e.turn, model.V3 { x: u, y: v, z: 1.0 })).unit()
+    (p.put(e.centre), way)
+}
+
+fn crossed(rays: [(model.V3, model.V3)]) -> Option<model.V3> {
+    let h = [0.0f64; 9]
+    let g = model.V3 { x: 0.0, y: 0.0, z: 0.0 }
+    for (from, d) in rays {
+        let m = [1.0 - d.x * d.x, -d.x * d.y, -d.x * d.z, -d.y * d.x, 1.0 - d.y * d.y, -d.y * d.z, -d.z * d.x, -d.z * d.y, 1.0 - d.z * d.z]
+        h = added(h, m, 1.0)
+        g = g.along(rotate(m, from), 1.0)
+    }
+    let .Some(inverse) = invert3(h) else { return .None }
+    .Some(rotate(inverse, g))
+}
+
+fn Stitch.miss_of(s: Stitch, i: u64, x: model.V3) -> f64 {
+    let g = s.glances[i]
+    if s.looked(g.strip.to_u64(), g.eye.to_u64(), x, g.u, g.v, 1.0) is .Some(q) { q.miss.dot(q.miss).sqrt() } else { 1.0e9 }
+}
+
+fn Stitch.raise(mut s: Stitch) {
+    s.points.clear()
+    for j in 0..s.starts.len() - 1 {
+        let rays = [s.ray(g.strip.to_u64(), g.eye.to_u64(), g.u, g.v) for g in s.glances.view_of()[s.starts[j]..s.starts[j + 1]]]
+        let best = crossed(rays.view_of()) ?? model.V3 { x: 0.0, y: 0.0, z: 0.0 }
+        let most: u64 = 0
+        let least = 1.0e18
+        for a in 0..rays.len() {
+            for b in a + 1..rays.len() {
+                let .Some(x) = crossed([rays[a], rays[b]]) else { continue }
+                let count: u64 = 0
+                let sum: f64 = 0.0
+                for i in s.starts[j]..s.starts[j + 1] {
+                    let e = s.miss_of(i, x)
+                    if e < 40.0 { count += 1 }
+                    sum += std.f64.min(e, 40.0)
+                }
+                if count > most || count == most && sum < least {
+                    most = count
+                    least = sum
+                    best = x
+                }
+            }
+            if a > 6 { break }
+        }
+        s.points.push(best)
+    }
+}

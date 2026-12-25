@@ -503,6 +503,25 @@ A model from pictures alone bends: its scale wanders as the walk goes on, and no
 
 Begin a video by turning the phone every way, keep walking, and pass the first sheets again at the end. Turning on the spot gives no scale. Without `RECORDING` only the sheets give metres: the scale is good near them and less so than it claims in between, and `hema sheets` still has to say what is up.
 
+## One map from many takes
+
+A plot filmed in several walks, on different days, becomes one map that grows take by take:
+
+```
+hema poses monday.mp4 monday
+hema metres monday/models/0 monday/frames monday/metres monday/recording
+hema join field monday
+hema join field friday
+```
+
+A take is a folder with the `frames` of `hema poses` and the binary model of `hema metres` in `metres`. With a recording, put it or a link to it in `recording`: its GPS says roughly where the take was and its date. Without sensors run `hema sheets` on `metres` first, which gives it an up. A `date.txt` with one line dates a take that has no GPS.
+
+Each new take is matched against the pictures of the takes already in the map with ALIKED and LightGlue through COLMAP, found where they overlap, and set down by the points both saw: ground, walls and objects. Then every take is adjusted together in pieces of a few metres, each kept level and continuous with its neighbours, to take out the drift of each walk. Printed sheets hold the scale. A sheet found in the same place in two takes is shared; one that moved is another sheet, and `hema join` says by how far. Nothing already solved is solved again.
+
+A take that does not fit is refused with its numbers and the map stays as it was: it needs 100 sightings of points also seen by the map, 30 points that each side places on its own, and a median gap between those placements under 15 cm. Joining a take with the same folder name replaces it, and `hema unjoin MAP NAME` takes it out. `join` needs `HEMA_COLMAP` and `HEMA_MODELS` as `hema poses` does.
+
+In `MAP`, each take keeps its own folder with its date and a `model` in the coordinates of the map, which `hema cloud MAP/NAME/model MAP/NAME/frames NAME.ply` turns into a cloud that lies on the others. Coordinates are those of the first take with sensors: metres, z up.
+
 ## Parts
 
 - `model` holds the pieces, the elements and one way to change them, an `Edit`. Drawing, typing, code, undo and files all go through it. `model/dxf` reads drawings, and `model/cloud` point clouds and the progress of a run.
