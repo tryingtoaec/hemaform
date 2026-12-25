@@ -1,0 +1,384 @@
+namespace camera
+
+priv const SECOND: u64 = 1000000000
+priv const BEAT: u64 = 100000000
+priv const HOLD: u64 = 600000000
+priv const BUZZ_EVERY: u64 = 4000000000
+priv const SEND_EVERY: u64 = 20000000000
+priv const BUZZ_MS: u64 = 80
+priv const RATE: u64 = 6250000
+priv const DONE_SHOWN: u64 = 2000000000
+priv const SAME_WAY: f64 = 15.0
+priv const TRUSTED_FIX: f32 = 8.0
+priv const FIX_AGE: u64 = 3000000000
+priv const BACK_AFTER: u64 = 30
+priv const STIR_FOR: u64 = 20000000000
+priv const SAID_FOR: u64 = 2500000000
+
+struct Running {
+    surface: ui.android.Surface<Msg>
+    screen: Screen
+    board: Board
+    activity: Activity
+    manager: u64
+    thermometer: Thermometer
+    rig: Option<Rig> = .None
+    recording: Option<Recording> = .None
+    sensors: u64 = 0
+    watching: bool = false
+    asked_permissions: bool = false
+    power: Power = Power {}
+    free: u64 = 0
+    heat: u64 = 0
+    speed: f64 = 0.0
+    start_way: f64 = 0.0
+    stirred_at: u64 = 0
+    said_at: u64 = 0
+    pending: Notice = Notice {}
+    pending_at: u64 = 0
+    buzzed_at: u64 = 0
+    sender: u64 = 0
+    halted: bool = false
+    counted: bool = true
+    send_at: u64 = 0
+    beat_at: u64 = 0
+    slow_at: u64 = 0
+    retry_at: u64 = 0
+    shown: str = ""
+}
+
+priv fn way(r: Running) -> f64 needs { std.Unsafe } { take.heading(r.board.real(ROTATION_X), r.board.real(ROTATION_Y), r.board.real(ROTATION_Z), r.board.real(ROTATION_W)) }
+
+priv fn stop_recording(mut r: Running, why: str) needs { Droid, std.Unsafe } {
+    if r.recording is .None || r.rig is .None { return }
+    let c = std.mem.take(mut r.recording) ?? return
+    let rig = std.mem.take(mut r.rig) ?? return
+    let seconds = (now_ns(MONOTONIC) - c.started_ns) / SECOND
+    rig.finish(move c, r.board)
+    r.rig = .Some(move rig)
+    r.screen.recording = false
+    r.screen.stirring = .None
+    r.screen.note = if why == "" { "✓ TOMA GUARDADA · ${two(seconds / 60)}:${two(seconds % 60)}" } else { why.clone() }
+    r.said_at = if why == "" { now_ns(MONOTONIC) } else { 0 }
+    r.send_at = 0
+}
+
+priv fn start_recording(mut r: Running) needs { Droid, Hooks, std.sys.Fs, std.sys.Clock, std.Unsafe } {
+    if r.recording is .Some(_) { return }
+    if take.seconds_left(free_bytes(r.activity.external()), RATE) == 0 { return }
+    r.board.write(SEND_STOP, 1)
+    let rig = std.mem.take(mut r.rig) ?? return
+    r.recording = rig.record(r.activity, r.board, r.screen.zone)
+    r.rig = .Some(move rig)
+    r.screen.recording = r.recording is .Some(_)
+    r.screen.note = if r.screen.recording { "" } else { "No se pudo empezar a grabar." }
+    r.start_way = way(r)
+    r.stirred_at = 0
+}
+
+priv fn close_camera(mut r: Running, why: str) needs { Droid, Calls, std.Unsafe } {
+    stop_recording(mut r, why)
+    if std.mem.take(mut r.rig) is .Some(rig) { rig.close(r.activity) }
+    r.screen.ready = false
+}
+
+fn pause(mut r: Running) needs { Droid, Calls, std.Unsafe } {
+    close_camera(mut r, "Se guardó la toma al salir de la cámara.")
+    stop_sensors(r.board, r.sensors)
+    r.sensors = 0
+    if r.watching { r.activity.unwatch_location(); r.watching = false }
+}
+
+priv fn conditions(r: Running) -> take.Conditions needs { std.Unsafe } {
+    take.Conditions {
+        turn: r.board.real(TURN_BITS), exposure_ns: r.board.read(EXPOSURE_NS),
+        focal_px: if r.rig is .Some(rig) { rig.video_focal_px() } else { 0.0 }, dark: if r.rig is .Some(rig) { rig.settings.exposure.dark } else { false },
+        free: r.free, bytes_per_second: RATE, battery: r.power.percent, charging: r.power.charging, heat: r.heat, speed: r.speed,
+    }
+}
+
+priv fn spoken(r: Running, w: take.Warning) -> Notice {
+    match w {
+        .Hot => Notice { text: "TELÉFONO CALIENTE", tone: .Grave },
+        .NoSpace => Notice { text: "SIN ESPACIO", tone: .Grave },
+        .LowBattery => Notice { text: "BATERÍA ${r.power.percent} %", tone: .Grave },
+        .Turning => Notice { text: "GIRA MÁS DESPACIO", tone: .Warn },
+        .Walking => Notice { text: "CAMINA MÁS DESPACIO", tone: .Warn },
+        .Dark => Notice { text: "MUY OSCURO", tone: .Warn },
+        .LittleSpace => Notice { text: "QUEDA POCO ESPACIO", tone: .Warn },
+    }
+}
+
+priv fn wanted(r: Running) -> Notice needs { std.Unsafe } {
+    let found = take.warnings(conditions(r))
+    for w in found { if spoken(r, w).tone == .Grave { return spoken(r, w) } }
+    if r.screen.stirring is .Some(done) { return Notice { text: if done >= 1.0 { "✓ LISTO, CAMINA" } else { "GIRA EL TELÉFONO A TODOS LADOS" } } }
+    if !r.screen.recording && r.screen.note != "" { return Notice { text: r.screen.note.clone() } }
+    if !found.is_empty() { return spoken(r, found[0]) }
+    Notice {}
+}
+
+priv fn speak(mut r: Running, now: u64) needs { Calls, Droid, std.Unsafe } {
+    let next = wanted(r)
+    if next.text != r.pending.text {
+        r.pending = move next
+        r.pending_at = now
+    }
+    if r.said_at == 0 && now - r.pending_at < HOLD || r.pending.text == r.screen.notice.text { return }
+    r.screen.notice = Notice { text: r.pending.text.clone(), tone: r.pending.tone }
+    if r.pending.tone == .Hint || !r.screen.recording || now - r.buzzed_at < BUZZ_EVERY { return }
+    r.buzzed_at = now
+    if r.recording is .Some(c) { c.note("vibration", BUZZ_MS) }
+    r.activity.buzz(BUZZ_MS)
+}
+
+priv fn stir(mut r: Running, now: u64) needs { Droid, std.Unsafe } {
+    let late = if r.recording is .Some(c) { r.stirred_at == 0 && now_ns(MONOTONIC) - c.started_ns > STIR_FOR } else { true }
+    if late || r.stirred_at != 0 && now - r.stirred_at > DONE_SHOWN { r.screen.stirring = .None; return }
+    let done = r.board.real(STIRRED)
+    if done >= 1.0 && r.stirred_at == 0 { r.stirred_at = now }
+    r.screen.stirring = .Some(if r.stirred_at != 0 { 1.0 } else { done })
+}
+
+priv fn start_words(off: f64) -> str {
+    let degrees = std.f64.abs(off).round().to_u64()
+    if off > SAME_WAY { "$degrees° →" } else if off < 0.0 - SAME_WAY { "← $degrees°" } else { "✓ de frente" }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn look_around(mut r: Running, now: u64) needs { Droid, Calls, std.Unsafe } {
+    r.screen.ready = r.rig is .Some(_)
+    let t = take.tilt(r.board.real(GRAVITY_X), r.board.real(GRAVITY_Y), r.board.real(GRAVITY_Z))
+    let c = conditions(r)
+    let wide = picture(r.screen.width, r.screen.height).w
+    let focal = if r.rig is .Some(rig) { (rig.video_focal_px() / std.f64.max(rig.eye.video.width.to_f64(), 1.0)).to_f32() * wide } else { 0.0 }
+    r.screen.aim = Aim { down: t.down, roll: t.roll, focal, good: take.well_aimed(t.down) }
+    r.screen.cue = if r.screen.recording { take.cue(take.blur_px(c.turn, c.exposure_ns, c.focal_px)) } else { .Calm }
+    let minutes = take.seconds_left(r.free, RATE) / 60
+    r.screen.battery = if r.power.percent <= 30 { "batería ${r.power.percent}%" } else { "" }
+    r.screen.left = "quedan $minutes min"
+    if r.recording is .Some(running) {
+        let seconds = (now_ns(MONOTONIC) - running.started_ns) / SECOND
+        r.screen.clock = "${two(seconds / 60)}:${two(seconds % 60)}"
+        let off = take.turn_to(way(r), r.start_way)
+        r.screen.start = if seconds < BACK_AFTER { "" } else { start_words(off) }
+    }
+    if r.said_at != 0 && now_ns(MONOTONIC) - r.said_at > SAID_FOR { r.said_at = 0; r.screen.note = "" }
+    stir(mut r, now)
+    speak(mut r, now)
+}
+
+priv fn frame_tick(mut r: Running) needs { Droid, Calls, std.Unsafe } {
+    let window = if r.screen.page == .Record { r.board.read(WINDOW) } else { 0 }
+    let rig = std.mem.take(mut r.rig) ?? return
+    if window == 0 {
+        rig.preview.hide(r.activity)
+        let _ = rig.preview.drain()
+    } else {
+        let scale = Droid.window_width(window).to_f32() / std.f32.max(r.screen.width, 1.0)
+        let frame = picture(r.screen.width, r.screen.height)
+        rig.preview.show(r.activity, window, frame.x * scale, frame.y * scale, frame.w * scale, frame.h * scale)
+    }
+    rig.meter(now_ns(MONOTONIC))
+    r.rig = .Some(move rig)
+}
+
+priv fn sending(r: Running) -> bool needs { std.Unsafe } { r.board.read(SEND_STATE) == SENDING }
+
+priv fn dispatch(mut r: Running, move parcels: Vec<Parcel>, id: str) -> bool needs { Droid, Hooks, std.sys.Fs, std.Unsafe } {
+    if sending(r) || r.screen.recording { return false }
+    let bridge = kept_address(r.activity) ?? return false
+    if r.sender != 0 { let _ = Droid.join(r.sender, 0) }
+    r.sender = start_errand(Errand { bridge, parcels, board: r.board })
+    r.screen.going = id.clone()
+    r.counted = false
+    true
+}
+
+priv fn send_waiting(mut r: Running, now: u64) needs { Droid, Hooks, std.sys.Fs, std.Unsafe } {
+    if r.halted || r.screen.recording || sending(r) || now < r.send_at { return }
+    r.send_at = now + SEND_EVERY
+    refresh_takes(mut r)
+    for i in 0..r.screen.takes.len() {
+        let id = r.screen.takes[r.screen.takes.len() - 1 - i].id.clone()
+        if r.screen.takes[r.screen.takes.len() - 1 - i].sent { continue }
+        let _ = dispatch(mut r, parcels(std.path.join(takes_folder(r.activity), id), id), id)
+        return
+    }
+}
+
+priv fn follow_sending(mut r: Running) needs { std.sys.Fs, std.Unsafe } {
+    let state = r.board.read(SEND_STATE)
+    let size = r.board.read(SEND_SIZE)
+    r.screen.sending = state == SENDING
+    r.screen.part = if size == 0 { 0 } else { r.board.read(SENT_BYTES) * 100 / size }
+    if state != SENDING && !r.counted {
+        r.counted = true
+        refresh_takes(mut r)
+        if state == ALL_SENT { r.send_at = 0 }
+    }
+    let waiting = r.screen.takes.filter({ t => !t.sent }).len()
+    r.screen.status = if r.screen.address == "" { "Sin PC. Toca PC para conectarla." }
+        else if r.screen.sending { "Enviando a la PC" }
+        else if waiting == 0 { if r.screen.takes.is_empty() { "" } else { "Todo está en la PC." } }
+        else if r.halted { "Envío detenido." }
+        else if state == FULL { "No cabe en el disco de la PC." }
+        else if state == REFUSED { "La PC no aceptó el archivo." }
+        else { "La PC no contesta. Se enviarán solas cuando aparezca." }
+}
+
+priv fn save_address(mut r: Running, text: str) needs { std.sys.Fs, std.Unsafe } {
+    if keep_address(r.activity, text) is .Some(bridge) {
+        r.screen.address = bridge.address()
+        r.screen.typed = bridge.address()
+        r.screen.note = "Guardada. Las tomas van a esta PC."
+        r.halted = false
+        r.send_at = 0
+    } else {
+        r.screen.note = "No es una dirección de la PC. Es como http://192.168.1.5:4097/clave/"
+    }
+}
+
+fn refresh_takes(mut r: Running) needs { std.sys.Fs, std.Unsafe } { r.screen.takes = list_takes(takes_folder(r.activity)) }
+
+priv fn release(mut r: Running, i: u64) needs { std.sys.Fs, std.Unsafe } {
+    if i >= r.screen.takes.len() || !r.screen.takes[i].sent { return }
+    if r.screen.doubt != .Some(i) { r.screen.doubt = .Some(i); return }
+    r.screen.doubt = .None
+    std.sys.Fs.remove_tree(std.path.join(takes_folder(r.activity), r.screen.takes[i].id)) catch { std.sys.IoError { .. } => r.screen.note = "No se pudo borrar." }
+    refresh_takes(mut r)
+}
+
+priv fn send_report(mut r: Running) needs { Droid, Hooks, Calls, std.sys.Fs, std.sys.Clock, std.Unsafe } {
+    if sending(r) { r.screen.note = "Espera a que termine el envío."; return }
+    let path = std.path.join(r.activity.internal(), "report.txt")
+    std.sys.write_text(path, std.text.join(report(r.activity, r.manager), "\n")) catch { std.sys.IoError { .. } => { r.screen.note = "No se pudo guardar el informe."; return } }
+    r.screen.note = if dispatch(mut r, [Parcel { path, name: "camera-report-${stamp()}.txt", mark: "" }], "") { "Enviando el informe." } else { "Primero guarda la dirección de la PC." }
+}
+
+priv fn act(mut r: Running, msg: Msg) needs { Droid, Hooks, Calls, std.sys.Fs, std.sys.Clock, std.Unsafe } {
+    match msg {
+        .Grant => r.activity.ask_permissions(),
+        .Record => start_recording(mut r),
+        .Stop => stop_recording(mut r, ""),
+        .Turn { to } => if to == .Takes { refresh_takes(mut r) },
+        .Paste => {
+            let text = r.activity.clipboard()
+            if take.Bridge.parse(text) is .Some(bridge) { r.screen.typed = bridge.address(); r.screen.note = "Toca Guardar para enviar las tomas ahí." }
+            else { r.screen.note = "Lo copiado no es la dirección de la PC." }
+        },
+        .Save => save_address(mut r, r.screen.typed.clone()),
+        .SendReport => send_report(mut r),
+        .SendNow => { r.halted = false; r.send_at = 0 },
+        .Halt => { r.halted = true; r.board.write(SEND_STOP, 1) },
+        .Free { take } => release(mut r, take),
+        _ => {},
+    }
+}
+
+priv fn obey(mut r: Running) needs { Droid, Hooks, Calls, std.sys.Fs, std.sys.Clock, std.Unsafe } {
+    let words = orders(r.activity)
+    if words.is_empty() { return }
+    let msg: Option<Msg> = if words[0] == "record" { .Some(.Record) } else if words[0] == "stop" { .Some(.Stop) } else if words[0] == "free" { .Some(.Free { take: 0 }) } else if words[0] == "now" { .Some(.SendNow) } else { .None }
+    if msg is .Some(m) { act(mut r, m) }
+    for (name, page) in [("camera", Page.Record), ("takes", Page.Takes), ("address", Page.Address)] {
+        if words[0] == name { r.screen.page = page; act(mut r, .Turn { to: page }) }
+    }
+    if words[0] == "zone" { r.screen.zone = (r.screen.zone + 1) % 6 }
+    if words[0] == "buzz" {
+        if r.recording is .Some(c) { c.note("vibration", BUZZ_MS) }
+        r.activity.buzz(BUZZ_MS)
+    }
+    if words[0] == "forget" {
+        std.sys.Fs.remove(address_path(r.activity)) catch { std.sys.IoError { .. } => say("there was no address") }
+        r.screen.address = ""
+    }
+    if words[0] == "pc" && words.len() == 2 { save_address(mut r, words[1]) }
+}
+
+priv fn open_devices(mut r: Running, now: u64) needs { Droid, Hooks, Calls, std.Unsafe } {
+    if r.board.read(PAUSED) != 0 { return }
+    if r.sensors == 0 { r.sensors = start_sensors(r.board, r.activity.package()) }
+    if r.screen.granted && r.rig is .None && now >= r.retry_at {
+        r.retry_at = now + 3 * SECOND
+        r.rig = Rig.open(r.activity, r.manager, r.board)
+        if r.rig is .None { r.screen.note = "No se pudo abrir la cámara. Se vuelve a intentar." }
+    }
+}
+
+priv fn ground_speed(fixes: Vec<Fix>, now: u64) -> f64 {
+    for f in fixes { if f.provider == "gps" && f.accuracy <= TRUSTED_FIX && now < f.elapsed_ns + FIX_AGE { return f.speed.to_f64() } }
+    0.0
+}
+
+priv fn each_second(mut r: Running) needs { Droid, Hooks, Calls, std.sys.Fs, std.Unsafe } {
+    r.screen.granted = r.activity.granted(PERMISSIONS[0])
+    if !r.screen.granted && !r.asked_permissions {
+        r.asked_permissions = true
+        r.activity.ask_permissions()
+    }
+    if r.board.read(PAUSED) == 0 && !r.watching && r.activity.granted(PERMISSIONS[1]) { r.activity.watch_location(); r.watching = true }
+    r.power = r.activity.power()
+    r.free = free_bytes(r.activity.external())
+    r.heat = r.thermometer.read()
+    r.activity.hide_bars()
+    if offered_address(r.activity) is .Some(bridge) && bridge.address() != r.screen.address && !r.screen.recording {
+        r.screen.page = .Address
+        r.screen.typed = bridge.address()
+        r.screen.note = "Toca Guardar para enviar las tomas a esta PC."
+    }
+    if r.recording is .Some(_) {
+        let fixes = if r.watching { r.activity.locations() } else { [] }
+        r.speed = ground_speed(fixes, now_ns(BOOTTIME))
+        let c = std.mem.take(mut r.recording) ?? return
+        c.tick(fixes, r.heat, r.power.percent)
+        r.recording = .Some(move c)
+        if no_room(r.free) { stop_recording(mut r, "Se guardó: no queda espacio.") }
+        else if r.power.percent <= take.EMPTY_BATTERY && !r.power.charging { stop_recording(mut r, "Se guardó: no queda batería.") }
+    }
+}
+
+priv fn beat(mut r: Running, now: u64) needs { Droid, Hooks, Calls, std.sys.Fs, std.sys.Clock, std.Unsafe } {
+    obey(mut r)
+    if now - r.slow_at >= SECOND { r.slow_at = now; each_second(mut r) }
+    open_devices(mut r, now)
+    if r.board.read(CAMERA_FAULT) != 0 {
+        say("camera fault ${r.board.read(CAMERA_FAULT)}")
+        r.board.write(CAMERA_FAULT, 0)
+        close_camera(mut r, "La cámara falló. La toma se guardó.")
+    }
+    send_waiting(mut r, now)
+    follow_sending(mut r)
+    if r.screen.page == .Record { look_around(mut r, now) }
+}
+
+priv fn face(s: Screen) -> str {
+    let lean = "${(s.aim.down * 4.0).round().to_i64()} ${(s.aim.roll * 4.0).round().to_i64()} ${s.cue == .Near} ${s.cue == .Blur}"
+    let stirred = if s.stirring is .Some(done) { (done * 40.0).to_u64() } else { 99u64 }
+    "${s.granted} ${s.recording} ${s.ready} ${s.clock} ${s.left} ${s.battery} ${s.start} ${s.status} ${s.note} ${s.address} ${s.typed} ${s.notice.text} ${s.takes.len()} ${s.part} ${s.sending} ${s.going} $stirred ${if s.page == .Record { lean } else { "" }}"
+}
+
+fn turn(mut r: Running, handle: u64, kind: u32, mods: u32, a: i32, b: i32, now: u64) needs { Droid, Hooks, Calls, std.sys.Fs, std.sys.Clock, std.Unsafe, ui.WindowHost } {
+    if kind == ui.engine.EV_RESIZE {
+        r.screen.width = a.to_f32() / 16.0
+        r.screen.height = b.to_f32() / 16.0
+    }
+    if kind == ui.engine.EV_RESIZE || kind == ui.engine.EV_FOCUS { r.activity.hide_bars() }
+    ui.android.route(mut r.surface.inner.window, mut r.screen, ui.engine.HostEvent { kind, mods, a, b, t_ns: now })
+    if !r.screen.asked.is_empty() {
+        let asked = std.mem.take(mut r.screen.asked)
+        for msg in asked { act(mut r, msg) }
+        r.surface.inner.window.invalidate()
+    }
+    if kind == ui.engine.EV_TICK {
+        if now - r.beat_at >= BEAT {
+            r.beat_at = now
+            beat(mut r, now)
+            let seen = face(r.screen)
+            if seen != r.shown { r.shown = move seen; r.surface.inner.window.invalidate() }
+        }
+        frame_tick(mut r)
+    }
+    r.surface.frame(r.screen, handle)
+}

@@ -306,6 +306,65 @@ With `HEMA_AGENT` set to the command of an agent, both show a row to ask it for 
 
 `STATE/token` holds the word in the address, 16 letters or more. Nothing can be listed or read back, and nothing more is taken when less than `KEEP_GB` would be left on the disk. `HEMA_PAGES` is the folder that `phone/build.sh` makes, `dist/phone`. The traffic is plain HTTP, so use it on a network you trust. The page speaks Spanish.
 
+## A camera that measures
+
+`camera` is an Android app that films the land with the motion sensors on the same clock as the frames, so the video can be turned into a point cloud with real sizes. It is written in Blood, has no Java, and speaks Spanish. `camera/build.sh` makes `dist/camera/hemaform-camera.apk`, signed with a key it keeps in `~/.local/share/hemaform/android/llave/`, so every build installs over the last one. It needs the Android NDK, build tools and platform under `~/.local/share/hemaform/android`, or wherever `HEMAFORM_ANDROID` says, and a JDK for `jar`, `keytool` and `apksigner`.
+
+### Install
+
+With wireless debugging or a cable, `adb install -r dist/camera/hemaform-camera.apk`; MIUI also wants *Install via USB* switched on in the developer options. Without either, the build leaves the APK beside the page of `hema bridge`, which then offers *Instalar la cámara Hemaform*: tap it on the phone and let the browser install apps.
+
+Then tap *Conectar la cámara a esta PC* on the same page. The app shows the address and keeps it only when *Guardar* is tapped, since every take will go there. It can also be pasted, shared to the app as text, or typed. The address with its token stays in the private storage of the app.
+
+| Permission | What for |
+|---|---|
+| Camera | filming |
+| Precise and approximate location | `location.csv` |
+| High sampling rate sensors | more than 200 samples a second |
+| Internet | sending takes to the bridge, over plain HTTP |
+| Vibrate | warnings when he is not looking at the screen |
+
+### Record
+
+Hold the phone on its side, its top to the left. The picture fills the screen; a little of the video above and below does not fit and is recorded all the same. *Zona* marks which part of the land it is, from 1 to 5, before starting. The red button starts and stops.
+
+- The dashed line is the horizon, worked out from gravity. Between the two marks at the top the camera looks 10 to 20 degrees down, the line is green, and the ground ahead is in view. Outside them it says *más abajo* or *más arriba*.
+- For the first seconds it asks to turn the phone every way, which is what gives the sensors a scale.
+- The edge of the screen turns yellow and then red when turning smears the picture, from 3 pixels of 4K: `turning speed × exposure × focal length`. In the sun that is a fast turn; in the dark, almost any.
+- After half a minute *Vuelve al inicio* says how far to turn to face the way the take began. It knows the direction, not the place.
+- Warnings about turning, walking faster than 1.5 m/s by GPS, darkness, space, battery and heat are also a vibration of 80 ms, at most one every four seconds. `events.csv` says when, because it shakes the sensors.
+
+It records 4K at 30 frames a second in HEVC at 50 Mbit/s, about 375 MB a minute, with a key frame each second. Exposure is manual: 1/120 s or shorter, more ISO before more exposure, and up to 1/60 s only when it is really dark. Focus stays at the hyperfocal distance the lens reports, the same in every take so the lens can be calibrated once. White balance is locked, and stabilisation, noise reduction, sharpening and distortion correction are off.
+
+The recording is closed properly when space or battery run out, when the camera fails, and when another app or a call comes to the front.
+
+### Send
+
+Recording never looks for the network. When the app is open, nothing is being recorded and the PC answers, takes go by themselves, the oldest first, and carry on where they stopped. Each one says *Solo en el teléfono*, *Enviando 40 %* or *En la PC, comprobado*. Only then does *Liberar* appear, and it deletes the take from the phone when it is tapped twice. Nothing else is ever deleted.
+
+### A recording
+
+A take is a folder called `DATE-TIME-zonaN-tomaN`, with 0 for no zone; on the PC its files arrive as `TAKE.FILE`. Each CSV but `video.csv` begins with a `#` line about its clock, then come the names of the columns. They are written as the recording goes, four times a second for the sensors, so an interrupted one is good up to its last whole line. The video is a fragmented MP4, good up to its last whole second.
+
+| File | A line for each | Columns |
+|---|---|---|
+| `video.mp4` | | the frames |
+| `video.csv` | frame in the video | `frame,pts_us,bytes,key` |
+| `frames.csv` | frame taken by the camera | `frame,sensor_ns,exposure_ns,iso,skew_ns,focus_diopters,frame_duration_ns` |
+| `sensors.csv` | sensor sample | `kind,t_ns,x,y,z,bias_x,bias_y,bias_z` |
+| `location.csv` | new position | `provider,elapsed_ns,utc_ms,latitude,longitude,altitude_m,accuracy_m,vertical_accuracy_m,speed_mps,bearing_deg` |
+| `clocks.csv` | second | `monotonic_ns,boottime_ns,realtime_ns,thermal_status,battery_percent` |
+| `events.csv` | vibration | `t_ns,event,value` |
+| `take.txt` | | camera, lens, settings, clocks and zone |
+
+`kind` is `accel`, `gyro`, `mag` or `gravity`, and `accel_raw`, `gyro_raw` and `mag_raw` for the uncalibrated ones, whose bias columns hold what Android would take off. Units are m/s², rad/s and µT, in the axes of Android: x to the right of the phone held upright, y towards its top, z out of the screen.
+
+`sensors.csv`, `location.csv` and `events.csv` use `CLOCK_BOOTTIME`. `frames.csv` uses the clock of the camera, which is the same one when `take.txt` says `timestamp_source: realtime`. `pts_us` in `video.csv` is `CLOCK_MONOTONIC`, which stops while the phone sleeps: add `boottime_ns - monotonic_ns` from `clocks.csv` to find its line in `frames.csv`. The MP4 counts from its first frame. Join the two by time and not by number, since the last frame may be missing from one of them. `sensor_ns` is the start of the exposure of the first row, and the last row starts `skew_ns` later.
+
+### Testing it on a phone
+
+`TEST=1 camera/build.sh` makes `hemaform-camera-test.apk`, which also obeys a word written in `order.txt` in the folder of the app: `record`, `stop`, `zone`, `camera`, `takes`, `address`, `buzz`, `now`, `pc ADDRESS`, `forget`. The build fails if that is found in the APK that is not for tests, and if `camera/ui.patch`, which lets the picture show under the interface, no longer applies.
+
 ## Parts
 
 - `model` holds the pieces, the elements and one way to change them, an `Edit`. Drawing, typing, code, undo and files all go through it. `model/dxf` reads drawings.
@@ -313,6 +372,7 @@ With `HEMA_AGENT` set to the command of an agent, both show a row to ask it for 
 - `cli` is `hema`, for agents and scripts.
 - `web` puts it in a browser.
 - `phone` is the page of `hema bridge`.
+- `take` is what the camera and a PC agree on: the format, exposure, warnings and sending. `camera` is the Android app over it.
 - `native` puts it in a Linux window, over the same `app`.
 
 ## Rules
@@ -326,10 +386,12 @@ With `HEMA_AGENT` set to the command of an agent, both show a row to ask it for 
 ```sh
 blood test model
 blood test --engine vm app
+blood test take
 blood build web --release --opt z --target wasm32-unknown-unknown --emit cdylib -o dist/hemaform.wasm
 blood build cli.main --release -o dist/hema
 native/build.sh
 phone/build.sh
+camera/build.sh
 ```
 
 Serve `web/page/index.html`, `web/page/boot.js` and the module as raw deflate, named `hemaform.wasm.deflate`.

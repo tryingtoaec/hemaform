@@ -1,0 +1,290 @@
+namespace take
+
+priv const SCALE: u64 = 90000
+priv const KEY_FLAGS: u32 = 0x02000000
+priv const DELTA_FLAGS: u32 = 0x01010000
+
+@derive(Copy, Eq)
+pub enum Codec { Hevc, Avc }
+
+@derive(Copy)
+priv struct Sample { size: u32, ticks: u64, key: bool }
+
+pub struct Movie {
+    pub codec: Codec
+    pub width: u64
+    pub height: u64
+    priv samples: Vec<Sample> = []
+    priv data: std.bytes.Bytes
+    priv sequence: u32 = 0
+    priv first_us: Option<u64> = .None
+    priv last_step: u64 = 3000
+}
+
+pub fn Movie.new(codec: Codec, width: u64, height: u64) -> Movie { Movie { codec, width, height, data: std.bytes.Bytes.new() } }
+
+priv fn start_code(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 2 < b.len {
+        if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 { return i }
+        i += 1
+    }
+    b.len
+}
+
+pub fn units(b: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at = start_code(b, 0)
+    while at < b.len {
+        let from = at + 3
+        let next = start_code(b, from)
+        let to = next
+        while to > from && to <= b.len && b[to - 1] == 0 { to -= 1 }
+        if to > from { out.push((from, to)) }
+        at = next
+    }
+    out
+}
+
+priv fn open(mut out: std.bytes.Bytes, kind: str) -> u64 {
+    let at = out.len()
+    out.push_u32_be(0)
+    out.push_str(kind)
+    at
+}
+
+priv fn put32(mut out: std.bytes.Bytes, at: u64, value: u64) {
+    let slot = out.slice_mut(at, at + 4)
+    for i in 0..4 { slot[i] = (value >> ((3 - i) * 8)).to_u8() }
+}
+
+priv fn close(mut out: std.bytes.Bytes, at: u64) { put32(mut out, at, out.len() - at) }
+
+priv fn full(mut out: std.bytes.Bytes, kind: str, version: u8, flags: u32) -> u64 {
+    let at = open(mut out, kind)
+    out.push_u32_be((version.to_u32() << 24) | flags)
+    at
+}
+
+priv fn zeros(mut out: std.bytes.Bytes, count: u64) { for _ in 0..count { out.push_byte(0) } }
+
+priv fn matrix(mut out: std.bytes.Bytes) { for v in [0x10000u32, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000] { out.push_u32_be(v) } }
+
+priv fn unescaped(b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let run: u64 = 0
+    for c in b {
+        if run >= 2 && c == 3 { run = 0; continue }
+        run = if c == 0 { run + 1 } else { 0 }
+        out.push_byte(c)
+    }
+    out
+}
+
+priv fn hevc_config(mut out: std.bytes.Bytes, config: [u8], found: Vec<(u64, u64)>) -> bool {
+    let sets: Vec<(u64, u64)> = []
+    for kind in [32u8, 33, 34] {
+        for u in found { if (config[u.0] >> 1) & 63 == kind { sets.push(u); break } }
+    }
+    if sets.len() != 3 { return false }
+    let sps = unescaped(config[sets[1].0..sets[1].1])
+    if sps.len() < 15 { return false }
+    let at = open(mut out, "hvcC")
+    out.push_byte(1)
+    out.push_bytes(sps.view_range(3, 15))
+    out.push_u16_be(0xF000)
+    for b in [0xFCu8, 0xFD, 0xF8, 0xF8] { out.push_byte(b) }
+    out.push_u16_be(0)
+    out.push_byte(0x0F)
+    out.push_byte(3)
+    for i in 0..3 {
+        let (from, to) = sets[i]
+        out.push_byte(0x80 | ((config[from] >> 1) & 63))
+        out.push_u16_be(1)
+        out.push_u16_be((to - from).to_u16())
+        out.push_bytes(config[from..to])
+    }
+    close(mut out, at)
+    true
+}
+
+priv fn avc_config(mut out: std.bytes.Bytes, config: [u8], found: Vec<(u64, u64)>) -> bool {
+    let sets: Vec<(u64, u64)> = []
+    for kind in [7u8, 8] {
+        for u in found { if config[u.0] & 31 == kind { sets.push(u); break } }
+    }
+    if sets.len() != 2 || sets[0].1 - sets[0].0 < 4 { return false }
+    let at = open(mut out, "avcC")
+    let sps = sets[0].0
+    out.push_byte(1)
+    out.push_bytes(config[sps + 1..sps + 4])
+    out.push_byte(0xFF)
+    for i in 0..2 {
+        let (from, to) = sets[i]
+        out.push_byte(if i == 0 { 0xE1 } else { 1 })
+        out.push_u16_be((to - from).to_u16())
+        out.push_bytes(config[from..to])
+    }
+    close(mut out, at)
+    true
+}
+
+priv fn sample_entry(m: Movie, mut out: std.bytes.Bytes, config: [u8]) -> bool {
+    let entry = open(mut out, if m.codec == .Hevc { "hvc1" } else { "avc1" })
+    zeros(mut out, 6)
+    out.push_u16_be(1)
+    zeros(mut out, 16)
+    out.push_u16_be(m.width.to_u16())
+    out.push_u16_be(m.height.to_u16())
+    out.push_u32_be(0x480000)
+    out.push_u32_be(0x480000)
+    out.push_u32_be(0)
+    out.push_u16_be(1)
+    zeros(mut out, 32)
+    out.push_u16_be(24)
+    out.push_u16_be(0xFFFF)
+    let found = units(config)
+    let made = if m.codec == .Hevc { hevc_config(mut out, config, found) } else { avc_config(mut out, config, found) }
+    close(mut out, entry)
+    made
+}
+
+pub fn Movie.head(m: Movie, config: [u8], mut out: std.bytes.Bytes) -> bool {
+    let start = out.len()
+    let ftyp = open(mut out, "ftyp")
+    out.push_str("iso6")
+    out.push_u32_be(0)
+    out.push_str("iso6mp41")
+    close(mut out, ftyp)
+
+    let moov = open(mut out, "moov")
+    let mvhd = full(mut out, "mvhd", 0, 0)
+    zeros(mut out, 8)
+    out.push_u32_be(SCALE.to_u32())
+    out.push_u32_be(0)
+    out.push_u32_be(0x10000)
+    out.push_u16_be(0x100)
+    zeros(mut out, 10)
+    matrix(mut out)
+    zeros(mut out, 24)
+    out.push_u32_be(2)
+    close(mut out, mvhd)
+
+    let trak = open(mut out, "trak")
+    let tkhd = full(mut out, "tkhd", 0, 3)
+    zeros(mut out, 8)
+    out.push_u32_be(1)
+    zeros(mut out, 24)
+    matrix(mut out)
+    out.push_u32_be((m.width << 16).to_u32())
+    out.push_u32_be((m.height << 16).to_u32())
+    close(mut out, tkhd)
+
+    let mdia = open(mut out, "mdia")
+    let mdhd = full(mut out, "mdhd", 0, 0)
+    zeros(mut out, 8)
+    out.push_u32_be(SCALE.to_u32())
+    out.push_u32_be(0)
+    out.push_u16_be(0x55C4)
+    out.push_u16_be(0)
+    close(mut out, mdhd)
+    let hdlr = full(mut out, "hdlr", 0, 0)
+    out.push_u32_be(0)
+    out.push_str("vide")
+    zeros(mut out, 12)
+    out.push_str("video")
+    out.push_byte(0)
+    close(mut out, hdlr)
+
+    let minf = open(mut out, "minf")
+    let vmhd = full(mut out, "vmhd", 0, 1)
+    zeros(mut out, 8)
+    close(mut out, vmhd)
+    let dinf = open(mut out, "dinf")
+    let dref = full(mut out, "dref", 0, 0)
+    out.push_u32_be(1)
+    close(mut out, full(mut out, "url ", 0, 1))
+    close(mut out, dref)
+    close(mut out, dinf)
+
+    let stbl = open(mut out, "stbl")
+    let stsd = full(mut out, "stsd", 0, 0)
+    out.push_u32_be(1)
+    if !sample_entry(m, mut out, config) { out.truncate(start); return false }
+    close(mut out, stsd)
+    for kind in ["stts", "stsc", "stco"] {
+        let box = full(mut out, kind, 0, 0)
+        out.push_u32_be(0)
+        close(mut out, box)
+    }
+    let stsz = full(mut out, "stsz", 0, 0)
+    zeros(mut out, 8)
+    close(mut out, stsz)
+    close(mut out, stbl)
+    close(mut out, minf)
+    close(mut out, mdia)
+    close(mut out, trak)
+
+    let mvex = open(mut out, "mvex")
+    let trex = full(mut out, "trex", 0, 0)
+    out.push_u32_be(1)
+    out.push_u32_be(1)
+    zeros(mut out, 12)
+    close(mut out, trex)
+    close(mut out, mvex)
+    close(mut out, moov)
+    true
+}
+
+priv fn Movie.fragment(mut m: Movie, until: Option<u64>, mut out: std.bytes.Bytes) {
+    if m.samples.is_empty() { return }
+    m.sequence += 1
+    let moof = open(mut out, "moof")
+    let mfhd = full(mut out, "mfhd", 0, 0)
+    out.push_u32_be(m.sequence)
+    close(mut out, mfhd)
+    let traf = open(mut out, "traf")
+    let tfhd = full(mut out, "tfhd", 0, 0x020000)
+    out.push_u32_be(1)
+    close(mut out, tfhd)
+    let tfdt = full(mut out, "tfdt", 1, 0)
+    out.push_u64_be(m.samples[0].ticks)
+    close(mut out, tfdt)
+    let trun = full(mut out, "trun", 0, 0x000701)
+    out.push_u32_be(m.samples.len().to_u32())
+    let offset = out.len()
+    out.push_u32_be(0)
+    let count = m.samples.len()
+    for i in 0..count {
+        let s = m.samples[i]
+        let next: Option<u64> = if i + 1 < count { .Some(m.samples[i + 1].ticks) } else { until }
+        if next is .Some(t) && t > s.ticks { m.last_step = t - s.ticks }
+        out.push_u32_be(m.last_step.to_u32())
+        out.push_u32_be(s.size)
+        out.push_u32_be(if s.key { KEY_FLAGS } else { DELTA_FLAGS })
+    }
+    close(mut out, trun)
+    close(mut out, traf)
+    close(mut out, moof)
+    put32(mut out, offset, out.len() - moof + 8)
+    let mdat = open(mut out, "mdat")
+    out.push_bytes(m.data.view_of())
+    close(mut out, mdat)
+    m.samples.clear()
+    m.data.clear()
+}
+
+pub fn Movie.add(mut m: Movie, frame: [u8], pts_us: u64, key: bool, mut out: std.bytes.Bytes) {
+    let first = m.first_us ?? pts_us
+    m.first_us = .Some(first)
+    let ticks = if pts_us > first { (pts_us - first) * 9 / 100 } else { 0 }
+    if key { m.fragment(.Some(ticks), mut out) }
+    let before = m.data.len()
+    for u in units(frame) {
+        m.data.push_u32_be((u.1 - u.0).to_u32())
+        m.data.push_bytes(frame[u.0..u.1])
+    }
+    m.samples.push(Sample { size: (m.data.len() - before).to_u32(), ticks, key })
+}
+
+pub fn Movie.finish(mut m: Movie, mut out: std.bytes.Bytes) { m.fragment(.None, mut out) }

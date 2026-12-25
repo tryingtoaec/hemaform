@@ -1,0 +1,167 @@
+namespace camera
+
+priv const FIRST_EXPOSURE: take.Exposure = take.Exposure { ns: 5000000, iso: 200, dark: false }
+priv const ISO_LIMIT: u64 = 3200
+priv const STOP_FREE: u64 = 300000000
+
+pub struct Rig {
+    pub eye: Eye
+    pub shot: Shot
+    pub preview: Preview
+    pub settings: Settings
+    pub metered_at: u64 = 0
+}
+
+pub struct Recording {
+    pub folder: str
+    pub encoder: Encoder
+    thread: u64
+    frames: u64
+    locations: u64
+    clocks: u64
+    events: u64
+    pub started_ns: u64
+    clocked_at: u64 = 0
+    heat: u64 = 0
+    battery: u64 = 100
+    fixes: Vec<u64> = [0, 0]
+}
+
+pub fn Rig.open(a: Activity, manager: u64, shared: Board) -> Option<Rig> needs { Droid, Hooks, Calls, std.Unsafe } {
+    let eye = main_eye(manager) ?? return .None
+    let preview = Preview.open(eye.preview, eye.orientation) ?? return .None
+    let shot = Shot.open(manager, eye, shared) ?? { preview.close(a); return .None }
+    shared.write(CAMERA_FAULT, 0)
+    let rig = Rig { eye, shot, preview, settings: Settings { exposure: FIRST_EXPOSURE } }
+    if !rig.look() { rig.close(a); return .None }
+    .Some(rig)
+}
+
+priv fn Rig.look(mut r: Rig) -> bool needs { Droid, std.Unsafe } {
+    r.settings.locked = false
+    if !r.shot.start(r.preview.window, 0) { return false }
+    r.shot.apply(r.settings, r.eye)
+    true
+}
+
+pub fn Rig.close(mut r: Rig, a: Activity) needs { Droid, Calls, std.Unsafe } {
+    r.shot.close()
+    r.preview.close(a)
+}
+
+pub fn Rig.sensitivity(r: Rig) -> take.Sensitivity {
+    take.Sensitivity { min_ns: r.eye.exposure_min, max_ns: r.eye.exposure_max, min_iso: r.eye.iso_min, max_iso: std.num.min(r.eye.iso_max, ISO_LIMIT) }
+}
+
+pub fn Rig.meter(mut r: Rig, now: u64) needs { Droid, std.Unsafe } {
+    if !r.eye.manual || now - r.metered_at < 200000000 { return }
+    r.metered_at = now
+    let luma = r.preview.luma() ?? return
+    let next = take.expose(r.settings.exposure, luma, r.sensitivity())
+    let now_on = r.settings.exposure
+    let moved = next.ns * next.iso != now_on.ns * now_on.iso
+    r.settings.exposure = next
+    if moved { r.shot.apply(r.settings, r.eye) }
+}
+
+pub fn Rig.video_focal_px(r: Rig) -> f64 {
+    if r.eye.intrinsics.len() < 5 || r.eye.pixels.width == 0 { return r.eye.video.width.to_f64() * 0.75 }
+    r.eye.intrinsics[0] * r.eye.video.width.to_f64() / r.eye.pixels.width.to_f64()
+}
+
+priv fn csv(folder: str, name: str, note: str, head: str) -> u64 needs { Droid } {
+    let fd = provide { std.mem.Arena } { Droid.create_file(c_text(std.path.join(folder, name)), 420) }
+    if fd < 0 { return 0 }
+    let _ = write_all(fd.to_u32().to_u64(), std.bytes.of_str("# $note\n$head\n").view_of())
+    fd.to_u32().to_u64()
+}
+
+priv fn clock_line(heat: u64, battery: u64) -> str needs { Droid } { "${now_ns(MONOTONIC)},${now_ns(BOOTTIME)},${now_ns(REALTIME)},$heat,$battery\n" }
+
+priv fn numbers(values: Vec<f64>) -> str { std.text.join(["$v" for v in values], " ") }
+
+priv fn take_notes(r: Rig, codec: Encoder, focus: f32) -> str needs { Droid } {
+    let eye = r.eye
+    let clock = if eye.clock == 1 { "realtime: camera timestamps are on the sensors' clock (CLOCK_BOOTTIME)" } else { "unknown: camera timestamps are not on the sensors' clock; use clocks.csv" }
+    let kind = if codec.kind == .Hevc { "hevc" } else { "h264" }
+    let lines: Vec<str> = [
+        "hemaform take $VERSION",
+        "phone: ${system_property("ro.product.manufacturer")} ${system_property("ro.product.model")}, android ${system_property("ro.build.version.release")}",
+        "camera: ${eye.id}, level ${eye.level}, manual exposure ${eye.manual}",
+        "video: ${eye.video.width}x${eye.video.height} at 30 fps, $kind ${codec.rate} bit/s, key frame every second, fragmented MP4",
+        "orientation: sensor ${eye.orientation}, frames upright with the phone on its side, its top to the left",
+        "timestamp_source: $clock",
+        "intrinsics_fx_fy_cx_cy_s: ${numbers(eye.intrinsics)}",
+        "intrinsics_pixel_array: ${eye.pixels.width}x${eye.pixels.height}",
+        "distortion: ${numbers(eye.distortion)}",
+        "sensor_width_mm: ${eye.physical_width}",
+        "focal_length_mm: ${eye.focal}",
+        "focus_diopters: $focus, locked",
+        "white_balance: locked",
+        "stabilisation_and_filters: off",
+        "exposure: ${if eye.manual { "manual, at most 1/120 s, up to 1/60 s when dark" } else { "automatic" }}",
+    ]
+    std.text.join(lines, "\n")
+}
+
+pub fn Rig.record(mut r: Rig, a: Activity, shared: Board, zone: u64) -> Option<Recording> needs { Droid, Hooks, std.sys.Fs, std.sys.Clock, std.Unsafe } {
+    let folder = std.path.join(takes_folder(a), next_id(a, zone))
+    std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { .. } => return .None }
+    let encoder = Encoder.make(.Hevc, r.eye.video) ?? (Encoder.make(.Avc, r.eye.video) ?? return .None)
+    if Droid.start(encoder.codec) != 0 { encoder.drop(); return .None }
+    let focus = r.eye.hyperfocal.to_f32()
+    std.sys.write_text(std.path.join(folder, "take.txt"), "${take_notes(r, encoder, focus)}\nzone: ${if zone == 0 { "none" } else { "$zone" }}\n") catch { std.sys.IoError { .. } => say("cannot write take.txt in $folder") }
+    let frames = csv(folder, "frames.csv", "sensor_ns is the camera timestamp of each frame, clock in take.txt", take.FRAMES_HEAD)
+    let sensors = csv(folder, "sensors.csv", "t_ns is CLOCK_BOOTTIME; m/s2, rad/s, uT; bias columns only for _raw", take.SENSORS_HEAD)
+    let locations = csv(folder, "location.csv", "elapsed_ns is CLOCK_BOOTTIME, utc_ms is the provider's time", take.LOCATION_HEAD)
+    let clocks = csv(folder, "clocks.csv", "paired readings of the three clocks, Android thermal status 0-6, battery", take.CLOCKS_HEAD)
+    let events = csv(folder, "events.csv", "t_ns is CLOCK_BOOTTIME; a vibration shakes the sensors for value milliseconds", take.EVENTS_HEAD)
+    let thread = start_drain(Drain { codec: encoder.codec, kind: encoder.kind, size: r.eye.video, video: std.path.join(folder, "video.mp4"), index: std.path.join(folder, "video.csv"), board: shared })
+    let recording = Recording { folder, encoder, thread, frames, locations, clocks, events, started_ns: now_ns(MONOTONIC) }
+    r.settings.locked = true
+    r.settings.focus = focus
+    shared.write(FRAMES, 0)
+    shared.write(SENSOR_ROWS, 0)
+    if !r.shot.start(r.preview.window, recording.encoder.window) { r.finish(move recording, shared); return .None }
+    shared.write(FRAME_FD, frames)
+    r.shot.apply(r.settings, r.eye)
+    shared.write(SENSOR_FD, sensors)
+    .Some(recording)
+}
+
+pub fn Recording.tick(mut c: Recording, fixes: Vec<Fix>, heat: u64, battery: u64) needs { Droid } {
+    let now = now_ns(MONOTONIC)
+    c.heat = heat
+    c.battery = battery
+    if now - c.clocked_at >= 900000000 {
+        c.clocked_at = now
+        let _ = write_all(c.clocks, std.bytes.of_str(clock_line(heat, battery)).view_of())
+    }
+    for f in fixes {
+        let slot = if f.provider == "gps" { 0 } else { 1 }
+        if f.elapsed_ns != c.fixes[slot] {
+            c.fixes[slot] = f.elapsed_ns
+            let _ = write_all(c.locations, std.bytes.of_str(f.line()).view_of())
+        }
+    }
+}
+
+pub fn Recording.note(c: Recording, event: str, value: u64) needs { Droid } {
+    let _ = write_all(c.events, std.bytes.of_str("${now_ns(BOOTTIME)},$event,$value\n").view_of())
+}
+
+pub fn no_room(free: u64) -> bool { free < STOP_FREE }
+
+pub fn Rig.finish(mut r: Rig, move c: Recording, shared: Board) needs { Droid, std.Unsafe } {
+    r.shot.stop()
+    let _ = Droid.end_of_stream(c.encoder.codec)
+    shared.write(ENCODER_STOP, 1)
+    let _ = Droid.join(c.thread, 0)
+    shared.write(FRAME_FD, 0)
+    shared.write(SENSOR_FD, 0)
+    let _ = Droid.stop(c.encoder.codec)
+    c.encoder.drop()
+    let _ = write_all(c.clocks, std.bytes.of_str(clock_line(c.heat, c.battery)).view_of())
+    let _ = r.look()
+    for fd in [c.frames, c.locations, c.clocks, c.events] { if fd != 0 { let _ = Droid.close(fd.to_u32().to_i32()) } }
+}

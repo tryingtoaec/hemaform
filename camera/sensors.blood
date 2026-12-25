@@ -1,0 +1,144 @@
+namespace camera
+
+priv const WAIT_MS: i32 = 40
+priv const EVENT_WORDS: u64 = 13
+priv const BATCH: u64 = 64
+priv const DECAY: f64 = 0.99
+priv const ACCELEROMETER: i32 = 1
+priv const GYROSCOPE: i32 = 4
+priv const GRAVITY: i32 = 9
+priv const ROTATION: i32 = 11
+priv const ROTATION_US: i32 = 20000
+priv const STANDARD_GRAVITY: f64 = 9.81
+
+pub struct Listener { pub board: Board, pub package: str }
+
+priv fn kind_name(kind: i32) -> str {
+    if kind == 1 { "accel" } else if kind == 4 { "gyro" } else if kind == 2 { "mag" } else if kind == 9 { "gravity" }
+    else if kind == 35 { "accel_raw" } else if kind == 16 { "gyro_raw" } else if kind == 14 { "mag_raw" } else { "" }
+}
+
+priv fn low(w: u64) -> f32 { std.f32.from_bits((w & 0xFFFFFFFF).to_u32()) }
+
+priv fn high(w: u64) -> f32 { std.f32.from_bits((w >> 32).to_u32()) }
+
+priv fn put_line(mut out: std.bytes.Bytes, events: Vec<u64>, at: u64, kind: i32) {
+    let t = events[at + 2]
+    let (x, y, z) = (low(events[at + 3]), high(events[at + 3]), low(events[at + 4]))
+    let name = kind_name(kind)
+    if kind == 35 || kind == 16 || kind == 14 {
+        let (bx, by, bz) = (high(events[at + 4]), low(events[at + 5]), high(events[at + 5]))
+        out.push_str("$name,$t,$x,$y,$z,$bx,$by,$bz\n")
+    } else {
+        out.push_str("$name,$t,$x,$y,$z,,,\n")
+    }
+}
+
+@derive(Copy)
+priv struct Motion { turn: f64 = 0.0, excess: f64 = 0.0, gyro_at: u64 = 0, stir: take.Stir = take.Stir {} }
+
+priv fn Motion.follow(mut m: Motion, shared: Board, events: Vec<u64>, at: u64, kind: i32) needs { std.Unsafe } {
+    let (x, y, z) = (low(events[at + 3]).to_f64(), high(events[at + 3]).to_f64(), low(events[at + 4]).to_f64())
+    if kind == GRAVITY {
+        shared.keep(GRAVITY_X, x)
+        shared.keep(GRAVITY_Y, y)
+        shared.keep(GRAVITY_Z, z)
+    } else if kind == ROTATION {
+        shared.keep(ROTATION_X, x)
+        shared.keep(ROTATION_Y, y)
+        shared.keep(ROTATION_Z, z)
+        shared.keep(ROTATION_W, high(events[at + 4]).to_f64())
+    } else if kind == ACCELEROMETER {
+        m.excess = std.f64.sqrt(x * x + y * y + z * z) - STANDARD_GRAVITY
+    } else if kind == GYROSCOPE {
+        let t = events[at + 2]
+        m.turn = std.f64.max(take.view_rate(x, y, z), m.turn * DECAY)
+        shared.keep(TURN_BITS, m.turn)
+        if m.gyro_at != 0 && t > m.gyro_at { m.stir = m.stir.add(x, y, z, m.excess, (t - m.gyro_at).to_f64() * 0.000000001) }
+        m.gyro_at = t
+        shared.keep(STIRRED, m.stir.done())
+    }
+}
+
+pub fn write_all(fd: u64, bytes: [u8]) -> bool needs { Droid } {
+    let done: u64 = 0
+    while done < bytes.len {
+        let n = Droid.write(fd.to_u32().to_i32(), bytes[done..bytes.len])
+        if n <= 0 { return false }
+        done += n.to_u64()
+    }
+    true
+}
+
+priv fn listen(job: Listener) needs { Droid, std.Unsafe } {
+    let shared = job.board
+    let looper = Droid.looper(1)
+    let manager = provide { std.mem.Arena } { Droid.sensor_manager(c_text(job.package)) }
+    let queue = Droid.sensor_queue(manager, looper, 1, 0, 0)
+    let used: Vec<u64> = []
+    for kind in [1i32, 4, 2, 9, 35, 16, 14] {
+        let s = Droid.sensor(manager, kind)
+        if s == 0 { continue }
+        if Droid.listen(queue, s, Droid.sensor_min_delay(s), 0) >= 0 { used.push(s) }
+    }
+    let rotation = Droid.sensor(manager, ROTATION)
+    if rotation != 0 && Droid.listen(queue, rotation, ROTATION_US, 0) >= 0 { used.push(rotation) }
+    let events: Vec<u64> = Vec.filled(BATCH * EVENT_WORDS, 0u64)
+    let out = std.bytes.Bytes.with_capacity(65536)
+    let file: u64 = 0
+    let flushed = now_ns(MONOTONIC)
+    let motion = Motion {}
+    while shared.read(STOP_SENSORS) == 0 {
+        let _ = Droid.poll(WAIT_MS, 0, 0, 0)
+        while true {
+            let n = Droid.events(queue, mut events, BATCH)
+            if n <= 0 { break }
+            for i in 0..n.to_u64() {
+                let at = i * EVENT_WORDS
+                let kind = (events[at + 1] & 0xFFFFFFFF).to_u32().to_i32()
+                motion.follow(shared, events, at, kind)
+                if file != 0 && kind_name(kind) != "" {
+                    put_line(mut out, events, at, kind)
+                    shared.bump(SENSOR_ROWS, 1)
+                }
+            }
+        }
+        let wanted = shared.read(SENSOR_FD)
+        let now = now_ns(MONOTONIC)
+        if file != 0 && (wanted != file || out.len() > 32768 || now - flushed > 250000000) {
+            let _ = write_all(file, out.view_of())
+            out.clear()
+            flushed = now
+        }
+        if wanted != file {
+            if file != 0 { let _ = Droid.close(file.to_u32().to_i32()) }
+            file = wanted
+            flushed = now
+            motion.stir = take.Stir {}
+        }
+    }
+    if file != 0 { let _ = write_all(file, out.view_of()); let _ = Droid.close(file.to_u32().to_i32()) }
+    for s in used { let _ = Droid.unlisten(queue, s) }
+    let _ = Droid.drop_queue(manager, queue)
+}
+
+@c_fn("camera_sensor_thread")
+pub fn sensor_thread(box: u64) -> u64 {
+    let job = std.hot.box_take<Listener>(box)
+    provide { std.Unsafe } { provide { Droid } { listen(job) } }
+    0
+}
+
+pub fn start_sensors(shared: Board, package: str) -> u64 needs { Droid, Hooks, std.Unsafe } {
+    shared.write(STOP_SENSORS, 0)
+    let box = std.hot.box_new_shared<Listener>(Listener { board: shared, package: package.clone() })
+    let id: Vec<u64> = [0]
+    let _ = Droid.spawn(mut id, 0, Hooks.sensor_thread(), box)
+    id[0]
+}
+
+pub fn stop_sensors(shared: Board, thread: u64) needs { Droid, std.Unsafe } {
+    if thread == 0 { return }
+    shared.write(STOP_SENSORS, 1)
+    let _ = Droid.join(thread, 0)
+}
