@@ -1,0 +1,120 @@
+namespace native
+
+priv const KEPT: u64 = 40
+priv const DAY: i64 = 86400
+
+priv fn kept_at() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(home, ".local/share")
+    std.path.join(data, "hemaform/recent")
+}
+
+priv fn recent_lines() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(kept_at()) catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
+    [line.clone() for line in text.split("\n") if line != ""]
+}
+
+fn keep_recent(path: str) needs { std.sys.Env, std.sys.Fs } {
+    let lines: Vec<str> = [path.clone()]
+    for line in recent_lines() { if line != path && lines.len() < KEPT { lines.push(line.clone()) } }
+    let at = kept_at()
+    let _ = try {
+        std.sys.Fs.make_dir_all(std.path.parent(at) ?? ".")?
+        std.sys.Fs.write_atomic(at, std.bytes.of_str("${std.text.join(lines, "\n")}\n").view_of())?
+    }
+}
+
+priv fn when_said(ns: i64) -> str needs { std.sys.Clock } {
+    let then = ns / 1000000000
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let ago = now / DAY - then / DAY
+    if ago <= 0 { return "today" }
+    if ago == 1 { return "yesterday" }
+    if ago < 7 { return "$ago days ago" }
+    let d = std.time.civil_from_days(then / DAY)
+    "${d.day.to_u64()} ${std.time.month_long(d.month)} ${d.year}"
+}
+
+fn Desk.know_recent(mut d: Desk) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let out: Vec<app.Known> = []
+    for path in recent_lines() {
+        let file = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        let place = std.path.parent(path) ?? "/"
+        let short = if place.starts_with(home) { "~${place[home.len()..place.len()]}" } else { place.clone() }
+        let name = name_of(path)
+        out.push(app.Known { path: path.clone(), name: if name.ends_with(".hema") { "${name[0..name.len() - 5]}" } else { move name }, place: move short, when: when_said(file.modified.ns) })
+    }
+    d.seat.s.home.recent = move out
+}
+
+priv fn by_name(mut list: Vec<app.Entry>) { list.sort_by({ (a: app.Entry, b: app.Entry) -> Ordering => std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name)) }) }
+
+priv fn Desk.look_in(mut d: Desk, folder: str) needs { std.sys.Fs, std.sys.Clock } {
+    let all = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => { d.seat.s.home.said = "Cannot look inside $folder"; return } }
+    let folders: Vec<app.Entry> = []
+    let files: Vec<app.Entry> = []
+    for e in all {
+        if e.name.starts_with(".") { continue }
+        let path = std.path.join(folder, e.name)
+        let folder_too = e.kind == .Dir || e.kind == .Symlink && (try std.sys.Fs.list(path)) is .Ok(_)
+        if folder_too { folders.push(app.Entry { name: e.name.clone(), folder: true }); continue }
+        if !e.name.ends_with(".hema") && !e.name.ends_with(".ply") { continue }
+        let file = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        files.push(app.Entry { name: e.name.clone(), folder: false, when: when_said(file.modified.ns) })
+    }
+    by_name(mut folders)
+    by_name(mut files)
+    folders.append_move(move files)
+    d.seat.s.home.folder = folder.clone()
+    d.seat.s.home.entries = move folders
+}
+
+fn Desk.grant(mut d: Desk) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    match std.mem.replace(mut d.seat.s.home.wish, app.Wish.None) {
+        .None => return false,
+        .Look(folder) => { d.seat.s.home.said = ""; d.look_in(folder) },
+        .Open(path) => d.turn_to(path),
+        .Make { folder, name } => {
+            let clean = name.replace("/", "-")
+            let path = std.path.join(folder, if clean.ends_with(".hema") { clean } else { "$clean.hema" })
+            if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } { d.seat.s.home.said = "There is already a ${name_of(path)} here"; return true }
+            d.turn_to(path)
+        },
+        .Find => d.seek_ground = true,
+    }
+    true
+}
+
+priv fn Desk.turn_to(mut d: Desk, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    d.save()
+    let order = Order { path: path.clone() }
+    if path.ends_with(".ply") { order = Order { path: beside_cloud(path), cloud: path.clone() } }
+    let (text, doc) = try { read(order)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { d.seat.s.home.said = "Cannot open ${name_of(path)}"; return },
+        model.Fault { line, text } => { d.seat.s.home.said = "${name_of(path)}, line $line: $text"; return },
+    }
+    d.path = order.path.clone()
+    d.changed = 0
+    d.size = 0
+    d.save_at = 0
+    d.seat.change(move doc)
+    d.seat.s.heard(stamp(text), name_of(d.path), text)
+    d.settle_in()
+}
+
+fn Desk.settle_in(mut d: Desk) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    d.seat.s.home.can = true
+    if d.path == "" {
+        d.seat.s.home.open = true
+        d.seat.s.home.folder = std.sys.Env.var("HOME") ?? "/"
+    } else {
+        let whole = std.path.resolve(d.path) catch { std.sys.IoError { .. } => d.path.clone() }
+        d.path = whole.clone()
+        keep_recent(whole)
+        d.seat.s.home.here = whole.clone()
+        d.seat.s.home.folder = std.path.parent(whole) ?? "/"
+        d.seat.shell.set_title("${name_of(whole)} - Hemaform")
+    }
+    d.know_recent()
+}
