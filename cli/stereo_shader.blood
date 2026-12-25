@@ -1,0 +1,556 @@
+namespace cli
+
+const STEREO: str = """
+struct Source {
+    m: mat3x3f,
+    v: vec3f,
+    turn: mat3x3f,
+    shift: vec3f,
+    k: vec4f,
+}
+
+struct Params {
+    k: vec4f,
+    near: f32,
+    far: f32,
+    size: vec2u,
+    count: u32,
+    seed: u32,
+    gate: u32,
+    rest: u32,
+    world: mat3x3f,
+    centre: vec3f,
+    agree: u32,
+    prior: mat3x3f,
+    prior_shift: vec3f,
+    prior_k: vec4f,
+    src: array<Source, 8>,
+}
+
+struct Step {
+    level: u32,
+    colour: u32,
+    pass_: u32,
+    source: u32,
+}
+
+struct Lens {
+    into: vec4f,
+    onto: vec4f,
+    bend: vec4f,
+    more: vec4f,
+    size: vec2u,
+    out: vec2u,
+}
+
+struct Texel {
+    depth: f32,
+    normal: u32,
+    colour: u32,
+    used: atomic<u32>,
+}
+
+struct Gather {
+    sum: vec4f,
+    normal: vec4f,
+    colour: vec4f,
+}
+
+struct Dot {
+    x: f32,
+    y: f32,
+    z: f32,
+    colour: u32,
+    normal: u32,
+}
+
+@group(0) @binding(0) var<storage, read> params: Params;
+@group(0) @binding(1) var<storage, read> step_: Step;
+@group(0) @binding(2) var<storage, read> lens: Lens;
+@group(0) @binding(3) var<storage, read> raw: array<u32>;
+@group(0) @binding(4) var made: texture_storage_2d<r32float, write>;
+@group(0) @binding(5) var<storage, read_write> maps: array<Texel>;
+@group(0) @binding(6) var smooth_: sampler;
+@group(0) @binding(7) var ref_: texture_2d<f32>;
+@group(0) @binding(8) var s0: texture_2d<f32>;
+@group(0) @binding(9) var s1: texture_2d<f32>;
+@group(0) @binding(10) var s2: texture_2d<f32>;
+@group(0) @binding(11) var s3: texture_2d<f32>;
+@group(0) @binding(12) var s4: texture_2d<f32>;
+@group(0) @binding(13) var s5: texture_2d<f32>;
+@group(0) @binding(14) var s6: texture_2d<f32>;
+@group(0) @binding(15) var s7: texture_2d<f32>;
+@group(0) @binding(16) var<storage, read_write> planes: array<vec4f>;
+@group(0) @binding(17) var<storage, read_write> costs: array<f32>;
+@group(0) @binding(18) var<storage, read_write> coarse: array<vec4f>;
+@group(0) @binding(19) var<storage, read> seeds: array<f32>;
+@group(0) @binding(20) var<storage, read_write> warp_z: array<atomic<u32>>;
+@group(0) @binding(21) var<storage, read_write> warp_n: array<u32>;
+@group(0) @binding(22) var<storage, read_write> gather: array<Gather>;
+@group(0) @binding(23) var<storage, read_write> other: array<Texel>;
+@group(0) @binding(24) var<storage, read_write> cloud: array<Dot>;
+@group(0) @binding(25) var<storage, read_write> tally: atomic<u32>;
+
+const NOWHERE = 0xFFFFFFFFu;
+const SEED_CELL = 16.0;
+
+@compute @workgroup_size(8, 8) fn straighten(@builtin(global_invocation_id) id: vec3u) {
+    if (any(id.xy >= lens.out)) { return; }
+    let big = f32(lens.size.x) > 1.25 * f32(lens.out.x);
+    var sum = vec3f(0.0);
+    var light = 0.0;
+    var inside = true;
+    let n = select(1u, 2u, big);
+    for (var j = 0u; j < n; j++) {
+        for (var i = 0u; i < n; i++) {
+            let at = vec2f(id.xy) + (vec2f(f32(i), f32(j)) + 0.5) / f32(n);
+            let p = (at - lens.onto.zw) / lens.onto.xy;
+            let r2 = dot(p, p);
+            let radial = (1.0 + r2 * (lens.bend.x + r2 * (lens.bend.y + r2 * lens.more.x)))
+                / (1.0 + r2 * (lens.more.y + r2 * (lens.more.z + r2 * lens.more.w)));
+            let tangent = vec2f(2.0 * lens.bend.z * p.x * p.y + lens.bend.w * (r2 + 2.0 * p.x * p.x),
+                lens.bend.z * (r2 + 2.0 * p.y * p.y) + 2.0 * lens.bend.w * p.x * p.y);
+            let q = (p * radial + tangent) * lens.into.xy + lens.into.zw;
+            if (any(q < vec2f(0.0)) || any(q > vec2f(lens.size))) { inside = false; }
+            let y = luma_at(q);
+            let chroma = chroma_at(q * 0.5);
+            light += y;
+            sum += vec3f(y + 1.402 * chroma.y, y - 0.344136 * chroma.x - 0.714136 * chroma.y, y + 1.772 * chroma.x);
+        }
+    }
+    let k = f32(n * n);
+    textureStore(made, id.xy, vec4f(light / k, 0.0, 0.0, 0.0));
+    let at = id.y * lens.out.x + id.x;
+    maps[at].colour = pack4x8unorm(vec4f(clamp(sum / k, vec3f(0.0), vec3f(1.0)), select(0.0, 1.0, inside)));
+    maps[at].depth = 0.0;
+    atomicStore(&maps[at].used, 0u);
+}
+
+fn byte_at(at: u32) -> f32 { return f32((raw[at >> 2u] >> ((at & 3u) * 8u)) & 255u) / 255.0; }
+
+fn plane_at(first: u32, size: vec2u, p: vec2f) -> f32 {
+    let at = clamp(p - 0.5, vec2f(0.0), vec2f(size) - 1.001);
+    let c = vec2u(at);
+    let f = at - vec2f(c);
+    let row = first + c.y * size.x + c.x;
+    let up = mix(byte_at(row), byte_at(row + 1u), f.x);
+    let down = mix(byte_at(row + size.x), byte_at(row + size.x + 1u), f.x);
+    return mix(up, down, f.y);
+}
+
+fn luma_at(p: vec2f) -> f32 { return plane_at(0u, lens.size, p); }
+
+fn chroma_at(p: vec2f) -> vec2f {
+    let half = lens.size / 2u;
+    let first = lens.size.x * lens.size.y;
+    return vec2f(plane_at(first, half, p), plane_at(first + half.x * half.y, half, p)) - 128.0 / 255.0;
+}
+
+@compute @workgroup_size(8, 8) fn halve(@builtin(global_invocation_id) id: vec3u) {
+    if (any(id.xy >= textureDimensions(made))) { return; }
+    let a = vec2i(id.xy * 2u);
+    let v = textureLoad(ref_, a, 0).x + textureLoad(ref_, a + vec2i(1, 0), 0).x
+        + textureLoad(ref_, a + vec2i(0, 1), 0).x + textureLoad(ref_, a + vec2i(1, 1), 0).x;
+    textureStore(made, id.xy, vec4f(v * 0.25, 0.0, 0.0, 0.0));
+}
+
+fn level_size() -> vec2u { return params.size >> vec2u(step_.level); }
+
+fn level_k() -> vec4f { return params.k / f32(1u << step_.level); }
+
+fn ray_of(p: vec2f, k: vec4f) -> vec3f { return vec3f((p - k.zw) / k.xy, 1.0); }
+
+var<private> seed: u32;
+
+fn mix_seed(a: u32) {
+    seed = (a ^ 61u) ^ (a >> 16u);
+    seed *= 9u;
+    seed = seed ^ (seed >> 4u);
+    seed *= 0x27d4eb2du;
+    seed = seed ^ (seed >> 15u);
+}
+
+fn chance() -> f32 {
+    seed = seed * 747796405u + 2891336453u;
+    let w = ((seed >> ((seed >> 28u) + 4u)) ^ seed) * 277803737u;
+    return f32((w >> 22u) ^ w) / 4294967296.0;
+}
+
+const SIDE = 5;
+const REACH = 2.0;
+const TAKEN = 25;
+
+var<private> weight: array<f32, TAKEN>;
+var<private> lean: array<f32, TAKEN>;
+var<private> spread_: f32;
+
+fn offset_of(k: i32) -> vec2f { return (vec2f(f32(k % SIDE), f32(k / SIDE)) - 2.0) * REACH; }
+
+fn learn(p: vec2i, size: vec2i) {
+    let centre = textureLoad(ref_, p, 0).x;
+    var total = 0.0;
+    var mean = 0.0;
+    for (var k = 0; k < TAKEN; k++) {
+        let off = offset_of(k);
+        let v = textureLoad(ref_, clamp(p + vec2i(off), vec2i(0), size - 1), 0).x;
+        let w = exp(-abs(v - centre) * 9.0 - dot(off, off) * 0.03);
+        weight[k] = w;
+        lean[k] = v;
+        total += w;
+        mean += w * v;
+    }
+    mean /= total;
+    spread_ = 0.0;
+    for (var k = 0; k < TAKEN; k++) {
+        weight[k] /= total;
+        let d = lean[k] - mean;
+        spread_ += weight[k] * d * d;
+        lean[k] = weight[k] * d;
+    }
+}
+
+fn match_(t: texture_2d<f32>, h: mat3x3f, p: vec2f, size: vec2f) -> f32 {
+    let h0 = h * vec3f(p, 1.0);
+    if (h0.z <= 1e-6) { return 2.0; }
+    let c = h0.xy / h0.z;
+    if (any(c < vec2f(1.0)) || any(c > size - 1.0)) { return 2.0; }
+    let scale = 1.0 / size;
+    var one = 0.0;
+    var two = 0.0;
+    var both = 0.0;
+    for (var k = 0; k < TAKEN; k++) {
+        let off = offset_of(k);
+        let q = h0 + h[0] * off.x + h[1] * off.y;
+        let v = textureSampleLevel(t, smooth_, q.xy / q.z * scale, 0.0).x;
+        one += weight[k] * v;
+        two += weight[k] * v * v;
+        both += lean[k] * v;
+    }
+    let other_spread = two - one * one;
+    if (other_spread < 2e-5) { return 2.0; }
+    return 1.0 - clamp(both / sqrt(spread_ * other_spread), -1.0, 1.0);
+}
+
+fn match_source(s: u32, h: mat3x3f, p: vec2f, size: vec2f) -> f32 {
+    switch s {
+        case 0u: { return match_(s0, h, p, size); }
+        case 1u: { return match_(s1, h, p, size); }
+        case 2u: { return match_(s2, h, p, size); }
+        case 3u: { return match_(s3, h, p, size); }
+        case 4u: { return match_(s4, h, p, size); }
+        case 5u: { return match_(s5, h, p, size); }
+        case 6u: { return match_(s6, h, p, size); }
+        default: { return match_(s7, h, p, size); }
+    }
+}
+
+var<private> turns: array<mat3x3f, 8>;
+var<private> moves: array<vec3f, 8>;
+
+fn scale_sources() {
+    let s = 1.0 / f32(1u << step_.level);
+    let grow = vec3f(s, s, 1.0);
+    for (var n = 0u; n < params.count; n++) {
+        let m = params.src[n].m;
+        turns[n] = mat3x3f(m[0] * grow / s, m[1] * grow / s, m[2] * grow);
+        moves[n] = params.src[n].v * grow;
+    }
+}
+
+fn rank(p: vec2f, plane: vec4f, k: vec4f, size: vec2f) -> f32 {
+    let z = plane.w;
+    if (!(z >= params.near && z <= params.far)) { return 2.0; }
+    let n = plane.xyz;
+    let d = z * dot(n, ray_of(p, k));
+    if (!(d < -1e-7)) { return 2.0; }
+    let w = vec3f(n.x / k.x, n.y / k.y, n.z - n.x * k.z / k.x - n.y * k.w / k.y) / d;
+    var best = vec3f(2.0);
+    for (var s = 0u; s < params.count; s++) {
+        let v = moves[s];
+        let h = mat3x3f(turns[s][0] + v * w.x, turns[s][1] + v * w.y, turns[s][2] + v * w.z);
+        let c = match_source(s, h, p, size);
+        if (c < best.x) { best = vec3f(c, best.x, best.y); }
+        else if (c < best.y) { best = vec3f(best.x, c, best.y); }
+        else if (c < best.z) { best.z = c; }
+    }
+    if (params.count >= 4u) { return (best.x + best.y + best.z) / 3.0; }
+    if (params.count == 3u) { return (best.x + best.y) / 2.0; }
+    return best.x;
+}
+
+fn depth_on(plane: vec4f, at_ray: vec3f, ray: vec3f) -> f32 {
+    let below = dot(plane.xyz, ray);
+    if (!(below < -1e-6)) { return 0.0; }
+    return plane.w * dot(plane.xyz, at_ray) / below;
+}
+
+fn facing(n: vec3f, ray: vec3f) -> vec3f {
+    let r = normalize(ray);
+    let along = dot(n, r);
+    if (along > -0.2) { return normalize(n - r * (along + 0.2)); }
+    return n;
+}
+
+fn any_normal(ray: vec3f) -> vec3f {
+    let r = normalize(ray);
+    let v = vec3f(chance(), chance(), chance()) * 2.0 - 1.0;
+    return facing(normalize(v * 0.9 - r), ray);
+}
+
+fn any_depth() -> f32 { return 1.0 / mix(1.0 / params.far, 1.0 / params.near, chance()); }
+
+var<private> best_plane: vec4f;
+var<private> best_cost: f32;
+
+fn try_(p: vec2f, plane: vec4f, k: vec4f, size: vec2f) {
+    if (all(abs(plane - best_plane) < vec4f(0.01, 0.01, 0.01, 0.002 * best_plane.w))) { return; }
+    let c = rank(p, plane, k, size);
+    if (c < best_cost) {
+        best_cost = c;
+        best_plane = plane;
+    }
+}
+
+fn begin_at(id: vec2u) -> bool {
+    let size = level_size();
+    if (any(id >= size)) { return false; }
+    mix_seed(id.x + id.y * size.x + params.seed * 2654435761u + step_.pass_ * 97531u + step_.level * 7919u);
+    scale_sources();
+    learn(vec2i(id), vec2i(size));
+    return true;
+}
+
+@compute @workgroup_size(8, 8) fn seed_coarse(@builtin(global_invocation_id) id: vec3u) {
+    if (!begin_at(id.xy)) { return; }
+    let size = level_size();
+    let at = id.y * size.x + id.x;
+    let p = vec2f(id.xy) + 0.5;
+    let k = level_k();
+    let far = vec2f(size);
+    let ray = ray_of(p, k);
+    let towards = -normalize(ray);
+    best_plane = vec4f(any_normal(ray), any_depth());
+    best_cost = rank(p, best_plane, k, far);
+    let warped = atomicLoad(&warp_z[at]);
+    if (warped != NOWHERE) {
+        let n = unpack4x8snorm(warp_n[at]).xyz;
+        try_(p, vec4f(facing(normalize(n), ray), bitcast<f32>(warped)), k, far);
+    }
+    let wide = (params.size.x + u32(SEED_CELL) - 1u) / u32(SEED_CELL);
+    let cell = vec2u(p * f32(1u << step_.level) / SEED_CELL);
+    let hint = seeds[cell.y * wide + cell.x];
+    if (hint > 0.0) {
+        try_(p, vec4f(towards, hint), k, far);
+        try_(p, vec4f(any_normal(ray), hint * (0.9 + 0.2 * chance())), k, far);
+    }
+    try_(p, vec4f(any_normal(ray), any_depth()), k, far);
+    planes[at] = best_plane;
+    costs[at] = best_cost;
+}
+
+@compute @workgroup_size(8, 8) fn seed_fine(@builtin(global_invocation_id) id: vec3u) {
+    if (!begin_at(id.xy)) { return; }
+    let size = level_size();
+    let at = id.y * size.x + id.x;
+    let p = vec2f(id.xy) + 0.5;
+    let k = level_k();
+    let small = size >> vec2u(1u);
+    let ray = ray_of(p, k);
+    let near_ = vec2i(floor(p * 0.5 - 0.5));
+    best_plane = vec4f(-normalize(ray), any_depth());
+    best_cost = 2.5;
+    for (var y = 0; y < 2; y++) {
+        for (var x = 0; x < 2; x++) {
+            let c = vec2u(clamp(near_ + vec2i(x, y), vec2i(0), vec2i(small) - 1));
+            let plane = coarse[c.y * small.x + c.x];
+            let theirs = ray_of((vec2f(c) + 0.5) * 2.0, k);
+            let z = depth_on(plane, theirs, ray);
+            try_(p, vec4f(plane.xyz, z), k, vec2f(size));
+        }
+    }
+    planes[at] = best_plane;
+    costs[at] = best_cost;
+}
+
+@compute @workgroup_size(8, 8) fn spread(@builtin(global_invocation_id) id: vec3u) {
+    let size = vec2i(level_size());
+    let p_ = vec2i(i32(id.x * 2u + ((id.y + step_.colour) & 1u)), i32(id.y));
+    if (p_.x >= size.x || p_.y >= size.y) { return; }
+    mix_seed(u32(p_.x + p_.y * size.x) + params.seed * 2654435761u + (step_.pass_ * 2u + step_.colour + 1u) * 1299721u + step_.level * 7919u);
+    scale_sources();
+    learn(p_, size);
+    let at = p_.y * size.x + p_.x;
+    let p = vec2f(p_) + 0.5;
+    let k = level_k();
+    let far = vec2f(size);
+    let ray = ray_of(p, k);
+    best_plane = planes[at];
+    best_cost = costs[at];
+    let leap = max(3, 11 >> step_.pass_) | 1;
+    var ways = array<vec2i, 8>(vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1),
+        vec2i(-leap, 0), vec2i(leap, 0), vec2i(0, -leap), vec2i(0, leap));
+    for (var i = 0; i < 8; i++) {
+        let q = p_ + ways[i];
+        if (any(q < vec2i(0)) || any(q >= size)) { continue; }
+        let plane = planes[q.y * size.x + q.x];
+        let z = depth_on(plane, ray_of(vec2f(q) + 0.5, k), ray);
+        try_(p, vec4f(plane.xyz, z), k, far);
+    }
+    let wild = 0.06 / f32(1u << (step_.pass_ + 2u * (1u - step_.level)));
+    try_(p, vec4f(best_plane.xyz, best_plane.w * (1.0 + (chance() * 2.0 - 1.0) * wild)), k, far);
+    let tilt = vec3f(chance(), chance(), chance()) * 2.0 - 1.0;
+    try_(p, vec4f(facing(normalize(best_plane.xyz + tilt * wild * 6.0), ray), best_plane.w), k, far);
+    if (step_.pass_ == 0u && step_.level == 1u) { try_(p, vec4f(any_normal(ray), any_depth()), k, far); }
+    planes[at] = best_plane;
+    costs[at] = best_cost;
+}
+
+@compute @workgroup_size(8, 8) fn finish(@builtin(global_invocation_id) id: vec3u) {
+    let size = vec2i(params.size);
+    let p_ = vec2i(id.xy);
+    if (any(p_ >= size)) { return; }
+    let at = p_.y * size.x + p_.x;
+    let plane = planes[at];
+    var good = costs[at] < 0.5 && unpack4x8unorm(maps[at].colour).a > 0.5;
+    if (good) {
+        learn(p_, size);
+        good = spread_ > 4e-5;
+    }
+    if (good) {
+        let k = params.k;
+        let ray = ray_of(vec2f(p_) + 0.5, k);
+        var near_ = 0u;
+        for (var y = -1; y <= 1; y++) {
+            for (var x = -1; x <= 1; x++) {
+                if (x == 0 && y == 0) { continue; }
+                let q = p_ + vec2i(x, y) * 2;
+                if (any(q < vec2i(0)) || any(q >= size)) { continue; }
+                let there = planes[q.y * size.x + q.x].w;
+                let expected = depth_on(plane, ray, ray_of(vec2f(q) + 0.5, k));
+                if (abs(there - expected) < 0.015 * there) { near_ += 1u; }
+            }
+        }
+        good = near_ >= 3u;
+    }
+    maps[at].depth = select(0.0, plane.w, good);
+    maps[at].normal = pack4x8snorm(vec4f(plane.xyz, 0.0));
+    atomicStore(&maps[at].used, 0u);
+}
+
+@compute @workgroup_size(64) fn clear_warp(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x < arrayLength(&warp_z)) { atomicStore(&warp_z[id.x], NOWHERE); }
+}
+
+struct Thrown { at: i32, z: f32 }
+
+fn throw_(p: vec2i) -> Thrown {
+    let size = vec2i(params.size);
+    let z = other[p.y * size.x + p.x].depth;
+    if (z <= 0.0) { return Thrown(-1, 0.0); }
+    let there = params.prior * (ray_of(vec2f(p) + 0.5, params.prior_k) * z) + params.prior_shift;
+    if (there.z <= 0.0) { return Thrown(-1, 0.0); }
+    let small = size / 2;
+    let q = vec2i(floor((there.xy / there.z * params.k.xy + params.k.zw) * 0.5));
+    if (any(q < vec2i(0)) || any(q >= small)) { return Thrown(-1, 0.0); }
+    return Thrown(q.y * small.x + q.x, there.z);
+}
+
+@compute @workgroup_size(8, 8) fn warp_depth(@builtin(global_invocation_id) id: vec3u) {
+    if (any(id.xy >= params.size)) { return; }
+    let t = throw_(vec2i(id.xy));
+    if (t.at >= 0) { atomicMin(&warp_z[t.at], bitcast<u32>(t.z)); }
+}
+
+@compute @workgroup_size(8, 8) fn warp_normal(@builtin(global_invocation_id) id: vec3u) {
+    if (any(id.xy >= params.size)) { return; }
+    let t = throw_(vec2i(id.xy));
+    if (t.at >= 0 && atomicLoad(&warp_z[t.at]) == bitcast<u32>(t.z)) {
+        let n = unpack4x8snorm(other[id.y * params.size.x + id.x].normal).xyz;
+        warp_n[t.at] = pack4x8snorm(vec4f(params.prior * n, 0.0));
+    }
+}
+
+@compute @workgroup_size(8, 8) fn begin(@builtin(global_invocation_id) id: vec3u) {
+    if (any(id.xy >= params.size)) { return; }
+    let at = id.y * params.size.x + id.x;
+    var g = Gather(vec4f(0.0), vec4f(0.0), vec4f(0.0));
+    let z = maps[at].depth;
+    if (z > 0.0 && atomicLoad(&maps[at].used) == 0u) {
+        g.sum = vec4f(ray_of(vec2f(id.xy) + 0.5, params.k) * z, 1.0);
+        g.normal = vec4f(unpack4x8snorm(maps[at].normal).xyz, 0.0);
+        g.colour = vec4f(unpack4x8unorm(maps[at].colour).rgb, 1.0);
+    }
+    gather[at] = g;
+}
+
+@compute @workgroup_size(8, 8) fn accumulate(@builtin(global_invocation_id) id: vec3u) {
+    if (any(id.xy >= params.size) || step_.source >= params.count) { return; }
+    let at = id.y * params.size.x + id.x;
+    if (gather[at].sum.w == 0.0) { return; }
+    let p = vec2f(id.xy) + 0.5;
+    let z = maps[at].depth;
+    let source = params.src[step_.source];
+    let there = source.turn * (ray_of(p, params.k) * z) + source.shift;
+    if (there.z <= 0.0) { return; }
+    let q = vec2i(floor(there.xy / there.z * source.k.xy + source.k.zw));
+    let size = vec2i(params.size);
+    if (any(q < vec2i(0)) || any(q >= size)) { return; }
+    let j = q.y * size.x + q.x;
+    let depth = other[j].depth;
+    if (depth <= 0.0) { return; }
+    let back = transpose(source.turn) * (ray_of(vec2f(q) + 0.5, source.k) * depth - source.shift);
+    if (back.z <= 0.0 || abs(back.z - z) > 0.015 * z) { return; }
+    if (distance(back.xy / back.z * params.k.xy + params.k.zw, p) > 1.6) { return; }
+    var g = gather[at];
+    if (atomicLoad(&other[j].used) != 0u) { g.normal.w = 1.0; }
+    let n = transpose(source.turn) * unpack4x8snorm(other[j].normal).xyz;
+    if (dot(n, unpack4x8snorm(maps[at].normal).xyz) > 0.7) {
+        g.sum += vec4f(back, 1.0);
+        g.normal += vec4f(n, 0.0);
+        g.colour += vec4f(unpack4x8unorm(other[j].colour).rgb, 1.0);
+    }
+    gather[at] = g;
+}
+
+@compute @workgroup_size(8, 8) fn emit(@builtin(global_invocation_id) id: vec3u) {
+    if (any(id.xy >= params.size)) { return; }
+    let at = id.y * params.size.x + id.x;
+    let g = gather[at];
+    if (g.sum.w == 0.0) { return; }
+    if (g.normal.w > 0.0) {
+        atomicStore(&maps[at].used, 1u);
+        gather[at].sum.w = 0.0;
+        return;
+    }
+    if (g.sum.w < f32(params.agree) + 1.0) {
+        gather[at].sum.w = 0.0;
+        return;
+    }
+    let here = g.sum.xyz / g.sum.w;
+    let world = params.world * here + params.centre;
+    let n = normalize(params.world * g.normal.xyz);
+    let slot = atomicAdd(&tally, 1u);
+    cloud[slot] = Dot(world.x, world.y, world.z, pack4x8unorm(vec4f(g.colour.rgb / g.colour.w, 1.0)), pack4x8snorm(vec4f(n, 0.0)));
+    atomicStore(&maps[at].used, 1u);
+    gather[at].sum = vec4f(here, -1.0);
+}
+
+@compute @workgroup_size(8, 8) fn mark(@builtin(global_invocation_id) id: vec3u) {
+    if (any(id.xy >= params.size) || step_.source >= params.count) { return; }
+    let g = gather[id.y * params.size.x + id.x];
+    if (g.sum.w >= 0.0) { return; }
+    let source = params.src[step_.source];
+    let there = source.turn * g.sum.xyz + source.shift;
+    if (there.z <= 0.0) { return; }
+    let q = vec2i(floor(there.xy / there.z * source.k.xy + source.k.zw - 0.5));
+    let size = vec2i(params.size);
+    for (var y = 0; y < 2; y++) {
+        for (var x = 0; x < 2; x++) {
+            let c = q + vec2i(x, y);
+            if (any(c < vec2i(0)) || any(c >= size)) { continue; }
+            let j = c.y * size.x + c.x;
+            if (abs(other[j].depth - there.z) < 0.02 * there.z) { atomicStore(&other[j].used, 1u); }
+        }
+    }
+}
+"""
