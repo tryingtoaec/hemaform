@@ -1,0 +1,302 @@
+namespace cloud
+
+pub const BLOCK_POINTS: u64 = 8192
+pub const BLOCK_WORDS: u64 = 8
+priv const FINE: f64 = 16383.0
+priv const HEAD_MOST: u64 = 65536
+priv const SIDE: f64 = 1024.0
+priv const SPREAD: f64 = 3.0
+priv const LISTENERS: u64 = 12
+
+@derive(Copy)
+pub struct Dot { pub at: model.V3, pub color: u32 }
+
+@derive(Copy)
+pub struct Block { pub low: model.V3, pub size: model.V3, pub count: u64, pub gap: f64 }
+
+pub struct Cloud { pub words: Vec<u32> = [], pub blocks: Vec<Block> = [], pub count: u64 = 0, pub low: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 }, pub high: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 }, priv open: Vec<Dot> = [], priv seed: u32 = 1 }
+
+@derive(Copy)
+pub struct PlyHead { pub count: u64, pub start: u64, pub stride: u64, priv places: [u64; 6], priv wide: bool }
+
+priv fn sizeof_ply(kind: str) -> u64 {
+    match kind {
+        "char" | "uchar" | "int8" | "uint8" => 1,
+        "short" | "ushort" | "int16" | "uint16" => 2,
+        "int" | "uint" | "int32" | "uint32" | "float" | "float32" => 4,
+        "double" | "float64" => 8,
+        _ => 0,
+    }
+}
+
+priv fn unply(text: str) -> model.Fault { model.Fault { line: 0, text: text.clone() } }
+
+pub fn PlyHead.read(bytes: [u8]) -> PlyHead fails { model.Fault } {
+    let limit = std.num.min(bytes.len, HEAD_MOST)
+    let end = std.bytes.find(bytes, 0, limit, b"end_header\n")
+    if end == limit { fail unply("this is not a PLY with its whole heading") }
+    let text = std.text.from_utf8_slice(bytes[0..end]) catch { std.Malformed { .. } => fail unply("the heading of this PLY is not text") }
+    let h = PlyHead { count: 0, start: end + 11, stride: 0, places: [NO_PLACE; 6], wide: false }
+    let ours = false
+    let first = true
+    for line in text.lines() {
+        let words = [w.clone() for w in line.split(" ") if w != ""]
+        if first && (words.is_empty() || words[0] != "ply") { fail unply("this is not a PLY") }
+        first = false
+        if words.len() < 2 { continue }
+        if words[0] == "format" && words[1] != "binary_little_endian" { fail unply("only a binary little endian PLY is read") }
+        if words[0] == "element" {
+            ours = words[1] == "vertex"
+            if ours && words.len() > 2 { h.count = std.num.parse_u64(words[2]) ?? 0 }
+            else if !ours && h.stride == 0 { fail unply("the points have to come first in a PLY") }
+        }
+        if words[0] != "property" || !ours { continue }
+        let size = sizeof_ply(words[1])
+        if size == 0 || words.len() < 3 { fail unply("a point of this PLY has a list in it") }
+        for i in 0u64..6 { if words[2] == PLY_NAMES[i] { h.places[i] = h.stride; if i == 0 { h.wide = size == 8 } } }
+        h.stride += size
+    }
+    for i in 0u64..3 { if h.places[i] == NO_PLACE { fail unply("the points of this PLY have no x, y and z") } }
+    h
+}
+
+priv const NO_PLACE: u64 = 18446744073709551615
+priv const PLY_NAMES: [str; 6] = ["x", "y", "z", "red", "green", "blue"]
+
+priv fn PlyHead.axis(h: PlyHead, bytes: [u8], at: u64, k: u64) -> f64 {
+    if h.wide { std.f64.from_bits(std.bytes.load_u64_le(bytes, at + h.places[k])) } else { std.f32.from_bits(std.bytes.load_u32_le(bytes, at + h.places[k])).to_f64() }
+}
+
+pub fn PlyHead.dot(h: PlyHead, bytes: [u8], at: u64) -> Dot {
+    let color: u32 = 0xC0C0C0
+    if h.places[3] != NO_PLACE { color = bytes[at + h.places[3]].to_u32() | bytes[at + h.places[4]].to_u32() << 8 | bytes[at + h.places[5]].to_u32() << 16 }
+    Dot { at: model.V3 { x: h.axis(bytes, at, 0), y: h.axis(bytes, at, 1), z: h.axis(bytes, at, 2) }, color }
+}
+
+pub fn Cloud.new() -> Cloud { Cloud {} }
+
+pub fn Cloud.add(mut c: Cloud, dot: Dot) {
+    if !whole(dot.at) { return }
+    c.open.push(dot)
+    if c.open.len() == BLOCK_POINTS { c.close() }
+}
+
+pub fn Cloud.close(mut c: Cloud) {
+    let many = c.open.len()
+    if many == 0 { return }
+    let (low, high) = (c.open[0].at, c.open[0].at)
+    for d in c.open { low = low.lowest(d.at); high = high.highest(d.at) }
+    c.shuffle()
+    let size = high.along(low, -1.0)
+    c.low = if c.count == 0 { low } else { c.low.lowest(low) }
+    c.high = if c.count == 0 { high } else { c.high.highest(high) }
+    c.blocks.push(Block { low, size, count: many, gap: gap_among(c.open) })
+    let (kx, ky, kz) = (finely(size.x), finely(size.y), finely(size.z))
+    for d in c.open {
+        let x = ((d.at.x - low.x) * kx + 0.5).to_u32()
+        let y = ((d.at.y - low.y) * ky + 0.5).to_u32()
+        let z = ((d.at.z - low.z) * kz + 0.5).to_u32()
+        c.words.push(x | y << 14 | (z & 15) << 28)
+        c.words.push(z >> 4 | (d.color >> 1 & 127) << 10 | (d.color >> 8 & 255) << 17 | (d.color >> 17 & 127) << 25)
+    }
+    for _ in many..BLOCK_POINTS { c.words.push(0); c.words.push(0) }
+    c.count += many
+    c.open.clear()
+}
+
+priv fn whole(p: model.V3) -> bool { p.x.is_finite() && p.y.is_finite() && p.z.is_finite() }
+
+priv fn finely(size: f64) -> f64 { if size > 0.0 { FINE / size } else { 0.0 } }
+
+@overflow(wrap)
+priv fn Cloud.shuffle(mut c: Cloud) {
+    let i = c.open.len()
+    while i > 1 {
+        c.seed = c.seed * 1664525 + 1013904223
+        let j = (c.seed >> 8).to_u64() % i
+        i -= 1
+        let held = c.open[i]
+        c.open[i] = c.open[j]
+        c.open[j] = held
+    }
+}
+
+priv fn gap_among(dots: Vec<Dot>) -> f64 {
+    if dots.len() < 2 { return 0.01 }
+    let near: Vec<f64> = []
+    for k in 0..std.num.min(LISTENERS, dots.len()) {
+        let p = dots[k].at
+        let best: f64 = 1.0e30
+        for i in 0..dots.len() {
+            let q = dots[i].at
+            let (x, y, z) = (p.x - q.x, p.y - q.y, p.z - q.z)
+            let far = x * x + y * y + z * z
+            if far < best && i != k { best = far }
+        }
+        near.push(best)
+    }
+    near.sort_by({ (a: f64, b: f64) -> Ordering => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } })
+    near[near.len() / 2].sqrt() * 2.0
+}
+
+pub fn Cloud.dot(c: Cloud, block: u64, nth: u64) -> Dot {
+    let b = c.blocks[block]
+    let at = (block * BLOCK_POINTS + nth) * 2
+    let (one, two) = (c.words[at], c.words[at + 1])
+    let k = 1.0 / FINE
+    let place = model.V3 {
+        x: b.low.x + b.size.x * (one & 16383).to_f64() * k,
+        y: b.low.y + b.size.y * (one >> 14 & 16383).to_f64() * k,
+        z: b.low.z + b.size.z * (one >> 28 | (two & 1023) << 4).to_f64() * k,
+    }
+    Dot { at: place, color: (two >> 10 & 127) << 1 | (two >> 17 & 255) << 8 | (two >> 25) << 17 }
+}
+
+pub fn Block.words(b: Block, mut out: Vec<u32>) {
+    for v in [b.low.x, b.low.y, b.low.z] { out.push(std.f32.to_bits(v.to_f32())) }
+    out.push(b.count.to_u32())
+    for v in [b.size.x, b.size.y, b.size.z, b.gap] { out.push(std.f32.to_bits(v.to_f32())) }
+}
+
+@derive(Copy, Eq)
+priv enum Stage { Measuring, Keying, Counting, Moving, Closing, Done }
+
+pub struct Sorter {
+    pub head: PlyHead,
+    pub cloud: Cloud = Cloud {},
+    priv stage: Stage = .Measuring,
+    priv at: u64 = 0,
+    priv sum: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 },
+    priv square: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 },
+    priv low: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 },
+    priv finer: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 },
+    priv keys: Vec<u64> = [],
+    priv other: Vec<u64> = [],
+    priv starts: Vec<u64> = [],
+    priv round: u64 = 0,
+}
+
+pub fn Sorter.new(bytes: [u8]) -> Sorter fails { model.Fault } {
+    let head = PlyHead.read(bytes)?
+    head.count = std.num.min(head.count, (bytes.len - head.start) / head.stride)
+    if head.count == 0 { fail unply("there are no points in it") }
+    Sorter { head }
+}
+
+pub fn Sorter.share(s: Sorter) -> f64 {
+    let step: f64 = match s.stage { .Measuring => 0.0, .Keying => 1.0, .Counting | .Moving => 2.0 + s.round.to_f64(), .Closing => 5.0, .Done => 6.0 }
+    std.f64.min((step + s.at.to_f64() / s.head.count.to_f64()) / 6.0, 1.0)
+}
+
+priv fn spread(v: u64) -> u64 {
+    let x = v & 1023
+    x = (x | x << 16) & 0x030000FF
+    x = (x | x << 8) & 0x0300F00F
+    x = (x | x << 4) & 0x030C30C3
+    (x | x << 2) & 0x09249249
+}
+
+priv fn cell(v: f64, low: f64, k: f64) -> u64 { spread(std.f64.clamp((v - low) * k, 0.0, SIDE - 1.0).to_u64()) }
+
+priv fn reach_of(sum: f64, square: f64, count: f64) -> (f64, f64) {
+    let middle = sum / count
+    let wide = std.f64.max(square / count - middle * middle, 0.000001).sqrt() * SPREAD
+    (middle - wide, SIDE / (2.0 * wide))
+}
+
+pub fn Sorter.work(mut s: Sorter, bytes: [u8], most: u64) -> bool {
+    let count = s.head.count
+    let end = std.num.min(s.at + most, count)
+    match s.stage {
+        .Measuring => for i in s.at..end {
+            let p = s.head.dot(bytes, s.head.start + i * s.head.stride).at
+            if !whole(p) { continue }
+            s.sum = s.sum.along(p, 1.0)
+            s.square = s.square.along(model.V3 { x: p.x * p.x, y: p.y * p.y, z: p.z * p.z }, 1.0)
+        },
+        .Keying => for i in s.at..end {
+            let p = s.head.dot(bytes, s.head.start + i * s.head.stride).at
+            if whole(p) { s.keys.push((cell(p.x, s.low.x, s.finer.x) | cell(p.y, s.low.y, s.finer.y) << 1 | cell(p.z, s.low.z, s.finer.z) << 2) << 32 | i) }
+        },
+        .Counting => {
+            let digit = (32 + s.round * 10).to_u32()
+            for i in s.at..std.num.min(end, s.keys.len()) { s.starts[(s.keys[i] >> digit & 1023) + 1] += 1 }
+        },
+        .Moving => {
+            let digit = (32 + s.round * 10).to_u32()
+            for i in s.at..std.num.min(end, s.keys.len()) {
+                let d = s.keys[i] >> digit & 1023
+                s.other[s.starts[d]] = s.keys[i]
+                s.starts[d] += 1
+            }
+        },
+        .Closing => for i in s.at..std.num.min(end, s.keys.len()) { s.cloud.add(s.head.dot(bytes, s.head.start + (s.keys[i] & 0xFFFFFFFF) * s.head.stride)) },
+        .Done => return true,
+    }
+    s.at = end
+    if end < count { return false }
+    s.at = 0
+    s.stage = s.follow()
+    s.stage == .Done
+}
+
+pub fn Sorter.take(mut s: Sorter) -> Cloud { std.mem.replace(mut s.cloud, Cloud {}) }
+
+priv fn Sorter.follow(mut s: Sorter) -> Stage {
+    match s.stage {
+        .Measuring => {
+            let count = s.head.count.to_f64()
+            let (x, y, z) = (reach_of(s.sum.x, s.square.x, count), reach_of(s.sum.y, s.square.y, count), reach_of(s.sum.z, s.square.z, count))
+            s.low = model.V3 { x: x.0, y: y.0, z: z.0 }
+            s.finer = model.V3 { x: x.1, y: y.1, z: z.1 }
+            s.keys.reserve(s.head.count)
+            .Keying
+        },
+        .Keying => {
+            s.other = Vec.filled(s.keys.len(), 0u64)
+            s.starts = Vec.filled(1025, 0u64)
+            s.cloud.words.reserve(s.head.count * 2 + BLOCK_POINTS * 2)
+            .Counting
+        },
+        .Counting => {
+            for i in 1..s.starts.len() { s.starts[i] += s.starts[i - 1] }
+            .Moving
+        },
+        .Moving => {
+            let sorted = std.mem.take(mut s.other)
+            s.other = std.mem.replace(mut s.keys, move sorted)
+            s.starts = Vec.filled(1025, 0u64)
+            s.round += 1
+            if s.round < 3 { .Counting } else { s.other = []; .Closing }
+        },
+        _ => { s.cloud.close(); s.keys = []; .Done },
+    }
+}
+
+pub struct Pick { pub at: model.V3, pub off: f64 }
+
+pub fn Cloud.pick(c: Cloud, from: model.V3, way: model.V3, wide: f64, spread: f64, most_high: f64) -> Option<Pick> {
+    let best: Option<Pick> = .None
+    let nearest: f64 = 1.0e30
+    for b in 0..c.blocks.len() {
+        let block = c.blocks[b]
+        let round = block.size.size() * 0.5
+        let middle = block.low.along(block.size, 0.5).along(from, -1.0)
+        let ahead = middle.dot(way)
+        if ahead + round < 0.0 || ahead - round > nearest { continue }
+        if middle.along(way, -ahead).size() > round + wide + spread * (ahead + round) { continue }
+        for i in 0..block.count {
+            let p = c.dot(b, i).at
+            if p.z > most_high { continue }
+            let d = p.along(from, -1.0)
+            let z = d.dot(way)
+            if z <= 0.0 { continue }
+            let room = wide + spread * z
+            let off = d.along(way, -z).size()
+            if off > room { continue }
+            let rank = z + off * 4.0
+            if rank < nearest { nearest = rank; best = .Some(Pick { at: p, off }) }
+        }
+    }
+    best
+}

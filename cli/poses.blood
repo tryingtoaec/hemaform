@@ -9,18 +9,22 @@ priv const NEAR: f64 = 2.0
 
 struct Unplaced { why: str }
 
-priv struct Desk3 { folder: str, colmap: str, models: str, spent: Vec<(str, u64)> = [] }
+priv struct Desk3 { folder: str, colmap: str, models: str, teller: Teller, spent: Vec<(str, u64)> = [], ties: Vec<cloud.Tie> = [] }
 
 priv fn Desk3.run(d: Desk3, program: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Process } fails { Unplaced, std.sys.IoError } {
     let cmd = std.sys.command(program.clone())
     for a in args { std.sys.arg(mut cmd, a.clone()) }
     std.sys.in_dir(mut cmd, d.folder.clone())
+    let log = std.path.join(d.folder, "colmap.log")
+    if program == d.colmap {
+        cmd.stdout = .File { path: log.clone(), append: true }
+        cmd.stderr = .File { path: log.clone(), append: true }
+    }
     let ran = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Unplaced { why: "this needs COLMAP and sqlite3, and $program would not start" } }
     let said = std.bytes.Bytes.new()
     said.push_str(ran.stderr)
-    if program == d.colmap { said.push_str(ran.stdout) }
-    append(std.path.join(d.folder, "colmap.log"), mut said)?
-    if !(ran.status is .Code { code: 0 }) { fail Unplaced { why: "${std.path.file_name(program) ?? program} ${args[0]} failed, ${std.path.join(d.folder, "colmap.log")} says why" } }
+    append(log, mut said)?
+    if !(ran.status is .Code { code: 0 }) { fail Unplaced { why: "${std.path.file_name(program) ?? program} ${args[0]} failed, $log says why" } }
     ran.stdout.clone()
 }
 
@@ -94,7 +98,7 @@ priv fn Desk3.asked(d: Desk3, query: str) -> str needs { std.sys.Fs, std.sys.Pro
     d.run("sqlite3", ["-readonly", "-separator", " ", "side.db", query.clone()])?
 }
 
-priv fn Desk3.tie(d: Desk3, chosen: [Chosen]) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Unplaced, std.sys.IoError } {
+priv fn Desk3.tie(mut d: Desk3, chosen: [Chosen]) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Unplaced, std.sys.IoError } {
     let ours: Map<str, u64> = Map.new()
     for i in 0..chosen.len { ours.insert(chosen[i].name.clone(), i) }
     let theirs: Map<u64, u64> = Map.new()
@@ -138,6 +142,7 @@ priv fn Desk3.tie(d: Desk3, chosen: [Chosen]) -> u64 needs { std.sys.Fs, std.sys
         put_hex(mut sql, blob.view_of())
         sql.push_str("') ON CONFLICT (pair_id) DO UPDATE SET rows = rows + excluded.rows, data = CAST(data || excluded.data AS BLOB);\n")
         tied += 1
+        d.ties.push(cloud.Tie { a: low, b: high, shared: rows })
     }
     sql.push_str("COMMIT;\n")
     std.sys.Fs.write_atomic(std.path.join(d.folder, "ties.sql"), sql.view_of())?
@@ -145,7 +150,7 @@ priv fn Desk3.tie(d: Desk3, chosen: [Chosen]) -> u64 needs { std.sys.Fs, std.sys
     tied
 }
 
-priv fn Desk3.place(mut d: Desk3, walk: Walk) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Unplaced, std.sys.IoError } {
+priv fn Desk3.place(mut d: Desk3, walk: Walk) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Unplaced, std.sys.IoError } {
     for name in ["base.db", "base.db-shm", "base.db-wal", "side.db", "side.db-shm", "side.db-wal", "colmap.log"] {
         let path = std.path.join(d.folder, name)
         if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
@@ -162,7 +167,9 @@ priv fn Desk3.place(mut d: Desk3, walk: Walk) -> u64 needs { std.sys.Fs, std.sys
     at = d.done("importing         ", at)
 
     let tied: u64 = 0
-    if ask_for_ties(d.folder, chosen)? > 0 {
+    let pairs = ask_for_ties(d.folder, chosen)?
+    if pairs > 0 {
+        d.teller.step("features", 0)
         d.colmap_run(["database_creator", "--database_path", "side.db"], "", "")?
         let camera = if lens.known { ["--ImageReader.camera_params", "${lens.focal},${lens.x},${lens.y},${lens.k1},${lens.k2}"] } else { ["--ImageReader.default_focal_length_factor", "0.8"] }
         let words: Vec<str> = ["feature_extractor", "--database_path", "side.db", "--image_path", "frames", "--image_list_path", "keys.txt",
@@ -171,15 +178,19 @@ priv fn Desk3.place(mut d: Desk3, walk: Walk) -> u64 needs { std.sys.Fs, std.sys
             "--AlikedExtraction.max_num_features", "2048", "--AlikedExtraction.min_score", "0.1"]
         d.colmap_run(move words, "--AlikedExtraction.n16rot_model_path", "aliked-n16rot.onnx")?
         at = d.done("features of keys  ", at)
+        d.teller.step("match", pairs)
         d.colmap_run(["matches_importer", "--database_path", "side.db", "--match_list_path", "pairs.txt", "--match_type", "pairs",
             "--FeatureMatching.type", "ALIKED_LIGHTGLUE", "--FeatureMatching.num_threads", "4"], "--AlikedMatching.lightglue_model_path", "aliked-lightglue.onnx")?
         at = d.done("matching keys     ", at)
         tied = d.tie(chosen)?
+        d.teller.hold(.Ties, now_ms(), ties_body(d.ties).view_of())
         at = d.done("tying             ", at)
     }
 
+    d.teller.step("verify", 0)
     d.colmap_run(["geometric_verifier", "--database_path", "base.db"], "", "")?
     at = d.done("verifying         ", at)
+    d.teller.step("place", 0)
     let words: Vec<str> = ["global_mapper", "--database_path", "base.db", "--image_path", "frames", "--output_path", "models",
         "--GlobalMapper.track_required_tracks_per_view", "400", "--GlobalMapper.gp_max_num_iterations", "50"]
     if lens.known {
@@ -187,16 +198,23 @@ priv fn Desk3.place(mut d: Desk3, walk: Walk) -> u64 needs { std.sys.Fs, std.sys
     }
     d.colmap_run(move words, "", "")?
     let _ = d.done("placing           ", at)
+    if d.teller.path != "" {
+        if (try read_model(std.path.join(models, "0"))) is .Ok(m) {
+            d.teller.hold(.Model, now_ms(), walk_body(walk_of(m, ordered_names(chosen))).view_of())
+            d.teller.step("placed", 0)
+        }
+    }
     tied
 }
 
-fn poses(args: [str]) -> u8 needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn poses(args: [str]) -> u8 needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let .Some(w) = wanted(args) else { std.sys.Stdio.eprintln(HOW_TO_PLACE); return 2 }
     let folder = w.folder.clone()
     let start = std.perf.now_ns()
-    let d = Desk3 { folder: folder.clone(), colmap: std.sys.Env.var("HEMA_COLMAP") ?? "colmap", models: std.sys.Env.var("HEMA_MODELS") ?? "" }
+    let d = Desk3 { folder: folder.clone(), colmap: std.sys.Env.var("HEMA_COLMAP") ?? "colmap", models: std.sys.Env.var("HEMA_MODELS") ?? "", teller: Teller.none() }
     try {
         let walk = followed(move w)?
+        d.teller = std.mem.replace(mut walk.teller, Teller.none())
         d.spent.push(("following         ", std.perf.now_ns() - start))
         let tied = d.place(walk)?
         let steps = std.text.join(["    $step${seconds(ns)} s" for (step, ns) in d.spent.view_of()], "\n")

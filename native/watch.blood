@@ -1,0 +1,245 @@
+namespace native
+
+priv const BITE: u64 = 8388608
+priv const LOOK_EVERY: u64 = 250000000
+priv const CALM_WAIT: u64 = 45
+priv const TAKEN: u64 = 1920
+priv const TAIL: u64 = 4194304
+
+priv struct Tail { ply: str = "", clouds: u64 = 0, at: u64 = 0, head: Option<cloud.PlyHead> = .None, rest: std.bytes.Bytes, held: cloud.Cloud, sent: u64 = 0, whole: bool = false }
+
+priv struct Post { file: str, at: u64 = 0, live: app.Live, tail: Tail, log_at: u64 = 0, looked: u64 = 0, busy: bool = false, sought: u64 = 0, gusts: Vec<app.Gust> = [], snaps: Vec<app.Snap> = [], grabbed: Option<model.V2> = .None }
+
+priv fn Tail.new() -> Tail { Tail { rest: std.bytes.Bytes.new(), held: cloud.Cloud.new() } }
+
+fn run_file(path: str) -> str needs { std.sys.Fs } {
+    let inside = std.path.join(path, cloud.RUN_FILE)
+    if std.sys.Fs.exists(inside) ?? false { inside } else { path.clone() }
+}
+
+fn is_run(path: str) -> bool needs { std.sys.Fs } { run_file(path).ends_with(".hemarun") }
+
+priv fn more_of(path: str, at: u64, most: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } {
+    try {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.read_at(file, at, most, mut into)?
+    } catch { std.sys.IoError { .. } => 0 }
+}
+
+priv fn Post.look(mut p: Post) -> bool needs { std.sys.Fs } {
+    let size = if (try std.sys.Fs.stat(p.file)) is .Ok(s) { s.len } else { 0 }
+    if size < p.at {
+        let live = app.Live.open(cloud.Run.new(), p.live.r.size)
+        p = Post { file: p.file.clone(), live: move live, tail: Tail.new(), looked: p.looked }
+        p.gusts.push(app.Gust { number: app.DENSE, from: 0, words: [], boxes: [], blocks: 0 })
+    }
+    let news = false
+    while size > p.at {
+        let bytes = std.bytes.Bytes.new()
+        let got = more_of(p.file, p.at, BITE, mut bytes)
+        if got == 0 { break }
+        p.at += got
+        news = true
+        if !p.live.r.run.hear(bytes.view_of()) { break }
+    }
+    if news { p.live.heard() }
+    p.read_log()
+    news
+}
+
+priv fn Post.read_log(mut p: Post) needs { std.sys.Fs } {
+    let log = std.path.join(std.path.parent(p.live.r.run.pictures) ?? ".", "colmap.log")
+    let size = if (try std.sys.Fs.stat(log)) is .Ok(s) { s.len } else { return }
+    if size == p.log_at { return }
+    let from = if size > p.log_at + TAIL || size < p.log_at { if size > TAIL { size - TAIL } else { 0 } } else { p.log_at }
+    let bytes = std.bytes.Bytes.new()
+    let _ = more_of(log, from, TAIL, mut bytes)
+    p.log_at = size
+    p.live.hear_log(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+priv fn Post.follow_cloud(mut p: Post) -> bool needs { std.sys.Fs } {
+    let run = p.live.r.run
+    if run.ply == "" || !p.live.placed() { return false }
+    if p.tail.clouds != run.clouds {
+        let (ply, clouds) = (run.ply.clone(), run.clouds)
+        if p.tail.sent > 0 { p.gusts.push(app.Gust { number: app.DENSE, from: 0, words: [], boxes: [], blocks: 0 }) }
+        p.tail = Tail.new()
+        p.tail.ply = ply
+        p.tail.clouds = clouds
+    }
+    if p.tail.whole { return false }
+    let got = more_of(p.tail.ply, p.tail.at, BITE, mut p.tail.rest)
+    p.tail.at += got
+    if p.tail.head is .None {
+        let read = try cloud.PlyHead.read(p.tail.rest.view_of())
+        let .Ok(head) = read else { return false }
+        p.tail.head = .Some(head)
+        p.tail.rest = std.bytes.Bytes.from_vec(p.tail.rest.view_of()[head.start..p.tail.rest.len()].to_vec())
+    }
+    let .Some(head) = p.tail.head else { return false }
+    let many = p.tail.rest.len() / head.stride
+    for i in 0..many {
+        let d = head.dot(p.tail.rest.view_of(), i * head.stride)
+        p.tail.held.add(p.live.r.settled_dot(d))
+    }
+    p.tail.rest = std.bytes.Bytes.from_vec(p.tail.rest.view_of()[many * head.stride..p.tail.rest.len()].to_vec())
+    if got == 0 && p.live.r.run.ended { p.tail.held.close(); p.tail.whole = true }
+    if p.tail.held.blocks.len() > p.tail.sent {
+        p.gusts.push(app.gust_of(app.DENSE, p.tail.held, p.tail.sent))
+        p.tail.sent = p.tail.held.blocks.len()
+    }
+    p.live.read = p.tail.held.count
+    if p.tail.whole { p.live.see(p.tail.held) }
+    got > 0
+}
+
+priv fn Post.picture_path(p: Post, shot: u64) -> str needs { std.sys.Fs } {
+    let path = std.path.join(p.live.r.run.pictures, p.live.r.run.shots[shot].name)
+    if std.sys.Fs.exists(path) ?? false { return path }
+    let digits = "${1000000 + shot}"
+    std.path.join(std.path.parent(path) ?? ".", "new-${digits[1..7]}.jpg")
+}
+
+priv struct Asked { key: u64, path: str, tall: u64 }
+
+priv fn developed(a: Asked) -> Option<app.Snap> needs { std.sys.Process } {
+    let bytes = std.bytes.Bytes.with_capacity(TAKEN * a.tall * 4 + 65536)
+    let ran = try {
+        let child = std.sys.spawn_stdout_raw(raw_words(["ffmpeg", "-v", "fatal", "-nostdin", "-noautorotate", "-threads", "1", "-lowres", "1", "-i", a.path.clone(), "-frames:v", "1", "-vf", "scale=$TAKEN:${a.tall}:flags=area", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]), std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: false, reset_sigpipe: true })?
+        defer std.sys.ReadPipeChild.abort(move child)
+        while child.read_some(mut bytes)? > 0 {}
+    }
+    if ran is .Err(_) || bytes.len() != TAKEN * a.tall * 4 { return .None }
+    let words: Vec<u32> = Vec.with_capacity(TAKEN * a.tall)
+    for i in 0..TAKEN * a.tall { words.push(std.bytes.load_u32_le(bytes.view_of(), i * 4)) }
+    .Some(app.Snap { key: a.key, wide: TAKEN, tall: a.tall, words: move words })
+}
+
+priv fn develop(asked: std.sync.Channel<Asked>, said: std.sync.Channel<Option<app.Snap>>) needs { std.sys.Process, std.tasks.Tasks } {
+    loop {
+        let one = asked.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let _ = said.try_send(developed(one))
+    }
+}
+
+priv fn Post.pictures(mut p: Post, asked: std.sync.Channel<Asked>, said: std.sync.Channel<Option<app.Snap>>) needs { std.sys.Fs } {
+    if said.try_recv() is .Ok(answer) {
+        p.busy = false
+        if answer is .Some(snap) { p.live.pinned = snap.key; p.snaps.push(snap.clone()) }
+    }
+    if p.busy { return }
+    let .Some(shot) = p.live.wants() else { return }
+    if shot + 1 == p.sought || shot >= p.live.r.run.shots.len() { return }
+    p.sought = shot + 1
+    p.busy = true
+    let tall = (TAKEN.to_f64() * p.live.r.run.tall / p.live.r.run.wide * 0.5).round().to_u64() * 2
+    let _ = asked.try_send(Asked { key: shot + 1, path: p.picture_path(shot), tall })
+}
+
+priv fn Post.hear(mut p: Post, ev: ui.engine.HostEvent) -> bool {
+    let at = model.V2 { x: ev.a.to_f64() / 16.0, y: ev.b.to_f64() / 16.0 }
+    match ev.kind {
+        ui.engine.EV_DOWN => p.grabbed = .Some(at),
+        ui.engine.EV_UP => p.grabbed = .None,
+        ui.engine.EV_MOVE => {
+            let .Some(last) = p.grabbed else { return false }
+            p.live.turn(at.less(last))
+            p.grabbed = .Some(at)
+        },
+        ui.engine.EV_SCROLL => p.live.zoom((-at.y * 0.012).exp()),
+        ui.engine.EV_RESIZE => p.live.r.size = at,
+        ui.engine.EV_KEY | ui.engine.EV_TEXT => {
+            let name = app.key_name(if ev.kind == ui.engine.EV_KEY { ev.a } else { ev.b })
+            if name == " " { p.live.again() } else if name == "f" { p.live.back() } else { return false }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn drawn_live(l: app.Live, mut v: ui.View<app.Msg>) { app.told_live(l, mut v) }
+
+priv struct Screen { shell: ui.Window, scene: ui.Scene<app.Msg>, stage: u64 }
+
+priv fn Screen.show(mut s: Screen, mut p: Post) -> bool needs { ui.WindowHost, Under, Beam } {
+    p.gusts.append_move(p.live.gusts())
+    let cast = p.live.cast()
+    let gusts = std.mem.take(mut p.gusts)
+    let snaps = std.mem.take(mut p.snaps)
+    std.hot.with_box_mut<Projector, ()>(s.stage) { mut one =>
+        one.gusts.append_move(move gusts)
+        one.snaps.append_move(move snaps)
+        one.cast = .Some(move cast)
+    }
+    let _ = Under.next(s.shell.host_handle(), Beam.drawing(), s.stage)
+    s.scene.invalidate()
+    let kind = s.scene.step_host_with(p.live, mut s.shell, drawn_live)
+    s.shell.flush(s.scene.slab.v.decl.bytes.view_of(), kind, false) != 0
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+fn watch(path: str, picture: str, wide: f32, tall: f32) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, Under, Beam, std.tasks.Tasks } {
+    let mode: ui.SurfaceMode = if picture == "" { .Standard { min_w_pt: 640.0, min_h_pt: 360.0 } } else { .Headless { scale: .Scale1x } }
+    let shell = ui.Window.open(wide, tall, "Hemaform", .Dark, mode)
+    if !shell.is_open() { return false }
+    let s = Screen { shell: move shell, scene: ui.Scene.open<app.Msg>(1024, wide, tall), stage: std.hot.box_new<Projector>(Projector {}) }
+    let p = Post { file: run_file(path), live: app.Live.open(cloud.Run.new(), model.V2 { x: wide.to_f64(), y: tall.to_f64() }), tail: Tail.new() }
+    p.live.now = wall_ms()
+    let _ = p.look()
+    let asked: std.sync.Channel<Asked> = std.sync.Channel.new(2)
+    let said: std.sync.Channel<Option<app.Snap>> = std.sync.Channel.new(4)
+    let good = true
+    scope {
+        let one = fork { develop(asked, said) }
+        if picture != "" { good = s.portrait(mut p, asked, said, picture) } else { s.stand_by(mut p, asked, said) }
+        asked.close()
+        std.tasks.Task.join_ok(move one)
+    }
+    asked.release()
+    said.release()
+    good
+}
+
+priv fn Screen.portrait(mut s: Screen, mut p: Post, asked: std.sync.Channel<Asked>, said: std.sync.Channel<Option<app.Snap>>, picture: str) -> bool needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, Under, Beam } {
+    while p.follow_cloud() {}
+    let _ = p.follow_cloud()
+    p.live.settle_now()
+    for _ in 0..100u64 {
+        p.pictures(asked, said)
+        if !p.busy && p.live.pinned > 0 { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    s.show(mut p) && s.show(mut p) && s.shell.screenshot(picture)
+}
+
+priv fn Screen.stand_by(mut s: Screen, mut p: Post, asked: std.sync.Channel<Asked>, said: std.sync.Channel<Option<app.Snap>>) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, Under, Beam } {
+    let then = ui.WindowHost.now_ns()
+    if p.live.r.run.ended { while p.follow_cloud() {} }
+    loop {
+        let events = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 64]
+        let quick = p.live.replaying || p.grabbed is .Some(_)
+        let count = s.shell.poll(if quick { 0 } else { CALM_WAIT }, mut events)
+        for i in 0..count {
+            if events[i].kind == ui.engine.EV_QUIT { return }
+            if events[i].kind == ui.engine.EV_RESIZE { let _ = s.shell.route_event_with(events[i], mut s.scene, mut p.live, drawn_live, unmoved) }
+            let _ = p.hear(events[i])
+        }
+        let now = ui.WindowHost.now_ns()
+        if now > p.looked + LOOK_EVERY {
+            p.looked = now
+            let _ = p.look()
+        }
+        let _ = p.follow_cloud()
+        p.pictures(asked, said)
+        p.live.now = wall_ms()
+        p.live.tick((now - then).to_f64() * 1.0e-9)
+        p.live.over()
+        then = now
+        let _ = s.show(mut p)
+    }
+}
+
+priv fn unmoved(mut l: app.Live, move msg: app.Msg, move cmds: ui.Cmds<app.Msg>) -> ui.Cmds<app.Msg> { cmds }
