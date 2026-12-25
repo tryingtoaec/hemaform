@@ -420,7 +420,7 @@ It says the step, its counts and the time since the start. While COLMAP works it
 
 ### A film of it
 
-`hemaform walk --film OUT.mp4 [WIDE TALL] [SECONDSs] [--from SECOND]` makes a film to share of a finished run: 32 seconds at 1920 x 1080 and 60 frames a second unless you say another thing. `1080 1920` is for a phone. It rides the video at twice its speed, from `SECOND` or from where the camera looks farthest, leaves it, places the path, bends it into metres, fills the cloud and ends on all of it. `--at SECOND` writes one picture of the film as PNG instead.
+`hemaform walk --film OUT.mp4 [WIDE TALL] [SECONDSs] [--from SECOND]` makes a film to share of a finished run: 32 seconds at 1920 x 1080 and 60 frames a second unless you say another thing. `1080 1920` is for a phone. It rides the video at twice its speed, from `SECOND` or from where the camera looks farthest, leaves it, places the path, bends it into metres, fills the cloud and ends on all of it, with the wordmark in a corner. `--at SECOND` writes one picture of the film as PNG instead.
 
 It writes no names of files, coordinates or places, but it does show the video: look for people, plates and houses before sharing it. It needs `ffmpeg` on the `PATH`, and the frames, the cloud and, for a smooth ride, the video where they were.
 
