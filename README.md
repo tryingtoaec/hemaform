@@ -55,6 +55,19 @@ Side 0 of a wall is the one on your right going from `a` to `b`, side 2 the one 
 
 ## Looking at it
 
+The bar has four places, and Tab goes to the next one. Each shows only what it needs.
+
+- **Land** is the ground as a survey sheet: contours, slopes, profiles, areas and volumes. A file that has nothing but land opens there.
+- **Existing** is for drawing what already stands, with the cloud under the pointer. What is drawn there is written with `existing: true`.
+- **Project** is for what will be built. What exists is grey in it, and the cloud is put away.
+- **Sheets** are the drawings to print.
+
+Beside them are the views, and Show opens the rest with their keys: the inside of the pieces (X), a cut at the plan (K), Quantities (Q), Sun (4), Loads (O), Cloud (8), Code (C) and Fit (F). In a narrow window the views fold into a menu of their own. Quantities count what exists too.
+
+The name of the file opens a menu with the last projects. Ctrl+O shows them all, and looks for others in the folders; Ctrl+N makes a new one. `hemaform` alone starts there. In a browser a page is one file, so there is no list.
+
+On a land, From ground (9) makes the floor being drawn start at the height of the ground that is clicked.
+
 Plan, 3D, or both side by side. Front (5) looks at the building from the front, and again from the right, the back and the left. Section (6) asks for a line on the plan and shows the building cut there, looking to the left of the line, as a `section` on paper does: what is cut is heavy and has the colour of its material. Drag the line to move the cut, its ends to turn it, and click its middle to look the other way.
 
 Pieces are picked and moved in these views too, with their height. The program tries the sizes, points and outlines of a piece to find which ones lift it, and changes those: `base` and `top` in one, `sill` in another. When none does, it writes `level`. Each size that moves an end up or down has a dot on that end, and a dot dragged close to a corner of another piece takes its exact place.
@@ -128,7 +141,43 @@ On such ground:
 
 The file is one line, `hema land 1`, and then binary, little endian: the places across and along (`u32`), the side of a place and the centre of the first one (`f64`, millimetres), then for every place its height over that (`f32`), its doubt and how far two passes are apart (`u16`, millimetres), how high the cover is (`u8`, centimetres), and 0 well, 1 poorly, 2 bridged or 3 nothing (`u8`).
 
-In plan the ground shows its contour lines, every fifth one heavier and with its height, also where it rises over the height of the cut. The row at the bottom reads the height and slope under the pointer. In 3D a piece is drawn where the pointer meets the slope. Click the ground to see spot heights over it.
+Outside Land the plan shows the contour lines too, every fifth one heavier and with its height, also where the ground rises over the height of the cut. The row at the bottom reads the height and slope under the pointer. In 3D a piece is drawn where the pointer meets the slope. Click the ground to see spot heights over it.
+
+### The land on a sheet
+
+Land draws the ground as it will be printed, with its metres along the frame, a scale and the north. The panel at the right says what is seen and changes it; L folds it away.
+
+- *Surface* (T) colours it by height, in steps of one contour; by slope, over about a metre and a half; by its relief alone; or not at all. `+` and `-` change how far apart the contours are, which is the `every` of the file, so the printed sheet follows.
+- *How sure* gives the area of each kind of ground. What was measured poorly is hatched and its contours are broken, what was bridged is pale, and what nobody measured is blank.
+- *Cloud over it* (8) lets the cloud show through.
+- The 3D view (3) is the same land as a block. Its sides are where the measuring ends, not cliffs.
+
+Heights are measured from the zero of the drawing, not above sea level, and the sheet says so.
+
+The tools at the left are pieces too. Each measure is a line of the file, so it can be moved, undone and printed, and an agent can read it:
+
+| Tool | Piece | Says |
+|---|---|---|
+| Height (H) | `spot(at)` | the height there, its slope, how sure it is, and how far two passes of the camera differ |
+| Distance (D) | `distance(a, b)` | how far level and along the ground, how much it rises |
+| Profile (P) | `profile(a, b, name: "A")` | the same, and the ground along the line, drawn under the plan |
+| Area (A) | `area(edge)` | its size level and along the ground |
+| Volume (V) | `volume(edge, high)` | how much to dig and to fill to leave it level at `high`, with the doubt of both |
+
+A volume starts at the level where as much is dug as filled. It only measures: `platform` is the piece that digs. A profile is broken where there is no ground, and pointing along it (J folds it away) marks the place on the plan. Where it is drawn taller than it is, it says how many times.
+
+A cloud without ground offers *Find the ground*, which is `hema land` with the program `hema` beside `hemaform`.
+
+```
+north = -26
+```
+
+This line outside the pieces says how far north is turned from the top of the plan, as the one in `place` does, for a land whose place on Earth is not written.
+
+*Make its sheet* (S) adds a page to the file with the land at a round scale, its key, a table of what was measured and each profile, and later adds the profiles that are missing. They are the pieces `land_plan`, `land_profile` and `land_table`, there to be changed. Two words of the language make them:
+
+- `view ... shaded "height"` colours the ground of a plan; `"slope"` and `"relief"` are the others. The PDF carries it as a picture under the lines, the DXF only the lines.
+- `measured(site, [a, b])` is a list of the points of the ground under a line, without the parts nobody measured. `onto` refuses a line that leaves the ground.
 
 ## Drawings and pictures to draw over
 
@@ -163,9 +212,9 @@ A cloud of points, like the one `hema cloud` makes, can lie where the building w
 - It shows in its colours in plan, in 3D and in the views from the side. In plan it lies under the pieces; in 3D it hides what is behind it. Cut (K) opens it at the height of the plan.
 - Points grow as you come closer and hollows are shaded, so a bank or a tree stands out without lights.
 - Click a point to read its x, y and height in the building. A second click gives the distance between the two, how much of it is level and how much is height. Esc clears them.
-- The wheel goes towards the point under the pointer. Cloud (8) hides and shows it.
+- The wheel goes towards the point under the pointer. Cloud (8) hides and shows it. Where there is ground, Land shows the cloud only as much as its slider says, and Project starts without it.
 
-The points are sorted into blocks of 8,192, each one mixed so that its first points already cover it. The card leaves out the blocks that are out of view and takes from the far ones only as many points as their pixels can hold. `hemaform FILE --pace WIDE TALL` turns once around a file from three distances, without a window, and says how long a frame takes. With 7.6 million points on an RTX 5060 Ti it is 7 to 9 ms at 2560 x 1440 when nothing else is using the card. When frames come late while the view moves, the cloud is drawn at half its resolution until it stops. A cloud can have 16 million points.
+The points are sorted into blocks of 8,192, each one mixed so that its first points already cover it. The card leaves out the blocks that are out of view and takes from the far ones only as many points as their pixels can hold. `hemaform FILE --pace WIDE TALL` turns once around a file from three distances, or zooms over the plan of a land, without a window, and says how long a frame takes. With 7.6 million points on an RTX 5060 Ti it is 7 to 9 ms at 2560 x 1440 when nothing else is using the card. When frames come late while the view moves, the cloud is drawn at half its resolution until it stops. A cloud can have 16 million points.
 
 A cloud is only looked at: it is not printed on the sheets and the pointer does not draw on it. `hema land` makes a survey of its ground.
 
@@ -314,7 +363,7 @@ A solid cannot depend on any of these.
 
 `hema draw FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns when a view does not fit, when it lies over another, or when its page does not exist.
 
-Sheets (7) shows the pages in the app as they will be printed, at any zoom. They follow the model as it changes. Pointing at something says what it is, a click goes to it in the model, in a section through the same place, and a piece that is picked says which sheets show it. S saves the PDF and D the DXF, the same files as `hema draw`: beside the building in the window, as a download in the browser. A file without pages offers a first sheet.
+Sheets (7) shows the pages in the app as they will be printed, at any zoom. They follow the model as it changes. Pointing at something says what it is, a click goes to it in the model, in a section through the same place, and a piece that is picked says which sheets show it. S saves the PDF and D the DXF, the same files as `hema draw`: beside the building in the window, as a download in the browser. A file without pages offers a first sheet. A page of the land comes from *Make its sheet* in Land.
 
 The letters of a sheet on the screen are the outlines of Liberation Sans, under the SIL Open Font License in `app/sans.license`.
 
@@ -326,7 +375,7 @@ place = (-12.05, -77.04) north 15 zone -5
 
 One line outside the pieces says where on Earth the building stands: latitude and longitude in degrees, south and west negative. `north` is how far north is turned from the top of the plan, in degrees, the same way `turn` goes: 15 leans the arrow to the left. It is true north; a compass is some degrees off. `zone` is the hours of the clock from Greenwich on that day, with summer time if there is any. Without `north` it is 0, and without `zone` it comes from the longitude. A file without a place keeps the fixed light of a drawing.
 
-With a place the shadows follow a day and an hour, and the plan has a north arrow. Sun opens the panel that moves them, plays a day and draws the path of the sun. Day and Year there colour the ground by its hours of direct sun, or the top of the piece that is picked; Year is the average of twelve days, one from each month. The ground is the survey where there is one, and at the height `ground` says, or 0, elsewhere. What is see-through takes no sun away, and neither do hills: only what is built is counted.
+With a place the shadows follow a day and an hour, and the plan has a north arrow. Sun (4) opens the panel that moves them, plays a day and draws the path of the sun. Day and Year there colour the ground by its hours of direct sun, or the top of the piece that is picked; Year is the average of twelve days, one from each month. The ground is the survey where there is one, and at the height `ground` says, or 0, elsewhere. What is see-through takes no sun away, and neither do hills: only what is built is counted.
 
 `hema sun FILE 2026-06-21 door=1200,-500 table=3000,2000,750 @14` prints when the sun rises and sets, the hours of sun at each point and between which hours, the same over the top of piece 14, and the average through the year. A point is x, y and z in millimetres, and lies on the ground without z. The day from sunrise to sunset is looked at 64 times, so in Peru a time is right to about six minutes. Without a day it takes both solstices.
 
@@ -336,7 +385,7 @@ With a place the shadows follow a day and an hour, and the plan has a north arro
 
 `hema FILE` reads a building and prints each piece, its size, the lowest corner of the box it fills and what its notes say, every mistake with its line, what each one and all of them take to build, and the cut list. Volumes and weights under ten have three decimals, to compare with a calculation by hand. `hema open FILE` opens it in the browser and follows it: what an agent writes in the file appears in the drawing, and what a person draws is written to the file.
 
-`hemaform FILE` opens it in its own window instead, with no server or browser. `hemaform FILE --picture OUT.png [WIDE TALL]` draws the same view to a picture without opening anything, so an agent can look at what it built. `--keys 3o` at the end presses those keys first: 3 for 3D, 5 for the front, 7 for the sheets, O for loads.
+`hemaform FILE` opens it in its own window instead, with no server or browser. `hemaform FILE --picture OUT.png [WIDE TALL]` draws the same view to a picture without opening anything, so an agent can look at what it built. `--keys 3o` at the end presses those keys first: 3 for 3D, 5 for the front, 7 for the sheets, O for loads. `@420,300` among them clicks there, so `--keys 'p@300,400@700,380'` draws a profile. `hemaform` alone, or `--home` before `--picture`, is the list of projects.
 
 With `HEMA_AGENT` set to the command of an agent, both show a row to ask it for changes. `hema ask FILE TEXT` does the same from a script, and `hemaform` uses the `hema` beside it. `HEMA_PAGES` is the folder with `guide.md`, a copy of this file for the agent to read.
 
@@ -514,4 +563,4 @@ camera/build.sh
 
 Serve `web/page/index.html`, `web/page/boot.js` and the module as raw deflate, named `hemaform.wasm.deflate`.
 
-`native/build.sh` makes `dist/hemaform`. It builds its own copy of the `ui` toolkit with `native/ui.patch`, which adds the right and middle buttons, sideways scrolling and drawing under the interface. It needs the headers of Wayland, xcb, xkbcommon, HarfBuzz, FreeType and Fontconfig, and `$WGPU` naming the `wgpu-linux-x86_64-release.zip` of wgpu-native 29.0.1.1.
+`native/build.sh` makes `dist/hemaform`. It builds its own copy of the `ui` toolkit with `native/ui.patch`, which adds the right and middle buttons, sideways scrolling and drawing under the interface. `native/hemaform.svg` and `native/hemaform.desktop` are its icon and its entry in the menus: they go to `~/.local/share/icons/hicolor/scalable/apps` and `~/.local/share/applications`. It needs the headers of Wayland, xcb, xkbcommon, HarfBuzz, FreeType and Fontconfig, and `$WGPU` naming the `wgpu-linux-x86_64-release.zip` of wgpu-native 29.0.1.1.
