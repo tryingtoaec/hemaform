@@ -1,0 +1,283 @@
+namespace model
+
+pub const WELL: u8 = 0
+pub const POORLY: u8 = 1
+pub const BRIDGED: u8 = 2
+pub const NOTHING: u8 = 3
+pub const SURE_WITHIN: f64 = 100.0
+priv const TERRAIN_MARK: [u8; 12] = b"hema land 1\n"
+priv const HEAD: u64 = 52
+priv const CELL_BYTES: u64 = 10
+priv const MOST_CELLS: u64 = 40000000
+priv const CALM_WITHIN: f64 = 30.0
+priv const CALM_OVER: f64 = 400.0
+priv const LEAST_LOOP: f64 = 1000000.0
+priv const CLOSE_TO: f64 = 4.0
+priv const ALONE: u64 = std.u64.MAX
+
+pub struct Terrain {
+    pub room: f64,
+    pub across: u64,
+    pub along: u64,
+    pub from: V3,
+    pub highs: Vec<f32>,
+    pub doubts: Vec<u16>,
+    pub aparts: Vec<u16>,
+    pub covers: Vec<u8>,
+    pub sure: Vec<u8>,
+}
+
+@derive(Copy)
+pub struct Trust { pub sure: u8 = 0, pub doubt: f64 = 0.0, pub apart: f64 = 0.0 }
+
+pub fn Terrain.blank(room: f64, across: u64, along: u64, from: V3) -> Terrain {
+    let many = across * along
+    Terrain { room, across, along, from, highs: Vec.filled(many, 0.0f32), doubts: Vec.filled(many, 0u16), aparts: Vec.filled(many, 0u16), covers: Vec.filled(many, 0u8), sure: Vec.filled(many, NOTHING) }
+}
+
+pub fn is_terrain(bytes: [u8]) -> bool { bytes.len >= TERRAIN_MARK.len() && std.bytes.cmp(bytes[0..12], TERRAIN_MARK) == .Equal }
+
+pub fn Terrain.written(t: Terrain) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(HEAD + t.sure.len() * CELL_BYTES)
+    out.push_bytes(TERRAIN_MARK)
+    out.push_u32_le(t.across.to_u32())
+    out.push_u32_le(t.along.to_u32())
+    for v in [t.room, t.from.x, t.from.y, t.from.z] { out.push_u64_le(std.f64.to_bits(v)) }
+    for v in t.highs { out.push_u32_le(std.f32.to_bits(v)) }
+    for v in t.doubts { out.push_u16_le(v) }
+    for v in t.aparts { out.push_u16_le(v) }
+    out.push_bytes(t.covers.view_of())
+    out.push_bytes(t.sure.view_of())
+    move out
+}
+
+pub fn Terrain.read(bytes: [u8]) -> Terrain fails { Fault } {
+    let broken = Fault { line: 0, text: "this land is not whole: make it again with hema land" }
+    if bytes.len < HEAD || !is_terrain(bytes) { fail broken }
+    let across = std.bytes.load_u32_le(bytes, 12).to_u64()
+    let along = std.bytes.load_u32_le(bytes, 16).to_u64()
+    let many = across * along
+    if many == 0 || many > MOST_CELLS || bytes.len != HEAD + many * CELL_BYTES { fail broken }
+    let real = [std.f64.from_bits(std.bytes.load_u64_le(bytes, 20 + i * 8)) for i in 0u64..4]
+    if !real.all({ v => v.is_finite() }) || real[0] < 1.0 { fail broken }
+    let sure = bytes[HEAD + many * 9..].to_vec()
+    let highs: Vec<f32> = Vec.with_capacity(many)
+    for i in 0..many {
+        let high = std.f32.from_bits(std.bytes.load_u32_le(bytes, HEAD + i * 4))
+        if sure[i] > NOTHING || !high.is_finite() { fail broken }
+        highs.push(high)
+    }
+    Terrain {
+        room: real[0], across, along, from: V3 { x: real[1], y: real[2], z: real[3] }, highs: move highs,
+        doubts: [std.bytes.load_u16_le(bytes, HEAD + many * 4 + i * 2) for i in 0..many],
+        aparts: [std.bytes.load_u16_le(bytes, HEAD + many * 6 + i * 2) for i in 0..many],
+        covers: bytes[HEAD + many * 8..HEAD + many * 9].to_vec(),
+        sure: move sure,
+    }
+}
+
+pub fn Terrain.cell(t: Terrain, x: f64, y: f64) -> Option<u64> {
+    let col = (x / t.room).round()
+    let row = (y / t.room).round()
+    if !(col >= 0.0 && row >= 0.0 && col < t.across.to_f64() && row < t.along.to_f64()) { return .None }
+    .Some(row.to_u64() * t.across + col.to_u64())
+}
+
+fn Terrain.trust(t: Terrain, x: f64, y: f64) -> Option<Trust> {
+    let i = t.cell(x, y) ?? return .None
+    if t.sure[i] == NOTHING { return .None }
+    .Some(Trust { sure: t.sure[i], doubt: t.doubts[i].to_f64(), apart: t.aparts[i].to_f64() })
+}
+
+fn Terrain.edges(t: Terrain) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(t.sure.len(), false)
+    for row in 0..t.along {
+        for col in 0..t.across {
+            let i = row * t.across + col
+            let mine = t.sure[i]
+            if mine == NOTHING { continue }
+            if row == 0 || col == 0 || row + 1 == t.along || col + 1 == t.across { out[i] = true; continue }
+            for o in [i - 1, i + 1, i - t.across, i + t.across, i - t.across - 1, i - t.across + 1, i + t.across - 1, i + t.across + 1] { if t.sure[o] == NOTHING { out[i] = true; break } }
+        }
+    }
+    move out
+}
+
+fn Terrain.calm(t: Terrain) -> Vec<f32> {
+    let now = t.highs.clone()
+    let next = now.clone()
+    let rounds = std.f64.clamp(2.0 * (CALM_OVER / t.room) * (CALM_OVER / t.room), 2.0, 40.0).round().to_u64()
+    for _ in 0..rounds {
+        for (step, line, many) in [(1u64, t.across, t.across), (t.across, t.across, t.along)] {
+            for i in 0..now.len() {
+                if t.sure[i] == NOTHING { continue }
+                let place = if step == 1 { i % line } else { i / line }
+                next[i] = now[i]
+                if place == 0 || place + 1 == many || t.sure[i - step] == NOTHING || t.sure[i + step] == NOTHING { continue }
+                let limit = std.f64.min(CALM_WITHIN, t.doubts[i].to_f64()).to_f32()
+                next[i] = std.f32.clamp(now[i] * 0.5 + (now[i - step] + now[i + step]) * 0.25, t.highs[i] - limit, t.highs[i] + limit)
+            }
+            std.mem.swap(mut now, mut next)
+        }
+    }
+    move now
+}
+
+fn Terrain.lean(t: Terrain, calm: Vec<f32>, i: u64) -> V3 {
+    let (col, row) = (i % t.across, i / t.across)
+    let slope: [f64; 2] = [0.0, 0.0]
+    for (k, step, place, many) in [(0u64, 1u64, col, t.across), (1, t.across, row, t.along)] {
+        let from = i
+        let to = i
+        let run: f64 = 0.0
+        if place > 0 && t.sure[i - step] != NOTHING { from = i - step; run += t.room }
+        if place + 1 < many && t.sure[i + step] != NOTHING { to = i + step; run += t.room }
+        if run > 0.0 { slope[k] = (calm[to] - calm[from]).to_f64() / run }
+    }
+    V3 { x: -slope[0], y: -slope[1], z: 1.0 }.unit()
+}
+
+@derive(Copy)
+priv struct Crossing { from: u64, to: u64, sure: u8 }
+
+priv struct Tracing { line: Vec<V2> = [], sure: Vec<u8> = [] }
+
+fn Terrain.contours(t: Terrain, calm: Vec<f32>, at: V3, step: f64) -> Vec<Contour> {
+    let out: Vec<Contour> = []
+    let crossings: Vec<Crossing> = []
+    let ends: Vec<(u64, u64)> = []
+    let least = ((t.from_floor(calm) + at.z) / step).floor()
+    for row in 0..t.along - 1 {
+        for col in 0..t.across - 1 {
+            let i = row * t.across + col
+            let corners = [i, i + 1, i + t.across + 1, i + t.across]
+            let sure = std.num.max(std.num.max(t.sure[corners[0]], t.sure[corners[1]]), std.num.max(t.sure[corners[2]], t.sure[corners[3]]))
+            if sure == NOTHING { continue }
+            let z = [calm[c].to_f64() + at.z for c in corners]
+            let low = std.f64.min(std.f64.min(z[0], z[1]), std.f64.min(z[2], z[3]))
+            let high = std.f64.max(std.f64.max(z[0], z[1]), std.f64.max(z[2], z[3]))
+            let n = (low / step).ceil()
+            while n * step < high {
+                let level = n * step
+                let name = (n - least).to_u64() << 40
+                let sides = [i * 2, (i + 1) * 2 + 1, (i + t.across) * 2, i * 2 + 1]
+                let cut = [k for k in 0u64..4 if (z[k] > level) != (z[(k + 1) % 4] > level)]
+                if cut.len() == 4 && ((z[0] + z[1] + z[2] + z[3]) * 0.25 > level) != (z[0] > level) { cut = [1, 2, 3, 0] }
+                let k: u64 = 0
+                while k + 1 < cut.len() {
+                    let nth = crossings.len()
+                    crossings.push(Crossing { from: name | sides[cut[k]], to: name | sides[cut[k + 1]], sure })
+                    ends.push((name | sides[cut[k]], nth))
+                    ends.push((name | sides[cut[k + 1]], nth))
+                    k += 2
+                }
+                n += 1.0
+            }
+        }
+    }
+    ends.sort_unstable()
+    let joins: Vec<[u64; 2]> = Vec.filled(crossings.len(), [ALONE, ALONE])
+    for e in 1..ends.len() {
+        let (a, b) = (ends[e - 1], ends[e])
+        if a.0 != b.0 { continue }
+        joins[a.1][if crossings[a.1].from == a.0 { 0u64 } else { 1 }] = b.1
+        joins[b.1][if crossings[b.1].from == b.0 { 0u64 } else { 1 }] = a.1
+    }
+    let used: Vec<bool> = Vec.filled(crossings.len(), false)
+    for closed in [false, true] {
+        for first in 0..crossings.len() {
+            if used[first] || !closed && joins[first][0] != ALONE && joins[first][1] != ALONE { continue }
+            let here = if joins[first][0] == ALONE || closed { crossings[first].from } else { crossings[first].to }
+            let level = ((here >> 40).to_f64() + least) * step
+            let line = Tracing {}
+            line.line.push(t.crossed(calm, at, here & 0xFFFFFFFFFF, level))
+            let by = first
+            while by != ALONE && !used[by] {
+                used[by] = true
+                let c = crossings[by]
+                let forward = c.from == here
+                here = if forward { c.to } else { c.from }
+                line.line.push(t.crossed(calm, at, here & 0xFFFFFFFFFF, level))
+                line.sure.push(c.sure)
+                by = joins[by][if forward { 1u64 } else { 0 }]
+            }
+            if closed && area(line.line).abs() < LEAST_LOOP { continue }
+            if closed { line.start_at_a_change() }
+            line.rounded(closed)
+            line.rounded(closed)
+            line.told(level, mut out)
+        }
+    }
+    move out
+}
+
+priv fn Terrain.from_floor(t: Terrain, calm: Vec<f32>) -> f64 {
+    let low: f32 = 0.0
+    for z in calm { low = std.f32.min(low, z) }
+    low.to_f64()
+}
+
+priv fn Terrain.crossed(t: Terrain, calm: Vec<f32>, at: V3, side: u64, level: f64) -> V2 {
+    let i = side / 2
+    let up = side % 2 == 1
+    let a = calm[i].to_f64() + at.z
+    let b = calm[if up { i + t.across } else { i + 1 }].to_f64() + at.z
+    let on = (level - a) / (b - a) * t.room
+    let x = (i % t.across).to_f64() * t.room + at.x
+    let y = (i / t.across).to_f64() * t.room + at.y
+    if up { V2 { x, y: y + on } } else { V2 { x: x + on, y } }
+}
+
+priv fn Tracing.start_at_a_change(mut c: Tracing) {
+    let n = c.sure.len()
+    let .Some(first) = c.sure.find_index({ s => s != c.sure[n - 1] }) else { return }
+    let line = [c.line[(first + i) % n] for i in 0..=n]
+    let sure = [c.sure[(first + i) % n] for i in 0..n]
+    c.line = move line
+    c.sure = move sure
+}
+
+priv fn Tracing.rounded(mut c: Tracing, closed: bool) {
+    let n = c.sure.len()
+    let line: Vec<V2> = Vec.with_capacity(n * 2 + 2)
+    let sure: Vec<u8> = Vec.with_capacity(n * 2 + 2)
+    if !closed { line.push(c.line[0]) }
+    for i in 0..n {
+        let a = c.line[i]
+        let span = c.line[i + 1].less(a)
+        line.push(a.along(span, 0.25))
+        sure.push(c.sure[i])
+        line.push(a.along(span, 0.75))
+        sure.push(c.sure[i])
+    }
+    if closed { line.push(line[0]) } else { line.push(c.line[n]); sure.push(c.sure[n - 1]) }
+    c.line = move line
+    c.sure = move sure
+}
+
+priv fn Tracing.told(c: Tracing, high: f64, mut out: Vec<Contour>) {
+    let from: u64 = 0
+    while from < c.sure.len() {
+        let to = from + 1
+        while to < c.sure.len() && c.sure[to] == c.sure[from] { to += 1 }
+        out.push(Contour { high, line: [p.high(high) for p in thinned(c.line.view_of()[from..to + 1])], sure: c.sure[from] })
+        from = to
+    }
+}
+
+priv fn thinned(line: [V2]) -> Vec<V2> {
+    let kept: Vec<bool> = Vec.filled(line.len, false)
+    kept[0] = true
+    kept[line.len - 1] = true
+    let todo: Vec<(u64, u64)> = [(0, line.len - 1)]
+    while todo.try_pop() is .Some((a, b)) {
+        let worst = a
+        let off = CLOSE_TO
+        for i in a + 1..b {
+            let gap = line[i].gap(line[a], line[b])
+            if gap > off { off = gap; worst = i }
+        }
+        if worst != a { kept[worst] = true; todo.push((a, worst)); todo.push((worst, b)) }
+    }
+    [line[i] for i in 0..line.len if kept[i]]
+}

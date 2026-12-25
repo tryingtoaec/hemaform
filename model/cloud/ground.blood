@@ -1,0 +1,395 @@
+namespace cloud
+
+priv const LOOK_POINTS: u64 = 250000
+priv const LOOKS_MOST: u64 = 160
+priv const BLOCK: f64 = 2.0
+priv const BLOCK_LEAST: u32 = 60
+priv const CELLS_MOST: u64 = 16000000
+priv const LEAST_UP: f64 = 0.35
+priv const LEAST_SEEN: u64 = 3
+priv const REACHES: [f64; 6] = [0.25, 0.5, 1.0, 2.0, 4.0, 6.0]
+priv const BUMP: f64 = 0.07
+priv const STEEP: f64 = 0.3
+priv const STRAY: f64 = 0.25
+priv const CLIMB: f64 = 1.3
+priv const PIECE_LEAST: f64 = 1.5
+priv const FLOATS: f64 = 0.45
+priv const FEATHER: f64 = 1.5
+priv const TENTH: f64 = 1.28
+priv const VOID: f32 = 1.0e30
+priv const NONE: u32 = 4294967295
+priv const BRIDGE: f64 = 1.0
+priv const ISLAND: f64 = 0.03
+priv const GRASSY: f64 = 0.04
+
+pub struct Tale {
+    pub points: u64 = 0,
+    pub looks: u64 = 0,
+    pub noise: f64 = 0.0,
+    pub well: f64 = 0.0,
+    pub poorly: f64 = 0.0,
+    pub bridged: f64 = 0.0,
+    pub islands: f64 = 0.0,
+    pub grass: f64 = 0.0,
+    pub grass_high: f64 = 0.0,
+    pub twice: f64 = 0.0,
+    pub split: f64 = 0.0,
+    pub split_median: f64 = 0.0,
+    pub split_most: f64 = 0.0,
+}
+
+@derive(Copy)
+priv struct Spot { x: f32, y: f32, z: f32, up: bool, cell: u32 }
+
+@derive(Copy)
+priv struct Entry { cell: u32, look: u32, high: f32, doubt: f32, cover: f32, weight: f32 }
+
+priv struct Pane { across: u64, along: u64, col: u64, row: u64, room: f64, low: Vec<f32>, high: Vec<f32> = [], doubt: Vec<f32> = [], cover: Vec<f32> = [] }
+
+pub struct Finder {
+    pub head: PlyHead,
+    priv room: f64,
+    priv from: model.V3,
+    priv across: u64,
+    priv along: u64,
+    priv blocks: Vec<u32>,
+    priv blocks_across: u64,
+    priv look: u64 = 0,
+    priv looks: u64,
+    priv entries: Vec<Entry> = [],
+    priv noises: Vec<f64> = [],
+    pub tale: Tale = Tale {},
+}
+
+priv fn by_size(a: f32, b: f32) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+priv fn nth(v: Vec<f32>, part: f64) -> f32 { v[((v.len() - 1).to_f64() * part).round().to_u64()] }
+
+priv fn spread_of(mut v: Vec<f64>, low: f64, high: f64) -> (f64, f64) {
+    v.sort_unstable_by({ (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    (v[((v.len() - 1).to_f64() * low).to_u64()], v[((v.len() - 1).to_f64() * high).to_u64()])
+}
+
+pub fn Finder.new(bytes: [u8], room: f64) -> Finder fails { model.Fault } {
+    let head = PlyHead.read(bytes)?
+    head.count = std.num.min(head.count, (bytes.len - head.start) / head.stride)
+    if head.count < 100 { fail unply("there are too few points in it to find the ground") }
+    let step = std.num.max(head.count / 20000, 1)
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    let zs: Vec<f64> = []
+    let i: u64 = 0
+    while i < head.count {
+        let p = head.dot(bytes, head.start + i * head.stride).at
+        if whole(p) { xs.push(p.x); ys.push(p.y); zs.push(p.z) }
+        i += step
+    }
+    if xs.is_empty() { fail unply("there are no points in it") }
+    let (left, right) = spread_of(mut xs, 0.002, 0.998)
+    let (foot, top) = spread_of(mut ys, 0.002, 0.998)
+    let (deep, _) = spread_of(mut zs, 0.05, 0.95)
+    let margin = std.f64.min((right - left + top - foot) * 0.2, 30.0) + BLOCK
+    let from = model.V3 { x: ((left - margin) / room).floor() * room, y: ((foot - margin) / room).floor() * room, z: deep.floor() }
+    let across = ((right + margin - from.x) / room).ceil().to_u64()
+    let along = ((top + margin - from.y) / room).ceil().to_u64()
+    if across * along > CELLS_MOST { fail unply("this land is ${(right - left).round().to_u64()} x ${(top - foot).round().to_u64()} m, too wide for places of ${(room * 100.0).round().to_u64()} cm: ask for larger ones") }
+    let blocks_across = (across.to_f64() * room / BLOCK).ceil().to_u64() + 1
+    let blocks: Vec<u32> = Vec.filled(blocks_across * ((along.to_f64() * room / BLOCK).ceil().to_u64() + 1), 0u32)
+    let f = Finder { head, room, from, across, along, blocks: move blocks, blocks_across, looks: std.num.clamp(head.count / LOOK_POINTS, 1, LOOKS_MOST) }
+    for i in 0..head.count {
+        let p = head.dot(bytes, head.start + i * head.stride).at
+        if whole(p) && f.block_of(p) is .Some(b) { f.blocks[b] += 1 }
+    }
+    f.tale.points = head.count
+    f.tale.looks = f.looks
+    move f
+}
+
+priv fn Finder.block_of(f: Finder, p: model.V3) -> Option<u64> {
+    let x = p.x - f.from.x
+    let y = p.y - f.from.y
+    if x < 0.0 || y < 0.0 || x >= f.across.to_f64() * f.room || y >= f.along.to_f64() * f.room { return .None }
+    .Some((y / BLOCK).to_u64() * f.blocks_across + (x / BLOCK).to_u64())
+}
+
+pub fn Finder.share(f: Finder) -> f64 { f.look.to_f64() / f.looks.to_f64() }
+
+pub fn Finder.work(mut f: Finder, bytes: [u8]) -> bool {
+    if f.look == f.looks { return false }
+    let from = f.head.count * f.look / f.looks
+    let to = f.head.count * (f.look + 1) / f.looks
+    f.look += 1
+    let spots: Vec<Spot> = Vec.with_capacity(to - from)
+    let low = [f.across, f.along]
+    let high = [0u64, 0u64]
+    for i in from..to {
+        let at = f.head.start + i * f.head.stride
+        let p = f.head.dot(bytes, at).at
+        if !whole(p) { continue }
+        let .Some(b) = f.block_of(p) else { continue }
+        if f.blocks[b] < BLOCK_LEAST { continue }
+        let col = ((p.x - f.from.x) / f.room).to_u64()
+        let row = ((p.y - f.from.y) / f.room).to_u64()
+        if col >= f.across || row >= f.along { continue }
+        low = [std.num.min(low[0], col), std.num.min(low[1], row)]
+        high = [std.num.max(high[0], col), std.num.max(high[1], row)]
+        let x = p.x - f.from.x - (col.to_f64() + 0.5) * f.room
+        let y = p.y - f.from.y - (row.to_f64() + 0.5) * f.room
+        spots.push(Spot { x: x.to_f32(), y: y.to_f32(), z: (p.z - f.from.z).to_f32(), up: f.head.up(bytes, at) >= LEAST_UP, cell: (row * f.across + col).to_u32() })
+    }
+    if spots.is_empty() { return true }
+    let pad = (REACHES[REACHES.len() - 1] / f.room).ceil().to_u64()
+    let across = high[0] - low[0] + 1 + pad * 2
+    let along = high[1] - low[1] + 1 + pad * 2
+    for s in mut spots {
+        let col = s.cell.to_u64() % f.across - low[0] + pad
+        let row = s.cell.to_u64() / f.across - low[1] + pad
+        s.cell = (row * across + col).to_u32()
+    }
+    let pane = Pane { across, along, col: low[0], row: low[1], room: f.room, low: Vec.filled(across * along, VOID) }
+    pane.search(spots, pad, mut f)
+    true
+}
+
+priv fn Pane.search(mut p: Pane, spots: Vec<Spot>, pad: u64, mut f: Finder) {
+    let starts: Vec<u32> = Vec.filled(p.low.len() + 1, 0u32)
+    for s in spots { starts[s.cell.to_u64() + 1] += 1 }
+    for i in 1..starts.len() { starts[i] += starts[i - 1] }
+    let filled = starts.clone()
+    let sorted: Vec<Spot> = Vec.filled(spots.len(), spots[0])
+    for s in spots { sorted[filled[s.cell.to_u64()].to_u64()] = s; filled[s.cell.to_u64()] += 1 }
+    let held: Vec<f32> = []
+    for i in 0..p.low.len() {
+        held.clear()
+        for k in starts[i].to_u64()..starts[i + 1].to_u64() { if sorted[k].up { held.push(sorted[k].z) } }
+        if held.len() < LEAST_SEEN { continue }
+        held.sort_unstable_by(by_size)
+        p.low[i] = nth(held, 0.1)
+    }
+    p.drop_strays()
+    p.drop_things()
+    p.drop_floating()
+    p.settle(sorted, starts, mut f)
+    let edge = p.inside(std.f64.max((FEATHER / p.room).ceil(), 1.0).to_u32())
+    for i in 0..p.low.len() {
+        if p.low[i] == VOID { continue }
+        let cell = (i / p.across + p.row - pad) * f.across + i % p.across + p.col - pad
+        let doubt = p.doubt[i]
+        f.entries.push(Entry { cell: cell.to_u32(), look: f.look.to_u32(), high: p.high[i], doubt, cover: p.cover[i], weight: edge[i] / (doubt * doubt) })
+    }
+}
+
+priv fn Pane.around(p: Pane, i: u64, reach: u64, mut out: Vec<f32>) {
+    out.clear()
+    let (col, row) = (i % p.across, i / p.across)
+    for y in std.num.max(row, reach) - reach..std.num.min(row + reach + 1, p.along) {
+        for x in std.num.max(col, reach) - reach..std.num.min(col + reach + 1, p.across) {
+            let z = p.low[y * p.across + x]
+            if z != VOID && (x != col || y != row) { out.push(z) }
+        }
+    }
+}
+
+priv fn Pane.drop_strays(mut p: Pane) {
+    let gone: Vec<u64> = []
+    let near: Vec<f32> = []
+    let least = (STRAY + p.room).to_f32()
+    for i in 0..p.low.len() {
+        if p.low[i] == VOID { continue }
+        p.around(i, 2, mut near)
+        if near.len() < 3 { gone.push(i); continue }
+        near.sort_unstable_by(by_size)
+        if p.low[i] < nth(near, 0.3) - least { gone.push(i) }
+    }
+    for i in gone { p.low[i] = VOID }
+}
+
+priv fn swept(v: Vec<f32>, across: u64, along: u64, reach: u64) -> Vec<f32> {
+    let now = v.clone()
+    let next = v.clone()
+    let wide = reach * 2 + 1
+    for (step, many, lines, jump) in [(1u64, across, along, across), (across, along, across, 1u64)] {
+        let span: u64 = 1
+        while span * 2 <= wide {
+            for line in 0..lines { for k in 0..many {
+                let i = line * jump + k * step
+                next[i] = if k + span < many { std.f32.min(now[i], now[i + span * step]) } else { now[i] }
+            } }
+            std.mem.swap(mut now, mut next)
+            span *= 2
+        }
+        for line in 0..lines { for k in 0..many {
+            let from = std.num.max(k, reach) - reach
+            let last = std.num.min(k + reach + 1, many)
+            let z = now[line * jump + from * step]
+            if last > span { z = std.f32.min(z, now[line * jump + std.num.max(last - span, from) * step]) }
+            next[line * jump + k * step] = z
+        } }
+        std.mem.swap(mut now, mut next)
+    }
+    move now
+}
+
+fn opened(v: Vec<f32>, across: u64, along: u64, reach: u64) -> Vec<f32> {
+    let shrunk = swept(v, across, along, reach)
+    for z in mut shrunk { if z != VOID { z = -z } }
+    let grown = swept(shrunk, across, along, reach)
+    for z in mut grown { if z != VOID { z = -z } }
+    move grown
+}
+
+priv fn Pane.drop_things(mut p: Pane) {
+    let surface = p.low.clone()
+    let last: u64 = 0
+    for far in REACHES {
+        let reach = (far / p.room).round().to_u64()
+        if reach == 0 || reach == last { continue }
+        last = reach
+        let flat = opened(surface, p.across, p.along, reach)
+        let most = (BUMP + STEEP * reach.to_f64() * p.room).to_f32()
+        for i in 0..surface.len() {
+            if surface[i] == VOID { continue }
+            if surface[i] - flat[i] > most { p.low[i] = VOID; surface[i] = VOID } else { surface[i] = std.f32.min(surface[i], flat[i]) }
+        }
+    }
+}
+
+priv fn pieces(low: Vec<f32>, across: u64, along: u64, room: f64) -> (Vec<u32>, Vec<u32>) {
+    let names: Vec<u32> = Vec.filled(low.len(), NONE)
+    let sizes: Vec<u32> = []
+    let todo: Vec<u64> = []
+    let near = (std.f64.max(0.5 / room, 1.0)).round().to_i64()
+    for first in 0..low.len() {
+        if low[first] == VOID || names[first] != NONE { continue }
+        let name = sizes.len().to_u32()
+        sizes.push(0)
+        names[first] = name
+        todo.push(first)
+        while todo.try_pop() is .Some(i) {
+            sizes[name.to_u64()] += 1
+            let (col, row) = ((i % across).to_i64(), (i / across).to_i64())
+            for dy in -near..near + 1 { for dx in -near..near + 1 {
+                let (x, y) = (col + dx, row + dy)
+                if x < 0 || y < 0 || x >= across.to_i64() || y >= along.to_i64() { continue }
+                let o = y.to_u64() * across + x.to_u64()
+                if low[o] == VOID || names[o] != NONE { continue }
+                let far = (dx * dx + dy * dy).to_f64().sqrt() * room
+                if (low[o] - low[i]).abs().to_f64() > 0.1 + CLIMB * far { continue }
+                names[o] = name
+                todo.push(o)
+            } }
+        }
+    }
+    (move names, move sizes)
+}
+
+priv fn Pane.drop_floating(mut p: Pane) {
+    let (names, sizes) = pieces(p.low, p.across, p.along, p.room)
+    let least = (PIECE_LEAST / (p.room * p.room)).to_u32()
+    let rises: Vec<f64> = Vec.filled(sizes.len(), 0.0f64)
+    let counts: Vec<u32> = Vec.filled(sizes.len(), 0u32)
+    let reach = (1.5 / p.room).ceil().to_i64()
+    for i in 0..p.low.len() {
+        if p.low[i] == VOID { continue }
+        let mine = names[i].to_u64()
+        let (col, row) = ((i % p.across).to_i64(), (i / p.across).to_i64())
+        for (dx, dy) in [(1i64, 0i64), (0, 1), (-1, 0), (0, -1)] {
+            for k in 1..reach + 1 {
+                let (x, y) = (col + dx * k, row + dy * k)
+                if x < 0 || y < 0 || x >= p.across.to_i64() || y >= p.along.to_i64() { break }
+                let o = y.to_u64() * p.across + x.to_u64()
+                if p.low[o] == VOID { continue }
+                let theirs = names[o].to_u64()
+                if theirs != mine && sizes[theirs] > sizes[mine] { rises[mine] += (p.low[i] - p.low[o]).to_f64(); counts[mine] += 1 }
+                break
+            }
+        }
+    }
+    for i in 0..p.low.len() {
+        if p.low[i] == VOID { continue }
+        let mine = names[i].to_u64()
+        if sizes[mine] < least || counts[mine] > 0 && rises[mine] / counts[mine].to_f64() > FLOATS { p.low[i] = VOID }
+    }
+}
+
+priv fn lean_around(low: Vec<f32>, across: u64, along: u64, i: u64) -> (f64, f64) {
+    let (col, row) = (i % across, i / across)
+    let (n, sx, sy, sz, xx, xy, yy, xz, yz) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for y in std.num.max(row, 1) - 1..std.num.min(row + 2, along) {
+        for x in std.num.max(col, 1) - 1..std.num.min(col + 2, across) {
+            let z = low[y * across + x]
+            if z == VOID { continue }
+            let (u, v, w) = (x.to_f64() - col.to_f64(), y.to_f64() - row.to_f64(), (z - low[i]).to_f64())
+            n += 1.0
+            sx += u
+            sy += v
+            sz += w
+            xx += u * u
+            xy += u * v
+            yy += v * v
+            xz += u * w
+            yz += v * w
+        }
+    }
+    if n < 4.0 { return (0.0, 0.0) }
+    let (a, b, c, d, e) = (xx - sx * sx / n + 0.1, xy - sx * sy / n, yy - sy * sy / n + 0.1, xz - sx * sz / n, yz - sy * sz / n)
+    let det = a * c - b * b
+    ((d * c - e * b) / det, (e * a - d * b) / det)
+}
+
+priv fn Pane.settle(mut p: Pane, sorted: Vec<Spot>, starts: Vec<u32>, mut f: Finder) {
+    let many = p.low.len()
+    p.high = Vec.filled(many, 0.0f32)
+    p.doubt = Vec.filled(many, 0.0f32)
+    p.cover = Vec.filled(many, 0.0f32)
+    let tenths: Vec<f32> = Vec.filled(many, 0.0f32)
+    let middles: Vec<f32> = Vec.filled(many, 0.0f32)
+    let counts: Vec<f32> = Vec.filled(many, 0.0f32)
+    let leans: Vec<f32> = Vec.filled(many, 0.0f32)
+    let spreads: Vec<f32> = []
+    let held: Vec<f32> = []
+    for i in 0..many {
+        if p.low[i] == VOID { continue }
+        let (gx, gy) = lean_around(p.low, p.across, p.along, i)
+        let kx = (gx / p.room).to_f32()
+        let ky = (gy / p.room).to_f32()
+        held.clear()
+        for k in starts[i].to_u64()..starts[i + 1].to_u64() { if sorted[k].up { held.push(sorted[k].z - kx * sorted[k].x - ky * sorted[k].y) } }
+        held.sort_unstable_by(by_size)
+        tenths[i] = nth(held, 0.1)
+        middles[i] = nth(held, 0.5)
+        p.cover[i] = nth(held, 0.9)
+        counts[i] = held.len().to_f32()
+        leans[i] = (gx * gx + gy * gy).sqrt().to_f32() / p.room.to_f32()
+        if held.len() >= 10 { spreads.push((middles[i] - tenths[i]) / TENTH.to_f32()) }
+    }
+    spreads.sort_unstable_by(by_size)
+    let noise = if spreads.is_empty() { 0.015f32 } else { std.f32.clamp(nth(spreads, 0.25), 0.004, 0.03) }
+    f.noises.push(noise.to_f64())
+    for i in 0..many {
+        if p.low[i] == VOID { continue }
+        let spread = middles[i] - tenths[i]
+        let bare = spread < noise * 1.9
+        p.high[i] = if bare { middles[i] } else { tenths[i] + noise * TENTH.to_f32() }
+        p.cover[i] = std.f32.max(p.cover[i] - p.high[i], 0.0)
+        let own = std.f32.max(spread / TENTH.to_f32(), noise) / std.f32.min(counts[i], 9.0).sqrt()
+        let slip = leans[i] * 0.02
+        p.doubt[i] = (own * own * 4.0 + slip * slip + 0.0004).sqrt() + (if bare { 0.0f32 } else { p.cover[i] * 0.35 })
+    }
+}
+
+priv fn Pane.inside(p: Pane, most: u32) -> Vec<f32> {
+    let steps: Vec<u32> = Vec.filled(p.low.len(), most)
+    for i in 0..p.low.len() { if p.low[i] == VOID { steps[i] = 0 } }
+    for round in 0u64..2 {
+        for k in 0..steps.len() {
+            let i = if round == 0 { k } else { steps.len() - 1 - k }
+            if steps[i] == 0 { continue }
+            let (col, row) = (i % p.across, i / p.across)
+            let side = if round == 0 { if col > 0 { steps[i - 1] } else { 0 } } else { if col + 1 < p.across { steps[i + 1] } else { 0 } }
+            let line = if round == 0 { if row > 0 { steps[i - p.across] } else { 0 } } else { if row + 1 < p.along { steps[i + p.across] } else { 0 } }
+            steps[i] = std.num.min(steps[i], std.num.min(side, line) + 1)
+        }
+    }
+    [s.to_f32() / most.to_f32() for s in steps]
+}
