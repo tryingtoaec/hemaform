@@ -1,19 +1,22 @@
 namespace app
 
 @derive(Copy, Eq)
-pub enum Sight { Plan, Both, Solid }
+pub enum Sight { Plan, Both, Solid, Sheets }
 
 @derive(Copy)
 pub struct Mods { pub command: bool = false, pub shift: bool = false }
 
 pub enum Grab {
     None,
-    Pan { solid: bool, last: model.V2 },
+    Pan { look: Look, last: model.V2 },
     Turn { last: model.V2 },
     Span { id: u64, from: model.V2, level: f64 },
     Whole { id: u64, from: model.V2, level: f64 },
     Seated { id: u64 },
     End { at: model.V2, other: Option<model.V2>, level: f64 },
+    Raise { id: u64, from: model.V3 },
+    Tip { id: u64, nth: u64 },
+    Cut { part: u64, from: model.V2, a: model.V2, b: model.V2 },
 }
 
 pub enum Msg {
@@ -21,6 +24,7 @@ pub enum Msg {
     Type { name: str, text: str },
     Give { name: str, value: model.Value },
     Command(str), Run, Request(str), Send, List, Sun(Shine), Loads, Gauge,
+    Around, Face, Section, Sheet(str), Turn(i64), Save(Wanted), FirstSheet, Shelf,
 }
 
 pub struct Pointed { pub id: u64, pub body: u64, pub part: model.Part }
@@ -34,6 +38,12 @@ pub struct State {
     pub size: model.V2,
     pub tool: str = "",
     pub sight: Sight = .Both,
+    pub facing: Facing = .Around,
+    pub sides: Sides = Sides {},
+    pub side: Plan = Plan {},
+    pub side_goal: Option<Plan> = .None,
+    pub paper: Paper = Paper {},
+    pub shelving: Shelf = Shelf {},
     pub code: bool = false,
     pub inside: bool = false,
     pub sliced: bool = false,
@@ -114,10 +124,19 @@ pub fn State.on(mut s: State, move msg: Msg) {
         },
         .Run => s.run(),
         .Tool(tool) => {
+            if tool != "" { s.used(tool) }
             s.tool = if tool == s.tool { "" } else { tool }
             if s.tool != "" { s.picked = 0 }
         },
-        .Sight(sight) => { s.sight = sight; s.fit() },
+        .Sight(sight) => { s.sight = sight; s.stop_cutting(); s.fit() },
+        .Around => { s.sight = .Solid; s.facing = .Around; s.stop_cutting(); s.fit() },
+        .Face => s.face(),
+        .Section => s.section(),
+        .Sheet(name) => s.open_sheets(name),
+        .Turn(by) => s.turn_page(by),
+        .Save(what) => s.save_sheets(what),
+        .FirstSheet => s.first_sheet(),
+        .Shelf => s.shelving.open = !s.shelving.open,
         .Code => { s.code = !s.code; s.fit() },
         .New => s.clear(),
         .Fit => s.fit(),
@@ -127,7 +146,7 @@ pub fn State.on(mut s: State, move msg: Msg) {
         },
         .Slice => s.sliced = !s.sliced,
         .Warnings => s.warned = !s.warned,
-        .Show(id) => { s.tool = ""; s.picked = id; s.approach(id) },
+        .Show(id) => { if s.sight == .Sheets { s.sight = s.paper.back }; s.tool = ""; s.picked = id; s.approach(id) },
         .Floor(level) => s.level = level,
         .CopyFloor => {
             let up = s.doc.top_of(s.level)
@@ -150,7 +169,7 @@ pub fn State.on(mut s: State, move msg: Msg) {
 }
 
 pub fn State.measure(mut s: State) {
-    s.doc.look_inside(if !s.inside || s.crowded() { .Off } else if s.picked != 0 { .One(s.picked) } else { .All })
+    s.doc.look_inside(if !s.inside || s.sight == .Sheets || s.crowded() { .Off } else if s.picked != 0 { .One(s.picked) } else { .All })
     s.doc.cut_at(s.level + model.CUT)
     s.hear_beside()
     s.study_ground()
@@ -158,6 +177,8 @@ pub fn State.measure(mut s: State) {
     s.warnings = s.doc.warnings()
     s.warnings.append_move(s.traced_troubles())
     s.weigh()
+    s.study_sides()
+    s.study_paper()
     s.levels = s.doc.levels()
     let here = s.level
     if !s.levels.any({ z => (z - here).abs() < 1.0 }) { s.levels.push(here) }
@@ -195,10 +216,13 @@ pub fn State.answered(mut s: State, text: str, good: bool) {
 
 pub fn State.hint(s: State) -> str {
     if s.sun.on && s.doc.code.place is .None { return "Write where it stands in the code, like place = (-12.05, -77.04) north 0" }
+    if s.sight == .Sheets { return s.page_hint() }
     if s.doing != "" { return "Working on it. What changes will be marked, and you can keep drawing" }
     if s.gauging { return s.gauge_said() }
     if s.under.busy && s.tool == "" { return "Reading ${s.under.reading()}" }
     if s.answer != "" && s.tool == "" { return s.answer.clone() }
+    let aside = s.side_hint()
+    if aside != "" { return aside }
     if s.tool != "" {
         return match s.way() {
             .Span => if s.drawn.is_empty() { "Click where the ${s.tool} starts" } else { "Click where it ends, or type its length and press Enter. Esc stops" },
@@ -209,6 +233,7 @@ pub fn State.hint(s: State) -> str {
         }
     }
     if s.picked == 0 {
+        if s.buried() { return "Some pieces are under the ground, drawn at 0. Write how high it is in the code, like ground = -600" }
         if s.loads { return s.loads_hint() }
         return if s.inside { "You are looking inside every piece. Press X to close them" }
             else if s.sliced { "The model is cut at the height of the plan. Pick a floor on the left, press K to close it" }
@@ -219,6 +244,8 @@ pub fn State.hint(s: State) -> str {
     "Drag to move it, change its sizes on the right, Delete removes it"
 }
 
+fn State.buried(s: State) -> bool { s.facing == .Around && s.sight != .Plan && s.doc.code.ground is .None && s.doc.surveys.is_empty() && s.sides.box is .Some(b) && b.0.z < -300.0 }
+
 pub fn State.crowded(s: State) -> bool { s.inside && s.picked == 0 && s.doc.count > OPEN_MOST }
 
 fn State.check(mut s: State) {
@@ -227,7 +254,7 @@ fn State.check(mut s: State) {
     if s.doc.redrawn {
         s.doc.redrawn = false
         let shelf = s.doc.code.definitions(s.doc.source)
-        if shelf != s.shelf { s.icons = icons_for(shelf); s.shelf = move shelf }
+        if shelf != s.shelf { s.icons = icons_for(shelf); s.shelf = move shelf; s.rank_shelf() }
     }
     if !s.doc.has(s.picked) { s.picked = 0 }
     if !s.doc.has(s.hover) { s.hover = 0 }
@@ -272,7 +299,7 @@ pub fn State.rewrite(mut s: State, source: str) {
 priv fn State.run(mut s: State) {
     if s.command.trim() == "" { return }
     let written = try model.Code.read(s.command)
-    if written is .Ok(code) && (!code.pieces.is_empty() || !code.materials.is_empty() || code.place is .Some(_)) {
+    if written is .Ok(code) && (!code.pieces.is_empty() || !code.materials.is_empty() || code.place is .Some(_) || code.ground is .Some(_)) {
         s.doc.rewrite("${std.text.trim_end(s.doc.source)}\n\n${code.definitions(s.command)}\n")
     }
     let read = try s.doc.placing(s.command)

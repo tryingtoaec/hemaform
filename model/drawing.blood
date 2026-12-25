@@ -319,7 +319,7 @@ priv fn cap(cell: Cell, frame: Vec<Plane>) -> Option<Vec<V2>> {
 }
 
 @derive(Copy, Eq)
-priv enum Phase { Gather, Earth, Edges, Seams, Rises, Done }
+priv enum Phase { Gather, Earth, Edges, Seams, Ruling, Rises, Done }
 
 pub struct Draft {
     pub ink: Ink = Ink {},
@@ -334,6 +334,7 @@ pub struct Draft {
     priv held: Vec<Fill> = [],
     priv hatching: Vec<Stroke> = [],
     priv strokes: Vec<Stroke> = [],
+    priv ruling: Ruling = Ruling {},
     priv rises: Vec<Rise> = [],
     priv holes: Vec<Vec<Plane>> = [],
     priv rooms: Rooms,
@@ -353,13 +354,14 @@ pub fn Draft.work(mut t: Draft, d: Doc, mut layers: Vec<Layer>, most: u64) -> bo
             .Earth => { t.lay_earth(d, mut layers); true },
             .Edges => { if t.next < t.blocks.len() { took = t.edges(t.next, mut layers) }; t.next + 1 >= t.blocks.len() },
             .Seams => { if t.next < t.blocks.len() { took = t.meets(t.next, mut layers) }; t.next + 1 >= t.blocks.len() },
+            .Ruling => if t.next < t.strokes.len() { t.rule(t.strokes[t.next], layers); false } else { took = left; t.ruling.work(left) },
             _ => { t.finish(mut layers); true },
         }
         left -= std.num.min(took, left)
         t.next += 1
         if !ended { continue }
         t.next = 0
-        t.phase = match t.phase { .Gather => .Earth, .Earth => .Edges, .Edges => .Seams, .Seams => .Rises, _ => .Done }
+        t.phase = match t.phase { .Gather => .Earth, .Earth => .Edges, .Edges => .Seams, .Seams => .Ruling, .Ruling => .Rises, _ => .Done }
     }
     t.phase == .Done
 }
@@ -419,7 +421,7 @@ priv fn Draft.fill_of(mut t: Draft, d: Doc, name: str, material: u64, color: u32
 }
 
 priv fn Draft.lay_earth(mut t: Draft, d: Doc, mut layers: Vec<Layer>) {
-    let solids = [b.cell.clone() for b in t.blocks if b.cut]
+    let solids: Vec<Cell> = if d.surveys.is_empty() { [] } else { [b.cell.clone() for b in t.blocks if b.cut] }
     for id in 1..=d.last() {
         let .Some(made) = d.made_of(id) else { continue }
         let kind = d.element(id).kind
@@ -495,14 +497,14 @@ priv fn Draft.meets(mut t: Draft, i: u64, mut layers: Vec<Layer>) -> u64 {
     count
 }
 
+priv fn Draft.rule(mut t: Draft, s: Stroke, layers: Vec<Layer>) {
+    let (from, to) = within(t.frame, s.a.high(0.0), s.b.high(0.0))
+    let span = s.b.less(s.a)
+    if (to - from) * span.size() > SLIVER { t.ruling.lines.push(ruled(Stroke { a: s.a.along(span, from), b: s.a.along(span, to), ..s }, layers)) }
+}
+
 priv fn Draft.finish(mut t: Draft, mut layers: Vec<Layer>) {
-    let kept: Vec<Stroke> = []
-    for s in t.strokes {
-        let (from, to) = within(t.frame, s.a.high(0.0), s.b.high(0.0))
-        let span = s.b.less(s.a)
-        if (to - from) * span.size() > SLIVER { kept.push(Stroke { a: s.a.along(span, from), b: s.a.along(span, to), ..s }) }
-    }
-    rounded(tidy(kept, layers), t.wheels, mut t.ink)
+    rounded(std.mem.take(mut t.ruling.out), t.wheels, mut t.ink)
     t.ink.strokes.append_move(std.mem.take(mut t.hatching))
     let longest: f64 = 0.0
     for i in 0..t.rises.len() {
@@ -560,26 +562,6 @@ priv fn ruled(s: Stroke, layers: Vec<Layer>) -> Ruled {
     Ruled { angle: (dir.y.atan2(dir.x) * 10000.0).round().to_i64(), dir, off: dir.cross(s.a), from: std.f64.min(from, to), to: std.f64.max(from, to), layer: s.layer, weight: layers[s.layer].weight }
 }
 
-priv fn tidy(strokes: Vec<Stroke>, layers: Vec<Layer>) -> Vec<Stroke> {
-    let lines = [ruled(s, layers) for s in strokes]
-    lines.sort_by({ (a: Ruled, b: Ruled) -> Ordering => if a.angle != b.angle { a.angle.cmp(b.angle) } else if a.off < b.off { Ordering.Less } else if a.off > b.off { Ordering.Greater } else { Ordering.Equal } })
-    let out: Vec<Stroke> = []
-    let first: u64 = 0
-    while first < lines.len() {
-        let last = first + 1
-        while last < lines.len() && lines[last].angle == lines[first].angle && lines[last].off - lines[last - 1].off < TOUCH { last += 1 }
-        let group = lines.slice(first, last)
-        first = last
-        group.sort_by({ (a: Ruled, b: Ruled) -> Ordering =>
-            if a.weight != b.weight { return if a.weight > b.weight { Ordering.Less } else { Ordering.Greater } }
-            if a.layer != b.layer { return a.layer.cmp(b.layer) }
-            if a.from < b.from { Ordering.Less } else if a.from > b.from { Ordering.Greater } else { Ordering.Equal }
-        })
-        once(group, mut out)
-    }
-    move out
-}
-
 priv fn once(group: Vec<Ruled>, mut out: Vec<Stroke>) {
     let dir = group[0].dir
     let start = dir.left().times(group[0].off)
@@ -606,18 +588,19 @@ priv fn on_window(v: View, p: V2) -> bool { p.x >= 0.0 && p.x <= v.wide && p.y >
 
 priv fn Note.middle(n: Note) -> V3 { match n { .Line { a, .. } => a, .Round { at, .. } | .Text { at, .. } => at } }
 
-priv fn loose_notes(v: View, notes: Vec<Note>, mut ink: Ink, mut layers: Vec<Layer>) {
-    if notes.is_empty() { return }
+fn View.reads(v: View, notes: Vec<Note>) -> bool {
     let f = v.frame
     let depth = f.seen(notes[0].middle()).z
-    for n in notes {
-        let lies = match n {
-            .Line { a, b, .. } => in_view(v, f.seen(a), depth) && in_view(v, f.seen(b), depth),
-            .Round { at, x, y, .. } => in_view(v, f.seen(at), depth) && x.cross(y).dot(f.z).abs() > 0.999,
-            .Text { at, run, rise, .. } => in_view(v, f.seen(at), depth) && run.cross(rise).dot(f.z).abs() > 0.999,
-        }
-        if !lies { return }
-    }
+    notes.all({ n => match n {
+        .Line { a, b, .. } => in_view(v, f.seen(a), depth) && in_view(v, f.seen(b), depth),
+        .Round { at, x, y, .. } => in_view(v, f.seen(at), depth) && x.cross(y).dot(f.z).abs() > 0.999,
+        .Text { at, run, rise, .. } => in_view(v, f.seen(at), depth) && run.cross(rise).dot(f.z).abs() > 0.999,
+    } })
+}
+
+priv fn loose_notes(v: View, notes: Vec<Note>, mut ink: Ink, mut layers: Vec<Layer>) {
+    if notes.is_empty() { return }
+    if !v.reads(notes) { return }
     let all = Ink {}
     let used: Vec<Layer> = [Layer { name: "notes", weight: NOTE_PEN, color: 0 }]
     ink_notes(v, notes, mut all, mut used)

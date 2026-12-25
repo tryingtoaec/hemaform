@@ -1,0 +1,358 @@
+namespace app
+
+priv const PRINT_STEP: u64 = 300
+priv const PAGES_WIDE: f64 = 214.0
+priv const PAGES_PAD: f64 = 8.0
+priv const PAGES_ROW: f64 = 30.0
+priv const PAGES_FOOT: f64 = 76.0
+priv const EMPTY_WIDE: f64 = 420.0
+priv const EMPTY_TALL: f64 = 156.0
+priv const FAINTEST: f64 = 0.05
+priv const LARGEST: f64 = 2000.0
+priv const NEAR_LINE: f64 = 4.0
+priv const EDGE_SLACK: f64 = 1.0
+
+@derive(Copy, Eq)
+pub enum Wanted { Pdf, Dxf }
+
+pub struct Parcel { pub name: str, pub bytes: Vec<u8> }
+
+priv struct Job { name: str, edition: u64, press: model.Printing }
+
+priv struct Binding { what: Wanted, edition: u64, album: model.Album, names: Vec<str>, next: u64 = 0, press: Option<model.Printing> = .None }
+
+priv struct Hunt { id: u64, edition: u64, views: Vec<(str, model.View)>, next: u64 = 0 }
+
+@derive(Copy, Eq)
+priv struct Lit { hover: u64 = 0, picked: u64 = 0, edition: u64 = NOT_YET }
+
+pub struct Paper {
+    pub eye: Plan = Plan {},
+    pub goal: Option<Plan> = .None,
+    pub pages: Vec<str> = [],
+    pub name: str = "",
+    pub sheet: Option<model.Sheet> = .None,
+    pub faults: Vec<(u64, str)> = [],
+    pub busy: bool = false,
+    priv waits: bool = false,
+    pub count: u64 = 0,
+    pub glows: u64 = 0,
+    pub hover: Option<(u64, model.Strike)> = .None,
+    pub found: Vec<str> = [],
+    pub outbox: Vec<Parcel> = [],
+    pub told: str = "",
+    pub back: Sight = .Both,
+    priv listed: u64 = NOT_YET,
+    priv edition: u64 = NOT_YET,
+    priv shown: str = "",
+    priv job: Option<Job> = .None,
+    priv binding: Option<Binding> = .None,
+    priv hunt: Option<Hunt> = .None,
+    priv sent: Vec<Batch> = [],
+    priv lit: Lit = Lit {},
+    priv seek: bool = false,
+}
+
+priv fn State.list_pages(mut s: State) {
+    if s.paper.listed == s.doc.edition || s.sight != .Sheets && s.doc.trying() { return }
+    s.paper.listed = s.doc.edition
+    let names: Vec<str> = []
+    for (_, name) in s.doc.pages() { if !names.contains(name) { names.push(name.clone()) } }
+    s.paper.pages = move names
+}
+
+fn State.open_sheets(mut s: State, name: str) {
+    s.list_pages()
+    if s.sight != .Sheets { s.paper.back = s.sight }
+    s.sight = .Sheets
+    s.tool = ""
+    s.hover = 0
+    s.pointed = .None
+    s.stop_cutting()
+    let known = if name != "" { name.clone() } else { s.paper.name.clone() }
+    s.paper.name = if s.paper.pages.contains(known) { known } else if s.paper.pages.is_empty() { "" } else { s.paper.pages[0].clone() }
+    s.paper.seek = s.picked != 0 && name != ""
+    s.fit_page()
+}
+
+fn State.turn_page(mut s: State, by: i64) {
+    let count = s.paper.pages.len()
+    if count == 0 { return }
+    let at = (s.paper.pages.find_index({ name => name == s.paper.name }) ?? 0).to_i64() + by
+    s.open_sheets(s.paper.pages[std.num.clamp(at, 0, count.to_i64() - 1).to_u64()].clone())
+    s.paper.seek = false
+}
+
+priv fn State.page_size(s: State, name: str) -> Option<model.V2> {
+    for (id, known) in s.doc.pages() {
+        if known != name { continue }
+        let .Some(made) = s.doc.made_of(id) else { continue }
+        for page in made.pages { if page.name == name { return .Some(v2(page.wide, page.tall)) } }
+    }
+    .None
+}
+
+priv fn State.paper_room(s: State) -> Area {
+    let pane = s.panes()[0]
+    let left = if s.pages_area() is .Some(a) { a.x + a.w - pane.x } else { 0.0 }
+    let right = if s.card() is .Some(a) { pane.x + pane.w - a.x } else { 0.0 }
+    Area { x: pane.x + left, y: pane.y, w: std.f64.max(pane.w - left - right, 40.0), h: std.f64.max(pane.h - 34.0, 40.0) }
+}
+
+fn State.fit_page(mut s: State) {
+    if s.sight != .Sheets { return }
+    let .Some(size) = s.page_size(s.paper.name) else { return }
+    let pane = s.panes()[0]
+    let room = s.paper_room()
+    let scale = std.f64.min((room.w - 28.0) / size.x, (room.h - 28.0) / size.y)
+    s.paper.goal = .Some(Plan {
+        x: size.x * 0.5 - (room.x + room.w * 0.5 - pane.x - pane.w * 0.5) / scale,
+        y: size.y * 0.5 + (room.y + room.h * 0.5 - pane.y - pane.h * 0.5) / scale, scale,
+    })
+}
+
+fn State.on_paper(s: State, at: model.V2) -> model.V2 {
+    let pane = s.panes()[0]
+    let eye = s.paper.eye
+    v2(eye.x + (at.x - pane.x - pane.w * 0.5) / eye.scale, eye.y - (at.y - pane.y - pane.h * 0.5) / eye.scale)
+}
+
+fn State.scroll_page(mut s: State, at: model.V2, by: model.V2, zoom: bool) {
+    s.paper.goal = .None
+    if zoom { s.paper.eye = s.paper.eye.zoomed(s.on_paper(at), wheeled(by.y), FAINTEST, LARGEST) } else { s.pan(.Sheet, by.times(-1.0)) }
+}
+
+fn State.study_paper(mut s: State) {
+    s.list_pages()
+    s.hunt()
+    let press = s.sight == .Sheets && s.paper.name != "" && !s.doc.busy
+    if s.sight == .Sheets && !s.paper.pages.contains(s.paper.name) { s.open_sheets("") }
+    if press && (s.paper.edition != s.doc.edition || s.paper.shown != s.paper.name) {
+        let current = s.paper.job is .Some(job) && job.edition == s.doc.edition && job.name == s.paper.name
+        if !current && !s.doc.counted(s.paper.name) { s.doc.count_for_tables() }
+        else if !current {
+            let press = s.doc.press(s.paper.name, [])
+            s.paper.job = if move press is .Some(p) { .Some(Job { name: s.paper.name.clone(), edition: s.doc.edition, press: move p }) } else { .None }
+        }
+    } else { s.paper.job = .None }
+    s.paper.busy = s.paper.job is .Some(_) || s.paper.binding is .Some(_) && !s.doc.busy
+    if s.sight == .Sheets { s.glow() }
+}
+
+fn State.print(mut s: State) {
+    if std.mem.take(mut s.paper.job) is .Some(job) {
+        if job.edition != s.doc.edition { s.paper.busy = false; return }
+        if !job.press.work(s.doc, PRINT_STEP) { s.paper.job = .Some(move job); return }
+        let Job { name, edition, press } = move job
+        let album = model.Album {}
+        album.keep(move press)
+        let print = Print.of(album.sheets[0], album.layers)
+        s.paper.count = print.count()
+        s.paper.sent.append_move(print.batches(1))
+        s.paper.sheet = .Some(album.sheets.pop() catch { NotFound { .. } => return })
+        s.paper.faults = std.mem.take(mut album.faults)
+        s.paper.edition = edition
+        s.paper.shown = move name
+        s.paper.lit = Lit {}
+        if std.mem.take(mut s.paper.seek) { s.centre_page() }
+    } else if std.mem.take(mut s.paper.binding) is .Some(binding) { s.bind(move binding) }
+    s.paper.busy = s.paper.job is .Some(_) || s.paper.binding is .Some(_) && !std.mem.take(mut s.paper.waits)
+}
+
+fn State.save_sheets(mut s: State, what: Wanted) {
+    s.list_pages()
+    if s.paper.pages.is_empty() { return }
+    s.paper.binding = .Some(Binding { what, edition: s.doc.edition, album: model.Album {}, names: s.paper.pages.clone() })
+    s.paper.told = "Drawing ${s.sheets_file(what)}"
+}
+
+priv fn State.sheets_file(s: State, what: Wanted) -> str {
+    let stem = if s.file == "" { "sheets" } else if s.file.ends_with(".hema") { "${s.file[0..s.file.len() - 5]}" } else { s.file.clone() }
+    "$stem.${if what == .Pdf { "pdf" } else { "dxf" }}"
+}
+
+priv fn State.bind(mut s: State, move b: Binding) {
+    if b.edition != s.doc.edition { s.save_sheets(b.what); return }
+    if b.press is .None && !s.doc.counted(b.names[b.next]) { s.doc.count_for_tables(); s.paper.waits = true; s.paper.binding = .Some(move b); return }
+    let press = std.mem.take(mut b.press) ?? s.doc.press(b.names[b.next], std.mem.take(mut b.album.layers)) ?? return
+    if !press.work(s.doc, PRINT_STEP) { b.press = .Some(move press); s.paper.binding = .Some(move b); return }
+    b.album.keep(move press)
+    b.next += 1
+    if b.next < b.names.len() { s.paper.binding = .Some(move b); return }
+    let bytes = if b.what == .Pdf { b.album.pdf() } else { b.album.dxf() }
+    s.paper.outbox.push(Parcel { name: s.sheets_file(b.what), bytes: std.bytes.Bytes.into_vec(move bytes) })
+}
+
+pub fn State.saved_sheets(mut s: State, name: str, good: bool) { s.paper.told = if good { "Saved $name" } else { "Could not write $name" } }
+
+priv fn State.reads_page(s: State) -> bool { s.sight == .Sheets && s.paper.edition == s.doc.edition && s.paper.shown == s.paper.name }
+
+priv fn State.struck_on_page(s: State, at: model.V2) -> Option<(u64, model.Strike)> {
+    if !s.reads_page() { return .None }
+    let .Some(sheet) = s.paper.sheet else { return .None }
+    let paper = s.on_paper(at)
+    for i in 0..sheet.drawings.len() {
+        let g = sheet.drawings[i]
+        if !g.holds(paper, EDGE_SLACK) { continue }
+        if s.doc.strike_in(g.look, g.scale, g.seen_at(paper), NEAR_LINE / s.paper.eye.scale * g.scale) is .Some(hit) { return .Some((i, hit)) }
+    }
+    .None
+}
+
+fn State.follow_page(mut s: State, at: model.V2) {
+    s.paper.hover = s.struck_on_page(at)
+    s.hover = if s.paper.hover is .Some((_, hit)) { hit.id } else { 0 }
+}
+
+fn State.click_page(mut s: State, at: model.V2) {
+    let .Some((i, hit)) = s.struck_on_page(at) else { s.picked = 0; return }
+    let .Some(sheet) = s.paper.sheet else { return }
+    let look = sheet.drawings[i].look.clone()
+    s.picked = hit.id
+    s.paper.hover = .None
+    s.look_through(look)
+    s.approach(hit.id)
+}
+
+priv fn State.glow(mut s: State) {
+    let hover = if s.paper.hover is .Some((_, hit)) { hit.id } else { 0u64 }
+    let now = Lit { hover, picked: s.picked, edition: s.paper.edition }
+    if s.paper.lit == now || !s.reads_page() { return }
+    s.paper.lit = now
+    let print = Print {}
+    if s.paper.sheet is .Some(sheet) {
+        for g in sheet.drawings {
+            for (id, tone) in [(s.picked, 0.42f64), (hover, 0.24f64)] { if id != 0 && !(id == s.picked && tone < 0.3) { print.light(g, s.doc, id, tone) } }
+        }
+    }
+    s.paper.glows = print.count()
+    s.paper.sent.append_move(print.batches(3))
+}
+
+priv fn State.centre_page(mut s: State) {
+    let .Some(sheet) = s.paper.sheet else { return }
+    for g in sheet.drawings {
+        if !s.doc.shown_in(s.picked, g.look) { continue }
+        let .Some(made) = s.doc.made_of(s.picked) else { return }
+        let low = v2(1.0e12, 1.0e12)
+        let high = v2(-1.0e12, -1.0e12)
+        for x in [made.low.x, made.high.x] { for y in [made.low.y, made.high.y] { for z in [made.low.z, made.high.z] {
+            let p = g.printed(v3(x, y, z))
+            low = low.lowest(p)
+            high = high.highest(p)
+        } } }
+        let room = s.paper_room()
+        let pane = s.panes()[0]
+        let size = std.f64.max(std.f64.max(high.x - low.x, high.y - low.y), 12.0)
+        let whole = std.f64.min(room.w / sheet.wide, room.h / sheet.tall)
+        let scale = std.f64.max(std.f64.min(room.w, room.h) * 0.3 / size, whole)
+        let middle = low.plus(high).times(0.5)
+        s.paper.goal = .Some(Plan { x: middle.x - (room.x + room.w * 0.5 - pane.x - pane.w * 0.5) / scale, y: middle.y + (room.y + room.h * 0.5 - pane.y - pane.h * 0.5) / scale, scale })
+        return
+    }
+}
+
+priv fn State.hunt(mut s: State) {
+    if s.picked == 0 || s.paper.pages.is_empty() { s.paper.found = []; s.paper.hunt = .None; return }
+    if s.doc.trying() || s.doc.busy || !(s.grab is .None) { return }
+    let known = s.paper.hunt is .Some(h) && h.id == s.picked && h.edition == s.doc.edition
+    if !known {
+        let views: Vec<(str, model.View)> = []
+        for name in s.paper.pages { for (_, v) in s.doc.views_on(name) { views.push((name.clone(), v.clone())) } }
+        if s.paper.hunt is .Some(h) && h.id == s.picked {} else { s.paper.found = [] }
+        s.paper.hunt = .Some(Hunt { id: s.picked, edition: s.doc.edition, views: move views })
+    }
+    let hunt = std.mem.take(mut s.paper.hunt) ?? return
+    if hunt.next < hunt.views.len() {
+        let name = hunt.views[hunt.next].0.clone()
+        let shown = s.doc.shown_in(s.picked, hunt.views[hunt.next].1)
+        hunt.next += 1
+        if shown {
+            if !s.paper.found.contains(name) { s.paper.found.push(name.clone()) }
+            while hunt.next < hunt.views.len() && hunt.views[hunt.next].0 == name { hunt.next += 1 }
+        }
+    }
+    s.paper.hunt = .Some(move hunt)
+}
+
+fn State.hunting(s: State) -> bool { s.paper.hunt is .Some(h) && h.next < h.views.len() && s.grab is .None }
+
+fn State.take_prints(mut s: State) -> Vec<Batch> { std.mem.take(mut s.paper.sent) }
+
+pub fn State.desk(s: State) -> Option<Desk> {
+    if s.sight != .Sheets { return .None }
+    let pane = s.panes()[0]
+    let ready = s.paper.shown == s.paper.name && s.paper.name != ""
+    .Some(Desk { pane, eye: s.paper.eye, count: if ready { s.paper.count } else { 0 }, glows: if s.reads_page() { s.paper.glows } else { 0 } })
+}
+
+fn State.pages_area(s: State) -> Option<Area> {
+    if s.sight != .Sheets || s.paper.pages.is_empty() { return .None }
+    let pane = s.panes()[0]
+    let y = under([s.notices()], pane.x + MARGIN, PAGES_WIDE)
+    let most = std.f64.max(((s.hint_area().y - y - PAGES_PAD * 2.0 - PAGES_FOOT) / PAGES_ROW).floor(), 1.0)
+    let rows = std.f64.min(s.paper.pages.len().to_f64(), most)
+    .Some(Area { x: pane.x + MARGIN, y, w: PAGES_WIDE, h: PAGES_PAD * 2.0 + rows * PAGES_ROW + PAGES_FOOT })
+}
+
+fn State.no_pages_area(s: State) -> Option<Area> {
+    if s.sight != .Sheets || !s.paper.pages.is_empty() { return .None }
+    let pane = s.panes()[0]
+    .Some(Area { x: (pane.x + (pane.w - EMPTY_WIDE) * 0.5).floor(), y: (pane.y + (pane.h - EMPTY_TALL) * 0.42).floor(), w: EMPTY_WIDE, h: EMPTY_TALL })
+}
+
+fn fitted(text: str, room: u64) -> str {
+    if text.len() <= room { return text.clone() }
+    "${text[0..text.floor_char_boundary(room - 1)]}…"
+}
+
+fn pages_panel(s: State, mut v: ui.View<Msg>) {
+    let .Some(area) = s.pages_area() else { return }
+    let rows = ((area.h - PAGES_PAD * 2.0 - PAGES_FOOT) / PAGES_ROW).round().to_u64()
+    let now = s.paper.pages.find_index({ name => name == s.paper.name }) ?? 0
+    let from = std.num.min(if now >= rows { now + 1 - rows } else { 0 }, s.paper.pages.len() - rows)
+    v.col("sheet", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(PAGES_PAD.to_f32()), style: floating(mut v) }) { mut v =>
+        for i in from..from + rows {
+            let (tone, ground, over) = tones(i == now)
+            let style = v.style(ui.Style { color: .Some(tone), bg: .Some(ground), hover_bg: .Some(over), radius: 8.0, pad: ui.Insets.xy(9.0, 6.0), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
+            v.button_box("page$i", fitted(s.paper.pages[i], 30), .Fill, fixed(PAGES_ROW), style, .Sheet(s.paper.pages[i].clone()))
+        }
+        v.row("turn", ui.Box { w: .Fill, h: fixed(PAGES_FOOT * 0.5), align: .Center }) { mut v =>
+            button(mut v, "Back", if now > 0 { 0.72 } else { 0.24 }, false, .Turn(-1))
+            button(mut v, "Next", if now + 1 < s.paper.pages.len() { 0.72 } else { 0.24 }, false, .Turn(1))
+            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            v.text("count", "${now + 1} of ${s.paper.pages.len()}", type_of(mut v, 12.0, ui.FACE_REGULAR, ink(0.5)))
+            gap(mut v, "end", 8.0)
+        }
+        v.row("save", ui.Box { w: .Fill, h: fixed(PAGES_FOOT * 0.5), align: .Center }) { mut v =>
+            button(mut v, "Save PDF  S", 0.72, false, .Save(.Pdf))
+            button(mut v, "Save DXF  D", 0.72, false, .Save(.Dxf))
+        }
+    }
+}
+
+fn no_pages(s: State, mut v: ui.View<Msg>) {
+    v.col("sheet", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(20.0), gap: 8.0, style: floating(mut v) }) { mut v =>
+        v.text("title", "This file has no sheets yet", type_of(mut v, 15.0, ui.FACE_SEMIBOLD, ink(1.0)))
+        v.text("how", "A sheet is a line of the file, like paper(name: \"A-01\"),", type_of(mut v, 12.5, ui.FACE_REGULAR, ink(0.62)))
+        v.text("then", "and so is each plan or section that goes on it.", type_of(mut v, 12.5, ui.FACE_REGULAR, ink(0.62)))
+        v.spacer("push", .Fixed { pt: 1.0 }, .Fill)
+        v.row("add", ui.Box { w: .Fill, h: fixed(32.0) }) { mut v => primary(mut v, "first", "Add a first sheet", 8.0, .FirstSheet) }
+    }
+}
+
+fn page_labels(s: State, mut v: ui.View<Msg>) {
+    let .Some((_, hit)) = s.paper.hover else { return }
+    if !(s.grab is .None) { return }
+    let size = if s.doc.part_under(hit) is .Some(part) { ", ${part.written()} mm" } else { "" }
+    let pane = s.panes()[0]
+    tag_in(mut v, pane, "${s.doc.element(hit.id).kind} ${hit.id}$size", v2(s.pointer.x, s.pointer.y - 26.0), ink(0.88))
+}
+
+fn State.page_hint(s: State) -> str {
+    if s.paper.binding is .Some(b) { return "${s.paper.told}: page ${std.num.min(b.next + 1, b.names.len())} of ${b.names.len()}" }
+    if s.paper.told != "" { return s.paper.told.clone() }
+    if s.paper.pages.is_empty() { return "" }
+    if !s.paper.faults.is_empty() && s.reads_page() { return s.paper.faults[0].1.clone() }
+    "Click something to go to it in the model. Zoom with the wheel, drag to move the sheet, arrows turn the page"
+}

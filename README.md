@@ -53,6 +53,20 @@ A line outside a piece places it, and `wall@12(...)` gives it a number others ca
 
 Side 0 of a wall is the one on your right going from `a` to `b`, side 2 the one on your left, and both are measured from `a`; side 0 of an outline goes from its first point to the second, side 1 from there to the third. A lying `rod` of `rect` has side 0 on the right and side 1 on the left; an upright one counts them like its outline.
 
+## Looking at it
+
+Plan, 3D, or both side by side. Front (5) looks at the building from the front, and again from the right, the back and the left. Section (6) asks for a line on the plan and shows the building cut there, looking to the left of the line, as a `section` on paper does: what is cut is heavy and has the colour of its material. Drag the line to move the cut, its ends to turn it, and click its middle to look the other way.
+
+Pieces are picked and moved in these views too, with their height. The program tries the sizes, points and outlines of a piece to find which ones lift it, and changes those: `base` and `top` in one, `sill` in another. When none does, it writes `level`. Each size that moves an end up or down has a dot on that end, and a dot dragged close to a corner of another piece takes its exact place.
+
+```
+ground = -620
+```
+
+A line like this outside the pieces says how high the ground is when it was not measured; without it, it is at 0. A piece can read it as `ground`.
+
+With more than sixteen kinds of piece the shelf keeps twelve at hand, the last ones used and the ones there are most of. All (/) opens the rest in groups, and typing part of a name finds one.
+
 ## Dimensions, axes and labels
 
 The program knows none of these either: they are pieces of the library made with `note`, there to be changed.
@@ -260,6 +274,10 @@ A solid cannot depend on any of these.
 
 `hema draw FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns when a view does not fit, when it lies over another, or when its page does not exist.
 
+Sheets (7) shows the pages in the app as they will be printed, at any zoom. They follow the model as it changes. Pointing at something says what it is, a click goes to it in the model, in a section through the same place, and a piece that is picked says which sheets show it. S saves the PDF and D the DXF, the same files as `hema draw`: beside the building in the window, as a download in the browser. A file without pages offers a first sheet.
+
+The letters of a sheet on the screen are the outlines of Liberation Sans, under the SIL Open Font License in `app/sans.license`.
+
 ## The sun
 
 ```
@@ -268,7 +286,7 @@ place = (-12.05, -77.04) north 15 zone -5
 
 One line outside the pieces says where on Earth the building stands: latitude and longitude in degrees, south and west negative. `north` is how far north is turned from the top of the plan, in degrees, the same way `turn` goes: 15 leans the arrow to the left. It is true north; a compass is some degrees off. `zone` is the hours of the clock from Greenwich on that day, with summer time if there is any. Without `north` it is 0, and without `zone` it comes from the longitude. A file without a place keeps the fixed light of a drawing.
 
-With a place the shadows follow a day and an hour, and the plan has a north arrow. Sun opens the panel that moves them, plays a day and draws the path of the sun. Day and Year there colour the ground by its hours of direct sun, or the top of the piece that is picked; Year is the average of twelve days, one from each month. The ground is the survey where there is one, and at height 0 elsewhere. What is see-through takes no sun away, and neither do hills: only what is built is counted.
+With a place the shadows follow a day and an hour, and the plan has a north arrow. Sun opens the panel that moves them, plays a day and draws the path of the sun. Day and Year there colour the ground by its hours of direct sun, or the top of the piece that is picked; Year is the average of twelve days, one from each month. The ground is the survey where there is one, and at the height `ground` says, or 0, elsewhere. What is see-through takes no sun away, and neither do hills: only what is built is counted.
 
 `hema sun FILE 2026-06-21 door=1200,-500 table=3000,2000,750 @14` prints when the sun rises and sets, the hours of sun at each point and between which hours, the same over the top of piece 14, and the average through the year. A point is x, y and z in millimetres, and lies on the ground without z. The day from sunrise to sunset is looked at 64 times, so in Peru a time is right to about six minutes. Without a day it takes both solstices.
 
@@ -278,7 +296,7 @@ With a place the shadows follow a day and an hour, and the plan has a north arro
 
 `hema FILE` reads a building and prints each piece, its size, the lowest corner of the box it fills and what its notes say, every mistake with its line, what each one and all of them take to build, and the cut list. Volumes and weights under ten have three decimals, to compare with a calculation by hand. `hema open FILE` opens it in the browser and follows it: what an agent writes in the file appears in the drawing, and what a person draws is written to the file.
 
-`hemaform FILE` opens it in its own window instead, with no server or browser. `hemaform FILE --picture OUT.png [WIDE TALL]` draws the same view to a picture without opening anything, so an agent can look at what it built. `--keys 3o` at the end presses those keys first: 3 for 3D, O for loads.
+`hemaform FILE` opens it in its own window instead, with no server or browser. `hemaform FILE --picture OUT.png [WIDE TALL]` draws the same view to a picture without opening anything, so an agent can look at what it built. `--keys 3o` at the end presses those keys first: 3 for 3D, 5 for the front, 7 for the sheets, O for loads.
 
 With `HEMA_AGENT` set to the command of an agent, both show a row to ask it for changes. `hema ask FILE TEXT` does the same from a script, and `hemaform` uses the `hema` beside it. `HEMA_PAGES` is the folder with `guide.md`, a copy of this file for the agent to read.
 

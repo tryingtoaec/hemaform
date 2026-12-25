@@ -1,0 +1,358 @@
+namespace app
+
+@derive(Copy, Eq)
+pub enum Facing { Around, Front, Right, Back, Left, Cut }
+
+priv const OUTSIDE: f64 = 1000.0
+priv const PAST: f64 = 400.0
+priv const SHORTEST_CUT: f64 = 100.0
+priv const LINE_GRIP: f64 = 6.0
+priv const ARROW: f64 = 13.0
+priv const BACKDROP: f64 = 900000.0
+priv const EARTH_WIDE: f64 = 2000000.0
+priv const EARTH_DEEP: f64 = 1000000.0
+priv const SOIL: u32 = 0xFF8CABB8
+priv const FLAT_ON: f64 = 0.3
+priv const FINEST_CUT: f64 = 50.0
+
+@derive(Copy, Eq)
+priv struct Seen { id: u64 = 0, edition: u64 = 0, x: f64 = 0.0, y: f64 = 0.0, shift: f64 = 0.0 }
+
+pub struct Sides {
+    pub cut: Option<(model.V2, model.V2)> = .None,
+    pub cutting: bool = false,
+    pub from: Option<model.V2> = .None,
+    pub grips: model.Grips = model.Grips {},
+    pub held: model.Grips = model.Grips {},
+    pub snap: Option<model.V3> = .None,
+    pub earth: Vec<u32> = [],
+    pub box: Option<(model.V3, model.V3)> = .None,
+    priv built: Option<(model.V3, model.V3)> = .None,
+    priv boxed: u64 = NOT_YET,
+    priv gripped: Seen = Seen {},
+    priv dug: Seen = Seen {},
+}
+
+fn Facing.said(f: Facing) -> str { match f { .Right => "Right", .Back => "Back", .Left => "Left", _ => "Front" } }
+
+fn State.know_box(mut s: State) {
+    if s.sides.boxed == s.doc.edition || s.doc.trying() { return }
+    s.sides.boxed = s.doc.edition
+    s.sides.box = s.doc.bounds()
+    s.sides.built = if s.doc.surveys.is_empty() { .None } else { s.doc.built() }
+}
+
+priv fn State.whole_box(s: State) -> (model.V3, model.V3) { s.sides.box ?? (v3(0.0, 0.0, 0.0), v3(9000.0, 6500.0, 3000.0)) }
+
+fn State.cut_line(s: State) -> (model.V2, model.V2) {
+    if s.sides.cut is .Some(line) { return line }
+    let (low, high) = s.whole_box()
+    let middle = ((low.y + high.y) * 0.5).round()
+    (v2(low.x - PAST, middle).round(), v2(high.x + PAST, middle).round())
+}
+
+priv fn State.toward(s: State) -> (model.V3, model.V3) {
+    match s.facing {
+        .Around | .Front => (v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0)),
+        .Right => (v3(0.0, 1.0, 0.0), v3(-1.0, 0.0, 0.0)),
+        .Back => (v3(-1.0, 0.0, 0.0), v3(0.0, -1.0, 0.0)),
+        .Left => (v3(0.0, -1.0, 0.0), v3(1.0, 0.0, 0.0)),
+        .Cut => {
+            let (a, b) = s.cut_line()
+            let way = b.less(a).unit()
+            (way.high(0.0), way.left().high(0.0))
+        },
+    }
+}
+
+priv fn nearest(low: model.V3, high: model.V3, way: model.V3) -> f64 { std.f64.min(low.x * way.x, high.x * way.x) + std.f64.min(low.y * way.y, high.y * way.y) }
+
+priv fn State.heading(s: State) -> (model.V3, model.V3, f64) {
+    let (right, ahead) = s.toward()
+    if s.facing == .Cut { return (right, ahead, s.cut_line().0.dot(ahead.flat())) }
+    let (low, high) = if s.doc.surveys.is_empty() { s.whole_box() } else { s.sides.built ?? s.whole_box() }
+    (right, ahead, nearest(low, high, ahead) - OUTSIDE)
+}
+
+fn State.side_eye(s: State, pane: Pane) -> Eye {
+    let (right, ahead, shift) = s.heading()
+    Eye {
+        right, up: v3(0.0, 0.0, 1.0), ahead, at: v3(0.0, 0.0, s.side.y).along(right, s.side.x).along(ahead, shift),
+        sx: s.side.scale * 2.0 / pane.w, sy: s.side.scale * 2.0 / pane.h, flat: true, pane, upright: true,
+    }
+}
+
+fn State.side_box(s: State, low: model.V3, high: model.V3) -> (model.V2, model.V2) {
+    let (right, _) = s.toward()
+    (v2(nearest(low, high, right), low.z), v2(-nearest(low, high, right.times(-1.0)), high.z))
+}
+
+fn State.has_side(s: State) -> bool { s.facing != .Around && (s.sight == .Both || s.sight == .Solid) }
+
+fn State.face(mut s: State) {
+    s.facing = match s.facing { .Front => .Right, .Right => .Back, .Back => .Left, _ => .Front }
+    if s.sight != .Both { s.sight = .Solid }
+    s.stop_cutting()
+    s.fit()
+}
+
+fn State.section(mut s: State) {
+    s.know_box()
+    s.sides.cutting = s.sides.cut is .None || s.facing == .Cut && s.sight == .Both && !s.sides.cutting
+    s.facing = .Cut
+    s.sides.from = .None
+    s.tool = ""
+    s.picked = 0
+    s.sight = .Both
+    s.fit()
+}
+
+fn State.look_through(mut s: State, look: model.View) {
+    s.sight = .Both
+    s.facing = .Cut
+    let f = look.frame
+    if f.z.z.abs() < 0.001 { s.sides.cut = .Some((f.at.flat(), f.at.along(f.x, look.wide).flat())); return }
+    let .Some(made) = s.doc.made_of(s.picked) else { return }
+    let front = made.low.y - PAST * 0.1
+    s.sides.cut = .Some((v2(made.low.x - OUTSIDE, front).round(), v2(made.high.x + OUTSIDE, front).round()))
+}
+
+fn State.stop_cutting(mut s: State) {
+    s.sides.cutting = false
+    s.sides.from = .None
+}
+
+priv fn State.lay_cut(mut s: State, a: model.V2, b: model.V2) {
+    if b.less(a).size() < SHORTEST_CUT { return }
+    let (p, q) = s.cut_line()
+    let kept = p.plus(q).times(0.5).dot(q.less(p).unit()) - s.side.x
+    s.sides.cut = .Some((a, b))
+    s.side = Plan { x: a.plus(b).times(0.5).dot(b.less(a).unit()) - kept, ..s.side }
+    s.side_goal = .None
+}
+
+fn State.press_cut(mut s: State, e: Eye, at: model.V2) {
+    if !e.plan() { s.stop_cutting(); return }
+    let .Some(aim) = s.seek(at, s.level, s.sides.from, .None, 0) else { return }
+    s.aim = .None
+    let .Some(from) = s.sides.from else { s.sides.from = .Some(aim.at); return }
+    s.lay_cut(from, aim.at)
+    s.stop_cutting()
+    s.fit()
+}
+
+fn State.follow_cut(mut s: State, at: model.V2) {
+    s.aim_level = s.level
+    s.aim = if s.eye_at(at) is .Some(e) && e.plan() { s.seek(at, s.level, s.sides.from, .None, 0) } else { .None }
+    if s.aim is .Some(aim) && s.sides.from is .Some(from) { s.lay_cut(from, aim.at) }
+}
+
+fn State.lift_cut(mut s: State) {
+    if s.sides.from is .None || s.pointer.less(s.pressed).size() < ARROW { return }
+    s.stop_cutting()
+    s.aim = .None
+    s.fit()
+}
+
+priv fn State.cut_shows(s: State) -> bool { s.facing == .Cut && s.sight == .Both }
+
+fn State.grab_cut(s: State, e: Eye, at: model.V2) -> Option<Grab> {
+    if !e.plan() || !s.cut_shows() { return .None }
+    let (a, b) = s.cut_line()
+    let from = e.ground(at, s.level) ?? return .None
+    let p = e.shows(a.high(s.level)) ?? return .None
+    let q = e.shows(b.high(s.level)) ?? return .None
+    if p.less(at).size() < ARROW { return .Some(.Cut { part: 0, from, a, b }) }
+    if q.less(at).size() < ARROW { return .Some(.Cut { part: 1, from, a, b }) }
+    if at.gap(p, q) < LINE_GRIP || p.plus(q).times(0.5).less(at).size() < ARROW { .Some(.Cut { part: 2, from, a, b }) } else { .None }
+}
+
+fn State.move_cut(mut s: State, at: model.V2, part: u64, from: model.V2, a: model.V2, b: model.V2) {
+    if part < 2 {
+        s.aim_level = s.level
+        s.aim = s.seek(at, s.level, .Some(if part == 0 { b } else { a }), .None, 0)
+        if s.aim is .Some(aim) { if part == 0 { s.lay_cut(aim.at, b) } else { s.lay_cut(a, aim.at) } }
+        return
+    }
+    let .Some((p, reach)) = s.ground(at, s.level) else { return }
+    let normal = b.less(a).unit().left()
+    let by = model.stepped(p.less(from).dot(normal), std.f64.min(step_for(reach), FINEST_CUT))
+    s.lay_cut(a.along(normal, by), b.along(normal, by))
+}
+
+fn State.flip_cut(mut s: State, at: model.V2) {
+    let (a, b) = s.cut_line()
+    let .Some(e) = s.eye_at(at) else { return }
+    if !e.points_at(a.plus(b).times(0.5).high(s.level), at, ARROW) { return }
+    s.sides.cut = .Some((b, a))
+    s.side = Plan { x: -s.side.x, ..s.side }
+}
+
+fn State.study_sides(mut s: State) {
+    s.know_box()
+    if !s.has_side() { return }
+    let (right, _, shift) = s.heading()
+    let now = Seen { id: s.picked, edition: s.doc.edition, x: right.x, y: right.y }
+    if s.sides.gripped != now {
+        s.sides.gripped = now
+        s.sides.grips = if s.picked == 0 || s.doc.is_ground(s.picked) { model.Grips {} } else { s.doc.grips(s.picked, right) }
+    }
+    let dug = Seen { id: 1, edition: s.doc.edition, x: right.x, y: right.y, shift }
+    if s.sides.dug != dug { s.sides.dug = dug; s.sides.earth = s.earth() }
+}
+
+priv fn State.earth(s: State) -> Vec<u32> {
+    let (right, ahead, shift) = s.heading()
+    if !s.doc.surveys.is_empty() { return [] }
+    let out: Vec<u32> = []
+    let away = v3(0.0, 0.0, s.doc.code.ground ?? 0.0).along(ahead, shift + BACKDROP)
+    let (a, b) = (away.along(right, -EARTH_WIDE), away.along(right, EARTH_WIDE))
+    let down = v3(0.0, 0.0, -EARTH_DEEP)
+    for p in [a, b, b.along(down, 1.0), a, b.along(down, 1.0), a.along(down, 1.0)] {
+        for v in [p.x, p.y, p.z] { out.push(std.f32.to_bits((v * 0.001).to_f32())) }
+        out.push(0x7F7F0000)
+        out.push(0)
+        out.push(SOIL)
+    }
+    move out
+}
+
+fn State.take_side(mut s: State, e: Eye, at: model.V2) -> Grab {
+    s.sides.snap = .None
+    if s.picked != 0 {
+        s.study_sides()
+        for i in 0..s.sides.grips.ends.len() {
+            if !e.points_at(s.sides.grips.ends[i].at, at, GRIP) { continue }
+            s.sides.held = std.mem.take(mut s.sides.grips)
+            s.sides.gripped = Seen {}
+            return .Tip { id: s.picked, nth: i }
+        }
+    }
+    let hit = s.strike(at)
+    let id = if hit is .Some(h) && !s.doc.is_ground(h.id) { h.id } else { 0 }
+    s.picked = id
+    s.hover = id
+    if id == 0 { return .None }
+    s.study_sides()
+    s.sides.held = std.mem.take(mut s.sides.grips)
+    s.sides.gripped = Seen {}
+    .Raise { id, from: e.ray(at).0 }
+}
+
+priv fn magnet(du: f64, dv: f64, reach: f64) -> (f64, f64) {
+    if du.abs() < reach && dv.abs() > reach * 2.0 { (0.0, dv) } else if dv.abs() < reach && du.abs() > reach * 2.0 { (du, 0.0) } else { (du, dv) }
+}
+
+fn State.raise(mut s: State, at: model.V2, id: u64, from: model.V3) {
+    s.doc.cancel()
+    s.doc.settle()
+    let .Some(e) = s.eye_at(at) else { return }
+    if !e.upright { return }
+    let reach = e.size_of(SNAP, from)
+    let gone = e.ray(at).0.along(from, -1.0)
+    let (du, dv) = magnet(gone.dot(e.right), gone.z, reach)
+    let step = step_for(reach)
+    let across = model.stepped(du, step)
+    let up = model.stepped(dv, step)
+    if s.doc.element(id).host() is .Some(_) { s.raise_guest(at, id, up); return }
+    let edit = if across == 0.0 { model.Edit {} } else { s.slid(id, e.right.flat(), across) ?? s.doc.shift(id, e.right.flat().times(across)) }
+    if up != 0.0 { edit.put(id, s.lifted_by(id, edit.now(id) ?? s.doc.element(id), up)) }
+    if !edit.changes.is_empty() { s.doc.attempt(move edit) }
+}
+
+priv fn State.slid(s: State, id: u64, right: model.V2, across: f64) -> Option<model.Edit> {
+    let span = s.doc.span(id) ?? return .None
+    if s.doc.is_note(id) || span.length() < model.SHORTEST || span.dir().dot(right).abs() > FLAT_ON { return .None }
+    s.doc.slide(id, right.dot(span.dir().left()) * across)
+}
+
+priv fn State.lifted_by(s: State, id: u64, move element: model.Element, up: f64) -> model.Element {
+    for lift in s.sides.held.whole { element = s.doc.lifted(id, element, lift, up) }
+    move element
+}
+
+priv fn State.raise_guest(mut s: State, at: model.V2, id: u64, up: f64) {
+    let element = s.doc.element(id)
+    let .Some(held) = element.values.find_index({ g => g.value is .Seat(_) }) else { return }
+    let name = element.values[held].name.clone()
+    let seat = s.seat_under(at, id)
+    let next = if seat is .Some(found) { element.with(name, s.seated(element.kind, name, found)) } else { element.clone() }
+    let foot = s.doc.code.named(element.kind) is .Some(piece) && piece.param(name) is .Some(p) && p.need == .Foot
+    if foot && up != 0.0 && !s.sides.held.whole.contains(.Level) { next = s.lifted_by(id, move next, up) }
+    let edit = model.Edit {}
+    edit.put(id, move next)
+    s.doc.attempt(move edit)
+}
+
+fn State.tip(mut s: State, at: model.V2, id: u64, nth: u64) {
+    s.doc.cancel()
+    s.doc.settle()
+    s.sides.snap = .None
+    let .Some(e) = s.eye_at(at) else { return }
+    if !e.upright { return }
+    let (start, point, sign) = (s.sides.held.ends[nth].at, s.sides.held.ends[nth].point.clone(), s.sides.held.ends[nth].sign)
+    let reach = e.size_of(SNAP, start)
+    let spot = e.ray(at).0
+    s.sides.snap = s.doc.corner_near(spot, e.ahead, reach, id)
+    let gone = (s.sides.snap ?? spot).along(start, -1.0)
+    let (across, up) = if s.sides.snap is .Some(_) { (gone.dot(e.right), gone.z) } else {
+        let (du, dv) = magnet(gone.dot(e.right), gone.z, reach)
+        (model.stepped(du, step_for(reach)), model.stepped(dv, step_for(reach)))
+    }
+    let element = s.doc.element(id)
+    let edit = model.Edit {}
+    if point != "" && across != 0.0 && element.get(point) is .Some(value) && value is .Point(p) {
+        let to = p.along(e.right, across)
+        if s.sides.held.ends[nth].lift is .None {
+            let pulled = if s.doc.is_note(id) { s.doc.pull_note(id, p.flat(), to.flat()) } else { s.doc.pull(p.flat(), to.flat(), s.doc.level(id)) }
+            if pulled is .Some(_) { s.doc.attempt(pulled ?? model.Edit {}) }
+            return
+        }
+        edit.put(id, element.with(point, .Point(to.flat().round().high(p.z))))
+    }
+    if s.sides.held.ends[nth].lift is .Some(lift) && up != 0.0 { edit.put(id, s.doc.lifted(id, edit.now(id) ?? element.clone(), lift, up * sign)) }
+    if !edit.changes.is_empty() { s.doc.attempt(move edit) }
+}
+
+fn side_marks(s: State, e: Eye, mut c: ui.canvas.Ctx) {
+    if e.plan() && s.cut_shows() { draw_cut(s, e, mut c) }
+    if !e.upright || s.tool != "" { return }
+    for grip in s.sides.grips.ends { if e.shows(grip.at) is .Some(at) { dot(mut c, at, 8.0, paper(), red(1.0)) } }
+    if s.sides.snap is .Some(p) && e.shows(p) is .Some(at) { dot(mut c, at, 9.0, red(1.0), paper()) }
+}
+
+priv fn draw_cut(s: State, e: Eye, mut c: ui.canvas.Ctx) {
+    let (a, b) = s.cut_line()
+    let .Some(p) = e.shows(a.high(s.level)) else { return }
+    let .Some(q) = e.shows(b.high(s.level)) else { return }
+    let way = q.less(p).unit()
+    let look = v2(way.y, -way.x)
+    c.line(pt(p), pt(q), ui.canvas.StrokeStyle { width: 1.75, ink: red(0.9), caps: ui.CAP_DASH, dash_period: 18.0, dash_duty: 0.78 })
+    for at in [p, q, p.plus(q).times(0.5)] {
+        let base = at.along(look, 3.0)
+        c.tri_solid(pt(base.along(way, 7.0)), pt(base.along(way, -7.0)), pt(at.along(look, 16.0)), red(1.0), 0)
+    }
+    for at in [p, q] { dot(mut c, at, 8.0, paper(), red(1.0)) }
+    dot(mut c, p.plus(q).times(0.5), 5.0, red(1.0), paper())
+}
+
+priv fn signed(mm: f64) -> str { "${if mm >= 0.0 { "+" } else { "" }}${metres(mm)}" }
+
+fn side_labels(s: State, mut v: ui.View<Msg>) {
+    if s.tool != "" || s.picked == 0 || s.doc.is_ground(s.picked) { return }
+    let .Some(made) = s.doc.made_of(s.picked) else { return }
+    for e in s.eyes() {
+        if !e.upright { continue }
+        let middle = made.low.along(made.high, 1.0).times(0.5)
+        let .Some(at) = e.shows(v3(middle.x, middle.y, made.high.z)) else { continue }
+        tag(mut v, e, "${signed(made.low.z)} to ${signed(made.high.z)}", v2(at.x, at.y - 22.0), red(1.0))
+    }
+}
+
+fn State.side_hint(s: State) -> str {
+    if s.sides.cutting { return if s.sides.from is .None { "Draw the line of the cut on the plan: click where it starts. Esc keeps the one there is" } else { "Click where the cut ends. It looks to the left of the line" } }
+    if s.tool != "" || !s.has_side() { return "" }
+    if s.picked != 0 { return "Drag the piece to move it, also in height. Drag a dot to move that end. Undo takes it back" }
+    if s.cut_shows() { return "Drag the red line to move the cut, its ends to turn it, click its middle to look the other way. Press 6 for a new line" }
+    ""
+}
