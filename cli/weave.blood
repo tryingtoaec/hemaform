@@ -4,8 +4,6 @@ const HALF_SHEET: f64 = 0.08
 priv const HUBER: f64 = 1.5
 priv const GAUGE: f64 = 0.02
 priv const WHIRL: f64 = 0.03
-priv const SIGHTINGS: u64 = 10
-priv const FAR_SHOTS: u32 = 60
 
 @derive(Copy)
 struct Body { turn: [f64; 9], centre: model.V3, speed: model.V3, push: model.V3, spin: model.V3 }
@@ -170,7 +168,87 @@ priv fn Weave.glass_node(w: Weave) -> u64 { w.compass_node() + if w.fixes.is_emp
 
 fn Weave.nodes(w: Weave) -> u64 { w.glass_node() + if w.open { 1 } else { 0 } }
 
-priv struct Sum { system: model.Sparse, right: Vec<f64>, diagonal: Vec<f64> }
+priv const NOWHERE: u32 = 4294967295
+priv const MOST_MARKS: u64 = 10
+priv const JOINING_GAP: f64 = 8.0
+priv const JOINING_SHOTS: u64 = 40
+
+priv struct Field { shots: u64, open: bool, spots: Vec<u32>, pairs: Vec<(u32, u32)>, size: u64, workers: u64, room: Vec<f64> }
+
+priv struct Sum { system: model.Sparse, right: Vec<f64>, diagonal: Vec<f64>, field: Field }
+
+priv fn Field.lens(f: Field, shot: u64) -> u64 { (f.pairs.len() + shot) * 36 }
+
+priv fn Field.right(f: Field) -> u64 { (f.pairs.len() + f.shots + 1) * 36 }
+
+priv fn Field.diagonal(f: Field) -> u64 { f.right() + (f.shots + 1) * 6 }
+
+priv fn Weave.field(w: Weave, workers: u64) -> Field {
+    let shots = w.shots.len()
+    let f = Field { shots, open: w.open, spots: Vec.filled(shots * shots, NOWHERE), pairs: [], size: 0, workers, room: [] }
+    for k in 0..shots { f.spots[k * shots + k] = 0 }
+    for j in 0..w.points.len() {
+        for a in w.starts[j]..w.starts[j + 1] {
+            for b in w.starts[j]..a {
+                let (p, q) = (w.beams[a].shot.to_u64(), w.beams[b].shot.to_u64())
+                f.spots[std.num.max(p, q) * shots + std.num.min(p, q)] = 0
+            }
+        }
+    }
+    for p in 0..shots { for q in 0..=p {
+        if f.spots[p * shots + q] == NOWHERE { continue }
+        f.spots[p * shots + q] = f.pairs.len().to_u32()
+        f.pairs.push((p.to_u32(), q.to_u32()))
+    } }
+    f.size = f.diagonal() + (shots + 1) * 6
+    f.room = Vec.filled(f.size * workers, 0.0f64)
+    f
+}
+
+@inline(always)
+priv fn dent(mut out: [f64], at: u64, s: [f64], a: u64, t: [f64], b: u64) {
+    let (x4, x2) = (std.simd.f64x4.load_slice(s, a), std.simd.f64x2.load_slice(s, a + 4))
+    let (y4, y2) = (std.simd.f64x4.load_slice(s, a + 6), std.simd.f64x2.load_slice(s, a + 10))
+    let (z4, z2) = (std.simd.f64x4.load_slice(s, a + 12), std.simd.f64x2.load_slice(s, a + 16))
+    for c in 0..6u64 {
+        let (x, y, z) = (t[b + c * 3], t[b + c * 3 + 1], t[b + c * 3 + 2])
+        let to = at + c * 6
+        let head = std.simd.f64x4.add(std.simd.f64x4.add(std.simd.f64x4.mul(x4, std.simd.f64x4.splat(x)), std.simd.f64x4.mul(y4, std.simd.f64x4.splat(y))), std.simd.f64x4.mul(z4, std.simd.f64x4.splat(z)))
+        let tail = std.simd.f64x2.add(std.simd.f64x2.add(std.simd.f64x2.mul(x2, std.simd.f64x2.splat(x)), std.simd.f64x2.mul(y2, std.simd.f64x2.splat(y))), std.simd.f64x2.mul(z2, std.simd.f64x2.splat(z)))
+        std.simd.f64x4.store_slice(std.simd.f64x4.sub(std.simd.f64x4.load_slice(out, to), head), mut out, to)
+        std.simd.f64x2.store_slice(std.simd.f64x2.sub(std.simd.f64x2.load_slice(out, to + 4), tail), mut out, to + 4)
+    }
+}
+
+priv fn Weave.press(w: Weave, f: Field, worker: u64, damp: f64, mut out: [f64]) {
+    for i in 0..out.len { out[i] = 0.0 }
+    let crosses: Vec<f64> = []
+    let who: Vec<u64> = []
+    let scaled: Vec<f64> = []
+    let j = worker
+    while j < w.points.len() {
+        let found = w.pull(j, damp, mut crosses, mut who, f, mut out, true)
+        j += f.workers
+        let .Some((inverse, g)) = found else { continue }
+        scaled.clear()
+        for a in 0..who.len() {
+            for m in 0..3u64 { for r in 0..6u64 {
+                let row = a * 18 + r * 3
+                scaled.push(crosses[row] * inverse[m] + crosses[row + 1] * inverse[3 + m] + crosses[row + 2] * inverse[6 + m])
+            } }
+        }
+        for a in 0..who.len() {
+            let t = a * 18
+            let right = f.right() + who[a] * 6
+            for r in 0..6u64 { out[right + r] += scaled[t + r] * g.x + scaled[t + 6 + r] * g.y + scaled[t + 12 + r] * g.z }
+            for b in 0..=a {
+                let (high, low) = if who[a] >= who[b] { (a, b) } else { (b, a) }
+                let at = if who[high] == f.shots { f.lens(who[low]) } else { f.spots[who[high] * f.shots + who[low]].to_u64() * 36 }
+                dent(mut out, at, scaled.view_of(), high * 18, crosses.view_of(), low * 18)
+            }
+        }
+    }
+}
 
 priv fn Sum.block(mut s: Sum, a: u64, b: u64, block: [f64; 36]) {
     if a == b { for k in 0..6u64 { s.diagonal[a * 6 + k] += block[k * 7] } }
@@ -500,9 +578,8 @@ fn Weave.reach(w: Weave, b: Beam, x: model.V3, grain: f64) -> Reach {
     out
 }
 
-priv fn Weave.pull(w: Weave, j: u64, damp: f64, mut crosses: Vec<f64>, mut who: Vec<u64>, mut s: Sum, adding: bool) -> Option<([f64; 9], model.V3)> {
+priv fn Weave.pull(w: Weave, j: u64, damp: f64, mut crosses: Vec<f64>, mut who: Vec<u64>, f: Field, mut out: [f64], adding: bool) -> Option<([f64; 9], model.V3)> {
     let x = w.points[j]
-    let stride = w.stride()
     let v = [0.0f64; 9]
     let g = v3(0.0, 0.0, 0.0)
     crosses.clear()
@@ -516,35 +593,37 @@ priv fn Weave.pull(w: Weave, j: u64, damp: f64, mut crosses: Vec<f64>, mut who: 
         for r in 0..3u64 { for c in 0..3u64 { v[r * 3 + c] += k * (q.b[r] * q.b[c] + q.b[3 + r] * q.b[3 + c]) } }
         g = g.along(v3(q.b[0], q.b[1], q.b[2]), k * q.ex).along(v3(q.b[3], q.b[4], q.b[5]), k * q.ey)
         for r in 0..6u64 { for c in 0..3u64 { crosses.push(k * (q.a[r] * q.b[c] + q.a[6 + r] * q.b[3 + c])) } }
-        let node = w.beams[i].shot.to_u64() * stride
+        let node = w.beams[i].shot.to_u64()
         who.push(node)
         if adding {
-            let block = [0.0f64; 36]
+            let at = f.spots[node * f.shots + node].to_u64() * 36
+            let (right, diagonal) = (f.right() + node * 6, f.diagonal() + node * 6)
             for r in 0..6u64 {
-                s.right[node * 6 + r] -= k * (q.a[r] * q.ex + q.a[6 + r] * q.ey)
-                for c in 0..6u64 { block[r + c * 6] = k * (q.a[r] * q.a[c] + q.a[6 + r] * q.a[6 + c]) }
+                out[right + r] -= k * (q.a[r] * q.ex + q.a[6 + r] * q.ey)
+                out[diagonal + r] += k * (q.a[r] * q.a[r] + q.a[6 + r] * q.a[6 + r])
+                for c in 0..6u64 { out[at + r + c * 6] += k * (q.a[r] * q.a[c] + q.a[6 + r] * q.a[6 + c]) }
             }
-            s.block(node, node, block)
         }
         if w.open {
             let l = w.glass_rows(w.beams[i], q, w.grain)
             for r in 0..6u64 { for c in 0..3u64 { through[r * 3 + c] += k * (l[r] * q.b[c] + l[6 + r] * q.b[3 + c]) } }
             if adding {
-                let own = [0.0f64; 36]
-                let mixed = [0.0f64; 36]
+                let (mixed, own) = (f.lens(node), f.lens(f.shots))
+                let (right, diagonal) = (f.right() + f.shots * 6, f.diagonal() + f.shots * 6)
                 for c in 0..6u64 {
-                    s.right[w.glass_node() * 6 + c] -= k * (l[c] * q.ex + l[6 + c] * q.ey)
-                    for r in 0..6u64 { own[r + c * 6] = k * (l[r] * l[c] + l[6 + r] * l[6 + c]) }
-                    for r in 0..6u64 { mixed[r + c * 6] = k * (q.a[r] * l[c] + q.a[6 + r] * l[6 + c]) }
+                    out[right + c] -= k * (l[c] * q.ex + l[6 + c] * q.ey)
+                    out[diagonal + c] += k * (l[c] * l[c] + l[6 + c] * l[6 + c])
+                    for r in 0..6u64 {
+                        out[own + r + c * 6] += k * (l[r] * l[c] + l[6 + r] * l[6 + c])
+                        out[mixed + r + c * 6] += k * (l[r] * q.a[c] + l[6 + r] * q.a[6 + c])
+                    }
                 }
-                s.block(w.glass_node(), w.glass_node(), own)
-                s.block(node, w.glass_node(), mixed)
             }
         }
     }
     if who.len() < 2 { return .None }
     if w.open {
-        who.push(w.glass_node())
+        who.push(w.shots.len())
         for x in through { crosses.push(x) }
     }
     for r in 0..3u64 { v[r * 4] += damp * v[r * 4] + 0.000001 }
@@ -552,36 +631,18 @@ priv fn Weave.pull(w: Weave, j: u64, damp: f64, mut crosses: Vec<f64>, mut who: 
     .Some((inverse, g))
 }
 
-priv fn Weave.gather(w: Weave, damp: f64, mut s: Sum) {
+priv fn Weave.gather(w: Weave, damp: f64, mut s: Sum) needs { std.tasks.Tasks } {
     s.system.clear()
     for i in 0..s.right.len() {
         s.right[i] = 0.0
         s.diagonal[i] = 0.0
     }
-    let crosses: Vec<f64> = []
-    let who: Vec<u64> = []
-    let scaled: Vec<f64> = []
-    for j in 0..w.points.len() {
-        let .Some((inverse, g)) = w.pull(j, damp, mut crosses, mut who, mut s, true) else { continue }
-        scaled.clear()
-        for row in 0..who.len() * 6 {
-            let (p, q, r) = (crosses[row * 3], crosses[row * 3 + 1], crosses[row * 3 + 2])
-            for m in 0..3u64 { scaled.push(p * inverse[m] + q * inverse[3 + m] + r * inverse[6 + m]) }
-        }
-        for a in 0..who.len() {
-            let t = a * 18
-            for k in 0..6u64 { s.right[who[a] * 6 + k] += scaled[t + k * 3] * g.x + scaled[t + k * 3 + 1] * g.y + scaled[t + k * 3 + 2] * g.z }
-            for b in 0..=a {
-                let block = [0.0f64; 36]
-                for c in 0..6u64 {
-                    let u = b * 18 + c * 3
-                    let (x, y, z) = (crosses[u], crosses[u + 1], crosses[u + 2])
-                    for r in 0..6u64 { block[r + c * 6] = -(scaled[t + r * 3] * x + scaled[t + r * 3 + 1] * y + scaled[t + r * 3 + 2] * z) }
-                }
-                s.system.add(who[a], who[b], block)
-            }
-        }
-    }
+    let room = std.mem.take(mut s.field.room)
+    let field = s.field
+    let spread = room.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut spread, field.size, { worker, mut out => w.press(field, worker, damp, mut out) })
+    s.collect(w, room)
+    s.field.room = move room
 
     let j: Vec<f64> = []
     let stride = w.stride()
@@ -679,6 +740,26 @@ priv fn Weave.gather(w: Weave, damp: f64, mut s: Sum) {
     }
 }
 
+priv fn Sum.collect(mut s: Sum, w: Weave, room: Vec<f64>) {
+    let f = s.field
+    let block = [0.0f64; 36]
+    let stride = w.stride()
+    let count = f.pairs.len() + if f.open { f.shots + 1 } else { 0 }
+    for i in 0..count {
+        for k in 0..36u64 { block[k] = room[i * 36 + k] }
+        for worker in 1..f.workers { for k in 0..36u64 { block[k] += room[worker * f.size + i * 36 + k] } }
+        let (row, column) = if i < f.pairs.len() { (f.pairs[i].0.to_u64() * stride, f.pairs[i].1.to_u64() * stride) } else if i < f.pairs.len() + f.shots { (w.glass_node(), (i - f.pairs.len()) * stride) } else { (w.glass_node(), w.glass_node()) }
+        s.system.add(row, column, block)
+    }
+    for shot in 0..f.shots + if f.open { 1 } else { 0 } {
+        let node = if shot < f.shots { shot * stride } else { w.glass_node() }
+        for worker in 0..f.workers { for k in 0..6u64 {
+            s.right[node * 6 + k] += room[worker * f.size + f.right() + shot * 6 + k]
+            s.diagonal[node * 6 + k] += room[worker * f.size + f.diagonal() + shot * 6 + k]
+        } }
+    }
+}
+
 priv fn Sum.lone(mut s: Sum, node: u64, from: u64, v: model.V3, weight: f64) {
     let block = [0.0f64; 36]
     for k in from..from + 3 { block[k * 7] = weight }
@@ -703,7 +784,8 @@ priv fn six(x: Vec<f64>, node: u64) -> (model.V3, model.V3) {
 
 priv struct Shape { glass: Glass, shots: Vec<Body>, points: Vec<model.V3>, tiles: Vec<Tile>, mount: Mount, compass: Compass }
 
-priv fn Weave.moved(w: Weave, x: Vec<f64>, damp: f64, mut s: Sum) -> Shape {
+priv fn Weave.moved(w: Weave, x: Vec<f64>, damp: f64, s: Sum) -> Shape {
+    let none: Vec<f64> = []
     let stride = w.stride()
     let shots: Vec<Body> = Vec.with_capacity(w.shots.len())
     for k in 0..w.shots.len() {
@@ -724,10 +806,10 @@ priv fn Weave.moved(w: Weave, x: Vec<f64>, damp: f64, mut s: Sum) -> Shape {
     let crosses: Vec<f64> = []
     let who: Vec<u64> = []
     for j in 0..w.points.len() {
-        let .Some((inverse, g)) = w.pull(j, damp, mut crosses, mut who, mut s, false) else { points.push(w.points[j]); continue }
+        let .Some((inverse, g)) = w.pull(j, damp, mut crosses, mut who, s.field, mut none.view_of_mut(), false) else { points.push(w.points[j]); continue }
         for a in 0..who.len() {
             for k in 0..6u64 {
-                let by = x[who[a] * 6 + k]
+                let by = x[(if who[a] == w.shots.len() { w.glass_node() } else { who[a] * stride }) * 6 + k]
                 let at = a * 18 + k * 3
                 g = g.along(v3(crosses[at], crosses[at + 1], crosses[at + 2]), by)
             }
@@ -784,33 +866,36 @@ fn Weave.reflow(mut w: Weave) {
     }
 }
 
-priv fn Weave.sum(w: Weave) -> Sum {
+priv fn Weave.sum(w: Weave) -> Sum needs { std.tasks.Tasks } {
     let n = w.nodes()
-    Sum { system: w.web(), right: Vec.filled(n * 6, 0.0f64), diagonal: Vec.filled(n * 6, 0.0f64) }
+    Sum { system: w.web(), right: Vec.filled(n * 6, 0.0f64), diagonal: Vec.filled(n * 6, 0.0f64), field: w.field(std.num.max(std.tasks.Tasks.width(), 1)) }
 }
 
-fn Weave.settle(mut w: Weave, turns: u64) -> f64 {
+fn Weave.settle(mut w: Weave, turns: u64, enough: f64) -> f64 needs { std.tasks.Tasks } {
     let s = w.sum()
     let held = w.cost()
     let damp: f64 = 0.00000001
     let taken: u64 = 0
+    let rise: f64 = 10.0
     for _ in 0..3 * turns {
         if taken == turns || damp > 100000000.0 { break }
         w.gather(damp, mut s)
-        s.system.factor()
+        s.system.factor_wide()
         let x = s.system.solve(s.right)
-        let next = w.moved(x, damp, mut s)
+        let next = w.moved(x, damp, s)
         w.swap(mut next)
         let got = w.cost()
         if got < held {
-            let small = held - got < 0.1
+            let small = held - got < enough * held
             held = got
-            damp = std.f64.max(damp * 0.1, 1.0e-13)
+            if rise == 10.0 { damp = std.f64.max(damp * 0.1, 1.0e-13) }
+            rise = 10.0
             taken += 1
             if small { break }
         } else {
             w.swap(mut next)
-            damp = std.f64.max(damp * 10.0, 0.0000001)
+            damp = std.f64.max(damp * rise, 0.0000001)
+            rise *= 10.0
         }
     }
     held
@@ -839,10 +924,10 @@ fn Weave.sift(mut w: Weave, limit: f64) -> (f64, u64) {
 
 struct Doubt { priv sum: Sum, priv stride: u64 }
 
-fn Weave.doubt(w: Weave) -> Doubt {
+fn Weave.doubt(w: Weave) -> Doubt needs { std.tasks.Tasks } {
     let s = w.sum()
     w.gather(0.0, mut s)
-    s.system.factor()
+    s.system.factor_wide()
     Doubt { sum: move s, stride: w.stride() }
 }
 
@@ -872,9 +957,21 @@ fn Weave.strained(w: Weave) -> (f64, f64, f64) {
     ((turn / n).sqrt(), (speed / n).sqrt(), (shift / n).sqrt())
 }
 
+priv fn Weave.joins(w: Weave, j: u64) -> bool {
+    for i in w.starts[j] + 1..w.starts[j + 1] {
+        let (a, b) = (w.beams[i - 1].shot.to_u64(), w.beams[i].shot.to_u64())
+        let (a, b) = (std.num.min(a, b), std.num.max(a, b))
+        if if w.times.is_empty() { b - a > JOINING_SHOTS } else { w.times[b] - w.times[a] > JOINING_GAP } { return true }
+    }
+    false
+}
+
 fn Weave.thinned(w: Weave, need: u64) -> Weave {
     let order: Vec<(u64, u64)> = []
-    for j in 0..w.starts.len() - 1 { order.push((w.starts[j + 1] - w.starts[j], j)) }
+    for j in 0..w.starts.len() - 1 {
+        let long = w.starts[j + 1] - w.starts[j]
+        order.push((if w.joins(j) { long + w.shots.len() } else { long }, j))
+    }
     order.sort_by({ (a: (u64, u64), b: (u64, u64)) -> Ordering => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } })
     let count: Vec<u64> = Vec.filled(w.shots.len(), 0u64)
     let out = Weave {
@@ -882,16 +979,13 @@ fn Weave.thinned(w: Weave, need: u64) -> Weave {
         tile_grain: w.tile_grain, beats: w.beats.clone(), shake: w.shake, mount: w.mount, held: w.held, fixes: w.fixes.clone(), gravity: w.gravity,
         corners: w.corners.clone(), tall: w.tall, readout: w.readout, glass: w.glass, base: w.base, known: w.known, open: w.open,
     }
-    for (long, j) in order {
-        if long == 0 { continue }
-        let first = w.starts[j]
-        let step = (long + SIGHTINGS - 1) / SIGHTINGS
-        let far = long < SIGHTINGS && w.beams[first + long - 1].shot - w.beams[first].shot > FAR_SHOTS
-        let wanted = far
-        for i in first..first + long { if (i - first) % step == j % step && count[w.beams[i].shot.to_u64()] < need { wanted = true } }
-        if !wanted { continue }
-        for i in first..first + long {
-            if (i - first) % step != j % step { continue }
+    for (rank, j) in order {
+        let from = w.starts[j]
+        let long = w.starts[j + 1] - from
+        let few = std.num.min(long, MOST_MARKS)
+        let marks = [from + if few == long { k } else { k * (long - 1) / (few - 1) } for k in 0..few]
+        if rank < w.shots.len() && !marks.any({ i => count[w.beams[i].shot.to_u64()] < need }) { continue }
+        for i in marks {
             count[w.beams[i].shot.to_u64()] += 1
             out.beams.push(w.beams[i])
             out.pixels.push(w.pixels[i])
