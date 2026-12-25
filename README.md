@@ -107,6 +107,27 @@ piece pile(at: point, wide = 250, top = 500, deep = 1200, finish = concrete) {
 
 `hema land plot.xyz` says how big a survey is, its lowest and highest points, and the line that uses it. `hema land plot.xyz house.hema` writes that line in a building with three pieces to begin with: `land`, a level `platform` that digs and fills, and a `trench` that follows the ground.
 
+### The ground in a cloud
+
+`hema land field.ply field.land` finds the bare ground in a cloud of points in metres with z up, like the one `hema cloud` makes, and writes it as a survey. `hema land field.land house.hema` puts it under a building, where the cloud of that building already is. It looks at places of 25 cm; `10cm` at the end asks for finer ones, and `hema land` alone says how to write it all.
+
+- In each place it takes the lowest points that agree with those around them. What stands on the ground goes: walls, posts, trunks, bushes, roofs and stray points, and so does the forest at the edge. A thing that rises more than 30 cm for each metre of its half width, and 7 cm more, is not ground, up to 12 m wide. A low bush with gentle sides can pass for a bump.
+- `measured well` is right to 10 cm or better, 95 times in 100; `measured poorly` is worse. A gap up to 2 m with ground on both sides is bridged and stays marked, a larger one stays open. Loose pieces under 3 % of the whole are left out, and it says how much they were.
+- Grass hides the soil. The height comes from the lowest points seen within half a metre, and the doubt grows by the height of what was seen over them. On made up land with grass of 5 to 20 cm the result stayed 3 cm too high in the middle and 10 cm at most in 95 of 100 places. Points that scatter for another reason look the same and get the same doubt.
+- A cloud is written as the camera walked, so passes over the same place can be told apart. Where two differ by more than their own error the height lies between them, the doubt reaches both, the place counts as measured poorly, and the area and size of the difference are printed and kept in the file. A place seen in one pass has nothing to be compared with.
+- Heights and doubt know nothing of an error in the whole cloud, such as a wrong scale or a tilt.
+- A cloud of 10.7 million points takes 2 seconds and 300 MB; three hectares at 10 cm open in 1.4 seconds.
+
+`hema land field.land shed.ply field.land` adds another cloud, in the same coordinates, to a land that is already made. Where they meet each weighs by how sure it is, and what they disagree on is told in the same way: also earth that was moved between the two.
+
+On such ground:
+
+- Contours are smoothed without going more than 3 cm from the measured height, and are printed broken where it was measured poorly or bridged.
+- `under(site)` and `onto(site, [a, b])` leave the holes open. A platform that goes over one warns with how much of it was not measured, and does not count it.
+- `works(site, edge, high)` is a list for level ground at `high` inside an outline: cubic metres to dig, to fill, square metres of ground, the same along the slope, the share of the outline that has ground, and how much the first two can be wrong, in cubic metres. That doubt is as if every place were wrong to the same side, so it is wide on purpose.
+
+The file is one line, `hema land 1`, and then binary, little endian: the places across and along (`u32`), the side of a place and the centre of the first one (`f64`, millimetres), then for every place its height over that (`f32`), its doubt and how far two passes are apart (`u16`, millimetres), how high the cover is (`u8`, centimetres), and 0 well, 1 poorly, 2 bridged or 3 nothing (`u8`).
+
 In plan the ground shows its contour lines, every fifth one heavier and with its height, also where it rises over the height of the cut. The row at the bottom reads the height and slope under the pointer. In 3D a piece is drawn where the pointer meets the slope. Click the ground to see spot heights over it.
 
 ## Drawings and pictures to draw over
@@ -146,7 +167,7 @@ A cloud of points, like the one `hema cloud` makes, can lie where the building w
 
 The points are sorted into blocks of 8,192, each one mixed so that its first points already cover it. The card leaves out the blocks that are out of view and takes from the far ones only as many points as their pixels can hold. `hemaform FILE --pace WIDE TALL` turns once around a file from three distances, without a window, and says how long a frame takes. With 10 million points on an RTX 5060 Ti it is 6 to 8 ms at 2560 x 1440 when nothing else is using the card. When frames come late while the view moves, the cloud is drawn at half its resolution until it stops. A cloud can have 16 million points.
 
-A cloud is only looked at: it is not printed on the sheets, the pointer does not draw on it, and it is not yet a survey.
+A cloud is only looked at: it is not printed on the sheets and the pointer does not draw on it. `hema land` makes a survey of its ground.
 
 ## Materials and quantities
 
