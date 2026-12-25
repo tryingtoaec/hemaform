@@ -1,0 +1,251 @@
+namespace cli
+
+priv const WINDOW: u64 = 32
+priv const SOURCES: u64 = 8
+priv const CLOSE_SOURCES: u64 = 6
+priv const SEED_CELL: u64 = 16
+priv const BEST_ANGLE: f64 = 5.0
+priv const PARAM_WORDS: u64 = 336
+
+@derive(Copy)
+struct Pinhole { fx: f64, fy: f64, cx: f64, cy: f64 }
+
+struct View { sources: Vec<u64>, near: f64 = 0.0, far: f64 = 0.0, seeds: Vec<u32> = [], lens: Pinhole }
+
+priv struct Tracks { first: Vec<u64>, shots: Vec<u32> }
+
+fn Optics.scaled(o: Optics, wide: u64, tall: u64) -> Pinhole {
+    let across = wide.to_f64() / o.wide.to_f64()
+    let down = tall.to_f64() / o.tall.to_f64()
+    Pinhole { fx: o.fx * across, fy: o.fy * down, cx: o.cx * across, cy: o.cy * down }
+}
+
+priv fn rotated(r: [f64; 9], p: [f64; 3]) -> [f64; 3] {
+    [r[0] * p[0] + r[1] * p[1] + r[2] * p[2], r[3] * p[0] + r[4] * p[1] + r[5] * p[2], r[6] * p[0] + r[7] * p[1] + r[8] * p[2]]
+}
+
+fn Shot.to_camera(s: Shot, p: [f64; 3]) -> [f64; 3] {
+    let q = rotated(s.turn, p)
+    [q[0] + s.shift[0], q[1] + s.shift[1], q[2] + s.shift[2]]
+}
+
+fn Shot.centre(s: Shot) -> [f64; 3] {
+    let (r, t) = (s.turn, s.shift)
+    [
+        -(r[0] * t[0] + r[3] * t[1] + r[6] * t[2]),
+        -(r[1] * t[0] + r[4] * t[1] + r[7] * t[2]),
+        -(r[2] * t[0] + r[5] * t[1] + r[8] * t[2]),
+    ]
+}
+
+priv fn between(from: Shot, to: Shot) -> ([f64; 9], [f64; 3]) {
+    let (a, b) = (to.turn, from.turn)
+    let r: [f64; 9] = [0.0; 9]
+    for i in 0..3u64 { for j in 0..3u64 { r[i * 3 + j] = a[i * 3] * b[j * 3] + a[i * 3 + 1] * b[j * 3 + 1] + a[i * 3 + 2] * b[j * 3 + 2] } }
+    let moved = rotated(r, from.shift)
+    (r, [to.shift[0] - moved[0], to.shift[1] - moved[1], to.shift[2] - moved[2]])
+}
+
+priv fn tracks(m: Recon) -> Tracks {
+    let first: Vec<u64> = Vec.filled(m.points.len() + 1, 0u64)
+    for s in m.shots { for p in s.seen { first[p.to_u64() + 1] += 1 } }
+    for i in 1..first.len() { first[i] += first[i - 1] }
+    let next = first.clone()
+    let shots: Vec<u32> = Vec.filled(first[m.points.len()], 0u32)
+    for i in 0..m.shots.len() {
+        for p in m.shots[i].seen {
+            shots[next[p.to_u64()]] = i.to_u32()
+            next[p.to_u64()] += 1
+        }
+    }
+    Tracks { first, shots }
+}
+
+priv fn worth(a: [f64; 3], b: [f64; 3], p: [f64; 3]) -> f64 {
+    let u = [a[0] - p[0], a[1] - p[1], a[2] - p[2]]
+    let v = [b[0] - p[0], b[1] - p[1], b[2] - p[2]]
+    let across = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]) * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    let cos = std.f64.clamp((u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / across.sqrt(), -1.0, 1.0)
+    let angle = std.f64.acos(cos) * 180.0 / std.f64.PI
+    let slack = if angle <= BEST_ANGLE { 1.0 } else { 10.0 }
+    let miss = (angle - BEST_ANGLE) / slack
+    std.f64.exp(-0.5 * miss * miss)
+}
+
+priv fn shared(m: Recon, centres: [[f64; 3]], window: u64) -> Vec<f64> {
+    let wide = 2 * window + 1
+    let score: Vec<f64> = Vec.filled(m.shots.len() * wide, 0.0)
+    let t = tracks(m)
+    for p in 0..m.points.len() {
+        let (from, to) = (t.first[p], t.first[p + 1])
+        for i in from..to {
+            let a = t.shots[i].to_u64()
+            for j in i + 1..to {
+                let b = t.shots[j].to_u64()
+                if b - a > window { break }
+                if a == b { continue }
+                let w = worth(centres[a], centres[b], m.points[p])
+                score[a * wide + window + b - a] += w
+                score[b * wide + window + a - b] += w
+            }
+        }
+    }
+    score
+}
+
+priv fn chosen(score: [f64], i: u64, centres: [[f64; 3]], window: u64) -> Vec<u64> {
+    let found: Vec<(f64, u64)> = []
+    for k in 0..score.len {
+        if score[k] > 0.5 { found.push((score[k], i + k - window)) }
+    }
+    found.sort_by({ (a: (f64, u64), b: (f64, u64)) -> Ordering => if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { a.1.cmp(b.1) } })
+    let out: Vec<u64> = []
+    let wide: Vec<(f64, u64)> = []
+    for (value, at) in found {
+        if value < 0.05 * found[0].0 { break }
+        if out.len() < CLOSE_SOURCES { out.push(at) } else {
+            let (a, b) = (centres[i], centres[at])
+            wide.push(((a[0] - b[0]).hypot(a[1] - b[1]).hypot(a[2] - b[2]), at))
+        }
+    }
+    wide.sort_by({ (a: (f64, u64), b: (f64, u64)) -> Ordering => if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { a.1.cmp(b.1) } })
+    for (_, at) in wide {
+        if out.len() == SOURCES { break }
+        out.push(at)
+    }
+    out
+}
+
+priv fn seeds(m: Recon, s: Shot, lens: Pinhole, wide: u64, tall: u64) -> Vec<u32> {
+    let across = (wide + SEED_CELL - 1) / SEED_CELL
+    let down = (tall + SEED_CELL - 1) / SEED_CELL
+    let near: Vec<f64> = Vec.filled(across * down, 0.0)
+    let many: Vec<f64> = Vec.filled(across * down, 0.0)
+    for p in s.seen {
+        let q = s.to_camera(m.points[p.to_u64()])
+        if q[2] <= 0.0 { continue }
+        let u = lens.fx * q[0] / q[2] + lens.cx
+        let v = lens.fy * q[1] / q[2] + lens.cy
+        if u < 0.0 || v < 0.0 || u >= wide.to_f64() || v >= tall.to_f64() { continue }
+        let cell = v.to_u64() / SEED_CELL * across + u.to_u64() / SEED_CELL
+        near[cell] += 1.0 / q[2]
+        many[cell] += 1.0
+    }
+    for i in 0..near.len() { if many[i] > 0.0 { near[i] /= many[i] } }
+    let next = near.clone()
+    let empty = true
+    while empty {
+        empty = false
+        let grew = false
+        for y in 0..down {
+            for x in 0..across {
+                if near[y * across + x] > 0.0 { continue }
+                let sum: f64 = 0.0
+                let count: f64 = 0.0
+                for (dx, dy) in [(0u64, 1u64), (2u64, 1u64), (1u64, 0u64), (1u64, 2u64)] {
+                    if x + dx < 1 || y + dy < 1 || x + dx > across || y + dy > down { continue }
+                    let v = near[(y + dy - 1) * across + x + dx - 1]
+                    if v > 0.0 {
+                        sum += v
+                        count += 1.0
+                    }
+                }
+                if count > 0.0 {
+                    next[y * across + x] = sum / count
+                    grew = true
+                } else { empty = true }
+            }
+        }
+        if !grew { break }
+        for i in 0..near.len() { near[i] = next[i] }
+    }
+    [std.f32.to_bits(if v > 0.0 { (1.0 / v).to_f32() } else { 0.0f32 }) for v in near]
+}
+
+fn plan(m: Recon, wide: u64, tall: u64) -> Vec<View> {
+    let centres = [s.centre() for s in m.shots]
+    let score = shared(m, centres.view_of(), WINDOW)
+    let span = 2 * WINDOW + 1
+    let out: Vec<View> = []
+    let depths: Vec<f64> = []
+    for i in 0..m.shots.len() {
+        let s = m.shots[i]
+        let lens = m.optics[s.optics].scaled(wide, tall)
+        let v = View { sources: chosen(score.view_of()[i * span..(i + 1) * span], i, centres.view_of(), WINDOW), lens }
+        depths.clear()
+        for p in s.seen {
+            let z = s.to_camera(m.points[p.to_u64()])[2]
+            if z > 0.0 { depths.push(z) }
+        }
+        if depths.len() >= 8 && !v.sources.is_empty() {
+            depths.sort_by({ (a: f64, b: f64) -> Ordering => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } })
+            v.near = depths[depths.len() / 100] * 0.7
+            v.far = depths[depths.len() - 1 - depths.len() / 100] * 1.3
+            v.seeds = seeds(m, s, lens, wide, tall)
+        }
+        out.push(move v)
+    }
+    out
+}
+
+priv fn push_real(mut words: Vec<u32>, value: f64) { words.push(std.f32.to_bits(value.to_f32())) }
+
+priv fn push_columns(mut words: Vec<u32>, r: [f64; 9]) {
+    for j in 0..3u64 {
+        for i in 0..3u64 { push_real(mut words, r[i * 3 + j]) }
+        words.push(0)
+    }
+}
+
+priv fn push_vector(mut words: Vec<u32>, v: [f64; 3]) {
+    for x in v { push_real(mut words, x) }
+    words.push(0)
+}
+
+priv fn push_lens(mut words: Vec<u32>, k: Pinhole) { for x in [k.fx, k.fy, k.cx, k.cy] { push_real(mut words, x) } }
+
+priv fn push_homography(mut words: Vec<u32>, r: [f64; 9], from: Pinhole, to: Pinhole) {
+    let a: [f64; 9] = [0.0; 9]
+    for i in 0..3u64 {
+        a[i * 3] = r[i * 3] / from.fx
+        a[i * 3 + 1] = r[i * 3 + 1] / from.fy
+        a[i * 3 + 2] = r[i * 3 + 2] - r[i * 3] * from.cx / from.fx - r[i * 3 + 1] * from.cy / from.fy
+    }
+    let m: [f64; 9] = [0.0; 9]
+    for j in 0..3u64 {
+        m[j] = to.fx * a[j] + to.cx * a[6 + j]
+        m[3 + j] = to.fy * a[3 + j] + to.cy * a[6 + j]
+        m[6 + j] = a[6 + j]
+    }
+    push_columns(mut words, m)
+}
+
+fn parameters(m: Recon, views: Vec<View>, at: u64, prior: Option<u64>, wide: u64, tall: u64, agree: u64, mut words: Vec<u32>) {
+    let v = views[at]
+    let s = m.shots[at]
+    words.clear()
+    push_lens(mut words, v.lens)
+    push_real(mut words, v.near)
+    push_real(mut words, v.far)
+    for x in [wide, tall, v.sources.len(), at, 0, 0] { words.push(x.to_u32()) }
+    let r = s.turn
+    push_columns(mut words, [r[0], r[3], r[6], r[1], r[4], r[7], r[2], r[5], r[8]])
+    let centre = s.centre()
+    for x in centre { push_real(mut words, x) }
+    words.push(agree.to_u32())
+    let before = prior ?? at
+    let (turn, shift) = between(m.shots[before], s)
+    push_columns(mut words, turn)
+    push_vector(mut words, shift)
+    push_lens(mut words, views[before].lens)
+    for i in v.sources {
+        let k = views[i].lens
+        let (turn, shift) = between(s, m.shots[i])
+        push_homography(mut words, turn, v.lens, k)
+        push_vector(mut words, [k.fx * shift[0] + k.cx * shift[2], k.fy * shift[1] + k.cy * shift[2], shift[2]])
+        push_columns(mut words, turn)
+        push_vector(mut words, shift)
+        push_lens(mut words, k)
+    }
+    while words.len() < PARAM_WORDS { words.push(0) }
+}

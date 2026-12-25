@@ -1,0 +1,463 @@
+namespace cli
+
+const TRACKER: str = """
+struct Look {
+    size: vec2f,
+    cells: vec2u,
+    slots: u32,
+    shrink: u32,
+    levels: u32,
+    rest: u32,
+}
+
+struct Track {
+    at: vec2f,
+    id: u32,
+    state: u32,
+    warp: vec4f,
+    alike: f32,
+    age: u32,
+    coast: u32,
+    spare: u32,
+    home: vec2f,
+    rest: vec2f,
+}
+
+struct Light {
+    sum: atomic<u32>,
+    sharp: f32,
+    usual: f32,
+    clear: u32,
+    was_clear: u32,
+    seek: u32,
+    since: u32,
+    next: u32,
+    frames: u32,
+}
+
+const DEAD = 0u;
+const ALIVE = 1u;
+const FRESH = 2u;
+
+const CELL = 24;
+const EDGE = 5;
+const WIDE = 34;
+const APART = 10.0;
+const SEEK_EVERY = 3u;
+const FAINT = 0.00002;
+
+const REACH = 7;
+const SIDE = 15;
+const COUNT = 225;
+
+const HOLD = 9;
+const SPAN = 21;
+const INNER = 361;
+const PATCH = 441u;
+
+@group(0) @binding(0) var<storage, read> look: Look;
+@group(0) @binding(1) var luma: texture_2d<f32>;
+@group(0) @binding(2) var now: texture_2d<f32>;
+@group(0) @binding(3) var before: texture_2d<f32>;
+@group(0) @binding(4) var smooth_: sampler;
+@group(0) @binding(5) var<storage, read_write> tracks: array<Track>;
+@group(0) @binding(6) var<storage, read_write> patches: array<f32>;
+@group(0) @binding(7) var<storage, read_write> light: Light;
+@group(0) @binding(8) var<storage, read_write> cells: array<atomic<u32>>;
+@group(0) @binding(9) var<storage, read_write> births: array<vec4f>;
+@group(0) @binding(10) var made: texture_storage_2d<r32float, write>;
+@group(0) @binding(11) var<storage, read_write> report: array<vec4u>;
+@group(0) @binding(12) var anchor: texture_2d<f32>;
+
+@compute @workgroup_size(8, 8) fn shrink(@builtin(global_invocation_id) id: vec3u) {
+    let size = vec2i(look.size);
+    let at = vec2i(id.xy);
+    if (any(at >= size)) { return; }
+    let k = i32(look.shrink);
+    var sum = 0.0;
+    var rough = 0.0;
+    let whole = vec2i(textureDimensions(luma));
+    let middle = all(at >= size / 4) && all(at < size * 3 / 4);
+    for (var y = 0; y < k; y++) {
+        for (var x = 0; x < k; x++) {
+            let p = at * k + vec2i(x, y);
+            let v = textureLoad(luma, p, 0).x;
+            sum += v;
+            if (middle) {
+                let edge = textureLoad(luma, p - vec2i(1, 0), 0).x + textureLoad(luma, p + vec2i(1, 0), 0).x
+                    + textureLoad(luma, p - vec2i(0, 1), 0).x + textureLoad(luma, p + vec2i(0, 1), 0).x - 4.0 * v;
+                rough += edge * edge;
+            }
+        }
+    }
+    textureStore(made, at, vec4f(sum / f32(k * k), 0.0, 0.0, 0.0));
+    if (middle) { atomicAdd(&light.sum, u32(rough / f32(k * k) * 65025.0 / 16.0 + 0.5)); }
+}
+
+@compute @workgroup_size(8, 8) fn halve(@builtin(global_invocation_id) id: vec3u) {
+    let size = textureDimensions(made);
+    if (any(id.xy >= size)) { return; }
+    let texel = 1.0 / vec2f(textureDimensions(now));
+    let at = (vec2f(id.xy) + 0.5) / vec2f(size);
+    let d = 0.75 * texel;
+    let v = textureSampleLevel(now, smooth_, at + vec2f(-d.x, -d.y), 0.0).x + textureSampleLevel(now, smooth_, at + vec2f(d.x, -d.y), 0.0).x
+        + textureSampleLevel(now, smooth_, at + vec2f(-d.x, d.y), 0.0).x + textureSampleLevel(now, smooth_, at + vec2f(d.x, d.y), 0.0).x;
+    textureStore(made, id.xy, vec4f(v * 0.25, 0.0, 0.0, 0.0));
+}
+
+@compute @workgroup_size(1) fn gauge() {
+    let size = vec2u(look.size);
+    let count = (size.x * 3u / 4u - size.x / 4u) * (size.y * 3u / 4u - size.y / 4u);
+    light.sharp = f32(atomicLoad(&light.sum)) * 16.0 / f32(count);
+    atomicStore(&light.sum, 0u);
+    if (light.frames == 0u) { light.usual = light.sharp; }
+    light.usual = mix(light.usual, light.sharp, 0.03);
+    light.was_clear = light.clear;
+    light.clear = u32(light.sharp >= 0.7 * light.usual);
+    light.since += 1u;
+    light.seek = u32(light.clear == 1u && (light.since >= SEEK_EVERY || light.frames == 0u));
+    if (light.seek == 1u) { light.since = 0u; }
+    light.frames += 1u;
+}
+
+const NOW = 0u;
+const BEFORE = 1u;
+const ANCHOR = 2u;
+
+@compute @workgroup_size(8, 8) fn keep(@builtin(global_invocation_id) id: vec3u) {
+    if (light.clear == 0u || any(id.xy >= textureDimensions(made))) { return; }
+    textureStore(made, id.xy, textureLoad(now, id.xy, 0));
+}
+
+fn seen(when: u32, p: vec2f, level: f32) -> f32 {
+    if (when == NOW) { return textureSampleLevel(now, smooth_, p / look.size, level).x; }
+    if (when == BEFORE) { return textureSampleLevel(before, smooth_, p / look.size, level).x; }
+    return textureSampleLevel(anchor, smooth_, p / look.size, level).x;
+}
+
+var<private> tile: array<f32, COUNT>;
+var<private> slope: array<vec2f, COUNT>;
+var<private> other: array<f32, COUNT>;
+
+struct Found { at: vec2f, good: bool }
+
+fn chase(old: u32, young: u32, start: vec2f, guess: vec2f, top: i32, low: i32) -> Found {
+    var to = guess;
+    var good = false;
+    for (var l = top; l >= low; l--) {
+        let level = f32(l);
+        let unit = exp2(level);
+        var mean = 0.0;
+        var lean = vec2f(0.0);
+        for (var i = 0; i < COUNT; i++) {
+            let p = start + vec2f(f32(i % SIDE - REACH), f32(i / SIDE - REACH)) * unit;
+            tile[i] = seen(old, p, level);
+            let g = 0.5 * vec2f(seen(old, p + vec2f(unit, 0.0), level) - seen(old, p - vec2f(unit, 0.0), level),
+                seen(old, p + vec2f(0.0, unit), level) - seen(old, p - vec2f(0.0, unit), level));
+            slope[i] = g;
+            mean += tile[i];
+            lean += g;
+        }
+        mean /= f32(COUNT);
+        lean /= f32(COUNT);
+        var a = 0.0;
+        var b = 0.0;
+        var c = 0.0;
+        var power = 0.0;
+        for (var i = 0; i < COUNT; i++) {
+            tile[i] -= mean;
+            slope[i] -= lean;
+            power += tile[i] * tile[i];
+            a += slope[i].x * slope[i].x;
+            b += slope[i].x * slope[i].y;
+            c += slope[i].y * slope[i].y;
+        }
+        let det = a * c - b * b;
+        let least = 0.5 * (a + c - sqrt((a - c) * (a - c) + 4.0 * b * b));
+        good = least > FAINT * 0.25 * f32(COUNT) && power > 0.0;
+        if (!good) { continue; }
+        let fine = select(0.03, 0.005, l == 0);
+        for (var k = 0; k < 12; k++) {
+            var middle = 0.0;
+            for (var i = 0; i < COUNT; i++) {
+                other[i] = seen(young, to + vec2f(f32(i % SIDE - REACH), f32(i / SIDE - REACH)) * unit, level);
+                middle += other[i];
+            }
+            middle /= f32(COUNT);
+            var force = 0.0;
+            for (var i = 0; i < COUNT; i++) { force += (other[i] - middle) * (other[i] - middle); }
+            let gain = clamp(sqrt(power / max(force, 1e-9)), 0.33, 3.0);
+            var pull = vec2f(0.0);
+            for (var i = 0; i < COUNT; i++) { pull += slope[i] * ((other[i] - middle) * gain - tile[i]); }
+            let step = vec2f(c * pull.x - b * pull.y, a * pull.y - b * pull.x) / det;
+            to -= clamp(step, vec2f(-4.0), vec2f(4.0)) * unit;
+            if (dot(step, step) < fine * fine) { break; }
+        }
+    }
+    return Found(to, good);
+}
+
+fn patch_at(slot: u32, x: i32, y: i32) -> f32 { return patches[slot * PATCH + u32((y + HOLD + 1) * SPAN + x + HOLD + 1)]; }
+
+struct Held { at: vec2f, warp: vec4f, alike: f32 }
+
+var<private> normal: array<array<f32, 6>, 6>;
+var<private> right: array<f32, 6>;
+
+fn solve() -> bool {
+    for (var i = 0; i < 6; i++) {
+        for (var j = 0; j <= i; j++) {
+            var sum = normal[i][j];
+            for (var k = 0; k < j; k++) { sum -= normal[i][k] * normal[j][k]; }
+            if (i == j) {
+                if (sum <= 0.0) { return false; }
+                normal[i][i] = sqrt(sum);
+            } else { normal[i][j] = sum / normal[j][j]; }
+        }
+    }
+    return true;
+}
+
+fn settle() {
+    for (var i = 0; i < 6; i++) {
+        var sum = right[i];
+        for (var k = 0; k < i; k++) { sum -= normal[i][k] * right[k]; }
+        right[i] = sum / normal[i][i];
+    }
+    for (var i = 5; i >= 0; i--) {
+        var sum = right[i];
+        for (var k = i + 1; k < 6; k++) { sum -= normal[k][i] * right[k]; }
+        right[i] = sum / normal[i][i];
+    }
+}
+
+var<private> steep: array<array<f32, 6>, INNER>;
+var<private> kept: array<f32, INNER>;
+var<private> fresh: array<f32, INNER>;
+
+fn hold(slot: u32, start: vec2f, first: vec4f) -> Held {
+    let across = 2 * HOLD + 1;
+    var mean = 0.0;
+    var lean: array<f32, 6>;
+    for (var i = 0; i < INNER; i++) {
+        let x = i % across - HOLD;
+        let y = i / across - HOLD;
+        kept[i] = patch_at(slot, x, y);
+        let g = 0.5 * vec2f(patch_at(slot, x + 1, y) - patch_at(slot, x - 1, y), patch_at(slot, x, y + 1) - patch_at(slot, x, y - 1));
+        let s = vec2f(f32(x), f32(y)) / f32(HOLD);
+        steep[i] = array<f32, 6>(g.x * s.x, g.x * s.y, g.y * s.x, g.y * s.y, g.x, g.y);
+        mean += kept[i];
+        for (var j = 0; j < 6; j++) { lean[j] += steep[i][j]; }
+    }
+    mean /= f32(INNER);
+    var power = 0.0;
+    for (var i = 0; i < 6; i++) { for (var j = 0; j < 6; j++) { normal[i][j] = 0.0; } }
+    for (var i = 0; i < INNER; i++) {
+        kept[i] -= mean;
+        power += kept[i] * kept[i];
+        for (var j = 0; j < 6; j++) { steep[i][j] -= lean[j] / f32(INNER); }
+        for (var j = 0; j < 6; j++) { for (var k = 0; k <= j; k++) { normal[j][k] += steep[i][j] * steep[i][k]; } }
+    }
+    let trace = normal[4][4] + normal[5][5];
+    for (var j = 0; j < 6; j++) { normal[j][j] += 0.001 * trace; }
+    var out = Held(start, first, 0.0);
+    if (!solve()) { return out; }
+    for (var turn = 0; turn < 15; turn++) {
+        let warp = mat2x2f(out.warp.xy, out.warp.zw);
+        let level = max(0.0, 0.5 * log2(max(abs(determinant(warp)), 1e-6)));
+        var middle = 0.0;
+        for (var i = 0; i < INNER; i++) {
+            let s = vec2f(f32(i % across - HOLD), f32(i / across - HOLD));
+            fresh[i] = seen(NOW, out.at + warp * s, level);
+            middle += fresh[i];
+        }
+        middle /= f32(INNER);
+        var force = 0.0;
+        var both = 0.0;
+        for (var i = 0; i < INNER; i++) {
+            fresh[i] -= middle;
+            force += fresh[i] * fresh[i];
+            both += fresh[i] * kept[i];
+        }
+        out.alike = both / sqrt(max(force * power, 1e-12));
+        if (turn == 14) { break; }
+        let gain = clamp(sqrt(power / max(force, 1e-9)), 0.33, 3.0);
+        for (var j = 0; j < 6; j++) { right[j] = 0.0; }
+        for (var i = 0; i < INNER; i++) {
+            let miss = fresh[i] * gain - kept[i];
+            for (var j = 0; j < 6; j++) { right[j] += steep[i][j] * miss; }
+        }
+        settle();
+        let bend = mat2x2f(1.0 + right[0] / f32(HOLD), right[2] / f32(HOLD), right[1] / f32(HOLD), 1.0 + right[3] / f32(HOLD));
+        let det = determinant(bend);
+        if (det < 0.2 || det > 5.0) { out.alike = 0.0; return out; }
+        let back = mat2x2f(bend[1][1], -bend[0][1], -bend[1][0], bend[0][0]) * (1.0 / det);
+        let turned = warp * back;
+        let step = turned * vec2f(right[4], right[5]);
+        out.at -= step;
+        out.warp = vec4f(turned[0], turned[1]);
+        if (distance(out.at, start) > 8.0) { out.alike = 0.0; return out; }
+        if (dot(step, step) < 0.00001 && abs(right[0]) + abs(right[1]) + abs(right[2]) + abs(right[3]) < 0.01) { turn = 13; }
+    }
+    return out;
+}
+
+fn inside(p: vec2f) -> bool { return all(p > vec2f(8.0)) && all(p < look.size - 8.0); }
+
+@compute @workgroup_size(16) fn follow(@builtin(global_invocation_id) id: vec3u) {
+    let slot = id.x;
+    if (slot >= look.slots || tracks[slot].state == DEAD) { return; }
+    var t = tracks[slot];
+    tracks[slot].state = DEAD;
+    let top = i32(look.levels) - 1;
+    var guess = t.at;
+    if (light.was_clear == 0u) { guess = chase(BEFORE, NOW, t.at, t.at, top, min(2, top)).at; }
+    if (!inside(guess)) { return; }
+    let there = chase(ANCHOR, NOW, t.home, guess, top, 0);
+    var good = there.good && inside(there.at);
+    if (good) {
+        let back = chase(NOW, ANCHOR, there.at, t.home, top, 0);
+        good = back.good && distance(back.at, t.home) < 0.8;
+    }
+    t.age += 1u;
+    if (!good) {
+        if (light.clear == 1u) { return; }
+        if (light.was_clear == 1u) { guess = chase(ANCHOR, NOW, t.home, guess, top, min(2, top)).at; }
+        t.at = guess;
+        t.coast += 1u;
+        tracks[slot] = t;
+        return;
+    }
+    let held = hold(slot, there.at, t.warp);
+    let size = determinant(mat2x2f(held.warp.xy, held.warp.zw));
+    t.alike = held.alike;
+    if (held.alike > 0.8 && distance(held.at, there.at) < 1.5 && size > 0.2 && size < 5.0 && inside(held.at)) {
+        t.at = held.at;
+        t.warp = held.warp;
+        t.coast = 0u;
+        if (light.clear == 1u && (size > 2.2 || size < 0.45)) { t.state = FRESH; }
+    } else {
+        t.at = there.at;
+        t.coast += 1u;
+        if (t.coast > 6u && light.clear == 1u) { t.state = FRESH; }
+    }
+    tracks[slot] = t;
+}
+
+fn cell_of(p: vec2f) -> vec2i { return min(vec2i(p) / CELL, vec2i(look.cells) - 1); }
+
+@compute @workgroup_size(64) fn empty(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x < look.cells.x * look.cells.y) { atomicStore(&cells[id.x], 0u); }
+}
+
+fn rank(slot: u32) -> u32 { return (min(tracks[slot].age, 0x3FFFFu) << 13u | slot) + 1u; }
+
+@compute @workgroup_size(64) fn claim(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= look.slots || tracks[id.x].state == DEAD) { return; }
+    let c = cell_of(tracks[id.x].at);
+    atomicMax(&cells[u32(c.y) * look.cells.x + u32(c.x)], rank(id.x));
+}
+
+fn crowded(p: vec2f, mine: u32, apart: f32) -> bool {
+    let c = cell_of(p);
+    for (var y = max(c.y - 1, 0); y <= min(c.y + 1, i32(look.cells.y) - 1); y++) {
+        for (var x = max(c.x - 1, 0); x <= min(c.x + 1, i32(look.cells.x) - 1); x++) {
+            let owner = atomicLoad(&cells[u32(y) * look.cells.x + u32(x)]);
+            if (owner > mine && distance(tracks[(owner - 1u) & 0x1FFFu].at, p) < apart) { return true; }
+        }
+    }
+    return false;
+}
+
+@compute @workgroup_size(64) fn thin(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= look.slots || tracks[id.x].state == DEAD) { return; }
+    if (crowded(tracks[id.x].at, rank(id.x), 0.4 * APART)) { tracks[id.x].state = DEAD; }
+}
+
+var<workgroup> pixels: array<f32, 1156>;
+var<workgroup> best: array<vec2f, 64>;
+
+@compute @workgroup_size(64) fn seek(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) me: u32) {
+    let cell = group.xy;
+    let index = cell.y * look.cells.x + cell.x;
+    let corner = vec2i(cell) * CELL;
+    let taken = light.seek == 0u || atomicLoad(&cells[index]) != 0u;
+    if (me == 0u) { births[index] = vec4f(0.0); }
+    let size = vec2i(look.size);
+    if (!taken) {
+        for (var i = me; i < 1156u; i += 64u) {
+            let p = corner + vec2i(i32(i) % WIDE, i32(i) / WIDE) - EDGE;
+            pixels[i] = textureLoad(now, clamp(p, vec2i(0), size - 1), 0).x;
+        }
+    }
+    workgroupBarrier();
+    var top = vec2f(0.0);
+    if (!taken) {
+        for (var i = i32(me); i < CELL * CELL; i += 64) {
+            let p = vec2i(i % CELL, i / CELL);
+            var a = 0.0;
+            var b = 0.0;
+            var c = 0.0;
+            for (var y = -3; y <= 3; y++) {
+                for (var x = -3; x <= 3; x++) {
+                    let q = (p.y + EDGE + y) * WIDE + p.x + EDGE + x;
+                    let g = 0.5 * vec2f(pixels[q + 1] - pixels[q - 1], pixels[q + WIDE] - pixels[q - WIDE]);
+                    a += g.x * g.x;
+                    b += g.x * g.y;
+                    c += g.y * g.y;
+                }
+            }
+            let least = 0.5 * (a + c - sqrt((a - c) * (a - c) + 4.0 * b * b)) / 49.0;
+            let at = vec2f(corner + p) + 0.5;
+            if (least > top.x && inside(at) && !crowded(at, 0u, APART)) { top = vec2f(least, f32(i)); }
+        }
+    }
+    best[me] = top;
+    workgroupBarrier();
+    if (me == 0u && !taken) {
+        var most = vec2f(FAINT, -1.0);
+        for (var i = 0; i < 64; i++) { if (best[i].x > most.x) { most = best[i]; } }
+        if (most.y >= 0.0) {
+            let i = i32(most.y);
+            births[index] = vec4f(vec2f(corner + vec2i(i % CELL, i / CELL)) + 0.5, most.x, 1.0);
+        }
+    }
+}
+
+@compute @workgroup_size(1) fn give_birth() {
+    if (light.seek == 0u) { return; }
+    var slot = 0u;
+    let count = look.cells.x * look.cells.y;
+    for (var c = 0u; c < count; c++) {
+        let b = births[c];
+        if (b.w == 0.0) { continue; }
+        while (slot < look.slots && tracks[slot].state != DEAD) { slot++; }
+        if (slot == look.slots) { return; }
+        light.next += 1u;
+        tracks[slot] = Track(b.xy, light.next, FRESH, vec4f(1.0, 0.0, 0.0, 1.0), 1.0, 0u, 0u, 0u, b.xy, b.xy);
+        slot++;
+    }
+}
+
+@compute @workgroup_size(16) fn imprint(@builtin(global_invocation_id) id: vec3u) {
+    let slot = id.x;
+    if (slot >= look.slots || tracks[slot].state == DEAD) { return; }
+    let at = tracks[slot].at;
+    if (light.clear == 1u) { tracks[slot].home = at; }
+    if (tracks[slot].state != FRESH) { return; }
+    for (var i = 0; i < i32(PATCH); i++) {
+        patches[slot * PATCH + u32(i)] = seen(NOW, at + vec2f(f32(i % SPAN - HOLD - 1), f32(i / SPAN - HOLD - 1)), 0.0);
+    }
+    tracks[slot].state = ALIVE;
+    tracks[slot].warp = vec4f(1.0, 0.0, 0.0, 1.0);
+    tracks[slot].coast = 0u;
+}
+
+@compute @workgroup_size(64) fn tell(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x == 0u) { report[0] = vec4u(bitcast<u32>(light.sharp), light.clear, light.next, light.frames); }
+    if (id.x >= look.slots) { return; }
+    let t = tracks[id.x];
+    if (t.state == DEAD) { report[id.x + 1u] = vec4u(0u); return; }
+    report[id.x + 1u] = vec4u(t.id, bitcast<u32>(t.at.x), bitcast<u32>(t.at.y), t.coast << 16u | u32(clamp(t.alike, 0.0, 1.0) * 1000.0));
+}
+"""

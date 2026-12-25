@@ -1,0 +1,111 @@
+namespace cli
+
+priv const PICTURE_WIDE: u64 = 384
+priv const PICTURE_TALL: u64 = 288
+priv const FOCAL: f64 = 300.0
+priv const FLOOR: f64 = 1.5
+priv const BACK_WALL: f64 = 6.0
+priv const STATIONS: u64 = 14
+
+priv fn standing() -> Optics {
+    Optics { wide: PICTURE_WIDE, tall: PICTURE_TALL, fx: FOCAL, fy: FOCAL, cx: 192.0, cy: 144.0, bend: [0.08, -0.03, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+}
+
+priv fn station(i: u64) -> [f64; 3] { [0.16 * i.to_f64() - 1.0, 0.0, 0.08 * i.to_f64()] }
+
+priv fn surface(at: [f64; 3], ray: [f64; 3]) -> f64 {
+    let to_floor = if ray[1] > 0.0 { (FLOOR - at[1]) / ray[1] } else { 1.0e9 }
+    let to_wall = (BACK_WALL - at[2]) / ray[2]
+    std.f64.min(to_floor, to_wall)
+}
+
+priv fn photograph(i: u64) -> Vec<u8> {
+    let lens = standing()
+    let at = station(i)
+    let out: Vec<u8> = Vec.with_capacity(PICTURE_WIDE * PICTURE_TALL * 3 / 2)
+    for v in 0..PICTURE_TALL {
+        for u in 0..PICTURE_WIDE {
+            let (dx, dy) = ((u.to_f64() + 0.5 - lens.cx) / lens.fx, (v.to_f64() + 0.5 - lens.cy) / lens.fy)
+            let (x, y) = (dx, dy)
+            for _ in 0..8 {
+                let r = x * x + y * y
+                let bent = 1.0 + lens.bend[0] * r + lens.bend[1] * r * r
+                x = dx / bent
+                y = dy / bent
+            }
+            let far = surface(at, [x, y, 1.0])
+            let (hx, hy, hz) = (at[0] + far * x, at[1] + far * y, at[2] + far)
+            let tone = if hz > BACK_WALL - 0.001 { ground(hx * 90.0 + 500.0, hy * 90.0) } else { ground(hx * 90.0, hz * 90.0) }
+            let noise = (grain((u + i * 7919).to_i64(), (v + i * 104729).to_i64()) - 0.5) * 6.0
+            out.push((20.0 + 210.0 * tone + noise).to_u8())
+        }
+    }
+    for _ in 0..PICTURE_WIDE * PICTURE_TALL / 2 { out.push(128) }
+    out
+}
+
+priv fn seen_from(i: u64, p: [f64; 3]) -> bool {
+    let lens = standing()
+    let at = station(i)
+    let depth = p[2] - at[2]
+    let u = lens.fx * (p[0] - at[0]) / depth + lens.cx
+    let v = lens.fy * (p[1] - at[1]) / depth + lens.cy
+    u >= 0.0 && v >= 0.0 && u < PICTURE_WIDE.to_f64() && v < PICTURE_TALL.to_f64()
+}
+
+priv fn room() -> Recon {
+    let m = Recon { optics: [standing()] }
+    for a in 0..30u64 {
+        for b in 0..18u64 {
+            let x = 0.25 * a.to_f64() - 3.5
+            m.points.push([x, FLOOR, 1.6 + 0.25 * b.to_f64()])
+            m.points.push([x, FLOOR - 0.2 * b.to_f64(), BACK_WALL])
+        }
+    }
+    for i in 0..STATIONS {
+        let at = station(i)
+        let seen: Vec<u32> = []
+        for p in 0..m.points.len() { if seen_from(i, m.points[p]) { seen.push(p.to_u32()) } }
+        m.shots.push(Shot { name: "$i", optics: 0, turn: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], shift: [-at[0], -at[1], -at[2]], seen })
+    }
+    m
+}
+
+priv fn miss(x: f64, y: f64, z: f64) -> f64 {
+    let floor = if z < BACK_WALL + 0.05 { (y - FLOOR).abs() } else { 1.0e9 }
+    let wall = if y < FLOOR + 0.05 { (z - BACK_WALL).abs() } else { 1.0e9 }
+    std.f64.min(floor, wall)
+}
+
+test "a floor and a wall seen from a walk come out where they stand" {
+    provide { std.sys.Host, std.Unsafe } { provide { Library } {
+        let gpu = Gpu.open() catch { NoGpu { why } => { std.sys.Stdio.eprintln("not run: $why"); return } }
+        let m = room()
+        let views = plan(m, PICTURE_WIDE, PICTURE_TALL)
+        let w = Sweep.open(move gpu, STATIONS, PICTURE_WIDE, PICTURE_TALL, (PICTURE_WIDE, PICTURE_TALL))
+        let off: Vec<f64> = []
+        loop {
+            match w.next(m, views) {
+                .Frame(i) => w.admit(m, views, photograph(i).view_of()),
+                .Points => {
+                    let i: u64 = 0
+                    while i < w.card.dots.len() {
+                        let x = std.f32.from_bits(w.card.dots[i]).to_f64()
+                        let y = std.f32.from_bits(w.card.dots[i + 1]).to_f64()
+                        let z = std.f32.from_bits(w.card.dots[i + 2]).to_f64()
+                        off.push(miss(x, y, z))
+                        i += 5
+                    }
+                },
+                .Done => break,
+            }
+        }
+        off.sort_by({ (a: f64, b: f64) -> Ordering => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } })
+        assert off.len() > 40000
+        let median = off[off.len() / 2]
+        let worst = off[off.len() * 95 / 100]
+        std.sys.Stdio.eprintln("${off.len()} points, median error ${std.text.fmt_f64_fixed(median * 1000.0, 1)} and 95th percentile ${std.text.fmt_f64_fixed(worst * 1000.0, 1)} thousandths of a unit, 3 to 6 units away")
+        assert median < 0.006
+        assert worst < 0.03
+    } }
+}

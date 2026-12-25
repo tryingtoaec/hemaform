@@ -365,6 +365,20 @@ A take is a folder called `DATE-TIME-zonaN-tomaN`, with 0 for no zone; on the PC
 
 `TEST=1 camera/build.sh` makes `hemaform-camera-test.apk`, which also obeys a word written in `order.txt` in the folder of the app: `record`, `stop`, `zone`, `camera`, `takes`, `address`, `buzz`, `now`, `pc ADDRESS`, `forget`. The build fails if that is found in the APK that is not for tests, and if `camera/ui.patch`, which lets the picture show under the interface, no longer applies.
 
+## A dense cloud from a video
+
+`hema cloud MODEL FRAMES OUT.ply [PIXELS]` turns the frames of a video, and where the camera was for each of them, into a cloud of coloured points. `MODEL` is a COLMAP model, binary or text, and `FRAMES` the folder its image names are read from. Pinhole, radial and OpenCV lenses are read. `PIXELS` is the width the frames are matched at, 1200 if it is left out and 2048 at most. It needs `ffmpeg` on the `PATH` and a graphics card that wgpu can compute with; `HEMA_GPU` names the `libwgpu_native.so` when it is not in `~/.local/share/hemaform/wgpu-29/lib`.
+
+The points are in the coordinates of the model, so they have its scale and its up, which are arbitrary until something measured is put in. Each one has its place, its normal and its colour, in a binary PLY that CloudCompare, MeshLab and Blender open.
+
+The card finds a depth and a slope for every pixel of every frame by comparing it with up to eight of the 32 frames on each side, then keeps a point where other frames find the same surface:
+
+- A point seen from directions 4 degrees apart or more needs two other frames, from 2.5 degrees three, and from 1.5 degrees four. Below that it is left out, so what is far from the walk, or was only filmed turning on the spot, comes out thin or not at all.
+- Surfaces seen almost edge on, pixels with nothing to tell them apart (a clear sky, a blank wall), depths their neighbours do not share and pixels that touch bright sky are left out. Pure white paint can be taken for sky.
+- A surface already given by one frame is not given again by the next, so there is one layer of points. A place walked past twice more than 32 frames apart can still get two.
+
+Frames are read one at a time and at most 97 stay on the card, so a longer video takes longer but not more memory. The points are written as they are found.
+
 ## Parts
 
 - `model` holds the pieces, the elements and one way to change them, an `Edit`. Drawing, typing, code, undo and files all go through it. `model/dxf` reads drawings.
