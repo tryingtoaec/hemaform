@@ -1,0 +1,133 @@
+namespace cli
+
+priv const KEY: str = "0123456789abcdefghij"
+
+priv fn place_in(root: str) -> Place needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.join(root, "in")
+    std.sys.Fs.make_dir_all(folder)?
+    Place { state: std.path.join(root, "state"), folder, disk: std.sys.Fs.stat(folder)?.dev, keep: 0 }
+}
+
+priv fn sample(size: u64, salt: u64) -> Vec<u8> { [((i * 31 + i / 251 + salt) % 256).to_u8() for i in 0..size] }
+
+priv fn wish_for(name: str, size: u64, marks: str) -> Wish { Wish { name: name.clone(), size, time: 1700000000000, marks: marks.clone() } }
+
+priv fn begun(shelf: std.sync.Mutex<Shelf>, place: Place, wish: Wish) -> Reply needs { Kernel, std.sys.Fs, std.sys.Clock } {
+    shelf.with { mut s => s.begin(place, wish, "phone") ?? Reply { stage: "failed" } }
+}
+
+priv fn hand_in(place: Place, shelf: std.sync.Mutex<Shelf>, id: str, whole: [u8], n: u64) -> Landing needs { Kernel, std.sys.Fs, std.sys.Clock } {
+    let part = whole[n * PIECE..std.num.min((n + 1) * PIECE, whole.len)]
+    receive(place, shelf, id, n, std.hash.crc32(part), part)
+}
+
+test "a file goes on after the program is started again and an old one is never written over" {
+    provide { std.sys.Host, Kernel } {
+        let dir = std.r#test.TempDir.with_prefix("bridge")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let place = place_in(dir.path())?
+        let whole = sample(PIECE + 1000, 1)
+        let day = std.path.join(place.folder, today())
+        std.sys.Fs.make_dir_all(day)?
+        std.sys.write_text(std.path.join(day, "clip.mp4"), "mine")?
+        let shelf = std.sync.Mutex.new(Shelf.open(place)?)
+        let first = begun(shelf, place, wish_for("clip.mp4", whole.len(), "a"))
+        assert first.stage == "coming" && first.missing == [0, 2]
+        assert hand_in(place, shelf, first.id, whole.view_of(), 1) == .Kept
+        assert receive(place, shelf, first.id, 0, 7, whole.view_of()[0..PIECE]) == .Wrong
+        let _ = std.sync.Mutex.into_inner(move shelf)
+
+        let later = std.sync.Mutex.new(Shelf.open(place)?)
+        let again = begun(later, place, wish_for("clip.mp4", whole.len(), "a"))
+        assert again.id == first.id && again.missing == [0, 1]
+        assert hand_in(place, later, first.id, whole.view_of(), 0) == .Kept
+        assert settle(place, later)
+        let end = later.with { s => s.about(first.id, place) }
+        assert end.stage == "done" && end.name == "clip (2).mp4"
+        let _ = std.sync.Mutex.into_inner(move later)
+        assert std.sys.Fs.read(std.path.join(day, "clip (2).mp4"))? == whole
+        assert std.sys.Fs.read_text(std.path.join(day, "clip.mp4"))? == "mine"
+    }
+}
+
+test "a piece that changed on the disk is asked for again" {
+    provide { std.sys.Host, Kernel } {
+        let dir = std.r#test.TempDir.with_prefix("bridge")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let place = place_in(dir.path())?
+        let whole = sample(PIECE + 1000, 2)
+        let shelf = std.sync.Mutex.new(Shelf.open(place)?)
+        let r = begun(shelf, place, wish_for("a.jpg", whole.len(), "b"))
+        for n in 0..2 { assert hand_in(place, shelf, r.id, whole.view_of(), n) == .Kept }
+        let path = std.path.join(std.path.join(place.folder, today()), "a.jpg$UNFINISHED")
+        assert (try put(path, PIECE + 5, [1, 2, 3, 4])).is_ok()
+        assert settle(place, shelf)
+        assert (shelf.with { s => s.about(r.id, place) }).missing == [1, 2]
+        assert hand_in(place, shelf, r.id, whole.view_of(), 1) == .Kept
+        assert settle(place, shelf)
+        assert (shelf.with { s => s.about(r.id, place) }).stage == "done"
+        let _ = std.sync.Mutex.into_inner(move shelf)
+    }
+}
+
+test "a file that does not leave the margin free is not begun" {
+    provide { std.sys.Host, Kernel } {
+        let dir = std.r#test.TempDir.with_prefix("bridge")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let place = Place { keep: 1000000000000000, ..place_in(dir.path())? }
+        let shelf = Shelf.open(place)?
+        assert shelf.begin(place, wish_for("a.jpg", 10, "c"), "phone")?.stage == "full"
+        assert std.sys.Fs.list(place.folder)?.is_empty()
+    }
+}
+
+test "names cannot leave the folder or trouble Windows" {
+    for (given, kept) in [("../../etc/passwd", "passwd"), ("..\\..\\boot.ini", "boot.ini"), ("..", "archivo"), ("", "archivo"), (".bashrc", "bashrc"), ("a:b?.mp4", "a_b_.mp4"), ("con.jpg", "_con.jpg"), ("dos\nlíneas\t.mov", "doslíneas.mov"), ("Vídeo del río 1.MP4", "Vídeo del río 1.MP4")] { assert clean(given) == kept }
+    assert clean("${std.text.repeat("ñ", 300)}.mp4").len() <= 184
+    assert clean("${std.text.repeat("ñ", 300)}.mp4").ends_with("ñ.mp4")
+}
+
+priv fn asked(text: str, gate: Gate, place: Place) -> str needs { Kernel, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let phone = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    defer std.sys.Net.close_quiet(move phone)
+    std.sys.Net.send(phone, std.bytes.of_str(text).view_of())?
+    std.sys.Net.shutdown_write(phone)?
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let shelf = std.sync.Mutex.new(Shelf {})
+    converse(client, gate, place, shelf)
+    let _ = std.sync.Mutex.into_inner(move shelf)
+    let got = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(phone, mut got, 4096)?
+    (std.text.from_utf8_slice(got.view_of()) ?? "").split("\r\n")[0].clone()
+}
+
+test "only the page and uploads with the token are answered" {
+    provide { std.sys.Host, Kernel } {
+        let dir = std.r#test.TempDir.with_prefix("bridge")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let place = place_in(dir.path())?
+        std.sys.write_text(std.path.join(place.folder, "secret.jpg"), "secret")?
+        let gate = Gate { host: "here:1", way: "/$KEY/", page: [], script: [], program: [] }
+        for (line, extra, status) in [
+            ("GET /$KEY/", "", "200 OK"),
+            ("GET /", "", "404 Not Found"),
+            ("GET /0123456789abcdefghiX/", "", "404 Not Found"),
+            ("GET /$KEY", "", "404 Not Found"),
+            ("GET /$KEY/secret.jpg", "", "404 Not Found"),
+            ("GET /$KEY/../in/secret.jpg", "", "404 Not Found"),
+            ("GET /$KEY/%2e%2e/in/secret.jpg", "", "404 Not Found"),
+            ("GET /$KEY/begin", "", "404 Not Found"),
+            ("DELETE /$KEY/", "", "404 Not Found"),
+            ("PUT /$KEY/piece/../0", "X-Sum: 1\r\nContent-Length: 9000000\r\n", "404 Not Found"),
+            ("PUT /$KEY/piece/none/0", "X-Sum: 3904355907\r\nContent-Length: 1\r\n", "409 Conflict"),
+            ("GET /$KEY/", "Origin: http://elsewhere\r\n", "403 Forbidden"),
+        ] {
+            let body = if extra.contains("Length: 1\r") { "b" } else { "" }
+            assert asked("$line HTTP/1.1\r\nHost: here:1\r\n$extra\r\n$body", gate, place)? == "HTTP/1.1 $status"
+        }
+        assert asked("GET /$KEY/ HTTP/1.1\r\nHost: elsewhere\r\n\r\n", gate, place)? == "HTTP/1.1 403 Forbidden"
+    }
+}
