@@ -7,6 +7,13 @@ priv const SIDE: f64 = 1024.0
 priv const CELLS: u64 = 32768
 priv const FINER: u32 = 15
 priv const FILLED: u64 = 65536
+priv const ACROSS: u64 = 32
+priv const PATCHES: u64 = 64
+priv const PATCH: u32 = 6
+priv const NOOK: u32 = 3
+priv const SPARSE: f64 = 0.05
+priv const SPARSEST: f64 = 48.0
+priv const APART: f64 = 0.005
 
 @derive(Copy)
 pub struct Grid { pub low: model.V3, pub high: model.V3, priv from: model.V3, priv k: f64 }
@@ -85,13 +92,55 @@ pub fn Shard.of(h: PlyHead, g: Grid, bytes: [u8]) -> Shard {
     Shard { specks: move specks, starts: move starts }
 }
 
-pub fn heaps(all: Vec<Shard>) -> Vec<Heap> {
-    let out: Vec<Heap> = []
+pub struct Layout { pub heaps: Vec<Heap> = [], priv stray: Vec<bool> = [], priv few: u64 = 0 }
+
+pub fn Layout.of(all: Vec<Shard>) -> Layout {
+    let many: Vec<u64> = Vec.filled(CELLS, 0u64)
+    for s in all { for cell in 0..CELLS { many[cell] += (s.starts[cell + 1] - s.starts[cell]).to_u64() } }
+    let l = Layout {}
     let h = Heap { first: 0, last: 0, count: 0 }
+    let (count, used) = (0u64, 0u64)
     for cell in 0..CELLS {
-        for s in all { h.count += (s.starts[cell + 1] - s.starts[cell]).to_u64() }
+        h.count += many[cell]
         h.last = cell + 1
-        if h.count >= FILLED || h.last == CELLS && h.count > 0 { out.push(h); h = Heap { first: cell + 1, last: cell + 1, count: 0 } }
+        count += many[cell]
+        if many[cell] > 0 { used += 1 }
+        if h.count >= FILLED || h.last == CELLS && h.count > 0 { l.heaps.push(h); h = Heap { first: cell + 1, last: cell + 1, count: 0 } }
+    }
+    l.few = std.f64.min(count.to_f64() / std.num.max(used * PATCHES, 1).to_f64() * SPARSE, SPARSEST).to_u64()
+    l.stray = strays(many, count)
+    move l
+}
+
+priv fn packed(v: u64) -> u64 {
+    let x = v & 0x1249
+    x = (x | x >> 2) & 0x10C3
+    x = (x | x >> 4) & 0x100F
+    (x | x >> 8) & 31
+}
+
+priv fn strays(many: Vec<u64>, count: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(CELLS, false)
+    let seen: Vec<bool> = Vec.filled(CELLS, false)
+    let least = (count.to_f64() * APART).to_u64()
+    for cell in 0..CELLS {
+        if seen[cell] || many[cell] == 0 { continue }
+        seen[cell] = true
+        let island: Vec<u64> = [cell]
+        let (at, held) = (0u64, 0u64)
+        while at < island.len() {
+            let here = island[at]
+            at += 1
+            held += many[here]
+            let (x, y, z) = (packed(here), packed(here >> 1), packed(here >> 2))
+            for i in 0u64..27 {
+                let (u, v, w) = (x + i % 3, y + i / 3 % 3, z + i / 9)
+                if u == 0 || v == 0 || w == 0 || u > ACROSS || v > ACROSS || w > ACROSS { continue }
+                let next = spread(u - 1) | spread(v - 1) << 1 | spread(w - 1) << 2
+                if !seen[next] && many[next] > 0 { seen[next] = true; island.push(next) }
+            }
+        }
+        if held < least { for one in island { out[one] = true } }
     }
     move out
 }
@@ -114,25 +163,46 @@ priv fn in_order(move all: Vec<u64>) -> Vec<u64> {
     move keys
 }
 
-pub fn Heap.sorted(h: Heap, g: Grid, all: Vec<Shard>) -> Cloud {
+pub fn Heap.sorted(h: Heap, g: Grid, l: Layout, all: Vec<Shard>) -> Cloud {
     let specks: Vec<Speck> = Vec.with_capacity(h.count)
     for s in all { for i in s.starts[h.first].to_u64()..s.starts[h.last].to_u64() { specks.push(s.specks[i]) } }
     let keys = in_order([specks[i].key(g.k) << 32 | i for i in 0..specks.len()])
     let c = Cloud {}
     c.words.reserve((specks.len() + BLOCK_POINTS) * 2)
-    for key in keys {
-        let s = specks[key & 0xFFFFFFFF]
-        c.add(Dot { at: model.V3 { x: g.from.x + s.x.to_f64(), y: g.from.y + s.y.to_f64(), z: g.from.z + s.z.to_f64() }, color: s.color })
+    let (loose, across): (Vec<u64>, f64) = ([], 4.0 / g.k)
+    let from: u64 = 0
+    while from < keys.len() {
+        let patch = keys[from] >> 32 >> PATCH
+        let to = from + 1
+        while to < keys.len() && keys[to] >> 32 >> PATCH == patch { to += 1 }
+        let left = to - from < l.few || l.stray[keys[from] >> 32 >> FINER]
+        if left { for i in from..to { loose.push(keys[i]) } }
+        let wide = across / (to - from).to_f64().sqrt()
+        let at = if left { to } else { from }
+        while at < to {
+            let end = at + 1
+            while end < to && keys[end] >> 32 >> NOOK == keys[at] >> 32 >> NOOK { end += 1 }
+            let near = std.f64.min(wide, across * 0.5 / (end - at).to_f64().sqrt()).to_f32()
+            for i in at..end { c.add(Dot { wide: near, ..specks[keys[i] & 0xFFFFFFFF].dot(g) }) }
+            at = end
+        }
+        from = to
     }
     c.close()
+    let firm = c.blocks.len()
+    for key in loose { c.add(specks[key & 0xFFFFFFFF].dot(g)) }
+    c.close()
+    for i in firm..c.blocks.len() { c.blocks[i].loose = true }
     move c
 }
+
+priv fn Speck.dot(s: Speck, g: Grid) -> Dot { Dot { at: model.V3 { x: g.from.x + s.x.to_f64(), y: g.from.y + s.y.to_f64(), z: g.from.z + s.z.to_f64() }, color: s.color } }
 
 pub struct Sorter {
     pub head: PlyHead,
     pub grid: Grid,
     priv all: Vec<Shard> = [],
-    priv heaps: Vec<Heap> = [],
+    priv layout: Layout = Layout {},
     priv at: u64 = 0,
     priv sorted: u64 = 0,
 }
@@ -152,10 +222,10 @@ pub fn Sorter.work(mut s: Sorter, bytes: [u8]) -> Option<Cloud> {
         let end = std.num.min(s.at + SHARD, s.head.count)
         s.all.push(Shard.of(s.head, s.grid, bytes[s.head.start + s.at * s.head.stride..s.head.start + end * s.head.stride]))
         s.at = end
-        if end == s.head.count { s.heaps = heaps(s.all) }
+        if end == s.head.count { s.layout = Layout.of(s.all) }
         return .Some(Cloud {})
     }
-    if s.sorted == s.heaps.len() { return .None }
+    if s.sorted == s.layout.heaps.len() { return .None }
     s.sorted += 1
-    .Some(s.heaps[s.sorted - 1].sorted(s.grid, s.all))
+    .Some(s.layout.heaps[s.sorted - 1].sorted(s.grid, s.layout, s.all))
 }

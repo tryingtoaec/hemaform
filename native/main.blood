@@ -18,6 +18,8 @@ struct Desk {
     save_at: u64 = 0,
     seek_ground: bool = false,
     helped: bool = false,
+    view: str = "",
+    view_at: u64 = 0,
 }
 
 fn stamp(text: str) -> str { "${std.hash.wyhash(std.bytes.of_str(text).view_of(), 0)}" }
@@ -85,6 +87,7 @@ priv fn Desk.wait(d: Desk, now: u64) -> u64 {
     if d.seat.moving() { return if d.shown { 0 } else { HIDDEN } }
     let until = d.looked + app.FOLLOW * MILLI
     if d.save_at != 0 { until = std.num.min(until, d.save_at) }
+    if d.view_at != 0 { until = std.num.min(until, d.view_at) }
     if d.seat.scene.next_deadline_ns() is .Some(due) { until = std.num.min(until, due) }
     if until > now { (until - now) / MILLI + 1 } else { 0 }
 }
@@ -137,7 +140,7 @@ fn Desk.turn(mut d: Desk) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     let fresh = d.stale
     d.stale = false
     for i in 0..count {
-        if events[i].kind == ui.engine.EV_QUIT { d.save(); return false }
+        if events[i].kind == ui.engine.EV_QUIT { d.save(); d.keep_view(); return false }
         if d.hear(events[i]) { fresh = true }
     }
     let now = ui.WindowHost.now_ns()
@@ -150,6 +153,8 @@ fn Desk.turn(mut d: Desk) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     if d.fetch() { fresh = true }
     if d.hear_takes() { fresh = true }
     if d.hand_out() { fresh = true }
+    if d.view_at == 0 { if fresh && d.seat.s.scans.view.written() != d.view { d.view_at = now + SETTLE * MILLI } }
+    else if now >= d.view_at { d.keep_view() }
     if d.seat.s.clip != "" { let _ = d.seat.shell.clipboard_write(std.mem.take(mut d.seat.s.clip)) }
     if d.path == "" || !d.seat.s.unsaved() { d.save_at = 0 }
     else if d.save_at == 0 { d.save_at = now + SETTLE * MILLI }
@@ -163,6 +168,7 @@ priv const HOW_TO: str = """
 hemaform                                 opens a list of the last projects
 hemaform FILE                            opens a building in a window and follows its file
 hemaform CLOUD.ply                       opens a cloud of points, in a building of the same name
+hemaform ONE.ply TWO.ply ...             opens several clouds of one folder together, in takes.hema
 hemaform FILE --picture OUT [WIDE TALL]  draws it to a PNG without a window
 
 hemaform FILE --pace [WIDE TALL]         turns once around it without a window and says how long a frame takes
@@ -170,12 +176,13 @@ hemaform RUN                             shows how hema poses, metres and cloud 
 hemaform RUN --film OUT.mp4 [WIDE TALL] [SECONDSs] [--from SECOND]
                                          films how they went, riding the video from that second of it
 
-The first two can end with
+Any but the last two can end with
 --sun 2026-06-21T08:00                   puts the sun there, and a day alone counts its hours of sun
 --keys 3o@420,300                        presses those keys first; @420,300 clicks there
+--view "colour height, dark yes"         sets how clouds look, in the words of ~/.local/share/hemaform/view
 """
 
-struct Order { path: str, cloud: str = "", sun: str = "", keys: str = "", picture: str = "", pace: bool = false, wide: f32 = 1490.0, tall: f32 = 900.0 }
+struct Order { path: str, clouds: Vec<str> = [], view: str = "", sun: str = "", keys: str = "", picture: str = "", pace: bool = false, wide: f32 = 1490.0, tall: f32 = 900.0 }
 
 priv fn side(text: str) -> Option<f32> {
     let size = std.num.parse_u64(text) ?? return .None
@@ -183,15 +190,19 @@ priv fn side(text: str) -> Option<f32> {
 }
 
 priv fn ordered(args: [str]) -> Option<Order> {
-    if args.len > 2 && (args[args.len - 2] == "--sun" || args[args.len - 2] == "--keys") {
+    if args.len > 2 && (args[args.len - 2] == "--sun" || args[args.len - 2] == "--keys" || args[args.len - 2] == "--view") {
         let order = ordered(args[0..args.len - 2]) ?? return .None
-        if args[args.len - 2] == "--sun" { order.sun = args[args.len - 1].clone() } else { order.keys = args[args.len - 1].clone() }
+        let last = args[args.len - 1].clone()
+        match args[args.len - 2] { "--sun" => order.sun = move last, "--keys" => order.keys = move last, _ => order.view = move last }
         return .Some(move order)
     }
     if args.len == 0 { return .Some(Order { path: "" }) }
     if args[0].starts_with("--") && args[0] != "--home" { return .None }
     let order = Order { path: if args[0] == "--home" { "" } else { args[0].clone() } }
-    if args[0].ends_with(".ply") { order = Order { path: beside_cloud(args[0]), cloud: args[0].clone() } }
+    let many: u64 = 0
+    while many < args.len && args[many].ends_with(".ply") { many += 1 }
+    if many > 0 { order = clouds_order(args[0..many]) ?? return .None }
+    let args = if many > 1 { args[many - 1..args.len] } else { args }
     if args.len == 1 { return .Some(move order) }
     if args[1] == "--pace" && (args.len == 2 || args.len == 4) {
         order.pace = true
@@ -211,16 +222,31 @@ priv fn ordered(args: [str]) -> Option<Order> {
     .Some(move order)
 }
 
-fn beside_cloud(path: str) -> str { "${path[0..path.len() - 4]}.hema" }
+fn clouds_order(files: [str]) -> Option<Order> {
+    let folder = std.path.parent(files[0]) ?? ""
+    for file in files { if (std.path.parent(file) ?? "") != folder { return .None } }
+    .Some(Order { path: if files.len == 1 { beside_cloud(files[0]) } else { std.path.join(folder, "takes.hema") }, clouds: [file.clone() for file in files] })
+}
 
-priv fn around_cloud(path: str) -> str { "cloud field = \"${name_of(path)}\"\n\n${model.Doc.new(model.LIBRARY).save()}" }
+priv fn beside_cloud(path: str) -> str { "${path[0..path.len() - 4]}.hema" }
+
+priv fn around_clouds(files: Vec<str>) -> str {
+    let lines = if files.len() == 1 { "cloud field = \"${name_of(files[0])}\"\n" } else { app.cloud_lines([name_of(file) for file in files], []) }
+    "$lines\n${model.Doc.new(model.LIBRARY).save()}"
+}
+
+priv fn with_clouds(text: str, files: Vec<str>) -> str {
+    let code = try model.Code.read(text)
+    if code is .Ok(known) { "${app.cloud_lines([name_of(file) for file in files], known.clouds)}$text" } else { text.clone() }
+}
 
 fn read(order: Order) -> (str, model.Doc) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, model.Fault } {
     if order.path == "" { return ("", model.Doc.new(model.LIBRARY)) }
-    if order.picture == "" && !std.sys.Fs.exists(order.path)? {
-        std.sys.write_text(order.path, if order.cloud == "" { model.Doc.new(model.LIBRARY).save() } else { around_cloud(order.cloud) })?
-    }
-    let text = if order.cloud != "" && !std.sys.Fs.exists(order.path)? { around_cloud(order.cloud) } else { std.sys.Fs.read_text(order.path)? }
+    let there = std.sys.Fs.exists(order.path)?
+    let text = if there { std.sys.Fs.read_text(order.path)? } else if order.clouds.is_empty() { if order.picture != "" { std.sys.Fs.read_text(order.path)? } else { model.Doc.new(model.LIBRARY).save() } } else { around_clouds(order.clouds) }
+    let whole = if there && order.clouds.len() > 1 { with_clouds(text, order.clouds) } else { text.clone() }
+    if order.picture == "" && (!there || whole != text) { std.sys.write_text(order.path, whole)? }
+    text = move whole
     if order.picture != "" { return (text, model.Doc.load(text)?) }
     let doc = model.Doc.load(text) catch { model.Fault { .. } => model.Doc.new(model.LIBRARY) }
     (move text, move doc)
@@ -268,7 +294,7 @@ priv fn Desk.settle(mut d: Desk) needs { std.sys.Fs, std.sys.Process, ui.WindowH
     d.frame()
 }
 
-priv fn Desk.press_all(mut d: Desk, keys: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, Under } {
+priv fn Desk.press_all(mut d: Desk, keys: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, Under, Takes } {
     let parts = keys.split("@")
     for i in 0..parts.len() {
         let rest = parts[i].clone()
@@ -341,6 +367,10 @@ priv fn seated(order: Order, text: str, move doc: model.Doc, move shell: ui.Wind
     let name = name_of(order.path)
     let d = Desk { seat: app.Seat.open(move doc, order.wide, order.tall, move shell), stage: std.hot.box_new<Stage>(Stage {}), path: order.path.clone() }
     if order.path != "" { d.seat.s.heard(stamp(text), name, text) }
+    let kept = if order.picture == "" { kept_view() } else { "" }
+    d.seat.s.scans.view.hear(kept)
+    d.seat.s.scans.view.hear(order.view)
+    d.view = d.seat.s.scans.view.written()
     if order.sun != "" && !d.seat.s.sun_at(order.sun) { std.sys.Stdio.eprintln("--sun takes a day like 2026-06-21 or an hour like 2026-06-21T08:00, and a file with a place"); return 2 }
     if order.picture == "" {
         d.settle_in()
@@ -352,6 +382,7 @@ priv fn seated(order: Order, text: str, move doc: model.Doc, move shell: ui.Wind
     d.settle()
     d.press_all(order.keys)
     let _ = d.grant()
+    d.seat.s.look_from(order.view)
     d.settle()
     if order.pace { print_pace(mut d); return 0 }
     if !d.shown || !d.seat.shell.screenshot(order.picture) { std.sys.Stdio.eprintln("cannot draw ${order.picture}"); return 1 }
