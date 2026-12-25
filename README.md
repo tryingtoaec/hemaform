@@ -550,7 +550,7 @@ In `MAP`, each take keeps its own folder with its date and a `model` in the coor
 
 ```sh
 blood test model
-blood test --engine vm app
+native/build.sh test
 blood test take
 blood build web --release --opt z --target wasm32-unknown-unknown --emit cdylib -o dist/hemaform.wasm
 blood build cli.main --release -o dist/hema
@@ -561,4 +561,4 @@ camera/build.sh
 
 Serve `web/page/index.html`, `web/page/boot.js` and the module as raw deflate, named `hemaform.wasm.deflate`.
 
-`native/build.sh` makes `dist/hemaform`. It builds its own copy of the `ui` toolkit with `native/ui.patch`, which adds the right and middle buttons, sideways scrolling and drawing under the interface. It needs the headers of Wayland, xcb, xkbcommon, HarfBuzz, FreeType and Fontconfig, and `$WGPU` naming the `wgpu-linux-x86_64-release.zip` of wgpu-native 29.0.1.1.
+`native/build.sh` makes `dist/hemaform`. It builds its own copy of the `ui` toolkit with `native/ui.patch`, which adds the right and middle buttons, sideways scrolling and drawing under the interface. It needs the headers of Wayland, xcb, xkbcommon, HarfBuzz, FreeType and Fontconfig, and `$WGPU` naming the `wgpu-linux-x86_64-release.zip` of wgpu-native 29.0.1.1. `native/build.sh test` runs the tests of `app` over that same copy.

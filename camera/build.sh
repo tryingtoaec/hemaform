@@ -13,13 +13,13 @@ name=hemaform-camera
 apk=$out/$name.apk
 
 cd "$root"
-[ -d .blood/pkgs ] || "$blood" pkg fetch
 mkdir -p "$lane" "$out"
 if ! cat package.lock camera/ui.patch | cmp -s - "$lane/stamp"; then
     rm -rf "$lane/pkg" "$lane/stamp"
-    sed -n 's/^ *hash: "blake3:\(.*\)"/\1/p; s/^ *path: "\(.*\)"/\1/p' package.lock | while read -r hash && read -r path; do
+    "$blood" pkg fetch
+    sed -n 's/^ *name: "\(.*\)"/\1/p; s/^ *path: "\(.*\)"/\1/p' package.lock | while read -r name && read -r path; do
         mkdir -p "$lane/$path"
-        cp -r ".blood/pkgs/$hash/." "$lane/$path/"
+        cp -r "$("$blood" pkg info "$name" --json | sed 's/.*"cache_path":"\([^"]*\)".*/\1/')/." "$lane/$path/"
         chmod -R u+w "$lane/$path"
     done
     find "$lane/pkg" -name '*_tests.blood' -exec truncate -s 0 {} +
@@ -51,7 +51,7 @@ rm -rf "$lane/take" "$lane/camera"
 cp -r take camera "$lane/"
 sed -i 's/, source: .Blood//; s/, allow_callbacks: \[[^]]*\]//' "$lane/camera/package.blood"
 [ -z "${TEST:-}" ] || sed -i "s/TEST_BUILD: bool = false/TEST_BUILD: bool = true/" "$lane/camera/orders.blood"
-echo 'Workspace { members: ["take", "camera", "pkg/**"], toolchain: "0.0.20" }' > "$lane/workspace.blood"
+echo 'Workspace { members: ["take", "camera", "pkg/**"], toolchain: "0.0.23" }' > "$lane/workspace.blood"
 cd "$lane"
 "$blood" pkg lock --offline
 "$blood" build camera --release --target aarch64-unknown-linux-android28 --emit cdylib -o "$lane/libhemaform_camera.so"
