@@ -381,7 +381,7 @@ A take is a folder called `DATE-TIME-zonaN-tomaN`, with 0 for no zone; on the PC
 
 ### Testing it on a phone
 
-`TEST=1 camera/build.sh` makes `hemaform-camera-test.apk`, which also obeys a word written in `order.txt` in the folder of the app: `record`, `stop`, `zone`, `map`, `probe`, `camera`, `takes`, `address`, `buzz`, `now`, `pc ADDRESS`, `forget`. The build fails if that is found in the APK that is not for tests, and if `camera/ui.patch`, which lets the picture show under the interface, no longer applies.
+`TEST=1 camera/build.sh` makes `hemaform-camera-test.apk`, which also obeys a word written in `order.txt` in the folder of the app: `record`, `stop`, `zone`, `map TAKE`, `probe` (writes the picture the camera gives), `demo` (puts on the map the walk in the folder `demo`), `camera`, `takes`, `address`, `buzz`, `now`, `pc ADDRESS`, `forget`. The build fails if that is found in the APK that is not for tests, and if `camera/ui.patch`, which lets the picture show under the interface, no longer applies.
 
 ## A dense cloud from a video
 
