@@ -6,10 +6,12 @@ priv const CODES: [u64; 24] = [
     0x3236ddc16, 0x884e527d6, 0x5771a8c7e, 0xf52925b81, 0x2e59cc1a1, 0x7fa58ab31, 0xeb43384f9, 0x3913d5345,
 ]
 priv const REACH: u64 = 7
+priv const FULL_WINDOW: u32 = 15
 priv const LEAST_BOX: u64 = 9
 priv const LEAST_SIDE: f64 = 7.0
 priv const NOBODY: u32 = 4294967295
 priv const MISSED_BITS: u32 = 2
+priv const ROUGHLY_MISSED: u32 = 9
 priv const WHITE_IN_BORDER: u64 = 2
 priv const BLACK_IN_MARGIN: u64 = 3
 
@@ -24,8 +26,9 @@ priv struct Blob { left: u32, right: u32, top: u32, foot: u32, runs: u32, dark: 
 
 struct Finder {
     linear: [f64; 256],
-    columns: Vec<u32> = [],
-    sums: Vec<u32> = [],
+    columns: Vec<i16> = [],
+    sums: Vec<i16> = [],
+    marks: Vec<u64> = [],
     runs: Vec<Run> = [],
     parents: Vec<u32> = [],
     labels: Vec<u32> = [],
@@ -86,49 +89,97 @@ priv fn top_of(mut parents: Vec<u32>, at: u32) -> u32 {
     i.to_u32()
 }
 
+priv fn slide(mut columns: Vec<i16>, line: [u8], leaves: bool) {
+    let x: u64 = 0
+    while x + 16 <= line.len {
+        let more = std.simd.i16x16.widen_u8(std.simd.u8x16.load(line, x))
+        let held = std.simd.i16x16.load_slice(columns, x)
+        std.simd.i16x16.store_slice(if leaves { held.wrapping_sub(more) } else { held.wrapping_add(more) }, mut columns, x)
+        x += 16
+    }
+    while x < line.len {
+        columns[x] += if leaves { -line[x].to_i16() } else { line[x].to_i16() }
+        x += 1
+    }
+}
+
+priv fn Finder.is_dark(f: Finder, line: [u8], x: u64, rows: u32) -> bool {
+    let low = x - std.num.min(x, REACH)
+    let high = std.num.min(x + REACH + 1, line.len)
+    let light = (f.sums[high].wrapping_sub(f.sums[low]).to_i32() & 65535).to_u32()
+    10 * (line[x].to_u32() + 2) * (high - low).to_u32() * rows < 9 * light
+}
+
+@inline(always)
+priv fn times_250(x: simd<i16, 16>) -> simd<i16, 16> {
+    let thrice = x.wrapping_add(x).wrapping_add(x)
+    let sum = x
+    for _ in 0..7 { sum = sum.wrapping_add(sum) }
+    let half = sum.wrapping_sub(thrice)
+    half.wrapping_add(half)
+}
+
+priv fn Finder.mark(mut f: Finder, line: [u8], rows: u32) {
+    for i in 0..f.marks.len() { f.marks[i] = 0 }
+    let x: u64 = 0
+    while x < line.len {
+        if x < 16 || x + 16 + REACH > line.len || rows != FULL_WINDOW {
+            if f.is_dark(line, x, rows) { f.marks[x / 64] = f.marks[x / 64] | 1u64 << (x % 64).to_u32() }
+            x += 1
+            continue
+        }
+        let own = times_250(std.simd.i16x16.widen_u8(std.simd.u8x16.load(line, x)).wrapping_add(std.simd.i16x16.splat(2)))
+        let light = std.simd.i16x16.load_slice(f.sums, x + REACH + 1).wrapping_sub(std.simd.i16x16.load_slice(f.sums, x - REACH))
+        let from = std.simd.i16x16.splat(-32768)
+        let dark = std.simd.boolx16.bitmask(own.wrapping_add(from) < light.wrapping_add(from))
+        f.marks[x / 64] = f.marks[x / 64] | dark.to_u64() << (x % 64).to_u32()
+        x += 16
+    }
+}
+
+priv fn Finder.gather_runs(mut f: Finder, y: u32, wide: u64) {
+    let open = wide
+    let last: u64 = 0
+    for i in 0..f.marks.len() {
+        let word = f.marks[i]
+        let edges = word ^ (word << 1 | last)
+        last = word >> 63
+        while edges != 0 {
+            let x = i * 64 + edges.trailing_zeros()
+            if open == wide { open = x } else {
+                f.runs.push(Run { y, from: open.to_u32(), upto: x.to_u32() })
+                open = wide
+            }
+            edges = edges & (edges - 1)
+        }
+    }
+    if open != wide { f.runs.push(Run { y, from: open.to_u32(), upto: wide.to_u32() }) }
+}
+
 priv fn Finder.threshold(mut f: Finder, luma: [u8], wide: u64, tall: u64) {
     f.columns.clear()
     f.sums.clear()
+    f.marks.clear()
     f.runs.clear()
     f.parents.clear()
     for _ in 0..wide { f.columns.push(0) }
     for _ in 0..wide + 1 { f.sums.push(0) }
-    for y in 0..std.num.min(REACH, tall) {
-        let line = luma[y * wide..(y + 1) * wide]
-        for x in 0..wide { f.columns[x] += line[x].to_u32() }
-    }
+    for _ in 0..(wide + 63) / 64 { f.marks.push(0) }
+    for y in 0..std.num.min(REACH, tall) { slide(mut f.columns, luma[y * wide..(y + 1) * wide], false) }
     let before: u64 = 0
     let before_end: u64 = 0
     for y in 0..tall {
-        if y + REACH < tall {
-            let line = luma[(y + REACH) * wide..(y + REACH + 1) * wide]
-            for x in 0..wide { f.columns[x] += line[x].to_u32() }
-        }
-        if y > REACH {
-            let line = luma[(y - REACH - 1) * wide..(y - REACH) * wide]
-            for x in 0..wide { f.columns[x] -= line[x].to_u32() }
-        }
+        if y + REACH < tall { slide(mut f.columns, luma[(y + REACH) * wide..(y + REACH + 1) * wide], false) }
+        if y > REACH { slide(mut f.columns, luma[(y - REACH - 1) * wide..(y - REACH) * wide], true) }
         let rows = (std.num.min(y + REACH, tall - 1) - (y - std.num.min(y, REACH)) + 1).to_u32()
-        let total: u32 = 0
+        let total: i16 = 0
         for x in 0..wide {
-            total += f.columns[x]
+            total = total.wrapping_add(f.columns[x])
             f.sums[x + 1] = total
         }
-        let line = luma[y * wide..(y + 1) * wide]
         let first = f.runs.len()
-        let open = wide
-        for x in 0..wide {
-            let low = x - std.num.min(x, REACH)
-            let high = std.num.min(x + REACH + 1, wide)
-            let dark = 10 * (line[x].to_u32() + 2) * (high - low).to_u32() * rows < 9 * (f.sums[high] - f.sums[low])
-            if dark {
-                if open == wide { open = x }
-            } else if open != wide {
-                f.runs.push(Run { y: y.to_u32(), from: open.to_u32(), upto: x.to_u32() })
-                open = wide
-            }
-        }
-        if open != wide { f.runs.push(Run { y: y.to_u32(), from: open.to_u32(), upto: wide.to_u32() }) }
+        f.mark(luma[y * wide..(y + 1) * wide], rows)
+        f.gather_runs(y.to_u32(), wide)
         let above = before
         for i in first..f.runs.len() {
             let run = f.runs[i]
@@ -449,6 +500,45 @@ priv fn Shade.add(mut s: Shade, x: f64, y: f64, value: f64) {
 
 priv fn Shade.at(s: Shade, x: f64, y: f64) -> f64 { s.base / s.n + x * s.across / s.xx + y * s.down / s.yy }
 
+priv fn nearest_code(grid: [bool; 36]) -> (u64, u64, u32) {
+    let best = (0u64, 0u64, 36u32)
+    for turn in 0..4u64 {
+        let code: u64 = 0
+        for r in 0..6u64 {
+            for c in 0..6u64 {
+                let at = match turn {
+                    0 => r * 6 + c,
+                    1 => c * 6 + 5 - r,
+                    2 => (5 - r) * 6 + 5 - c,
+                    _ => (5 - c) * 6 + r,
+                }
+                code = code << 1 | if grid[at] { 1u64 } else { 0u64 }
+            }
+        }
+        for i in 0..CODES.len {
+            let missed = (code ^ CODES[i]).popcount().to_u32()
+            if missed < best.2 { best = (i + 1, turn, missed) }
+        }
+    }
+    best
+}
+
+priv fn Finder.may_be(f: Finder, luma: [u8], size: Raster, q: [model.V2; 4]) -> bool {
+    let w = warp_to(q)
+    let (white, black) = (0.0f64, 0.0f64)
+    for k in 0..9u64 {
+        let (far, near) = (k.to_f64() / 8.0 - 0.0625, k.to_f64() / 8.0 + 0.0625)
+        for (u, v) in [(far, -0.0625f64), (1.0625f64, far), (1.0 - far, 1.0625f64), (-0.0625f64, 1.0 - far)] { white += f.light(luma, size, w.at(u, v)) / 36.0 }
+        if k > 6 { continue }
+        for (u, v) in [(near, 0.0625f64), (0.9375f64, near), (1.0 - near, 0.9375f64), (0.0625f64, 1.0 - near)] { black += f.light(luma, size, w.at(u, v)) / 28.0 }
+    }
+    if white < 1.2 * black { return false }
+    let middle = 0.5 * (white + black)
+    let grid: [bool; 36] = [false; 36]
+    for r in 0..6u64 { for c in 0..6u64 { grid[r * 6 + c] = f.light(luma, size, w.at((c.to_f64() + 1.5) / 8.0, (r.to_f64() + 1.5) / 8.0)) > middle } }
+    nearest_code(grid).2 <= ROUGHLY_MISSED
+}
+
 priv fn Finder.read(f: Finder, luma: [u8], size: Raster, lens: Optics, q: [model.V2; 4]) -> Option<(u64, u64)> {
     let w = warp_to([lens.straight(q[0]), lens.straight(q[1]), lens.straight(q[2]), lens.straight(q[3])])
     let cells: [f64; 100] = [0.0; 100]
@@ -495,24 +585,8 @@ priv fn Finder.read(f: Finder, luma: [u8], size: Raster, lens: Optics, q: [model
         }
     }
     if pale > WHITE_IN_BORDER || stained > BLACK_IN_MARGIN || sure < 0.2 { return .None }
-    for turn in 0..4u64 {
-        let code: u64 = 0
-        for r in 0..6u64 {
-            for c in 0..6u64 {
-                let at = match turn {
-                    0 => r * 6 + c,
-                    1 => c * 6 + 5 - r,
-                    2 => (5 - r) * 6 + 5 - c,
-                    _ => (5 - c) * 6 + r,
-                }
-                code = code << 1 | if grid[at] { 1u64 } else { 0u64 }
-            }
-        }
-        for i in 0..CODES.len {
-            if (code ^ CODES[i]).popcount() <= MISSED_BITS { return .Some((i + 1, turn)) }
-        }
-    }
-    .None
+    let (sheet, turn, missed) = nearest_code(grid)
+    if missed <= MISSED_BITS { .Some((sheet, turn)) } else { .None }
 }
 
 priv fn Finder.sweep(mut f: Finder, image: [u8], shrink: u64, luma: [u8], lens: Optics, mut found: Vec<Sighting>) {
@@ -529,7 +603,7 @@ priv fn Finder.sweep(mut f: Finder, image: [u8], shrink: u64, luma: [u8], lens: 
         let .Some(small) = f.quad() else { continue }
         let k = shrink.to_f64()
         let rough = [small[0].times(k), small[1].times(k), small[2].times(k), small[3].times(k)]
-        if !f.promising(luma, size, rough) { continue }
+        if !f.promising(luma, size, rough) || !f.may_be(luma, size, rough) { continue }
         let .Some(fine) = f.refine(luma, size, lens, rough) else { continue }
         let .Some((sheet, turn)) = f.read(luma, size, lens, fine) else { continue }
         let seen = Sighting { sheet, at: [fine[turn], fine[(turn + 1) % 4], fine[(turn + 2) % 4], fine[(turn + 3) % 4]] }

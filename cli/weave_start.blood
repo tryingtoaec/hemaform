@@ -1,7 +1,6 @@
 namespace cli
 
-fn unrolled(b: Beam, rate: model.V3, slope: f64) -> Beam {
-    let late = b.v * slope
+fn unrolled(b: Beam, rate: model.V3, late: f64) -> Beam {
     let p = rotate(spin_of(rate.times(late)), v3(b.u, b.v, 1.0))
     Beam { shot: b.shot, u: p.x / p.z, v: p.y / p.z, late }
 }
@@ -86,7 +85,7 @@ priv fn Weave.spin_bias(w: Weave) -> model.V3 {
     rotate(inverse, g)
 }
 
-priv fn solved_dense(mut a: Vec<f64>, mut b: Vec<f64>) -> bool {
+fn solved_dense(mut a: Vec<f64>, mut b: Vec<f64>) -> bool {
     let n = b.len()
     for i in 0..n {
         for j in 0..=i {
@@ -201,13 +200,18 @@ fn Weave.measured_by_sheets(w: Weave) -> Option<f64> {
     .Some(ratios[ratios.len() / 2])
 }
 
+priv fn Weave.lying(w: Weave, glimpse: u64) -> Tile {
+    let s = w.shots[w.glimpses[glimpse].shot.to_u64()]
+    let p = sheet_seen_as(w.glimpses[glimpse].at)
+    Tile { turn: product(flipped(s.turn), p.turn), centre: s.centre.along(unrotate(s.turn, p.centre), 1.0) }
+}
+
 fn Weave.lay(mut w: Weave) {
     for t in 0..w.tiles.len() {
         let here = w.visit(t)
-        let best = here[here.len() / 2]
-        let s = w.shots[w.glimpses[best].shot.to_u64()]
-        let p = sheet_seen_as(w.glimpses[best].at)
-        w.tiles[t] = Tile { turn: product(flipped(s.turn), p.turn), centre: s.centre.along(unrotate(s.turn, p.centre), 1.0) }
+        if here.is_empty() { continue }
+        w.tiles[t] = w.lying(here[here.len() / 2])
+        if w.fitted(t) is .Some((tile, _, _, _)) { w.tiles[t] = tile }
     }
 }
 
@@ -232,10 +236,13 @@ priv fn Weave.orient(mut w: Weave) {
     w.compass = Compass { yaw, shift: b.along(v3(c * a.x - s * a.y, s * a.x + c * a.y, a.z), -1.0) }
 }
 
-fn Weave.solve(mut w: Weave) -> f64 {
+fn Weave.solve(mut w: Weave) -> f64 needs { std.tasks.Tasks } {
     let none = v3(0.0, 0.0, 0.0)
     w.flows = [none for _ in 0..w.shots.len()]
     w.first = [w.shots[0]]
+    let opens = w.open
+    w.open = false
+    w.refract()
     if w.sensed() {
         if !w.stand() { return -1.0 }
     } else if w.measured_by_sheets() is .Some(scale) { w.carried(UPRIGHT, scale) }
@@ -245,10 +252,103 @@ fn Weave.solve(mut w: Weave) -> f64 {
     w.raise()
     let _ = w.sift(6.0)
     for round in 0..5u64 {
+        w.open = opens && round > 0
         w.reflow()
-        let _ = w.settle(if round < 2 { 10 } else { 40 })
+        let _ = w.settle(if round < 2 { 10 } else { 40 }, if round < 4 { 0.00003 } else { 0.000002 })
         let _ = w.sift(4.0)
     }
     w.reflow()
     1.0 / w.grain
+}
+
+fn Weave.side_of(w: Weave, tile: u64) -> Option<(f64, f64, u64)> {
+    let .Some((_, side, miss, views)) = w.fitted(tile) else { return .None }
+    .Some((side, miss, views))
+}
+
+fn Weave.passes(w: Weave, tile: u64) -> Vec<(u64, u64, f64)> {
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..w.glimpses.len() {
+        if w.glimpses[i].tile.to_u64() != tile { continue }
+        let fresh = groups.is_empty() || w.glimpses[i].shot > w.glimpses[groups[groups.len() - 1][groups[groups.len() - 1].len() - 1]].shot + 20
+        if fresh { groups.push([]) }
+        groups[groups.len() - 1].push(i)
+    }
+    let out: Vec<(u64, u64, f64)> = []
+    if groups.len() < 2 { return out }
+    let .Some((t, side, _, _)) = w.fitted(tile) else { return out }
+    for g in groups {
+        let gaps: Vec<f64> = []
+        for i in g {
+            let c = w.glimpses[i]
+            let (dx, dy) = (0.0f64, 0.0f64)
+            for k in 0..4u64 {
+                let x = t.centre.along(rotate(t.turn, corner_of(k).times(side / (2.0 * HALF_SHEET))), 1.0)
+                let p = w.seen(Beam { shot: c.shot, u: 0.0, v: 0.0, late: c.at[k * 3 + 2] }, x)
+                dx += 0.25 * (p.x - c.at[k * 3] * p.z)
+                dy += 0.25 * (p.y - c.at[k * 3 + 1] * p.z)
+            }
+            gaps.push(dx.hypot(dy))
+        }
+        gaps.sort_unstable()
+        out.push((w.glimpses[g[0]].shot.to_u64(), g.len(), gaps[gaps.len() / 2]))
+    }
+    out
+}
+
+priv fn Weave.fitted(w: Weave, tile: u64) -> Option<(Tile, f64, f64, u64)> { w.fitted_in([i for i in 0..w.glimpses.len() if w.glimpses[i].tile.to_u64() == tile]) }
+
+priv fn Weave.fitted_in(w: Weave, mine: Vec<u64>) -> Option<(Tile, f64, f64, u64)> {
+    if mine.is_empty() { return .None }
+    let best: Option<(Tile, f64, f64, u64)> = .None
+    let tries = std.num.min(mine.len(), 12)
+    for k in 0..tries {
+        let .Some(found) = w.fitted_from(mine, w.lying(mine[k * mine.len() / tries])) else { continue }
+        let better = if best is .Some(b) { found.2 < b.2 } else { true }
+        if better && found.1 > 0.0 { best = .Some(found) }
+    }
+    best
+}
+
+priv fn Weave.fitted_from(w: Weave, mine: Vec<u64>, start: Tile) -> Option<(Tile, f64, f64, u64)> {
+    let t = start
+    let views = mine.len()
+    let grown_by: f64 = 1.0
+    let sum: f64 = 0.0
+    for turn in 0..30u64 {
+        let a: Vec<f64> = Vec.filled(49, 0.0f64)
+        let b: Vec<f64> = Vec.filled(7, 0.0f64)
+        sum = 0.0
+        for i in mine {
+            let g = w.glimpses[i]
+            for k in 0..4u64 {
+                let local = corner_of(k).times(grown_by)
+                let q = w.reach(Beam { shot: g.shot, u: g.at[k * 3], v: g.at[k * 3 + 1], late: g.at[k * 3 + 2] }, t.centre.along(rotate(t.turn, local), 1.0), w.tile_grain)
+                if !q.good { continue }
+                let spun = product(t.turn, crossing_by(local))
+                let out = rotate(t.turn, corner_of(k))
+                for row in 0..2u64 {
+                    let d = v3(q.b[row * 3], q.b[row * 3 + 1], q.b[row * 3 + 2])
+                    let e = if row == 0 { q.ex } else { q.ey }
+                    let j = [0.0f64; 7]
+                    for c in 0..3u64 { j[c] = -(d.x * spun[c] + d.y * spun[3 + c] + d.z * spun[6 + c]) }
+                    j[3] = d.x
+                    j[4] = d.y
+                    j[5] = d.z
+                    j[6] = d.dot(out)
+                    sum += q.weight * e * e
+                    for m in 0..7u64 {
+                        b[m] -= q.weight * j[m] * e
+                        for n in 0..7u64 { a[m * 7 + n] += q.weight * j[m] * j[n] }
+                    }
+                }
+            }
+        }
+        for m in 0..7u64 { a[m * 8] *= 1.0001 }
+        if !solved_dense(mut a, mut b) { return .None }
+        t = Tile { turn: squared_up(product(t.turn, spin_of(v3(b[0], b[1], b[2])))), centre: t.centre.along(v3(b[3], b[4], b[5]), 1.0) }
+        grown_by += std.f64.clamp(b[6], -0.2, 0.2)
+        if b[6].abs() < 0.0000001 { break }
+    }
+    .Some((t, 2.0 * HALF_SHEET * grown_by, (sum / (views * 8).to_f64()).sqrt(), views))
 }
