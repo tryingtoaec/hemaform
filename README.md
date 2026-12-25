@@ -306,6 +306,16 @@ With `HEMA_AGENT` set to the command of an agent, both show a row to ask it for 
 
 `STATE/token` holds the word in the address, 16 letters or more. Nothing can be listed or read back, and nothing more is taken when less than `KEEP_GB` would be left on the disk. `HEMA_PAGES` is the folder that `phone/build.sh` makes, `dist/phone`. The traffic is plain HTTP, so use it on a network you trust. The page speaks Spanish.
 
+## Cameras from a video
+
+`hema poses VIDEO FOLDER [LENS]` finds where the camera was in the sharp frames of a video of a walk. It follows corners through every frame on the graphics card, has a learned matcher join the frames that look back at a place already seen or that the corners barely cross, and has COLMAP place the cameras. The result is in `FOLDER/models/0`, the frames in `FOLDER/frames`, and each step says how long it took. `hema follow` stops after the corners and writes them to `FOLDER/tracks.txt`.
+
+`SPACING%`, 4 unless you say it, is how far the picture moves between two chosen frames, as a part of its width.
+
+LENS is a text file with one value a line: `ancho` and `alto` (the size of the video in pixels), `f`, `cx`, `cy`, `k1`, `k2`, and `camara`, the folder its frames go to. Without it the lens is guessed and refined, and the cameras are less sure.
+
+It needs `ffmpeg`, `ffprobe` and `sqlite3` on the PATH, `libwgpu_native.so` of wgpu-native 29 (at `HEMA_GPU`, or `~/.local/share/hemaform/wgpu-29/lib/`), and COLMAP 4.2 or newer (at `HEMA_COLMAP`, or on the PATH). `HEMA_MODELS` is a folder with `aliked-n16rot.onnx` and `aliked-lightglue.onnx`; without it COLMAP downloads them.
+
 ## Parts
 
 - `model` holds the pieces, the elements and one way to change them, an `Edit`. Drawing, typing, code, undo and files all go through it. `model/dxf` reads drawings.
