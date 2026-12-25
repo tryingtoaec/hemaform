@@ -438,13 +438,15 @@ hema join field monday
 hema join field friday
 ```
 
-A take is a folder with the `frames` of `hema poses` and the binary model of `hema metres` in `metres`. With a recording, put it or a link to it in `recording`: its GPS says roughly where the take was and its date. Without sensors run `hema sheets` on `metres` first, which gives it an up. A `date.txt` with one line dates a take that has no GPS.
+A take is a folder with the `frames` and `motion.txt` of `hema poses` and the binary model of `hema metres` in `metres`. With a recording, put it or a link to it in `recording`: it gives the GPS, the date, and what is needed to undo the rolling of the shutter. Without sensors run `hema sheets` on `metres` first, which gives it an up. A `date.txt` with one line dates a take that has no GPS.
 
-Each new take is matched against the pictures of the takes already in the map with ALIKED and LightGlue through COLMAP, found where they overlap, and set down by the points both saw: ground, walls and objects. Then every take is adjusted together in pieces of a few metres, each kept level and continuous with its neighbours, to take out the drift of each walk. Printed sheets hold the scale. A sheet found in the same place in two takes is shared; one that moved is another sheet, and `hema join` says by how far. Nothing already solved is solved again.
+Each new take is matched against the pictures of the takes already in the map with ALIKED and LightGlue through COLMAP, only where GPS allows, and set down by the points both saw: ground, walls and objects, never the sheets. Then the takes that touch are adjusted together in pieces of a few metres, each kept level and continuous with its neighbours. Printed sheets hold the scale. A sheet found in the same place in two takes is shared; one that moved is another sheet, and `hema join` says by how far. Pictures already matched are not matched again.
 
-A take that does not fit is refused with its numbers and the map stays as it was: it needs 100 sightings of points also seen by the map, 30 points that each side places on its own, and a median gap between those placements under 15 cm. Joining a take with the same folder name replaces it, and `hema unjoin MAP NAME` takes it out. `join` needs `HEMA_COLMAP` and `HEMA_MODELS` as `hema poses` does.
+One in four of the shared points is kept out of the adjustment and used to judge it. Each side places those points on its own, and most of them have to land within 25 cm of each other, wrong matches included. If not, the take is refused with its numbers and the map stays as it was. Joining a take with the same folder name replaces it. `hema unjoin MAP NAME` takes one out and lets the others go back to what they say without it. `join` needs `HEMA_COLMAP` and `HEMA_MODELS` as `hema poses` does.
 
-In `MAP`, each take keeps its own folder with its date and a `model` in the coordinates of the map, which `hema cloud MAP/NAME/model MAP/NAME/frames NAME.ply` turns into a cloud that lies on the others. Coordinates are those of the first take with sensors: metres, z up.
+A take that by GPS looks at nothing within 15 m of the map starts a zone of its own, placed by GPS and gravity alone. `hema join` and `map.txt` call it APPROXIMATE and say how doubtful it is, often ten metres and several degrees: never measure from one zone to another. Inside a zone everything is measured. A later take that sees both zones ties them, and the GPS is no longer used for that. `map.txt` holds metres from the first take and no coordinates of the Earth.
+
+In `MAP`, each take keeps its own folder with its date and a `model` in the coordinates of the map; `hema join` prints the `hema cloud` line for each. `hema share FOLDER CLOUD.ply...` then gives every spot of ground to the cloud that has most points there, so overlapping clouds do not double it, and writes each one and `all.ply` in `FOLDER`. Coordinates are those of the first take: metres, z up.
 
 ## Parts
 
