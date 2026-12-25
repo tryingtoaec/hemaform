@@ -1,0 +1,585 @@
+namespace app
+
+priv const PHOTO_WHITE: u32 = 0xE8EEF2
+priv const BRAND: u32 = 0x2A14C8
+priv const SEEDS: u64 = 1
+priv const DENSE: u64 = 2
+priv const WOBBLE: f64 = 0.042
+priv const UNKNOWN_SCALE: f64 = 0.82
+priv const MOST_TIES: u64 = 28
+priv const RIDE_PACE: f64 = 2.0
+priv const SLOTS_A_SECOND: f64 = 5.0
+priv const VIDEO_KEYS: u64 = 1000000
+
+@derive(Copy)
+priv struct Post { at: model.V3, turn: [f64; 9], known: bool = false }
+
+@derive(Copy)
+priv struct Gait { at: model.V3, ahead: model.V3, up: model.V3 }
+
+pub struct Replay {
+    pub run: cloud.Run,
+    pub size: model.V2,
+    pub long: f64,
+    pub now: f64 = 0.0,
+    pub dense: u64 = 0,
+    priv before: Vec<Post> = [],
+    priv after: Vec<Post> = [],
+    priv gaits: Vec<Gait> = [],
+    priv walked: Vec<f64> = [],
+    priv seeds: Vec<(model.V3, model.V3, u32)> = [],
+    priv firsts: Vec<u64> = [],
+    priv ties: Vec<cloud.Tie> = [],
+    priv middle: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 },
+    priv round: f64 = 20.0,
+    priv land: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 },
+    priv spread: f64 = 20.0,
+    priv from: f64 = 0.0,
+    priv bent: f64 = -1.0,
+}
+
+priv fn soft(x: f64) -> f64 {
+    let t = std.f64.clamp(x, 0.0, 1.0)
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+priv fn between(x: f64, from: f64, to: f64) -> f64 { std.f64.clamp((x - from) / (to - from), 0.0, 1.0) }
+
+priv fn picture_far(leave: f64) -> f64 { 1.0 + 3.4 * leave }
+
+priv fn mixed3(a: model.V3, b: model.V3, t: f64) -> model.V3 { a.times(1.0 - t).along(b, t) }
+
+priv fn transposed_times(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
+    let out: [f64; 9] = [0.0; 9]
+    for i in 0u64..3 { for j in 0u64..3 { out[i * 3 + j] = a[i] * b[j] + a[3 + i] * b[3 + j] + a[6 + i] * b[6 + j] } }
+    out
+}
+
+priv fn upright3(r: [f64; 9]) -> [f64; 9] {
+    let x = v3(r[0], r[1], r[2]).unit()
+    let y = v3(r[3], r[4], r[5])
+    let y = y.along(x, -y.dot(x)).unit()
+    let z = x.cross(y)
+    [x.x, x.y, x.z, y.x, y.y, y.z, z.x, z.y, z.z]
+}
+
+priv fn posts(w: cloud.Walk, count: u64) -> Vec<Post> {
+    let out: Vec<Post> = Vec.filled(count, Post { at: v3(0.0, 0.0, 0.0), turn: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] })
+    for p in w.poses { if p.shot < count { out[p.shot] = Post { at: p.at, turn: p.turn, known: true } } }
+    let last: Option<u64> = .None
+    for i in 0..count {
+        if !out[i].known { continue }
+        let from = if last is .Some(k) { k } else { i }
+        for j in (if last is .Some(k) { k + 1 } else { 0 })..i {
+            let near = if last is .None { i } else if j - from < i - j { from } else { i }
+            let t = if i == from { 0.0 } else { (j - from).to_f64() / (i - from).to_f64() }
+            out[j] = Post { at: if last is .None { out[i].at } else { mixed3(out[from].at, out[i].at, t) }, turn: out[near].turn }
+        }
+        last = .Some(i)
+    }
+    if last is .Some(k) { for j in k + 1..count { out[j] = Post { known: false, ..out[k] } } }
+    out
+}
+
+priv fn fitted_over(raw: Vec<Post>, metric: Vec<Post>) -> cloud.Placing {
+    let sum: [f64; 9] = [0.0; 9]
+    let (a, b) = (v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0))
+    let count: f64 = 0.0
+    for i in 0..raw.len() {
+        if !raw[i].known || !metric[i].known { continue }
+        let r = transposed_times(metric[i].turn, raw[i].turn)
+        for k in 0u64..9 { sum[k] += r[k] }
+        a = a.along(raw[i].at, 1.0)
+        b = b.along(metric[i].at, 1.0)
+        count += 1.0
+    }
+    if count < 2.0 { return cloud.Placing {} }
+    a = a.times(1.0 / count)
+    b = b.times(1.0 / count)
+    let (wide, wider) = (0.0f64, 0.0f64)
+    for i in 0..raw.len() {
+        if !raw[i].known || !metric[i].known { continue }
+        let (p, q) = (raw[i].at.along(a, -1.0), metric[i].at.along(b, -1.0))
+        wide += p.dot(p)
+        wider += q.dot(q)
+    }
+    let p = cloud.Placing { scale: (wider / wide).sqrt(), turn: upright3(sum) }
+    cloud.Placing { shift: b.along(cloud.turned(p.turn, a), -p.scale), ..p }
+}
+
+priv fn levelled(raw: Vec<Post>) -> cloud.Placing {
+    let up = v3(0.0, 0.0, 0.0)
+    let (low, high) = (v3(1.0e30, 1.0e30, 1.0e30), v3(-1.0e30, -1.0e30, -1.0e30))
+    for p in raw { up = up.along(v3(p.turn[3], p.turn[4], p.turn[5]), -1.0); low = low.lowest(p.at); high = high.highest(p.at) }
+    let z = up.unit()
+    let x = (if z.x.abs() < 0.9 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) }).cross(z).unit()
+    let y = z.cross(x)
+    let scale = 30.0 / std.f64.max(high.along(low, -1.0).size(), 1.0e-9)
+    let p = cloud.Placing { scale, turn: [x.x, x.y, x.z, y.x, y.y, y.z, z.x, z.y, z.z] }
+    cloud.Placing { shift: cloud.turned(p.turn, low.along(high, 1.0).times(0.5)).times(-scale), ..p }
+}
+
+priv fn unmeasured(raw: Vec<Post>, p: cloud.Placing) -> cloud.Placing {
+    let (up, middle) = (v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0))
+    for one in raw {
+        up = up.along(v3(one.turn[3], one.turn[4], one.turn[5]), -1.0)
+        middle = middle.along(one.at, 1.0 / raw.len().to_f64())
+    }
+    let z = cloud.turned(p.turn, up).unit()
+    let x = v3(1.0, 0.0, 0.0).along(z, -z.x).unit()
+    let y = z.cross(x)
+    let turn = transposed_times(flat9([x.x, x.y, x.z, y.x, y.y, y.z, z.x, z.y, z.z]), p.turn)
+    let q = cloud.Placing { scale: p.scale * UNKNOWN_SCALE, turn }
+    cloud.Placing { shift: p.out(middle).along(cloud.turned(turn, middle), -q.scale), ..q }
+}
+
+pub fn Replay.open(move run: cloud.Run, size: model.V2, long: f64) -> Replay {
+    let r = Replay { run: move run, size, long }
+    r.settle()
+    move r
+}
+
+pub fn Replay.settle(mut r: Replay) {
+    let count = r.run.shots.len()
+    if r.run.walk.poses.is_empty() && r.run.metric.poses.is_empty() { return }
+    let raw = posts(r.run.walk, count)
+    let metric = posts(r.run.metric, count)
+    let p = if r.run.metric.poses.is_empty() { levelled(raw) } else { unmeasured(raw, fitted_over(raw, metric)) }
+    r.before = []
+    for one in raw {
+        let turn = transposed_times(flat9(one.turn), flat9(p.turn))
+        r.before.push(Post { at: p.out(one.at), turn: turn, known: one.known })
+    }
+    r.after = if r.run.metric.poses.is_empty() { r.before.clone() } else { move metric }
+    r.seeds = []
+    let many = r.run.walk.seeds.len()
+    let same = r.run.metric.seeds.len() == many
+    for i in 0..many {
+        let s = r.run.walk.seeds[i]
+        let at = p.out(s.at)
+        r.seeds.push((at, if same { r.run.metric.seeds[i].at } else { at }, s.color))
+    }
+    r.firsts = Vec.filled(count + 1, 0u64)
+    for s in r.run.walk.seeds { if s.first.to_u64() < count { r.firsts[s.first.to_u64() + 1] += 1 } }
+    for i in 1..=count { r.firsts[i] += r.firsts[i - 1] }
+    r.walked = [0.0]
+    for i in 1..count { r.walked.push(r.walked[i - 1] + r.after[i].at.along(r.after[i - 1].at, -1.0).size()) }
+    r.pace()
+    r.choose_ties()
+    r.frame_land()
+}
+
+priv fn flat9(a: [f64; 9]) -> [f64; 9] { [a[0], a[3], a[6], a[1], a[4], a[7], a[2], a[5], a[8]] }
+
+priv fn Replay.pace(mut r: Replay) {
+    r.gaits = []
+    let count = r.after.len()
+    for i in 0..count {
+        let (ahead, up, at, sum) = (v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0), 0.0f64)
+        for j in (if i > 24 { i - 24 } else { 0 })..std.num.min(i + 25, count) {
+            let off = j.to_f64() - i.to_f64()
+            let w = (-off * off / 72.0).exp()
+            let t = r.before[j].turn
+            ahead = ahead.along(v3(t[6], t[7], t[8]), w)
+            up = up.along(v3(t[3], t[4], t[5]), -w)
+            at = at.along(r.before[j].at, w)
+            sum += w
+        }
+        let own = r.before[i].turn
+        r.gaits.push(Gait { at: at.times(1.0 / sum), ahead: held_near(ahead.unit(), v3(own[6], own[7], own[8])), up: held_near(up.unit(), v3(-own[3], -own[4], -own[5])) })
+    }
+    r.from = r.best_start()
+}
+
+priv fn held_near(way: model.V3, own: model.V3) -> model.V3 {
+    let off = way.along(own, -1.0)
+    if off.size() <= WOBBLE { way } else { own.along(off.unit(), WOBBLE).unit() }
+}
+
+priv fn Replay.best_start(r: Replay) -> f64 {
+    let c = r.cues()
+    let best: f64 = -1.0e9
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < r.after.len() * 6 / 10 {
+        let end = i
+        while end < r.after.len() * 2 / 3 && r.run.shots[end].second < r.run.shots[i].second + c.ride * RIDE_PACE { end += 1 }
+        let long = std.num.max(end - i, 2)
+        let level: f64 = 0.0
+        let calm: f64 = 0.0
+        for j in i..i + long {
+            level += std.f64.min(r.gaits[j].ahead.z, -0.06)
+            calm += r.gaits[j].ahead.along(r.gaits[j + 1].ahead, -1.0).size()
+        }
+        let worth = (level - calm) / long.to_f64()
+        if worth > best { best = worth; from = i }
+        i += 5
+    }
+    from.to_f64()
+}
+
+pub fn Replay.see_land(mut r: Replay, c: cloud.Cloud) {
+    r.dense = c.count
+    if c.count == 0 { return }
+    let (low, high) = land_of(c)
+    r.land = low.along(high, 1.0).times(0.5)
+    r.spread = high.along(low, -1.0).flat().size() * 0.5
+}
+
+priv fn Replay.choose_ties(mut r: Replay) {
+    r.ties = []
+    let all = [t for t in r.run.ties if t.b < r.after.len() && r.run.shots[t.b].second - r.run.shots[t.a].second > 15.0 && r.after[t.a].at.along(r.after[t.b].at, -1.0).size() < 6.0]
+    all.sort_by({ (a: cloud.Tie, b: cloud.Tie) -> Ordering => b.shared.cmp(a.shared) })
+    for t in all {
+        if r.ties.len() >= MOST_TIES { break }
+        let near = r.after[t.b].at
+        if !r.ties.any({ known => known.b < t.b + 14 && t.b < known.b + 14 || r.after[known.b].at.along(near, -1.0).size() < 1.5 }) { r.ties.push(t) }
+    }
+}
+
+priv fn Replay.frame_land(mut r: Replay) {
+    let (low, high) = (v3(1.0e30, 1.0e30, 1.0e30), v3(-1.0e30, -1.0e30, -1.0e30))
+    for p in r.after { low = low.lowest(p.at); high = high.highest(p.at) }
+    r.middle = low.along(high, 1.0).times(0.5)
+    r.round = std.f64.max(high.along(low, -1.0).flat().size() * 0.5, 4.0)
+    r.land = r.middle
+    r.spread = r.round
+}
+
+@derive(Copy)
+struct Cues { ride: f64, leave: f64, arrive: f64, bend: f64, fill: f64, full: f64, end: f64 }
+
+priv fn Replay.cues(r: Replay) -> Cues {
+    let k = r.long / 32.0
+    Cues { ride: 6.5 * k, leave: 9.6 * k, arrive: 15.0 * k, bend: 17.6 * k, fill: 18.0 * k, full: 26.0 * k, end: r.long }
+}
+
+priv fn Replay.frame_ridden(r: Replay, t: f64) -> f64 { r.run.shots[r.from.to_u64()].number.to_f64() + t * RIDE_PACE * r.run.rate }
+
+priv fn Replay.shot_of(r: Replay, number: f64) -> f64 {
+    let i = r.from.to_u64()
+    while i + 2 < r.run.shots.len() && r.run.shots[i + 1].number.to_f64() <= number { i += 1 }
+    let (a, b) = (r.run.shots[i].number.to_f64(), r.run.shots[i + 1].number.to_f64())
+    i.to_f64() + std.f64.clamp((number - a) / std.f64.max(b - a, 1.0), 0.0, 0.999)
+}
+
+priv fn Replay.head(r: Replay, t: f64) -> f64 {
+    let c = r.cues()
+    if t <= c.ride { return r.shot_of(r.frame_ridden(t)) }
+    let last = std.num.max(r.run.shots.len(), 1).to_f64() - 1.0
+    let first = r.shot_of(r.frame_ridden(c.ride))
+    let x = between(t, c.ride, c.arrive)
+    let rest = last - first
+    let speed = (first - r.from) / c.ride * (c.arrive - c.ride)
+    let shape = x * x * (3.0 - 2.0 * x)
+    first + rest * (speed / rest * x * (1.0 - x) * (1.0 - x) + shape)
+}
+
+priv fn Replay.slot(r: Replay, t: f64) -> f64 { ((t - r.cues().ride) * SLOTS_A_SECOND).floor() }
+
+priv fn Replay.slot_start(r: Replay, slot: f64) -> f64 { r.cues().ride + slot / SLOTS_A_SECOND }
+
+pub fn Replay.picture_at(r: Replay, t: f64) -> Option<u64> {
+    let c = r.cues()
+    if r.after.is_empty() || t > c.arrive { return .None }
+    if t > c.ride { return .Some(r.head(r.slot_start(r.slot(t))).floor().to_u64()) }
+    if r.run.video != "" { return .Some(VIDEO_KEYS + r.frame_ridden(t).round().to_u64()) }
+    .Some(r.head(t).floor().to_u64())
+}
+
+pub fn video_frame(key: u64) -> Option<u64> { if key >= VIDEO_KEYS { .Some(key - VIDEO_KEYS) } else { .None } }
+
+pub fn Replay.dense_at(r: Replay, t: f64) -> u64 {
+    let c = r.cues()
+    let x = between(t, c.fill, c.full)
+    (r.dense.to_f64() * (x * 0.6 + 0.4 * x * x * (3.0 - 2.0 * x))).to_u64()
+}
+
+priv fn Replay.bend_at(r: Replay, t: f64) -> f64 {
+    let c = r.cues()
+    soft(between(t, c.arrive + 0.1, c.bend))
+}
+
+priv fn Replay.post(r: Replay, i: u64, bend: f64) -> model.V3 { mixed3(r.before[i].at, r.after[i].at, bend) }
+
+priv fn Replay.orbit(r: Replay, t: f64) -> (model.V3, model.V3) {
+    let c = r.cues()
+    let narrow = r.size.x < r.size.y
+    let last = soft(between(t, c.fill, c.end))
+    let wide = r.round + (r.spread - r.round) * last
+    let far = wide * (if narrow { 4.3 } else { 2.3 }) * (1.0 + 0.04 * last)
+    let first = r.gaits[r.head(c.ride).to_u64()].ahead
+    let yaw = std.f64.atan2(first.y, first.x) + 0.35 + (t - c.ride) * 0.052 * 32.0 / r.long
+    let pitch = 0.72 - 0.10 * last
+    let ahead = v3(yaw.cos() * pitch.cos(), yaw.sin() * pitch.cos(), -pitch.sin())
+    let aim = mixed3(r.middle, r.land, last).along(v3(0.0, 0.0, 1.0), -wide * 0.1)
+    (aim.along(ahead, -far), ahead)
+}
+
+priv fn eye_from(at: model.V3, ahead: model.V3, up: model.V3, half: f64, size: model.V2) -> Eye {
+    let right = ahead.cross(up).unit()
+    Eye { right, up: right.cross(ahead), ahead, at: at.times(1000.0), sx: size.y / size.x / half, sy: 1.0 / half, flat: false, pane: Pane { x: 0.0, y: 0.0, w: size.x, h: size.y, look: .Solid } }
+}
+
+pub fn Replay.eye(r: Replay, t: f64) -> Eye {
+    let c = r.cues()
+    let head = r.head(t)
+    let i = std.num.min(head.floor().to_u64(), r.gaits.len() - 1)
+    let j = std.num.min(i + 1, r.gaits.len() - 1)
+    let part = head - head.floor()
+    let lens = r.run.tall / r.run.focal * 0.5
+    let leave = soft(between(t, c.ride, c.leave))
+    let steady = mixed3(r.gaits[i].ahead, r.gaits[j].ahead, part).unit()
+    let above = mixed3(r.gaits[i].up, r.gaits[j].up, part).unit()
+    let own = r.stand(head)
+    let from = mixed3(own.at, mixed3(r.gaits[i].at, r.gaits[j].at, part), std.f64.min(leave * 8.0, 1.0))
+    if leave <= 0.0 { return eye_from(from, steady, above, lens * 0.86, r.size) }
+    let (at, ahead) = r.orbit(t)
+    let up = mixed3(above, v3(0.0, 0.0, 1.0), std.f64.min(leave * 1.6, 1.0)).unit()
+    let place = mixed3(from, at, leave).along(v3(0.0, 0.0, 1.0), (leave * std.f64.PI).sin() * r.round * 0.12)
+    let watched = mixed3(from.along(steady, picture_far(leave)), at.along(ahead, r.round * 2.0), soft(between(t, c.ride + 1.0, c.leave + 2.4)))
+    eye_from(place, watched.along(place, -1.0).unit(), up, lens * 0.86 * (1.0 - leave) + 0.36 * leave, r.size)
+}
+
+priv fn Replay.stand(r: Replay, head: f64) -> Post {
+    let i = std.num.min(head.floor().to_u64(), r.before.len() - 1)
+    let j = std.num.min(i + 1, r.before.len() - 1)
+    let part = head - head.floor()
+    let turn: [f64; 9] = [0.0; 9]
+    for k in 0u64..9 { turn[k] = r.before[i].turn[k] * (1.0 - part) + r.before[j].turn[k] * part }
+    Post { at: mixed3(r.before[i].at, r.before[j].at, part), turn: upright3(turn), known: true }
+}
+
+priv fn Replay.corners(r: Replay, p: Post, far: f64) -> [model.V3; 4] {
+    let at = p.at
+    let out: [model.V3; 4] = [at; 4]
+    for k in 0u64..4 { out[k] = r.on_picture(p, at, (k % 2).to_f64(), (k / 2).to_f64(), far) }
+    out
+}
+
+priv fn Replay.on_picture(r: Replay, p: Post, at: model.V3, x: f64, y: f64, far: f64) -> model.V3 {
+    let ray = v3((x - 0.5) * r.run.wide / r.run.focal, (y - 0.5) * r.run.tall / r.run.focal, 1.0)
+    at.along(cloud.unturned(p.turn, ray), far)
+}
+
+pub fn Replay.gusts(mut r: Replay, t: f64) -> Vec<Gust> {
+    let bend = r.bend_at(t)
+    if bend == r.bent || r.seeds.is_empty() { return [] }
+    r.bent = bend
+    let c = cloud.Cloud.new()
+    for s in r.seeds { c.add(cloud.Dot { at: mixed3(s.0, s.1, bend), color: s.2 }) }
+    c.close()
+    [gust_of(SEEDS, c, 0)]
+}
+
+pub fn gust_of(number: u64, c: cloud.Cloud, from: u64) -> Gust {
+    let boxes: Vec<u32> = []
+    for b in from..c.blocks.len() { c.blocks[b].words(mut boxes) }
+    Gust { number, from, words: c.words.view_of()[from * cloud.BLOCK_POINTS * 2..c.words.len()].to_vec(), boxes: move boxes, blocks: c.blocks.len() }
+}
+
+pub fn dense_gust(c: cloud.Cloud) -> Gust { gust_of(DENSE, c, 0) }
+
+pub fn Replay.cast(r: Replay, t: f64) -> Cast {
+    let c = r.cues()
+    let scale = std.f64.min(r.size.x, r.size.y) / 1080.0
+    let head = r.head(t)
+    let i = std.num.min(head.floor().to_u64(), r.after.len() - 1)
+    let bend = r.bend_at(t)
+    let leave = soft(between(t, c.ride, c.leave))
+    let last = soft(between(t, c.full - 1.5, c.full + 1.5))
+    let shot = Cast { eye: r.eye(t), veil: 1.0 }
+    if t > c.ride { shot.drifts.push(Drift { number: SEEDS, shown: r.firsts[std.num.min(i + 1, r.firsts.len() - 1)], grain: 0.05, least: 2.2 * scale, most: 3.4 * scale }) }
+    let dense = r.dense_at(t)
+    if dense > 0 { shot.drifts.push(Drift { number: DENSE, shown: dense, grain: 0.03, least: 1.7 * scale, most: 6.0 * scale }) }
+    r.grid(mut shot.under, bend * (1.0 - last * 0.7), scale)
+    r.path(mut shot.paths, t, head, bend, 1.0 - last, scale)
+    let ruled = r.ruled(t)
+    if ruled > 0.0 { let (a, b) = r.ruler(); put_stroke(mut shot.strokes, a, b, PHOTO_WHITE, ruled, -4.0 * scale) }
+    let far = picture_far(leave)
+    if t <= c.ride {
+        if r.picture_at(t) is .Some(key) { shot.hangs.push(Hang { key: key + 1, corners: r.corners(r.stand(head), far), fade: 1.0, light: 0.62 }) }
+        r.trails(mut shot.strokes, head, far, 1.0, scale)
+    } else {
+        for back in 0u64..5 {
+            let begin = r.slot_start(r.slot(t) - (4 - back).to_f64())
+            if begin < c.ride - 0.001 || begin >= c.arrive { continue }
+            let age = t - begin
+            let fade = (if begin < c.ride + 0.001 { 1.0 } else { soft(age / 0.16) }) * (1.0 - soft((age - 0.2) / 0.62))
+            if fade <= 0.0 { continue }
+            let k = r.head(begin).floor().to_u64()
+            let p = Post { at: r.post(k, bend), ..r.before[k] }
+            let corners = r.corners(p, far)
+            shot.hangs.push(Hang { key: k + 1, corners, fade, light: 0.62 + 0.3 * leave })
+            for (a, b) in [(0u64, 1u64), (1, 3), (3, 2), (2, 0)] { put_stroke(mut shot.strokes, corners[a], corners[b], PHOTO_WHITE, fade * leave * 0.7, 1.6 * scale) }
+            for q in corners { put_stroke(mut shot.strokes, p.at, q, PHOTO_WHITE, fade * leave * 0.3, 1.2 * scale) }
+        }
+        let first = r.shot_of(r.frame_ridden(c.ride))
+        r.trails(mut shot.strokes, first, far, 1.0 - soft(between(t, c.ride, c.ride + 0.3)), scale)
+    }
+    if t > c.fill - 0.3 && t < c.full {
+        let k = std.num.min((dense.to_f64() / std.num.max(r.dense, 1).to_f64() * r.after.len().to_f64()).to_u64(), r.after.len() - 1)
+        let corners = r.corners(r.after[k], 2.0)
+        for (a, b) in [(0u64, 1u64), (1, 3), (3, 2), (2, 0)] { put_stroke(mut shot.strokes, corners[a], corners[b], PHOTO_WHITE, 0.9 * (1.0 - last), 1.8 * scale) }
+        for q in corners { put_stroke(mut shot.strokes, r.after[k].at, q, PHOTO_WHITE, 0.6 * (1.0 - last), 1.4 * scale) }
+    }
+    shot
+}
+
+priv fn Replay.trails(r: Replay, mut out: Vec<u32>, head: f64, far: f64, fade: f64, scale: f64) {
+    if fade <= 0.0 { return }
+    let k = std.num.min(head.floor().to_u64(), r.run.shots.len() - 2)
+    let part = head - k.to_f64()
+    let p = r.stand(head)
+    let next: Map<u32, (f64, f64)> = Map.new()
+    for c in r.run.shots[k + 1].corners { if c.id % 3 == 0 { next.insert(c.id, (c.x, c.y)) } }
+    let before: Map<u32, (f64, f64)> = Map.new()
+    if k > 0 { for c in r.run.shots[k - 1].corners { if c.id % 3 == 0 { before.insert(c.id, (c.x, c.y)) } } }
+    for c in r.run.shots[k].corners {
+        let .Some(to) = next.lookup(c.id) else { continue }
+        let (x, y) = (c.x + (to.0 - c.x) * part, c.y + (to.1 - c.y) * part)
+        let at = r.on_picture(p, p.at, x, y, far)
+        let from = r.on_picture(p, p.at, c.x, c.y, far)
+        put_stroke(mut out, from, at, PHOTO_WHITE, fade * 0.6, -2.0 * scale)
+        if before.lookup(c.id) is .Some(old) {
+            let (dx, dy) = ((old.0 - c.x) * (1.0 - part), (old.1 - c.y) * (1.0 - part))
+            put_stroke(mut out, r.on_picture(p, p.at, c.x + dx, c.y + dy, far), from, PHOTO_WHITE, fade * 0.35, -1.8 * scale)
+        }
+        put_stroke(mut out, at, at, PHOTO_WHITE, fade, -6.0 * scale)
+    }
+}
+
+priv fn Replay.path(r: Replay, mut out: Vec<u32>, t: f64, head: f64, bend: f64, fade: f64, scale: f64) {
+    let c = r.cues()
+    if t <= c.ride { return }
+    let shown = soft(between(t, c.ride, c.ride + 1.4)) * fade
+    let end = std.num.min(head.floor().to_u64(), r.after.len() - 1)
+    let begin = (r.from * (1.0 - soft(between(t, c.ride, c.leave + 1.0)))).to_u64()
+    for i in begin + 1..=end { put_stroke(mut out, r.post(i - 1, bend), r.post(i, bend), BRAND, shown, 4.0 * scale) }
+    for tie in r.ties {
+        let since = head - tie.b.to_f64()
+        if since < 0.0 { continue }
+        let fresh = (-since / 60.0).exp()
+        let (a, b) = (r.post(tie.a, bend), r.post(tie.b, bend))
+        let high = 0.6 + b.along(a, -1.0).size() * 0.2
+        for k in 0u64..12 {
+            let (u, w) = (k.to_f64() / 12.0, (k + 1).to_f64() / 12.0)
+            put_stroke(mut out, mixed3(a, b, u).along(v3(0.0, 0.0, 4.0 * high), u * (1.0 - u)), mixed3(a, b, w).along(v3(0.0, 0.0, 4.0 * high), w * (1.0 - w)), PHOTO_WHITE, shown * (0.14 + 0.86 * fresh) * (1.0 - bend * 0.6), -(1.6 + 2.0 * fresh) * scale)
+        }
+    }
+    let tip = r.post(end, bend)
+    put_stroke(mut out, tip, tip, BRAND, shown, 13.0 * scale)
+}
+
+priv fn Replay.grid(r: Replay, mut out: Vec<u32>, fade: f64, scale: f64) {
+    if fade <= 0.0 { return }
+    let floor = r.middle.z - 1.6
+    let reach = (r.round * 1.7 / 10.0).ceil()
+    let (cx, cy) = ((r.middle.x / 10.0).round() * 10.0, (r.middle.y / 10.0).round() * 10.0)
+    let steps = (reach * 2.0).to_u64()
+    for i in 0..=steps {
+        let off = (i.to_f64() - reach) * 10.0
+        for k in 0..steps {
+            let (from, to) = ((k.to_f64() - reach) * 10.0, (k.to_f64() + 1.0 - reach) * 10.0)
+            let far = off.hypot((from + to) * 0.5) / (reach * 10.0)
+            let light = 0.5 * fade * std.f64.max(1.0 - far * far, 0.0)
+            put_stroke(mut out, v3(cx + off, cy + from, floor), v3(cx + off, cy + to, floor), 0xB0A8A0, light, 1.3 * scale)
+            put_stroke(mut out, v3(cx + from, cy + off, floor), v3(cx + to, cy + off, floor), 0xB0A8A0, light, 1.3 * scale)
+        }
+    }
+}
+
+priv fn Replay.ruler(r: Replay) -> (model.V3, model.V3) {
+    let floor = r.middle.z - 1.6
+    let e = r.eye(r.cues().fill)
+    let toward = if e.right.x.abs() > e.right.y.abs() { v3(if e.right.x > 0.0 { 10.0 } else { -10.0 }, 0.0, 0.0) } else { v3(0.0, if e.right.y > 0.0 { 10.0 } else { -10.0 }, 0.0) }
+    let near = r.middle.along(v3(e.ahead.x, e.ahead.y, 0.0).unit(), -r.round * (if r.size.x < r.size.y { 1.0 } else { 0.6 })).along(toward, -0.2)
+    let a = v3((near.x / 10.0).round() * 10.0, (near.y / 10.0).round() * 10.0, floor)
+    (a, a.along(toward, 1.0))
+}
+
+priv fn Replay.ruled(r: Replay, t: f64) -> f64 {
+    let c = r.cues()
+    soft(between(t, c.arrive + 0.5, c.arrive + 1.3)) * (1.0 - soft(between(t, c.full - 1.0, c.full)))
+}
+
+priv fn grouped(n: u64) -> str {
+    let plain = "$n"
+    let out = ""
+    for i in 0..plain.len() {
+        if i > 0 && (plain.len() - i) % 3 == 0 { out.push(",") }
+        out.push("${plain[i..i + 1]}")
+    }
+    out
+}
+
+pub fn spelled(seconds: f64) -> str {
+    let whole = std.f64.max(seconds, 0.0).to_u64()
+    if whole < 60 { return "$whole s" }
+    if whole < 3600 { return "${whole / 60} min ${whole % 60} s" }
+    "${whole / 3600} h ${whole % 3600 / 60} min"
+}
+
+priv fn Replay.step_time(r: Replay, name: str) -> Option<f64> {
+    for s in r.run.steps { if s.name == name { return .Some((s.at - r.run.started).to_f64() * 0.001) } }
+    .None
+}
+
+priv fn Replay.clock(r: Replay, t: f64) -> f64 {
+    let c = r.cues()
+    let i = std.num.min(r.head(t).to_u64(), r.run.shot_times.len() - 1)
+    if t <= c.ride { return (r.run.shot_times[i] - r.run.started).to_f64() * 0.001 }
+    let followed = (r.run.shot_times[r.run.shot_times.len() - 1] - r.run.started).to_f64() * 0.001
+    let metres = r.step_time("metres") ?? followed
+    let filling = r.step_time("cloud") ?? metres
+    let end = (r.run.heard - r.run.started).to_f64() * 0.001
+    let first = (r.run.shot_times[r.head(c.ride).to_u64()] - r.run.started).to_f64() * 0.001
+    if t <= c.arrive { return first + (metres - first) * between(t, c.ride, c.arrive) }
+    if t <= c.fill { return metres + (filling - metres) * between(t, c.arrive, c.fill) }
+    filling + (end - filling) * between(t, c.fill, c.full)
+}
+
+pub fn told_replay(r: Replay, mut v: ui.View<Msg>) { v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v => captions(r, mut v) } }
+
+priv fn captions(r: Replay, mut v: ui.View<Msg>) {
+    let t = r.now
+    let c = r.cues()
+    let i = std.num.min(r.head(t).to_u64(), r.run.shots.len() - 1)
+    let k = std.f64.min(r.size.x, r.size.y) / 1080.0
+    let narrow = r.size.x < r.size.y
+    let frames = grouped(i + 1)
+    let lines: Vec<(f64, f64, str, str)> = [
+        (0.0, c.ride, "Following corners", "$frames frames   ${grouped(r.run.shots[i].born)} corners"),
+        (c.ride, c.arrive, "Placing the camera", "$frames frames   ${grouped(r.firsts[std.num.min(i + 1, r.firsts.len() - 1)])} points"),
+        (c.arrive, c.fill, "Bending it into metres", "${r.walked[r.walked.len() - 1].round().to_u64()} m walked"),
+        (c.fill, c.full + 0.6, "Filling the cloud", "${grouped(r.dense_at(t))} points"),
+    ]
+    let left = (if narrow { 64.0 } else { 72.0 }) * k
+    let foot = r.size.y - (if narrow { 210.0 } else { 72.0 }) * k
+    for (from, to, title, said) in lines {
+        let shown = std.f64.min(soft(between(t, from, from + 0.45)), 1.0 - soft(between(t, to - 0.4, to)))
+        let shown = if from == 0.0 && t < to - 0.4 { 1.0 } else { shown }
+        if shown <= 0.0 { continue }
+        paint(mut v, title, left, foot - 104.0 * k, r.size.x - left * 2.0, 56.0 * k, 46.0 * k, ui.FACE_SEMIBOLD, shown, .Left)
+        paint(mut v, said, left, foot - 42.0 * k, r.size.x - left * 2.0, 44.0 * k, 34.0 * k, ui.FACE_REGULAR, shown * 0.78, .Left)
+    }
+    let ruled = r.ruled(t)
+    if ruled > 0.0 {
+        let (a, b) = r.ruler()
+        if r.eye(t).shows(a.along(b, 1.0).times(500.0)) is .Some(at) { paint(mut v, "10 m", at.x - 80.0 * k, at.y + 10.0 * k, 160.0 * k, 38.0 * k, 28.0 * k, ui.FACE_MEDIUM, ruled * 0.9, .Center) }
+    }
+    let gone = 1.0 - soft(between(t, c.full + 0.2, c.full + 0.6))
+    paint(mut v, spelled(r.clock(t)), left, if narrow { 150.0 * k } else { foot - 42.0 * k }, r.size.x - left * 2.0, 44.0 * k, 34.0 * k, ui.FACE_REGULAR, gone * 0.6, .Right)
+    let last = soft(between(t, c.full + 1.0, c.full + 2.0))
+    if last > 0.0 {
+        let filmed = r.run.shots[r.run.shots.len() - 1].second
+        paint(mut v, "${grouped(r.dense)} points", left, foot - 104.0 * k, r.size.x - left * 2.0, 56.0 * k, 46.0 * k, ui.FACE_SEMIBOLD, last, .Left)
+        paint(mut v, "from ${spelled(filmed)} of phone video", left, foot - 42.0 * k, r.size.x - left * 2.0, 44.0 * k, 34.0 * k, ui.FACE_REGULAR, last * 0.78, .Left)
+        paint(mut v, "Hemaform", left, if narrow { 150.0 * k } else { foot - 44.0 * k }, r.size.x - left * 2.0, 44.0 * k, 34.0 * k, ui.FACE_SEMIBOLD, last, .Right)
+    }
+}
+
+priv fn paint(mut v: ui.View<Msg>, text: str, x: f64, y: f64, w: f64, h: f64, size: f64, face: u8, fade: f64, side: ui.TextAlign) {
+    if fade <= 0.0 { return }
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x: x.to_f32(), y: y.to_f32(), w: w.to_f32(), h: h.to_f32() }, color: ui.Color.from_rgb(0xf3f1ea, fade.to_f32()), font: ui.Font.aligned(size.to_f32(), face, side) })
+}

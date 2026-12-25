@@ -1,0 +1,197 @@
+namespace native
+
+priv const BEAT: f64 = 60.0
+priv const LOOKED_AT: u64 = 1920
+priv const READING: u64 = 4194304
+
+struct FilmOrder { run: str, out: str, wide: f32 = 1920.0, tall: f32 = 1080.0, long: f64 = 32.0, at: f64 = -1.0 }
+
+struct Unfilmed { why: str }
+
+priv struct Projector { reel: Option<app.Reel> = .None, cast: Option<app.Cast> = .None, gusts: Vec<app.Gust> = [], snaps: Vec<app.Snap> = [] }
+
+shareable extern service Beam {
+    @c_symbol("hf_beam")
+    fn drawing() -> std.ffi.CFn<fn(u64, u64, u64, u64, u32, u32, u32)>
+}
+
+@c_fn("hf_beam")
+priv fn beam(at: u64, device: u64, encoder: u64, view: u64, format: u32, wide: u32, tall: u32) {
+    let .Some(p) = std.hot.try_box_take<Projector>(at) else { return }
+    provide { Wgpu } {
+        let queue = Wgpu.queue(device)
+        provide { Card(device, queue, format.to_u64()) } {
+            let reel = std.mem.take(mut p.reel) ?? app.Reel.open()
+            for g in p.gusts { reel.mist.take(g) }
+            for s in p.snaps { reel.pin(s) }
+            if p.cast is .Some(cast) { reel.draw(encoder, view, wide.to_u64(), tall.to_u64(), cast) }
+            p.reel = .Some(move reel)
+        }
+        Wgpu.drop_queue(queue)
+    }
+    p.gusts.clear()
+    p.snaps.clear()
+    std.hot.box_put<Projector>(at, move p)
+}
+
+fn filmed(args: [str]) -> Option<FilmOrder> {
+    if args.len < 3 || args[1] != "--film" { return .None }
+    let o = FilmOrder { run: args[0].clone(), out: args[2].clone() }
+    let i: u64 = 3
+    while i < args.len {
+        if args[i] == "--at" && i + 1 < args.len { o.at = std.num.parse_f64(args[i + 1]) ?? return .None; i += 2; continue }
+        if args[i].ends_with("s") { o.long = std.num.parse_f64("${args[i][0..args[i].len() - 1]}") ?? return .None; i += 1; continue }
+        if i + 1 >= args.len { return .None }
+        o.wide = side(args[i]) ?? return .None
+        o.tall = side(args[i + 1]) ?? return .None
+        i += 2
+    }
+    if o.long < 10.0 || o.long > 120.0 || o.wide.to_i32() % 2 != 0 || o.tall.to_i32() % 2 != 0 { .None } else { .Some(move o) }
+}
+
+fn read_run(path: str) -> cloud.Run needs { std.sys.Fs } fails { Unfilmed } {
+    let file = path.clone()
+    if std.sys.Fs.exists(std.path.join(path, cloud.RUN_FILE)) ?? false { file = std.path.join(path, cloud.RUN_FILE) }
+    let bytes = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => fail Unfilmed { why: "there is no ${cloud.RUN_FILE} in $path: hema progress makes one from a finished run" } }
+    let run = cloud.Run.new()
+    if !run.hear(bytes) || run.shots.is_empty() { fail Unfilmed { why: "$file says nothing about a run" } }
+    run
+}
+
+fn read_cloud(run: cloud.Run) -> cloud.Cloud needs { std.sys.Fs } fails { Unfilmed } {
+    let c = cloud.Cloud.new()
+    if run.ply == "" { return c }
+    let bytes = std.sys.Fs.read(run.ply) catch { std.sys.IoError { .. } => fail Unfilmed { why: "cannot read ${run.ply}" } }
+    let head = cloud.PlyHead.read(bytes) catch { model.Fault { text, .. } => fail Unfilmed { why: "${run.ply}: $text" } }
+    let many = std.num.min(head.count, (bytes.len() - head.start) / head.stride)
+    c.words.reserve((many + cloud.BLOCK_POINTS) * 2)
+    for i in 0..many {
+        let d = head.dot(bytes, head.start + i * head.stride)
+        c.add(cloud.Dot { at: run.placing.out(d.at), color: d.color })
+    }
+    c.close()
+    c
+}
+
+priv fn raw_words(words: Vec<str>) -> std.sys.RawCommand { std.sys.RawCommand.new([std.bytes.Bytes.from_vec(std.bytes.of_str(w)) for w in words]) }
+
+priv struct Album { keys: Vec<u64>, next: u64 = 0, wide: u64, tall: u64, rest: std.bytes.Bytes }
+
+priv fn Album.turn_to(mut a: Album, key: u64, mut from: std.sys.ReadPipeChild) -> Option<app.Snap> needs { std.sys.Process } fails { std.sys.IoError } {
+    while a.next < a.keys.len() {
+        let snap = a.turn(mut from)?
+        if snap is .None || a.keys[a.next - 1] == key { return snap }
+    }
+    .None
+}
+
+priv fn Album.turn(mut a: Album, mut from: std.sys.ReadPipeChild) -> Option<app.Snap> needs { std.sys.Process } fails { std.sys.IoError } {
+    let size = a.wide * a.tall * 4
+    while a.rest.len() < size { if from.read_some(mut a.rest)? == 0 { return .None } }
+    let bytes = a.rest.view_of()
+    let words: Vec<u32> = Vec.with_capacity(a.wide * a.tall)
+    for i in 0..a.wide * a.tall { words.push(std.bytes.load_u32_le(bytes, i * 4)) }
+    let held = std.bytes.Bytes.with_capacity(size + READING)
+    held.push_bytes(bytes[size..bytes.len])
+    a.rest = move held
+    a.next += 1
+    .Some(app.Snap { key: a.keys[a.next - 1] + 1, wide: a.wide, tall: a.tall, words: move words })
+}
+
+priv fn told(r: app.Replay, mut v: ui.View<app.Msg>) { app.told_replay(r, mut v) }
+
+priv struct Booth { r: app.Replay, scene: ui.Scene<app.Msg>, shell: ui.Window, stage: u64, album: Album }
+
+priv fn Booth.roll(mut b: Booth, first: u64, last: u64, mut decoder: std.sys.ReadPipeChild, mut encoder: std.sys.PipeChild) -> bool needs { std.sys.Process, ui.WindowHost, Under, Beam } fails { std.sys.IoError } {
+    let size = b.shell.pixel_size()
+    let pixels: Vec<u8> = Vec.filled(size.w.to_u64() * size.h.to_u64() * 4, 0u8)
+    let shown: Option<u64> = .None
+    for f in first..last {
+        let t = f.to_f64() / BEAT
+        b.r.now = t
+        let gusts = b.r.gusts(t)
+        let snaps: Vec<app.Snap> = []
+        if b.r.picture_at(t) is .Some(k) && !(shown is .Some(old) && old == k) {
+            if b.album.turn_to(k, mut decoder)? is .Some(snap) { snaps.push(move snap) }
+            shown = .Some(k)
+        }
+        let cast = b.r.cast(t)
+        std.hot.with_box_mut<Projector, ()>(b.stage) { mut p =>
+            p.gusts.append_move(move gusts)
+            p.snaps.append_move(move snaps)
+            p.cast = .Some(move cast)
+        }
+        let _ = Under.next(b.shell.host_handle(), Beam.drawing(), b.stage)
+        b.scene.invalidate()
+        let kind = b.scene.step_host_with(b.r, mut b.shell, told)
+        if b.shell.flush(b.scene.slab.v.decl.bytes.view_of(), kind, false) == 0 || b.shell.read_pixels(mut pixels.view_of_mut()) == 0 { return false }
+        encoder.write_all(pixels.view_of())?
+    }
+    true
+}
+
+fn film(o: FilmOrder) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost, Under, Beam } fails { Unfilmed, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let run = read_run(o.run)?
+    let dense = read_cloud(run)?
+    let r = app.Replay.open(move run, model.V2 { x: o.wide.to_f64(), y: o.tall.to_f64() }, o.long)
+    r.see_land(dense)
+    if r.run.walk.poses.is_empty() { fail Unfilmed { why: "this run has not placed its cameras yet" } }
+    let shell = ui.Window.open(o.wide, o.tall, "Hemaform", .Dark, .Headless { scale: .Scale1x })
+    if !shell.is_open() { fail Unfilmed { why: "cannot open a graphics card" } }
+    let scene = ui.Scene.open<app.Msg>(1024, o.wide, o.tall)
+    let p = Projector {}
+    p.gusts.push(app.dense_gust(dense))
+    let stage = std.hot.box_new<Projector>(move p)
+    let count = (o.long * BEAT).round().to_u64()
+    let first = if o.at >= 0.0 { (o.at * BEAT).to_u64() } else { 0 }
+    let last = if o.at >= 0.0 { first + 1 } else { count }
+
+    let album = Album { keys: [], wide: LOOKED_AT, tall: (LOOKED_AT.to_f64() * r.run.tall / r.run.wide * 0.5).round().to_u64() * 2, rest: std.bytes.Bytes.new() }
+    for f in first..last { if r.picture_at(f.to_f64() / BEAT) is .Some(k) { 
+        let last = if album.keys.is_empty() { k } else { album.keys[album.keys.len() - 1] }
+        if album.keys.is_empty() { album.keys.push(k) }
+        else if app.video_frame(last) is .Some(n) && app.video_frame(k) is .Some(m) { for i in 1..=m - n { album.keys.push(last + i) } }
+        else if last != k { album.keys.push(k) }
+    } }
+    if album.keys.is_empty() { album.keys.push(0) }
+    let list = std.path.join(std.sys.temp_dir(), "hemaform-film-${std.sys.Process.pid()}.txt")
+    let files: Vec<str> = []
+    let ridden: Vec<u64> = []
+    for k in album.keys {
+        if app.video_frame(k) is .Some(n) { ridden.push(n) }
+        else { files.push("file 'file:${std.path.join(r.run.pictures, r.run.shots[k].name).replace("'", "'\\''")}'\n") }
+    }
+    std.sys.write_text(list, std.text.join(files, ""))?
+    defer { std.sys.Fs.remove(list) catch { std.sys.IoError { .. } => {} } }
+    let words: Vec<str> = ["ffmpeg", "-v", "fatal", "-nostdin"]
+    let size = "scale=${album.wide}:${album.tall}:flags=area,format=rgba,setpts=N/60/TB"
+    let filter = ""
+    if !ridden.is_empty() {
+        for w in ["-noautorotate", "-hwaccel", "auto", "-i"] { words.push(w.clone()) }
+        words.push(r.run.video.clone())
+        filter.push("[0:v:0]select='between(n,${ridden[0]},${ridden[ridden.len() - 1]})',$size[a];")
+    }
+    if !files.is_empty() {
+        for w in ["-noautorotate", "-lowres", if r.run.wide >= 3800.0 { "1" } else { "0" }, "-f", "concat", "-safe", "0", "-i"] { words.push(w.clone()) }
+        words.push(list.clone())
+        filter.push("[${if ridden.is_empty() { "0" } else { "1" }}:v:0]$size[b];")
+    }
+    filter.push(if ridden.is_empty() || files.is_empty() { "[${if files.is_empty() { "a" } else { "b" }}]null[c]" } else { "[a][b]concat=n=2:v=1:a=0[c]" })
+    for w in ["-filter_complex", filter, "-map", "[c]", "-f", "rawvideo", "-pix_fmt", "rgba", "-fps_mode", "passthrough", "-"] { words.push(w.clone()) }
+    let decoder = std.sys.spawn_stdout_raw(raw_words(words), std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    defer std.sys.ReadPipeChild.abort(move decoder)
+    let out: Vec<str> = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", "${o.wide.to_u32()}x${o.tall.to_u32()}", "-r", "${BEAT.to_u32()}", "-i", "-"]
+    let rest: [str] = if o.at >= 0.0 { ["-frames:v", "1", "-update", "1"] } else {
+        ["-vf", "scale=out_color_matrix=bt709:out_range=tv", "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-maxrate", "18M", "-bufsize", "36M", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-movflags", "+faststart", "-map_metadata", "-1"]
+    }
+    for w in rest { out.push(w.clone()) }
+    out.push(o.out.clone())
+    let encoder = std.sys.spawn_stdin_raw(raw_words(out), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    let booth = Booth { r: move r, scene: move scene, shell: move shell, stage, album: move album }
+    let good = booth.roll(first, last, mut decoder, mut encoder) catch { std.sys.IoError { kind, path } => { std.sys.PipeChild.abort(move encoder); fail std.sys.IoError { kind, path } } }
+    let done = std.sys.PipeChild.close_exit(move encoder)?
+    if !good || !(done is .Code { code: 0 }) { fail Unfilmed { why: "cannot write ${o.out}" } }
+    let took = (std.perf.now_ns() - start).to_f64() / 1.0e9
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str("${o.out}: ${last - first} frames in ${std.text.fmt_f64_fixed(took, 1)} s\n").view_of()) catch { std.sys.IoError { .. } => {} }
+}
