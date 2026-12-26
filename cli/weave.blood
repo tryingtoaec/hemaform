@@ -175,39 +175,52 @@ priv fn Weave.glass_node(w: Weave) -> u64 { w.compass_node() + if w.fixes.is_emp
 fn Weave.nodes(w: Weave) -> u64 { w.glass_node() + if w.open { 1 } else { 0 } }
 
 priv const NOWHERE: u32 = 4294967295
+priv const SHOT_BAND: u64 = 32
+priv const SUM_BYTES: u64 = 268435456
 priv const MOST_MARKS: u64 = 10
 priv const JOINING_GAP: f64 = 8.0
 priv const JOINING_SHOTS: u64 = 40
 
-priv struct Field { shots: u64, open: bool, spots: Vec<u32>, pairs: Vec<(u32, u32)>, size: u64, workers: u64, room: Vec<f64> }
+priv struct Field { shots: u64, open: bool, spots: Vec<u32>, far: Map<u64, u32>, pairs: Vec<(u32, u32)>, size: u64, workers: u64, room: Vec<f64> }
 
 priv struct Sum { system: model.Sparse, right: Vec<f64>, diagonal: Vec<f64>, field: Field }
 
 priv fn Field.lens(f: Field, shot: u64) -> u64 { (f.pairs.len() + shot) * 36 }
 
-priv fn Field.right(f: Field) -> u64 { (f.pairs.len() + f.shots + 1) * 36 }
+priv fn Field.right(f: Field) -> u64 { (f.pairs.len() + if f.open { f.shots + 1 } else { 0 }) * 36 }
 
 priv fn Field.diagonal(f: Field) -> u64 { f.right() + (f.shots + 1) * 6 }
 
+// Most pairs are adjacent in time. Only cross-pass and long tracks need a hash lookup.
+@inline(always)
+priv fn Field.spot(f: Field, p: u64, q: u64) -> u32 {
+    if p - q < SHOT_BAND { f.spots[p * SHOT_BAND + (p - q)] } else { f.far.lookup(p * f.shots + q) ?? NOWHERE }
+}
+
+priv fn Field.admit(mut f: Field, p: u64, q: u64) {
+    if f.spot(p, q) != NOWHERE { return }
+    let at = f.pairs.len().to_u32()
+    if p - q < SHOT_BAND { f.spots[p * SHOT_BAND + (p - q)] = at } else { f.far.insert(p * f.shots + q, at) }
+    f.pairs.push((p.to_u32(), q.to_u32()))
+}
+
 priv fn Weave.field(w: Weave, workers: u64) -> Field {
     let shots = w.shots.len()
-    let f = Field { shots, open: w.open, spots: Vec.filled(shots * shots, NOWHERE), pairs: [], size: 0, workers, room: [] }
-    for k in 0..shots { f.spots[k * shots + k] = 0 }
+    let f = Field { shots, open: w.open, spots: Vec.filled(shots * SHOT_BAND, NOWHERE), far: Map.new(), pairs: [], size: 0, workers, room: [] }
+    for k in 0..shots { f.admit(k, k) }
     for j in 0..w.points.len() {
         for a in w.starts[j]..w.starts[j + 1] {
+            if !w.kept[a] { continue }
             for b in w.starts[j]..a {
+                if !w.kept[b] { continue }
                 let (p, q) = (w.beams[a].shot.to_u64(), w.beams[b].shot.to_u64())
-                f.spots[std.num.max(p, q) * shots + std.num.min(p, q)] = 0
+                f.admit(std.num.max(p, q), std.num.min(p, q))
             }
         }
     }
-    for p in 0..shots { for q in 0..=p {
-        if f.spots[p * shots + q] == NOWHERE { continue }
-        f.spots[p * shots + q] = f.pairs.len().to_u32()
-        f.pairs.push((p.to_u32(), q.to_u32()))
-    } }
     f.size = f.diagonal() + (shots + 1) * 6
-    f.room = Vec.filled(f.size * workers, 0.0f64)
+    f.workers = std.num.min(workers, std.num.max(1u64, SUM_BYTES / (8 * f.size)))
+    f.room = Vec.filled(f.size * f.workers, 0.0f64)
     f
 }
 
@@ -249,7 +262,7 @@ priv fn Weave.press(w: Weave, f: Field, worker: u64, damp: f64, mut out: [f64]) 
             for r in 0..6u64 { out[right + r] += scaled[t + r] * g.x + scaled[t + 6 + r] * g.y + scaled[t + 12 + r] * g.z }
             for b in 0..=a {
                 let (high, low) = if who[a] >= who[b] { (a, b) } else { (b, a) }
-                let at = if who[high] == f.shots { f.lens(who[low]) } else { f.spots[who[high] * f.shots + who[low]].to_u64() * 36 }
+                let at = if who[high] == f.shots { f.lens(who[low]) } else { f.spot(who[high], who[low]).to_u64() * 36 }
                 dent(mut out, at, scaled.view_of(), high * 18, crosses.view_of(), low * 18)
             }
         }
@@ -508,22 +521,18 @@ priv fn Weave.anchor(w: Weave) -> (model.V3, model.V3) {
     (a.centre.along(b.centre, -1.0).times(1000.0), turned)
 }
 
-fn Weave.web(w: Weave) -> model.Sparse {
+priv fn Weave.web(w: Weave, field: Field) -> model.Sparse {
     let n = w.nodes()
     let near: Vec<Vec<u64>> = [[] for _ in 0..n]
     let shots = w.shots.len()
     let stride = w.stride()
-    let seen: Vec<bool> = Vec.filled(shots * shots, false)
-    for j in 0..w.points.len() {
-        for a in w.starts[j]..w.starts[j + 1] {
-            for b in w.starts[j]..a {
-                let (p, q) = (w.beams[a].shot.to_u64(), w.beams[b].shot.to_u64())
-                let (p, q) = if p < q { (p, q) } else { (q, p) }
-                if p != q { seen[p * shots + q] = true }
-            }
-        }
+    for (a, b) in field.pairs {
+        if a == b { continue }
+        let (p, q) = (a.to_u64() * stride, b.to_u64() * stride)
+        near[p].push(q)
+        near[q].push(p)
     }
-    for p in 0..shots { for q in p + 1..shots { if seen[p * shots + q] { linked(mut near, p * stride, q * stride) } } }
+    for k in 0..shots { near[k * stride].sort_unstable() }
     for g in w.glimpses { linked(mut near, g.shot.to_u64() * stride, w.tile_node() + g.tile.to_u64()) }
     for i in 0..w.leaps.len() {
         let m = w.mount_node()
@@ -602,7 +611,7 @@ priv fn Weave.pull(w: Weave, j: u64, damp: f64, mut crosses: Vec<f64>, mut who: 
         let node = w.beams[i].shot.to_u64()
         who.push(node)
         if adding {
-            let at = f.spots[node * f.shots + node].to_u64() * 36
+            let at = node * 36
             let (right, diagonal) = (f.right() + node * 6, f.diagonal() + node * 6)
             for r in 0..6u64 {
                 out[right + r] -= k * (q.a[r] * q.ex + q.a[6 + r] * q.ey)
@@ -874,7 +883,8 @@ fn Weave.reflow(mut w: Weave) {
 
 priv fn Weave.sum(w: Weave) -> Sum needs { std.tasks.Tasks } {
     let n = w.nodes()
-    Sum { system: w.web(), right: Vec.filled(n * 6, 0.0f64), diagonal: Vec.filled(n * 6, 0.0f64), field: w.field(std.num.max(std.tasks.Tasks.width(), 1)) }
+    let field = w.field(std.num.max(std.tasks.Tasks.width(), 1))
+    Sum { system: w.web(field), right: Vec.filled(n * 6, 0.0f64), diagonal: Vec.filled(n * 6, 0.0f64), field: move field }
 }
 
 fn Weave.settle(mut w: Weave, turns: u64, enough: f64) -> f64 needs { std.tasks.Tasks } {
