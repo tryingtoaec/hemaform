@@ -404,7 +404,7 @@ With `HEMA_AGENT` set to the command of an agent, both show a row to ask it for 
 
 `hema bridge STATE ADDRESS PORT FOLDER KEEP_GB` receives what a phone filmed, over the Wi-Fi of the house. The phone opens `http://ADDRESS:PORT/TOKEN/`, picks files and sends them in pieces of 8 MB, each with its CRC-32. A cut, a locked screen or a page opened again costs the pieces that were on their way, no more. A file is called `NAME.incompleto` until every piece is there and has been read back from the disk; then it takes its own name, or the next free one, and a line with its SHA-256 goes into `STATE/llegadas.txt`.
 
-`STATE/token` holds the word in the address, 16 letters or more. Nothing can be listed or read back, and nothing more is taken when less than `KEEP_GB` would be left on the disk. `HEMA_PAGES` is the folder that `phone/build.sh` makes, `dist/phone`. The traffic is plain HTTP, so use it on a network you trust. The page speaks Spanish.
+`STATE/token` holds the word in the address, 16 letters or more. Uploaded files cannot be listed or read back. Anyone with the link can download the published terrain map, including its location. The receiver stops accepting files when less than `KEEP_GB` would be left on the disk. `HEMA_PAGES` is the folder that `phone/build.sh` makes, `dist/phone`. The traffic is plain HTTP, so use it on a network you trust. The page speaks Spanish.
 
 ## A camera that measures
 
