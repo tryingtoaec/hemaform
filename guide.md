@@ -426,7 +426,9 @@ Then tap *Conectar la cámara a esta PC* on the same page. The app shows the add
 
 ### Record
 
-Hold the phone on its side, its top to the left. The picture fills the screen; a little of the video above and below does not fit and is recorded all the same. *Zona* marks which part of the land it is, from 1 to 5, before starting. The red button starts and stops.
+Hold the phone sideways for a wide strip of ground, or upright to fit the foot and crest of a bank in one picture. Let the controls turn before tapping the red button. The screen and playback orientation stay fixed until you stop. To change orientation, start a new take. The preview fills the screen; the video keeps the edges that do not fit.
+
+Choose *Zona* (1 to 5) before starting. In portrait the map is at the top right and the red button at the bottom. Walk past the same ground from another side: turning the phone in place gives no new baseline.
 
 - The dashed line is the horizon, worked out from gravity. Between the two marks at the top the camera looks 10 to 20 degrees down, the line is green, and the ground ahead is in view. Outside them it says *más abajo* or *más arriba*.
 - For the first seconds it asks to turn the phone every way, which is what gives the sensors a scale.
@@ -452,7 +454,7 @@ Ground counts between 1.5 and 8 m in front of the camera. Takes of the same zone
 
 It is worked out on the phone from GPS, steps and the gyroscope, without the network, the compass or the pictures. The direction he looks in is only known after walking some metres: until then the map says so, and then paints what it had missed.
 
-It takes the ground as flat, the camera at 1.5 m, and knows nothing of walls or plants in the way. On a take of 306 s, 92 % of what it painted had been seen and it showed 90 % of what was, with the place 2.5 m off on average. GPS can move a whole take by some metres from one day to another, so do not trust a gap narrower than 3 m.
+The map follows the actual tilt and roll of the phone, not the screen lock. It takes the ground as flat, the camera at 1.5 m, and knows nothing of banks, walls or plants in the way. On a landscape take of 306 s, 92 % of what it painted had been seen and it showed 90 % of what was, with the place 2.5 m off on average. GPS can move a whole take by some metres from one day to another, so do not trust a gap narrower than 3 m.
 
 Maps stay in the private storage of the app, also after *Liberar*, and are never sent.
 
@@ -463,6 +465,8 @@ Recording never looks for the network. When the app is open, nothing is being re
 ### A recording
 
 A take is a folder called `DATE-TIME-zonaN-tomaN`, with 0 for no zone; on the PC its files arrive as `TAKE.FILE`. Each CSV but `video.csv` begins with a `#` line with the name of the take and a word about its clock, then come the names of the columns. They are written as the recording goes, four times a second for the sensors, so an interrupted one is good up to its last whole line. The video is a fragmented MP4, good up to its last whole second.
+
+Use the original MP4 in either orientation. A player turns it by `display_rotation_cw` degrees (also in `take.txt`). Hemaform reads the original rows without that turn, so the same lens calibration, sensor axes and shutter timing apply. Do not rotate or re-encode it before processing.
 
 | File | A line for each | Columns |
 |---|---|---|

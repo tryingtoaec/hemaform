@@ -19,6 +19,7 @@ struct Running {
     screen: Screen
     board: Board
     activity: Activity
+    display: u64 = 0
     manager: u64
     thermometer: Thermometer
     rig: Option<Rig> = .None
@@ -46,7 +47,7 @@ struct Running {
     shown: str = ""
 }
 
-priv fn stop_recording(mut r: Running, why: str) needs { Droid, std.sys.Fs, std.Unsafe } {
+priv fn stop_recording(mut r: Running, why: str) needs { Droid, Calls, std.sys.Fs, std.Unsafe } {
     if r.recording is .None || r.rig is .None { return }
     let c = std.mem.take(mut r.recording) ?? return
     let rig = std.mem.take(mut r.rig) ?? return
@@ -56,20 +57,24 @@ priv fn stop_recording(mut r: Running, why: str) needs { Droid, std.sys.Fs, std.
     r.mapping.keep(id, r.screen.zone)
     r.rig = .Some(move rig)
     r.screen.recording = false
+    r.activity.hold_orientation(false)
     r.screen.stirring = .None
     r.screen.note = if why == "" { "✓ TOMA GUARDADA · ${two(seconds / 60)}:${two(seconds % 60)}" } else { why.clone() }
     r.said_at = if why == "" { now_ns(MONOTONIC) } else { 0 }
     r.send_at = 0
 }
 
-priv fn start_recording(mut r: Running) needs { Droid, Hooks, std.sys.Fs, std.sys.Clock, std.Unsafe } {
+priv fn start_recording(mut r: Running) needs { Droid, Hooks, Calls, std.sys.Fs, std.sys.Clock, std.Unsafe } {
     if r.recording is .Some(_) { return }
     if take.seconds_left(free_bytes(r.activity.external()), RATE) == 0 { return }
     r.board.write(SEND_STOP, 1)
     let rig = std.mem.take(mut r.rig) ?? return
-    r.recording = rig.record(r.activity, r.board, r.screen.zone)
+    r.display = r.activity.rotation()
+    r.activity.hold_orientation(true)
+    r.recording = rig.record(r.activity, r.board, r.screen.zone, r.display)
     r.rig = .Some(move rig)
     r.screen.recording = r.recording is .Some(_)
+    if !r.screen.recording { r.activity.hold_orientation(false) }
     r.screen.note = if r.screen.recording { "" } else { "No se pudo empezar a grabar." }
     if r.screen.recording { r.mapping.begin() }
     r.stirred_at = 0
@@ -145,10 +150,12 @@ priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
 
 priv fn look_around(mut r: Running, now: u64) needs { Droid, Calls, std.Unsafe } {
     r.screen.ready = r.rig is .Some(_)
-    let t = take.tilt(r.board.real(GRAVITY_X), r.board.real(GRAVITY_Y), r.board.real(GRAVITY_Z))
+    let t = take.tilt(r.board.real(GRAVITY_X), r.board.real(GRAVITY_Y), r.board.real(GRAVITY_Z)).on_screen(r.display)
     let c = conditions(r)
-    let wide = picture(r.screen.width, r.screen.height).w
-    let focal = if r.rig is .Some(rig) { (rig.video_focal_px() / std.f64.max(rig.eye.video.width.to_f64(), 1.0)).to_f32() * wide } else { 0.0 }
+    let focal = if r.rig is .Some(rig) {
+        let frame = picture(r.screen.width, r.screen.height, take.picture_turn(rig.eye.orientation, r.display))
+        (c.focal_px / rig.eye.video.width.to_f64()).to_f32() * std.f32.max(frame.w, frame.h)
+    } else { 0.0 }
     r.screen.aim = Aim { down: t.down, roll: t.roll, focal, good: take.well_aimed(t.down) }
     r.screen.map_words = r.mapping.words()
     let (north_x, north_y) = r.mapping.north_mark()
@@ -176,7 +183,7 @@ priv fn map_tick(mut r: Running, now: u64) needs { Droid, Calls, std.Unsafe } {
     if window == 0 { return }
     let scale = Droid.window_width(window).to_f32() / std.f32.max(r.screen.width, 1.0)
     let here = r.screen.page == .Record && r.screen.ready && r.mapping.track.origin.known
-    if here { r.mapping.draw(r.activity, window, scaled(map_place(), scale), now) }
+    if here { r.mapping.draw(r.activity, window, scaled(r.screen.map_place(), scale), now) }
     r.mapping.hide(r.activity, !here, r.screen.page != .Map)
     if r.screen.page == .Map && r.screen.map_due {
         r.screen.map_due = false
@@ -197,8 +204,10 @@ priv fn frame_tick(mut r: Running) needs { Droid, Calls, std.Unsafe } {
         let _ = rig.preview.drain()
     } else {
         let scale = Droid.window_width(window).to_f32() / std.f32.max(r.screen.width, 1.0)
-        let frame = picture(r.screen.width, r.screen.height)
-        rig.preview.show(r.activity, window, scaled(frame, scale))
+        let turn = take.picture_turn(rig.eye.orientation, r.display)
+        let frame = scaled(picture(r.screen.width, r.screen.height, turn), scale)
+        frame.turn = turn
+        rig.preview.show(r.activity, window, frame)
     }
     rig.meter(now_ns(MONOTONIC))
     r.rig = .Some(move rig)
@@ -361,6 +370,8 @@ priv fn each_second(mut r: Running) needs { Droid, Hooks, Calls, std.sys.Fs, std
     r.power = r.activity.power()
     r.free = free_bytes(r.activity.external())
     r.heat = r.thermometer.read()
+    // A half turn can leave the window at exactly the same size.
+    if !r.screen.recording { r.display = r.activity.rotation() }
     r.activity.hide_bars()
     if offered_address(r.activity) is .Some(bridge) && bridge.address() != r.screen.address && !r.screen.recording {
         r.screen.page = .Address
@@ -420,8 +431,12 @@ fn turn(mut r: Running, handle: u64, kind: u32, mods: u32, a: i32, b: i32, now: 
     if kind == ui.engine.EV_RESIZE {
         r.screen.width = a.to_f32() / 16.0
         r.screen.height = b.to_f32() / 16.0
+        r.screen.map_due = r.screen.page == .Map
     }
-    if kind == ui.engine.EV_RESIZE || kind == ui.engine.EV_FOCUS { r.activity.hide_bars() }
+    if kind == ui.engine.EV_RESIZE || kind == ui.engine.EV_FOCUS {
+        if !r.screen.recording { r.display = r.activity.rotation() }
+        r.activity.hide_bars()
+    }
     ui.android.route(mut r.surface.inner.window, mut r.screen, ui.engine.HostEvent { kind, mods, a, b, t_ns: now })
     if !r.screen.asked.is_empty() {
         let asked = std.mem.take(mut r.screen.asked)
