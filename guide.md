@@ -625,7 +625,7 @@ Run these commands from the repository root with [Blood 0.0.23](https://github.c
 blood pkg fetch
 mkdir -p dist
 blood test model
-blood test cli
+blood test cli --release --timeout 180
 native/build.sh test
 blood test take
 blood build web --release --opt z --target wasm32-unknown-unknown --emit cdylib -o dist/hemaform.wasm
