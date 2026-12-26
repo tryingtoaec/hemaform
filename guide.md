@@ -498,7 +498,7 @@ The card finds a depth and a slope for every pixel of every frame by comparing i
 - A point seen from directions 4 degrees apart or more needs two other frames, from 2.5 degrees three, and from 1.5 degrees four. Below that it is left out, so what is far from the walk, or was only filmed turning on the spot, comes out thin or not at all.
 - Surfaces seen almost edge on, pixels with nothing to tell them apart (a clear sky, a blank wall), depths their neighbours do not share and pixels that touch bright sky are left out. Pure white paint can be taken for sky.
 - A surface already given by one frame is not given again by the next.
-- Where the walk saw a place more than once, the better view wins. The expected error of a point comes from how far it was, how wide apart the frames that found it stood, and how low they looked: seen from far and low, grass is its tips and not the ground. A point is given up when one with half its error or less lies on its own line of sight, within what it could be wrong by. Two views as good as each other both stay, so when the cameras are misplaced the ground still shows two layers.
+- Where the walk saw a place more than once, the better view wins. The expected error of a point comes from how far it was, how wide apart the frames that found it stood, and how low they looked: seen from far and low, grass is its tips and not the ground. A point is given up when one with half its error or less lies on its own line of sight, within what it could be wrong by. For an uncertain depth from less than 4 degrees apart, a better surface between it and the camera can rule it out from farther away. A single point or a wire does not count as that surface. Two equally good views both stay, so misplaced cameras can still give two layers.
 
 A phone reads a frame row by row, and a camera that turns meanwhile bends it: at 12 degrees a second, the last row of a frame 1200 pixels wide is 4 pixels off the first. `RECORDING`, the folder of the camera of Hemaform for the same video, undoes that turn with the gyroscope, read as `metres.txt` says. It only goes with a model that `hema metres` solved with that recording, and is refused with any other, where it would do harm. Give it whenever there is one: on one walk of five minutes such a model kept 10.6 million points with it and 7.7 without. What the camera travels while a frame is read is not undone.
 
@@ -510,7 +510,9 @@ A section also depends on the pictures it looks into on either side: changing on
 
 ## Cameras from a video
 
-`hema poses VIDEO FOLDER [LENS] [RECORDING]` finds where the camera was in the sharp frames of a video of a walk. It follows corners through every frame on the graphics card and places the cameras by them. The result is a COLMAP model in `FOLDER/models/0`, the frames are in `FOLDER/frames`, the same ones 1600 pixels wide in `FOLDER/small`, and each step says how long it took. `hema follow` stops after the corners and writes them to `FOLDER/tracks.txt`.
+`hema poses VIDEO FOLDER [LENS] [RECORDING]` finds where the camera was in the sharp frames of a video of a walk. The result is a model in COLMAP's binary format in `FOLDER/models/0`, the frames are in `FOLDER/frames`, the same ones 1600 pixels wide in `FOLDER/small`, and each step says how long it took. COLMAP itself is not needed.
+
+`hema follow` stops after following corners on the graphics card. It writes their paths to `FOLDER/tracks.txt` and a compact picture index to `FOLDER/looks.bin`. It can save an extra frame from the same pass when too few corners carry across the gap. The index suggests places you may have returned to; it does not by itself move a camera.
 
 `RECORDING` is the folder of the camera of Hemaform for the same video. Give it whenever there is one:
 
