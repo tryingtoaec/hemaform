@@ -533,7 +533,12 @@ It says the step, its counts and the time since the start. While COLMAP works it
 
 ### A film of it
 
-`hemaform walk --film OUT.mp4 [WIDE TALL] [SECONDSs] [--from SECOND]` makes a film to share of a finished run: 32 seconds at 1920 x 1080 and 60 frames a second unless you say another thing. `1080 1920` is for a phone. It rides the video at twice its speed, from `SECOND` or from where the camera looks farthest, leaves it, places the path, bends it into metres, fills the cloud and ends on all of it, with the wordmark in a corner. `--at SECOND` writes one picture of the film as PNG instead.
+`hemaform walk --film OUT.mp4 [WIDE TALL] [SECONDSs] [--from SECOND]` makes a film to share of a finished run, on paper, at 1920 x 1080 and 60 frames a second unless you say another size. `1080 1920` is for a phone. It rides the video at twice its speed, from `SECOND` or from where the camera looks farthest, leaves it, draws the path, bends it into metres and fills the cloud. Two more options tell more of the way, and it is as long as what it has to tell:
+
+- `--field FILE.hema` goes on to the ground. The file needs a `survey` with the same origin as the cloud, a `land` with an edge, a `profile` and a `platform`. The cloud sinks into that land, its contours are drawn, the profile is cut and the platform is dug and filled from side to side. Every figure is the one the program gives: draw another platform and the film counts that one.
+- `--phone CLIP.mp4` opens with a clip of the screen of the phone, 20 by 9 and 60 frames a second. End it at `SECOND` and the film dives into the picture and rides on.
+
+`--at SECOND` writes one picture of the film as PNG instead, and `--at 1,4.5,9` with `OUT-%02d.png` writes several.
 
 It writes no names of files, coordinates or places, but it does show the video: look for people, plates and houses before sharing it. It needs `ffmpeg` on the `PATH`, and the frames, the cloud and, for a smooth ride, the video where they were.
 
