@@ -451,7 +451,20 @@ It records 4K at 30 frames a second in HEVC at 50 Mbit/s, about 375 MB a minute,
 
 The recording is closed properly when space or battery run out, when the camera fails, and when another app or a call comes to the front.
 
-### The map of what was seen
+### Where to film next
+
+On the same Wi-Fi as the paired PC, open *Tomas → Terreno PC → Actualizar*. Once it says *Al día*, tap *Mapa*. Tap a gap to zoom in, then tap again for the whole site. The last good map stays on the phone offline. It opens even without a GPS fix or any recordings left on the phone.
+
+- **Red · Huecos:** gaps inside the measured area, including places where the surface was interpolated. Film across them from two sides.
+- **Yellow · Revisar:** weak ground measurements. Try a different angle.
+- **Green · Medido:** better supported ground, not a guarantee of survey accuracy.
+- **Dark:** no data outside that footprint. The phone does not know the property boundary.
+
+Near the site with a recent GPS fix, the small map switches to *PC*. Tap it to switch between the PC terrain and *Toma*, the phone's estimate. The cyan trail on *PC* is the current walk, not new measurements. If GPS is weak or you leave the area, the phone falls back to *Toma*. Allow several metres for GPS drift.
+
+The desktop offers the last successfully placed recording after **Process**. To pin a joined site instead, run `hema coverage GROUND.land METRES RECORDING STATE/coverage.json YAW DX DY` using one registered recording. The last three numbers rotate its metric cameras counterclockwise in radians, then translate them in metres into the terrain frame. Omit them if the frames already agree. Publish the joined site again after registering more takes: an individual take never replaces a pinned site. No movie or cloud needs to be reprocessed.
+
+### The map of what was seen (*Toma*)
 
 The map in the corner is turned the way he looks, with a white ring where he began and a bar of 10 m. It shows half-metre squares of ground:
 

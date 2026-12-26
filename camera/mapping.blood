@@ -20,6 +20,9 @@ pub struct Mapping {
     pub folder: str
     pub known: Vec<Known> = []
     pub track: take.Track = take.Track {}
+    pub field: Option<take.Field> = .None
+    pub plan: take.FieldPlan = take.FieldPlan {}
+    pub pin: Option<(f64, f64)> = .None
     cover: take.Cover
     first: Option<u64> = .None
     beats: u64 = 0
@@ -53,6 +56,30 @@ pub fn Mapping.load(mut m: Mapping) needs { std.sys.Fs } {
 }
 
 pub fn Mapping.holds(m: Mapping, id: str) -> bool { m.known.any { k => k.id == id } }
+
+fn field_path(a: Activity, bridge: take.Bridge) -> str needs { std.Unsafe } {
+    let key = std.hash.crc32(std.bytes.of_str(bridge.token).view_of())
+    std.path.join(a.internal(), "terrain-$key.json")
+}
+
+fn Mapping.load_field(mut m: Mapping, path: str) needs { std.sys.Fs } {
+    m.pin = .None
+    m.field = .None
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? return
+    if take.Field.read(text) is .Some(f) {
+        m.plan = f.plan()
+        m.field = .Some(move f)
+    }
+}
+
+fn Mapping.position(m: Mapping) -> Option<(f64, f64)> {
+    if !m.track.origin.known { return .None }
+    let me = m.me() ?? return .None
+    let .Some(f) = m.field else { return .None }
+    let (east, north) = f.origin().towards(m.track.origin.latitude, m.track.origin.longitude)
+    let (e, n) = (east + me.east, north + me.north)
+    if f.near(e, n) { .Some((e, n)) } else { .None }
+}
 
 pub fn Mapping.begin(mut m: Mapping) {
     let count = m.track.samples.len()
@@ -159,7 +186,7 @@ pub fn Mapping.north_mark(m: Mapping) -> (f32, f32) {
     (0.0 - std.f64.sin(up).to_f32(), 0.0 - std.f64.cos(up).to_f32())
 }
 
-pub fn Mapping.draw(mut m: Mapping, a: Activity, window: u64, f: Frame, now: u64) needs { Droid, Calls, std.Unsafe } {
+pub fn Mapping.draw(mut m: Mapping, a: Activity, window: u64, f: Frame, now: u64, terrain: bool) needs { Droid, Calls, std.Unsafe } {
     if now - m.drawn_at < DRAW_EVERY || m.track.places.is_empty() { return }
     m.drawn_at = now
     if m.live is .None { m.live = Canvas.open(LIVE_WIDE, LIVE_TALL) }
@@ -167,8 +194,19 @@ pub fn Mapping.draw(mut m: Mapping, a: Activity, window: u64, f: Frame, now: u64
     let me = m.track.places[m.track.places.len() - 1]
     let up = if m.track.turned { me.heading } else { 0.0 }
     let chart = take.Chart { wide: c.wide, tall: c.tall, metres: LIVE_METRES, east: me.east, north: me.north, up }
-    chart.cells(m.cover, mut c.ink)
-    if m.first is .Some(first) { for i in first..m.track.places.len() { chart.point(m.track.places[i], mut c.ink) } }
+    if terrain && m.field is .Some(field) && m.pin is .Some((east, north)) {
+        let site = take.Chart { wide: c.wide, tall: c.tall, metres: LIVE_METRES, east, north, up }
+        site.field(field, mut c.ink)
+        if !m.track.turned { site.here(east, north, mut c.ink) }
+    } else {
+        chart.cells(m.cover, mut c.ink)
+    }
+    if m.first is .Some(first) {
+        for i in first..m.track.places.len() {
+            if terrain { chart.trail(m.track.places[i], mut c.ink) }
+            else { chart.point(m.track.places[i], mut c.ink) }
+        }
+    }
     if m.start() is .Some(p) { chart.home(p.east, p.north, mut c.ink) }
     if m.track.turned { chart.me(me, mut c.ink) }
     chart.bar(BAR_METRES, mut c.ink)
@@ -178,8 +216,9 @@ pub fn Mapping.draw(mut m: Mapping, a: Activity, window: u64, f: Frame, now: u64
 
 pub fn Mapping.areas(m: Mapping) -> (u64, u64, u64) { (m.cover.area(3), m.cover.area(2), m.cover.area(1)) }
 
-pub fn Mapping.draw_whole(mut m: Mapping, id: str, a: Activity, window: u64, f: Frame) -> f64 needs { Droid, Calls, std.Unsafe } {
-    let at = m.known.find_index { k => k.id == id } ?? return 0.0
+pub fn Mapping.draw_whole(mut m: Mapping, id: str, a: Activity, window: u64, f: Frame, focus: Option<(f64, f64)>) -> f64 needs { Droid, Calls, std.Unsafe } {
+    let at = if id == "" { 0u64 } else { m.known.find_index { k => k.id == id } ?? return 0.0 }
+    if id == "" && m.field is .None { return 0.0 }
     let scale = WHOLE_SIDE / std.f32.max(f.wide, f.tall)
     let (wide, tall) = ((f.wide * scale).round().to_u64(), (f.tall * scale).round().to_u64())
     if m.whole is .Some(old) && (old.wide != wide || old.tall != tall) {
@@ -187,6 +226,16 @@ pub fn Mapping.draw_whole(mut m: Mapping, id: str, a: Activity, window: u64, f: 
     }
     if m.whole is .None { m.whole = Canvas.open(wide, tall) }
     let c = std.mem.take(mut m.whole) ?? return 0.0
+    let head = c.tall.to_f64() * if tall > wide { 0.26 } else { HEAD }
+    if id == "" && m.field is .Some(field) {
+        let chart = m.plan.view(wide, tall, head, focus)
+        chart.field(field, mut c.ink)
+        if m.pin is .Some((e, n)) { chart.here(e, n, mut c.ink) }
+        chart.bar(BAR_METRES, mut c.ink)
+        c.show(a, window, f)
+        m.whole = .Some(move c)
+        return BAR_METRES / chart.metres / wide.to_f64()
+    }
     let zone = m.known[at].survey.zone
     let origin = m.known[at].survey.origin
     let reach: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
@@ -209,7 +258,6 @@ pub fn Mapping.draw_whole(mut m: Mapping, id: str, a: Activity, window: u64, f: 
     }
     m.cover.finish()
     let (west, east, south, north) = m.cover.bounds()
-    let head = c.tall.to_f64() * if tall > wide { 0.26 } else { HEAD }
     let metres = std.f64.max(std.f64.max((east - west + 2.0 * MARGIN) / c.wide.to_f64(), (north - south + 2.0 * MARGIN) / (c.tall.to_f64() - head)), 0.04)
     let chart = take.Chart { wide: c.wide, tall: c.tall, metres, east: (west + east) / 2.0, north: (south + north) / 2.0 + head * metres / 2.0 }
     chart.cells(m.cover, mut c.ink)

@@ -41,6 +41,9 @@ struct Running {
     halted: bool = false
     counted: bool = true
     send_at: u64 = 0
+    field_at: u64 = 0
+    field_path: str = ""
+    gps_ready: bool = false
     beat_at: u64 = 0
     slow_at: u64 = 0
     retry_at: u64 = 0
@@ -91,6 +94,8 @@ fn pause(mut r: Running) needs { Droid, Calls, std.sys.Fs, std.Unsafe } {
     stop_sensors(r.board, r.sensors)
     r.sensors = 0
     r.mapping.forget_track()
+    r.mapping.pin = .None
+    r.gps_ready = false
     r.mapping.close(r.activity)
     if r.watching { r.activity.unwatch_location(); r.watching = false }
 }
@@ -183,12 +188,13 @@ priv fn map_tick(mut r: Running, now: u64) needs { Droid, Calls, std.Unsafe } {
     if window == 0 { return }
     let scale = Droid.window_width(window).to_f32() / std.f32.max(r.screen.width, 1.0)
     let here = r.screen.page == .Record && r.screen.ready && r.mapping.track.origin.known
-    if here { r.mapping.draw(r.activity, window, scaled(r.screen.map_place(), scale), now) }
+    if here { r.mapping.draw(r.activity, window, scaled(r.screen.map_place(), scale), now, r.screen.use_field && r.screen.near_field) }
     r.mapping.hide(r.activity, !here, r.screen.page != .Map)
     if r.screen.page == .Map && r.screen.map_due {
         r.screen.map_due = false
-        r.screen.bar = r.mapping.draw_whole(r.screen.mapped, r.activity, window, Frame { x: 0.0, y: 0.0, wide: r.screen.width * scale, tall: r.screen.height * scale }).to_f32() * r.screen.width
-        let (well, once, blurred) = r.mapping.areas()
+        r.screen.bar = r.mapping.draw_whole(r.screen.mapped, r.activity, window, Frame { x: 0.0, y: 0.0, wide: r.screen.width * scale, tall: r.screen.height * scale }, r.screen.focus).to_f32() * r.screen.width
+        let p = r.mapping.plan
+        let (well, once, blurred) = if r.screen.mapped == "" { (p.well, p.weak, p.gaps) } else { r.mapping.areas() }
         r.screen.well = well
         r.screen.once = once
         r.screen.blurred = blurred
@@ -213,7 +219,36 @@ priv fn frame_tick(mut r: Running) needs { Droid, Calls, std.Unsafe } {
     r.rig = .Some(move rig)
 }
 
-priv fn sending(r: Running) -> bool needs { std.Unsafe } { r.board.read(SEND_STATE) == SENDING }
+priv fn sending(r: Running) -> bool needs { std.Unsafe } { r.board.read(SEND_STATE) == SENDING || r.board.read(FIELD_STATE) == FETCHING }
+
+priv fn sync_field(mut r: Running, now: u64) needs { Droid, Hooks, std.sys.Fs, std.Unsafe } {
+    if r.screen.recording || r.board.read(PAUSED) != 0 || r.screen.address == "" { return }
+    let state = r.board.read(FIELD_STATE)
+    if state == FETCHING { return }
+    if state != 0 {
+        r.board.write(FIELD_STATE, 0)
+        let bridge = kept_address(r.activity) ?? return
+        if field_path(r.activity, bridge) != r.field_path { return }
+        if state == FRESH || state == CURRENT && !r.screen.has_field {
+            r.mapping.load_field(r.field_path)
+            r.screen.has_field = r.mapping.field is .Some(_)
+            if r.screen.page == .Map && r.screen.mapped == "" { r.screen.focus = .None; r.screen.map_due = true }
+        }
+        r.screen.field_status = if state == OFFLINE { "Sin conexión" }
+            else if state == NO_FIELD { "Sin publicar" }
+            else if state == NOT_SAVED { "Sin espacio" }
+            else if state == INVALID_FIELD || !r.screen.has_field { "Mapa inválido" }
+            else { "Al día" }
+    }
+    if r.field_at != 0 && (now < r.field_at || r.screen.page != .Takes) { return }
+    if sending(r) { return }
+    let bridge = kept_address(r.activity) ?? return
+    if r.sender != 0 { let _ = Droid.join(r.sender, 0) }
+    r.field_at = now + 90 * SECOND
+    r.field_path = field_path(r.activity, bridge)
+    r.screen.field_status = "Buscando…"
+    r.sender = start_errand(Errand { bridge, parcels: [], board: r.board, field: r.field_path.clone() })
+}
 
 priv fn dispatch(mut r: Running, move parcels: Vec<Parcel>, id: str) -> bool needs { Droid, Hooks, std.sys.Fs, std.Unsafe } {
     if sending(r) || r.screen.recording { return false }
@@ -259,8 +294,15 @@ priv fn follow_sending(mut r: Running) needs { std.sys.Fs, std.Unsafe } {
 
 priv fn save_address(mut r: Running, text: str) needs { std.sys.Fs, std.Unsafe } {
     if keep_address(r.activity, text) is .Some(bridge) {
+        if r.screen.address != bridge.address() {
+            r.mapping.load_field(field_path(r.activity, bridge))
+            r.screen.has_field = r.mapping.field is .Some(_)
+            r.screen.use_field = true
+            r.screen.field_status = ""
+        }
         r.screen.address = bridge.address()
         r.screen.typed = bridge.address()
+        r.field_at = 0
         r.screen.note = "Guardada. Las tomas van a esta PC."
         r.halted = false
         r.send_at = 0
@@ -313,6 +355,13 @@ priv fn act(mut r: Running, msg: Msg) needs { Droid, Hooks, Calls, std.sys.Fs, s
         .Halt => { r.halted = true; r.board.write(SEND_STOP, 1) },
         .Free { take } => release(mut r, take),
         .Map { take } => show_map(mut r, take),
+        .Field => if r.screen.has_field {
+            r.screen.mapped = ""
+            r.screen.focus = .None
+            r.screen.map_due = true
+            r.screen.page = .Map
+        },
+        .RefreshField => { r.field_at = 0; r.screen.field_status = "En espera" },
         _ => {},
     }
 }
@@ -341,6 +390,9 @@ priv fn obey(mut r: Running) needs { Droid, Hooks, Calls, std.sys.Fs, std.sys.Cl
     if words[0] == "forget" {
         std.sys.Fs.remove(address_path(r.activity)) catch { std.sys.IoError { .. } => say("there was no address") }
         r.screen.address = ""
+        r.screen.has_field = false
+        r.mapping.field = .None
+        r.mapping.pin = .None
     }
     if words[0] == "pc" && words.len() == 2 { save_address(mut r, words[1]) }
 }
@@ -380,8 +432,10 @@ priv fn each_second(mut r: Running) needs { Droid, Hooks, Calls, std.sys.Fs, std
     }
     let fixes = if r.watching { r.activity.locations() } else { [] }
     r.mapping.fixes(fixes)
+    let instant = now_ns(BOOTTIME)
+    r.gps_ready = fixes.any { f => f.provider == "gps" && f.accuracy > 0.0 && f.accuracy <= TRUSTED_FIX && instant < f.elapsed_ns + FIX_AGE }
     if r.recording is .Some(_) {
-        r.speed = ground_speed(fixes, now_ns(BOOTTIME))
+        r.speed = ground_speed(fixes, instant)
         let c = std.mem.take(mut r.recording) ?? return
         c.tick(fixes, r.heat, r.power.percent)
         r.recording = .Some(move c)
@@ -418,19 +472,25 @@ priv fn beat(mut r: Running, now: u64) needs { Droid, Hooks, Calls, std.sys.Fs, 
     if r.board.read(MAPS_NEW) != 0 { r.board.write(MAPS_NEW, 0); r.mapping.load() }
     send_waiting(mut r, now)
     follow_sending(mut r)
+    sync_field(mut r, now)
+    let pin: Option<(f64, f64)> = if r.gps_ready && r.screen.has_field { r.mapping.position() } else { .None }
+    if pin != r.mapping.pin && r.screen.page == .Map && r.screen.mapped == "" { r.screen.map_due = true }
+    r.mapping.pin = pin
+    r.screen.near_field = pin is .Some(_)
     if r.screen.page == .Record { look_around(mut r, now) }
 }
 
 priv fn face(s: Screen) -> str {
     let lean = "${(s.aim.down * 4.0).round().to_i64()} ${(s.aim.roll * 4.0).round().to_i64()} ${s.cue == .Near} ${s.cue == .Blur}"
     let stirred = if s.stirring is .Some(done) { (done * 40.0).to_u64() } else { 99u64 }
-    "${s.granted} ${s.recording} ${s.ready} ${s.clock} ${s.left} ${s.battery} ${s.start} ${s.status} ${s.note} ${s.address} ${s.typed} ${s.map_words} ${s.guess} ${(s.north_x * 40.0).to_i64()} ${(s.north_y * 40.0).to_i64()} ${s.notice.text} ${s.takes.len()} ${s.part} ${s.sending} ${s.going} $stirred ${if s.page == .Record { lean } else { "" }}"
+    "${s.granted} ${s.recording} ${s.ready} ${s.clock} ${s.left} ${s.battery} ${s.start} ${s.status} ${s.note} ${s.address} ${s.typed} ${s.map_words} ${s.guess} ${(s.north_x * 40.0).to_i64()} ${(s.north_y * 40.0).to_i64()} ${s.notice.text} ${s.takes.len()} ${s.part} ${s.sending} ${s.going} ${s.has_field} ${s.near_field} ${s.use_field} ${s.field_status} $stirred ${if s.page == .Record { lean } else { "" }}"
 }
 
 fn turn(mut r: Running, handle: u64, kind: u32, mods: u32, a: i32, b: i32, now: u64) needs { Droid, Hooks, Calls, std.sys.Fs, std.sys.Clock, std.Unsafe, ui.WindowHost } {
     if kind == ui.engine.EV_RESIZE {
         r.screen.width = a.to_f32() / 16.0
         r.screen.height = b.to_f32() / 16.0
+        r.screen.focus = .None
         r.screen.map_due = r.screen.page == .Map
     }
     if kind == ui.engine.EV_RESIZE || kind == ui.engine.EV_FOCUS {
