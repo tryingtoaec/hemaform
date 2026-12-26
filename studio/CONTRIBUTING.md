@@ -1,5 +1,7 @@
 # Contributing
 
+Studio is a separate workspace. Run every command here from the folder that holds this file, not from the repository root.
+
 Write in English. Use sentence case and plain verbs.
 
 - Keep the README to one sentence. Add a short video once the demo works.
@@ -51,7 +53,7 @@ Set `eye` and `target` in millimetres, `lens` in 35 mm equivalent focal length, 
 ./hemaform building examples/burj.json render examples/burj.scene.json 2560 40 > burj.png
 ```
 
-Sources and inferred dimensions are in [examples/burj.md](examples/burj.md). Other scenes are `base`, `scale`, `street` and `section`; `section` renders the cut model from `./hemaform example burj section`. Run from the repository root.
+Sources and inferred dimensions are in [examples/burj.md](examples/burj.md). Other scenes are `base`, `scale`, `street` and `section`; `section` renders the cut model from `./hemaform example burj section`. Run from the Studio folder.
 
 ## Export IFC4
 
@@ -469,3 +471,4 @@ In a script, a point on the drawing is `~x,y` in model millimetres (`~x,y,z` in 
 - `./dev perf [--base REV]` prints only the benchmarks that moved, then measures Studio's frame times with `apps/dev/scripts/smoke/frames.drive` and fails when they are over budget. `-k frames` runs only the frame times. A running Studio answers `measure pan|zoom|hover|select|drag|orbit|type|switch|split|undo` on its control socket, and `HEMAFORM_FRAMES=report.txt` writes a frame time histogram of a real session on exit.
 - Run `./dev perf -k frames` without other builds or GPU jobs. On Umbral at 2560 × 1440 the 95th percentile must stay within 7 ms for 2D hover, zoom and pan, 12 ms for 3D hover and orbit, 16 ms for dragging, and 33 ms for selection and typing. A single frame above 33 ms also fails. These measure input and drawing, not the time to finish refining a still image.
 - `./dev status` shows tree health and recent results.
+- `--from`, `--since` and `--base` also accept commits from when Studio was at the repository root.
