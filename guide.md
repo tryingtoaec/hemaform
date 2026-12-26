@@ -498,7 +498,11 @@ The card finds a depth and a slope for every pixel of every frame by comparing i
 
 A phone reads a frame row by row, and a camera that turns meanwhile bends it: at 12 degrees a second, the last row of a frame 1200 pixels wide is 4 pixels off the first. `RECORDING`, the folder of the camera of Hemaform for the same video, undoes that turn with the gyroscope, read as `metres.txt` says. It only goes with a model that `hema metres` solved with that recording, and is refused with any other, where it would do harm. Give it whenever there is one: on one walk of five minutes such a model kept 10.6 million points with it and 7.7 without. What the camera travels while a frame is read is not undone.
 
-Frames are read one at a time and at most 97 stay on the card, so a longer video takes longer but no more of its memory. The points go to `OUT.ply.rough` as they are found, and `OUT.ply` is written from it at the end: for a moment the disk holds both.
+Frames are read one at a time and at most 97 stay on the card. Hema writes the points to a temporary file beside `OUT.ply` and replaces the old cloud only after choosing the best points across the whole walk. Allow room for both.
+
+Run the same command with the same output path to reuse work in `OUT.ply.cache`. If the inputs and finished cloud are unchanged, Hema leaves the file alone. If the output is missing but all its sections are present, Hema rebuilds it without decoding images or using the graphics card.
+
+A section also depends on the pictures it looks into on either side: changing one picture, camera pose or lens can cause neighbouring sections to be rebuilt. Changing the width affects the whole walk. The cache keeps up to 8 GiB of sections per output, skipping individual sections larger than 256 MiB. You can remove it between runs. Set `HEMA_CACHE=off` to read and write no cached matches or sections.
 
 ## Cameras from a video
 

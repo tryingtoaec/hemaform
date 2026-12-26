@@ -16,7 +16,8 @@ struct Params {
     size: vec2u,
     count: u32,
     seed: u32,
-    spare: vec2u,
+    lane: u32,
+    spare: u32,
     world: mat3x3f,
     centre: vec3f,
     agree: u32,
@@ -85,7 +86,7 @@ struct Dot {
 @group(0) @binding(18) var<storage, read_write> coarse: array<vec4f>;
 @group(0) @binding(19) var<storage, read> seeds: array<f32>;
 @group(0) @binding(20) var<storage, read_write> warp_z: array<atomic<u32>>;
-@group(0) @binding(21) var<storage, read_write> warp_n: array<u32>;
+@group(0) @binding(21) var<storage, read_write> warp_n: array<atomic<u32>>;
 @group(0) @binding(22) var<storage, read_write> gather: array<Gather>;
 @group(0) @binding(23) var<storage, read_write> other: array<Texel>;
 @group(0) @binding(24) var<storage, read_write> cloud: array<Dot>;
@@ -402,7 +403,7 @@ fn begin_at(id: vec2u) -> bool {
         var plane = vec4f(any_normal(ray), any_depth());
         if (i == 1) {
             if (warped == NOWHERE) { continue; }
-            plane = vec4f(facing(normalize(unpack4x8snorm(warp_n[at]).xyz), ray), bitcast<f32>(warped));
+            plane = vec4f(facing(normalize(unpack4x8snorm(atomicLoad(&warp_n[at])).xyz), ray), bitcast<f32>(warped));
         }
         if (i == 2 || i == 3) {
             if (hint <= 0.0) { continue; }
@@ -520,21 +521,25 @@ fn beside_sky(p: vec2i, size: vec2i) -> bool {
 }
 
 @compute @workgroup_size(64) fn clear_warp(@builtin(global_invocation_id) id: vec3u) {
-    if (id.x < arrayLength(&warp_z)) { atomicStore(&warp_z[id.x], NOWHERE); }
+    if (id.x < arrayLength(&warp_z)) {
+        atomicStore(&warp_z[id.x], NOWHERE);
+        atomicStore(&warp_n[id.x], NOWHERE);
+    }
 }
 
-struct Thrown { at: i32, z: f32 }
+struct Thrown { at: i32, z: f32, offset: vec2f }
 
 fn throw_(p: vec2i) -> Thrown {
     let size = vec2i(params.size);
     let z = other[p.y * size.x + p.x].depth;
-    if (z <= 0.0) { return Thrown(-1, 0.0); }
+    if (z <= 0.0) { return Thrown(-1, 0.0, vec2f(0.0)); }
     let there = params.prior * (ray_of(vec2f(p) + 0.5, params.prior_k) * z) + params.prior_shift;
-    if (there.z <= 0.0) { return Thrown(-1, 0.0); }
+    if (there.z <= 0.0) { return Thrown(-1, 0.0, vec2f(0.0)); }
     let small = size / 2;
-    let q = vec2i(floor((there.xy / there.z * params.k.xy + params.k.zw) * 0.5));
-    if (any(q < vec2i(0)) || any(q >= small)) { return Thrown(-1, 0.0); }
-    return Thrown(q.y * small.x + q.x, there.z);
+    let projected = (there.xy / there.z * params.k.xy + params.k.zw) * 0.5;
+    let q = vec2i(floor(projected));
+    if (any(q < vec2i(0)) || any(q >= small)) { return Thrown(-1, 0.0, vec2f(0.0)); }
+    return Thrown(q.y * small.x + q.x, there.z, projected - vec2f(q) - 0.5);
 }
 
 @compute @workgroup_size(8, 8) fn warp_depth(@builtin(global_invocation_id) id: vec3u) {
@@ -548,7 +553,10 @@ fn throw_(p: vec2i) -> Thrown {
     let t = throw_(vec2i(id.xy));
     if (t.at >= 0 && atomicLoad(&warp_z[t.at]) == bitcast<u32>(t.z)) {
         let n = unpack4x8snorm(other[id.y * params.size.x + id.x].normal).xyz;
-        warp_n[t.at] = pack4x8snorm(vec4f(params.prior * n, 0.0));
+        // Several pixels on a flat surface can win the same depth. Prefer
+        // the nearest to the sample centre, then break exact ties by bits.
+        let offset = u32(round(508.0 * dot(t.offset, t.offset)));
+        atomicMin(&warp_n[t.at], (offset << 24u) | pack4x8snorm(vec4f(params.prior * n, 0.0)));
     }
 }
 
@@ -557,7 +565,7 @@ fn throw_(p: vec2i) -> Thrown {
     let at = id.y * params.size.x + id.x;
     var g = Gather(vec4f(0.0), vec4f(0.0), vec4f(0.0));
     let z = maps[at].depth;
-    if (z > 0.0 && atomicLoad(&maps[at].used) == 0u) {
+    if (z > 0.0 && (atomicLoad(&maps[at].used) & params.lane) == 0u) {
         g.sum = vec4f(ray_of(vec2f(id.xy) + 0.5, params.k) * z, 1.0);
         g.normal = vec4f(unpack4x8snorm(maps[at].normal).xyz, 0.0);
         g.colour = vec4f(unpack4x8unorm(maps[at].colour).rgb, 1.0);
@@ -585,7 +593,7 @@ fn throw_(p: vec2i) -> Thrown {
     if (distance(back.xy / back.z * params.k.xy + params.k.zw, p) > SLIP) { return; }
     var g = gather[at];
     let off = abs(back.z - z);
-    if (atomicLoad(&other[j].used) != 0u && g.normal.w < TAKEN_ && off <= DEPART * z) { g.normal.w += TAKEN_; }
+    if ((atomicLoad(&other[j].used) & params.lane) != 0u && g.normal.w < TAKEN_ && off <= DEPART * z) { g.normal.w += TAKEN_; }
     let n = transpose(source.turn) * unpack4x8snorm(other[j].normal).xyz;
     if (dot(n, unpack4x8snorm(maps[at].normal).xyz) > 0.7) {
         let apart = dot(normalize(back), normalize(back + transpose(source.turn) * source.shift));
@@ -608,7 +616,7 @@ fn throw_(p: vec2i) -> Thrown {
     if (g.sum.w == 0.0) { return; }
     let loose = g.normal.w % TAKEN_;
     if (g.normal.w >= TAKEN_) {
-        atomicStore(&maps[at].used, 1u);
+        atomicOr(&maps[at].used, params.lane);
         gather[at].sum.w = 0.0;
         return;
     }
@@ -624,7 +632,7 @@ fn throw_(p: vec2i) -> Thrown {
     let n = normalize(params.world * g.normal.xyz);
     let slot = atomicAdd(&tally, 1u);
     cloud[slot] = Dot(world.x, world.y, world.z, pack4x8unorm(vec4f(g.colour.rgb / g.sum.w, 2.0 * acos(clamp(g.colour.w, -1.0, 1.0)))), pack4x8snorm(vec4f(n, 0.0)));
-    atomicStore(&maps[at].used, 1u);
+    atomicOr(&maps[at].used, params.lane);
     gather[at].sum = vec4f(here, -1.0);
 }
 
@@ -642,7 +650,7 @@ fn throw_(p: vec2i) -> Thrown {
             let c = q + vec2i(x, y);
             if (any(c < vec2i(0)) || any(c >= size)) { continue; }
             let j = c.y * size.x + c.x;
-            if (abs(other[j].depth - there.z) < 0.02 * there.z) { atomicStore(&other[j].used, 1u); }
+            if (abs(other[j].depth - there.z) < 0.02 * there.z) { atomicOr(&other[j].used, params.lane); }
         }
     }
 }
