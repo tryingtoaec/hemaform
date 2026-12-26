@@ -1,0 +1,113 @@
+namespace native
+
+priv const INBOX_EVERY: u64 = 2000000000
+priv const INBOX_PATIENCE: u64 = 10000000000
+
+pub struct Call { action: str, id: str }
+
+pub struct Answer { call: Call, text: str }
+
+priv struct Snapshot { reception: str = "", online: bool = false, captures: Vec<app.Capture> = [], qr: Vec<str> = [], error: str = "" }
+
+service Inbox {
+    fn ask(call: Call)
+    fn next() -> Option<Answer>
+}
+
+layer Courier(asked: view std.sync.Channel<Call>, answers: view std.sync.Channel<Answer>): Inbox {
+    fn ask(call: Call) { let _ = asked.try_send(call.clone()) }
+    fn next() -> Option<Answer> { if answers.try_recv() is .Ok(one) { .Some(move one) } else { .None } }
+}
+
+priv fn Call.only_reads(c: Call) -> bool { c.action == "list" || c.action == "pair" }
+
+fn answer_calls(asked: std.sync.Channel<Call>, answers: std.sync.Channel<Answer>) needs { std.sys.Process, std.tasks.Tasks } {
+    loop {
+        let call = asked.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if answers.is_closed() && call.only_reads() { continue }
+        let text = answer_to(call)
+        let _ = answers.send(Answer { call: move call, text: move text })
+    }
+}
+
+priv fn answer_to(call: Call) -> str needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.command(std.path.join(std.path.parent(std.sys.Process.self_path()?) ?? ".", "hema-inbox"))
+        std.sys.arg(mut cmd, call.action)
+        if call.id != "" { std.sys.arg(mut cmd, call.id) }
+        cmd.timeout_ns = INBOX_PATIENCE
+        std.sys.Process.run_status(cmd)?.stdout
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+priv fn is_bits(row: str) -> bool {
+    for c in row.chars() { if c != '0' && c != '1' { return false } }
+    row != ""
+}
+
+priv fn snapshot_of(text: str) -> Option<Snapshot> {
+    let out = Snapshot {}
+    for line in text.split("\n") {
+        let cells = [cell.clone() for cell in line.split("\t")]
+        match cells[0] {
+            "receiver" => if cells.len() > 2 { out.online = cells[1] == "1"; out.reception = cells[2].clone() },
+            "take" => if cells.len() > 4 && cells[1] != "" {
+                let project = if cells.len() > 5 && cells[5].starts_with("/") && cells[5].ends_with(".hema") { cells[5].clone() } else { "" }
+                out.captures.push(app.Capture { id: cells[1].clone(), state: cells[2].clone(), name: cells[3].clone(), detail: cells[4].clone(), project: move project })
+            },
+            "qr" => if cells.len() > 1 && is_bits(cells[1]) { out.qr.push(cells[1].clone()) },
+            "error" => if cells.len() > 1 { out.error = cells[1].clone() },
+            _ => {},
+        }
+    }
+    if out.reception == "" { .None } else { .Some(move out) }
+}
+
+fn Desk.ask_inbox(mut d: Desk, action: str, id: str) needs { std.sys.Process, Inbox } {
+    let call = Call { action: action.clone(), id: id.clone() }
+    if d.still {
+        if call.only_reads() { let text = answer_to(call); let _ = d.receive(Answer { call: move call, text: move text }) }
+        return
+    }
+    if d.calls.any({ c => c.action == action && c.id == id }) { return }
+    Inbox.ask(call)
+    d.calls.push(move call)
+}
+
+fn Desk.hear_inbox(mut d: Desk, now: u64) -> bool needs { std.sys.Process, Inbox } {
+    let news = false
+    while Inbox.next() is .Some(answer) {
+        d.calls.retain({ c => c.action != answer.call.action || c.id != answer.call.id })
+        if d.receive(answer) { news = true }
+    }
+    if d.calls.is_empty() && (d.listed == 0 || d.seat.s.home.open && now >= d.listed + INBOX_EVERY) {
+        d.listed = now
+        d.ask_inbox("list", "")
+    }
+    news
+}
+
+priv fn Desk.receive(mut d: Desk, answer: Answer) -> bool {
+    let polled = answer.call.action == "list"
+    if polled && answer.text == d.snapshot { return false }
+    let open = d.seat.s.home.open
+    let paired = answer.call.action == "pair" && d.seat.s.home.pairing
+    let .Some(now) = snapshot_of(answer.text) else {
+        if polled { return false }
+        if paired { d.seat.s.home.pairing = false }
+        if open { d.seat.s.home.said = "The receiver did not answer" }
+        return open
+    }
+    d.snapshot = answer.text.clone()
+    d.seat.s.home.reception = now.reception.clone()
+    d.seat.s.home.online = now.online
+    d.seat.s.home.captures = now.captures.clone()
+    if paired {
+        d.seat.s.home.pairing = !now.qr.is_empty()
+        d.seat.s.home.qr = now.qr.clone()
+    }
+    if open && now.error != "" { d.seat.s.home.said = now.error.clone() }
+    else if d.polled_error != "" && d.seat.s.home.said == d.polled_error { d.seat.s.home.said = "" }
+    d.polled_error = if polled { now.error.clone() } else { "" }
+    open
+}

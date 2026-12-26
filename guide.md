@@ -400,6 +400,16 @@ With a place the shadows follow a day and an hour, and the plan has a north arro
 
 With `HEMA_AGENT` set to the command of an agent, both show a row to ask it for changes. `hema ask FILE TEXT` does the same from a script, and `hemaform` uses the `hema` beside it. `HEMA_PAGES` is the folder with `guide.md`, a copy of this file for the agent to read.
 
+### From phone to project
+
+Open **Hemaform** without a file. **Projects** lists recent work. Press **P** for **Phone**, or **Ctrl+O** to return from a project.
+
+1. On a trusted Wi-Fi network, choose **Connect** if offline, then **Pair** (Q). Scan the private code with the phone and choose **Conectar la cámara a esta PC**. Leave Hemaform Camera open when not filming. It sends recordings automatically.
+2. Choose **Process** on a verified recording. The original movie, its frame times and sensor readings belong together; a movie alone is not enough. Uploading never starts reconstruction. Jobs run one at a time and survive closing the window. Use **Stop** to free the card and **Retry** to reuse completed steps.
+3. Choose **Open** for the cloud and its ground in one editable project. Each recording gets its own folder, suitable for `hema join`. A failed scale check stops before the dense cloud. Sensor-only scale is not a surveyed distance.
+
+The Linux desktop needs `hema`, `hema-inbox` and its companion files from `native/build.sh` beside `hemaform`, and `phone/build.sh` for pairing. It uses a systemd user session, Bash, iproute2, curl, qrencode and flock. The receiver uses Wi-Fi port 4097 and leaves 20 GB free. By default recordings go under `~/.local/share/hemaform/recordings`, with projects in `Hemaform` there. The bridge keeps its receipts and destination in `~/.local/share/hemaform/bridge`. The bundled lens is for the POCO M5s main camera in Hemaform Camera; set `HEMA_LENS` to an absolute calibration file for another camera.
+
 ## Photos and videos of the site
 
 `hema bridge STATE ADDRESS PORT FOLDER KEEP_GB` receives what a phone filmed, over the Wi-Fi of the house. The phone opens `http://ADDRESS:PORT/TOKEN/`, picks files and sends them in pieces of 8 MB, each with its CRC-32. A cut, a locked screen or a page opened again costs the pieces that were on their way, no more. A file is called `NAME.incompleto` until every piece is there and has been read back from the disk; then it takes its own name, or the next free one, and a line with its SHA-256 goes into `STATE/llegadas.txt`.

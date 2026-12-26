@@ -3,6 +3,7 @@ namespace native
 priv const MILLI: u64 = 1000000
 priv const SETTLE: u64 = 200
 priv const HIDDEN: u64 = 100
+priv const ANSWERED: u64 = 50
 priv const NOTCH: f64 = 24.0
 priv const WHEEL: f64 = 100.0
 
@@ -20,6 +21,11 @@ struct Desk {
     helped: bool = false,
     view: str = "",
     view_at: u64 = 0,
+    still: bool = false,
+    calls: Vec<Call> = [],
+    listed: u64 = 0,
+    snapshot: str = "",
+    polled_error: str = "",
 }
 
 fn stamp(text: str) -> str { "${std.hash.wyhash(std.bytes.of_str(text).view_of(), 0)}" }
@@ -88,6 +94,7 @@ priv fn Desk.wait(d: Desk, now: u64) -> u64 {
     let until = d.looked + app.FOLLOW * MILLI
     if d.save_at != 0 { until = std.num.min(until, d.save_at) }
     if d.view_at != 0 { until = std.num.min(until, d.view_at) }
+    if !d.calls.is_empty() { until = std.num.min(until, now + ANSWERED * MILLI) }
     if d.seat.scene.next_deadline_ns() is .Some(due) { until = std.num.min(until, due) }
     if until > now { (until - now) / MILLI + 1 } else { 0 }
 }
@@ -134,7 +141,7 @@ priv fn Desk.hand_out(mut d: Desk) -> bool needs { std.sys.Fs } {
     !parcels.is_empty()
 }
 
-fn Desk.turn(mut d: Desk) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, Under, Takes } {
+fn Desk.turn(mut d: Desk) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, Under, Takes, Inbox } {
     let events = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 64]
     let count = d.seat.shell.poll(d.wait(ui.WindowHost.now_ns()), mut events)
     let fresh = d.stale
@@ -150,6 +157,7 @@ fn Desk.turn(mut d: Desk) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Proce
         d.seat.s.beside.look_again()
     }
     if d.grant() { fresh = true }
+    if d.hear_inbox(now) { fresh = true }
     if d.fetch() { fresh = true }
     if d.hear_takes() { fresh = true }
     if d.hand_out() { fresh = true }
@@ -308,7 +316,7 @@ priv fn Desk.settle(mut d: Desk) needs { std.sys.Fs, std.sys.Process, ui.WindowH
     d.frame()
 }
 
-priv fn Desk.press_all(mut d: Desk, keys: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, Under, Takes } {
+priv fn Desk.press_all(mut d: Desk, keys: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, Under, Takes, Inbox } {
     let parts = keys.split("@")
     for i in 0..parts.len() {
         let rest = parts[i].clone()
@@ -365,22 +373,30 @@ priv fn opened() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.P
     if !shell.is_open() { std.sys.Stdio.eprintln("cannot open a window or a graphics card"); return 2 }
     let sought: std.sync.Channel<Sought> = std.sync.Channel.unbounded()
     let read: std.sync.Channel<Read> = std.sync.Channel.unbounded()
+    let asked: std.sync.Channel<Call> = std.sync.Channel.unbounded()
+    let answers: std.sync.Channel<Answer> = std.sync.Channel.unbounded()
     let code: u8 = 0
     scope {
         let reader = fork { read_takes(sought, read) }
-        code = provide { Reader(sought, read) } { seated(order, text, move doc, move shell) }
+        let courier = fork { answer_calls(asked, answers) }
+        code = provide { Reader(sought, read), Courier(asked, answers) } { seated(order, text, move doc, move shell) }
         sought.close()
         read.close()
+        answers.close()
+        asked.close()
         std.tasks.Task.join_ok(move reader)
+        std.tasks.Task.join_ok(move courier)
     }
     sought.release()
     read.release()
+    asked.release()
+    answers.release()
     code
 }
 
-priv fn seated(order: Order, text: str, move doc: model.Doc, move shell: ui.Window) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, ui.WindowHost, Under, Takes, std.tasks.Tasks } {
+priv fn seated(order: Order, text: str, move doc: model.Doc, move shell: ui.Window) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, ui.WindowHost, Under, Takes, Inbox, std.tasks.Tasks } {
     let name = name_of(order.path)
-    let d = Desk { seat: app.Seat.open(move doc, order.wide, order.tall, move shell), stage: std.hot.box_new<Stage>(Stage {}), path: order.path.clone() }
+    let d = Desk { seat: app.Seat.open(move doc, order.wide, order.tall, move shell), stage: std.hot.box_new<Stage>(Stage {}), path: order.path.clone(), still: order.picture != "" }
     if order.path != "" { d.seat.s.heard(stamp(text), name, text) }
     let kept = if order.picture == "" { kept_view() } else { "" }
     d.seat.s.scans.view.hear(kept)
@@ -394,7 +410,7 @@ priv fn seated(order: Order, text: str, move doc: model.Doc, move shell: ui.Wind
         return 0
     }
     d.seat.s.home.can = true
-    if order.path == "" { d.settle_in() }
+    if order.path == "" { d.settle_in(); d.ask_inbox("list", "") }
     d.settle()
     d.press_all(order.keys)
     let _ = d.grant()
