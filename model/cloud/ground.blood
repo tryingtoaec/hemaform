@@ -15,6 +15,9 @@ priv const SKIRT_LEAST: f32 = 0.05
 priv const OVERHANG: f32 = 0.8
 priv const STRAY: f64 = 0.25
 priv const CLIMB: f64 = 1.3
+priv const RAMP_GAP: f64 = 0.5
+priv const RAMP_SLACK: f64 = 0.1
+priv const RAMP_FALL: f32 = 0.25
 priv const PIECE_LEAST: f64 = 1.5
 priv const FLOATS: f64 = 0.45
 priv const FEATHER: f64 = 1.5
@@ -47,6 +50,9 @@ priv struct Spot { x: f32, y: f32, z: f32, up: bool, cell: u32 }
 
 @derive(Copy)
 priv struct Entry { cell: u32, look: u32, high: f32, doubt: f32, cover: f32, weight: f32 }
+
+@derive(Copy)
+priv enum Stride { Seen(u64), Unseen, Broken }
 
 priv struct Pane { across: u64, along: u64, col: u64, row: u64, room: f64, low: Vec<f32>, high: Vec<f32> = [], doubt: Vec<f32> = [], cover: Vec<f32> = [] }
 
@@ -171,7 +177,7 @@ priv fn Pane.search(mut p: Pane, spots: Vec<Spot>, pad: u64, mut f: Finder) {
         p.low[i] = nth(held, 0.1)
     }
     p.drop_strays()
-    p.drop_things()
+    p.drop_things(true)
     p.drop_floating()
     p.settle(sorted, starts, mut f)
     let edge = inside(p.low, p.across, p.along, std.f64.max((FEATHER / p.room).ceil(), 1.0).to_u32())
@@ -208,66 +214,159 @@ priv fn Pane.drop_strays(mut p: Pane) {
     for i in gone { p.low[i] = VOID }
 }
 
-priv fn swept(v: Vec<f32>, across: u64, along: u64, reach: u64) -> Vec<f32> {
-    let now = v.clone()
-    let next = v.clone()
-    let wide = reach * 2 + 1
-    for (step, many, lines, jump) in [(1u64, across, along, across), (across, along, across, 1u64)] {
-        let span: u64 = 1
-        while span * 2 <= wide {
-            for line in 0..lines { for k in 0..many {
-                let i = line * jump + k * step
-                next[i] = if k + span < many { std.f32.min(now[i], now[i + span * step]) } else { now[i] }
-            } }
-            std.mem.swap(mut now, mut next)
-            span *= 2
+// Keep the best height at the front of a sliding queue. Transpose on write
+// so the next sweep reads rows too. A wholly unseen window stays unseen.
+priv fn swept(v: Vec<f32>, mut out: Vec<f32>, mut queue: Vec<u64>, across: u64, reach: u64, grow: bool) {
+    let along = v.len() / across
+    for row in 0..along {
+        let first = row * across
+        let (head, tail, next) = (0u64, 0u64, first)
+        for col in 0..across {
+            let i = first + col
+            if head < tail && queue[head] + reach < i { head += 1 }
+            let end = std.num.min(i + reach + 1, first + across)
+            while next < end {
+                let z = v[next]
+                if z != VOID {
+                    while tail > head {
+                        let old = v[queue[tail - 1]]
+                        if (grow && old > z) || (!grow && old < z) { break }
+                        tail -= 1
+                    }
+                    queue[tail] = next
+                    tail += 1
+                }
+                next += 1
+            }
+            out[col * along + row] = if head < tail { v[queue[head]] } else { VOID }
         }
-        for line in 0..lines { for k in 0..many {
-            let from = std.num.max(k, reach) - reach
-            let last = std.num.min(k + reach + 1, many)
-            let z = now[line * jump + from * step]
-            if last > span { z = std.f32.min(z, now[line * jump + std.num.max(last - span, from) * step]) }
-            next[line * jump + k * step] = z
-        } }
-        std.mem.swap(mut now, mut next)
     }
-    move now
 }
 
-fn opened(v: Vec<f32>, across: u64, along: u64, reach: u64) -> Vec<f32> {
-    let shrunk = swept(v, across, along, reach)
-    for z in mut shrunk { if z != VOID { z = -z } }
-    let grown = swept(shrunk, across, along, reach)
-    for z in mut grown { if z != VOID { z = -z } }
-    move grown
-}
-
-priv fn Pane.drop_things(mut p: Pane) {
-    let surface = p.low.clone()
-    let thing: Vec<bool> = Vec.filled(surface.len(), false)
+priv fn Pane.obstacles(p: Pane, mut surface: Vec<f32>) -> Vec<u32> {
+    let marked: Vec<u32> = []
+    let queue: Vec<u64> = Vec.filled(std.num.max(p.across, p.along), 0u64)
+    let scratch: Vec<f32> = Vec.filled(surface.len(), VOID)
+    let flat: Vec<f32> = Vec.filled(surface.len(), VOID)
     let last: u64 = 0
     for far in REACHES {
         let reach = (far / p.room).round().to_u64()
         if reach == 0 || reach == last { continue }
         last = reach
-        let flat = opened(surface, p.across, p.along, reach)
+        swept(surface, mut scratch, mut queue, p.across, reach, false)
+        swept(scratch, mut flat, mut queue, p.along, reach, false)
+        swept(flat, mut scratch, mut queue, p.across, reach, true)
+        swept(scratch, mut flat, mut queue, p.along, reach, true)
         let most = (BUMP + STEEP * reach.to_f64() * p.room).to_f32()
         for i in 0..surface.len() {
             if surface[i] == VOID { continue }
-            if surface[i] - flat[i] > most { p.low[i] = VOID; surface[i] = VOID; thing[i] = true } else { surface[i] = std.f32.min(surface[i], flat[i]) }
+            if surface[i] - flat[i] > most { surface[i] = VOID; marked.push(i.to_u32()) } else { surface[i] = std.f32.min(surface[i], flat[i]) }
         }
     }
-    for _ in 0u64..SKIRT {
-        let kept = p.low.clone()
-        for i in 0..kept.len() {
-            if kept[i] == VOID || kept[i] - surface[i] < SKIRT_LEAST { continue }
-            let (col, row) = (i % p.across, i / p.across)
-            let beside = false
-            for o in [(col > 0, i, 1u64), (row > 0, i, p.across)] { if o.0 && thing[o.1 - o.2] { beside = true } }
-            for o in [(col + 1 < p.across, i, 1u64), (row + 1 < p.along, i, p.across)] { if o.0 && thing[o.1 + o.2] { beside = true } }
-            if beside { p.low[i] = VOID }
+    move marked
+}
+
+priv fn Pane.onward(p: Pane, i: u64, way: (i64, i64), step: f64) -> Stride {
+    let (col, row) = ((i % p.across).to_i64(), (i / p.across).to_i64())
+    let k: i64 = 1
+    while k == 1 || k.to_f64() * step <= RAMP_GAP {
+        let (x, y) = (col + way.0 * k, row + way.1 * k)
+        if x < 0 || y < 0 || x >= p.across.to_i64() || y >= p.along.to_i64() { break }
+        let o = y.to_u64() * p.across + x.to_u64()
+        if p.low[o] != VOID {
+            let ramp = (p.low[o] - p.low[i]).abs().to_f64() <= RAMP_SLACK + CLIMB * step * k.to_f64()
+            // A step up hides the slope. Only its upper lip is a drop.
+            return if ramp { .Seen(o) } else if p.low[o] > p.low[i] { .Unseen } else { .Broken }
         }
-        for i in 0..kept.len() { if kept[i] != VOID && p.low[i] == VOID { thing[i] = true } }
+        k += 1
+    }
+    .Unseen
+}
+
+priv fn Pane.falls(p: Pane, surface: Vec<f32>, from: u64, way: (i64, i64), step: f64, to: f32) -> bool {
+    let i = from
+    while p.low[i] > to {
+        let .Seen(o) = p.onward(i, way, step) else { return false }
+        if surface[o] == VOID || p.low[o] > p.low[i] { return false }
+        i = o
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Slopes { down: u8 = 0, cliff: bool = false }
+
+priv fn Slopes.cross(s: Slopes, sparse: bool) -> bool {
+    if s.cliff { return false }
+    if sparse { return s.down != 0 }
+    // Eight compass bearings. After merging looks, require two observed
+    // descents 135 or 180 degrees apart, not two views of the same flank.
+    let opposite = (s.down >> 4) | (s.down >> 3) | (s.down >> 5)
+    s.down & opposite != 0
+}
+
+priv fn Pane.spare_ridges(p: Pane, surface: Vec<f32>, mut marked: Vec<u32>, sparse: bool) {
+    let slopes: Vec<Slopes> = Vec.filled(surface.len(), Slopes {})
+    let path: Vec<u64> = []
+    let ways: [(i64, i64); 4] = [(1, 0), (1, 1), (0, 1), (-1, 1)]
+    for axis in 0..ways.len() {
+        let way = ways[axis]
+        let bit = 1u8 << axis.to_u8()
+        let back = (-way.0, -way.1)
+        let step = (way.0 * way.0 + way.1 * way.1).to_f64().sqrt() * p.room
+        for cell in marked {
+            let i = cell.to_u64()
+            let before = p.onward(i, back, step)
+            if before is .Seen(o) && surface[o] == VOID { continue }
+            path.clear()
+            path.push(i)
+            let last = i
+            let top = p.low[i]
+            let after = p.onward(i, way, step)
+            while after is .Seen(o) && surface[o] == VOID {
+                path.push(o)
+                last = o
+                top = std.f32.max(top, p.low[o])
+                after = p.onward(o, way, step)
+            }
+            if before is .Broken { slopes[i].cliff = true }
+            if after is .Broken { slopes[last].cliff = true }
+            let to = top - RAMP_FALL
+            let down = 0u8
+            if before is .Seen(o) && p.falls(surface, o, back, step, to) { down |= bit << 4 }
+            if after is .Seen(o) && p.falls(surface, o, way, step, to) { down |= bit }
+            if down != 0 { for o in path { slopes[o].down |= down } }
+        }
+    }
+    marked.retain({ cell => !slopes[cell.to_u64()].cross(sparse) })
+}
+
+priv fn Pane.drop_things(mut p: Pane, sparse: bool) {
+    let surface = p.low.clone()
+    let marked = p.obstacles(mut surface)
+    if marked.is_empty() { return }
+    p.spare_ridges(surface, mut marked, sparse)
+    for cell in marked { p.low[cell.to_u64()] = VOID }
+
+    // Leave the flanks beside obstructions measurable until the looks are joined.
+    let start = 0u64
+    let rim = if sparse { 1u64 } else { SKIRT }
+    for _ in 0u64..rim {
+        let end = marked.len()
+        if start == end { break }
+        for k in start..end {
+            let i = marked[k].to_u64()
+            let (col, row) = ((i % p.across).to_i64(), (i / p.across).to_i64())
+            for (dx, dy) in [(1i64, 0i64), (0, 1), (-1, 0), (0, -1)] {
+                let (x, y) = (col + dx, row + dy)
+                if x < 0 || y < 0 || x >= p.across.to_i64() || y >= p.along.to_i64() { continue }
+                let o = y.to_u64() * p.across + x.to_u64()
+                if p.low[o] == VOID || surface[o] == VOID || p.low[o] - surface[o] < SKIRT_LEAST { continue }
+                p.low[o] = VOID
+                marked.push(o.to_u32())
+            }
+        }
+        start = end
     }
 }
 
@@ -291,7 +390,7 @@ priv fn pieces(low: Vec<f32>, across: u64, along: u64, room: f64) -> (Vec<u32>, 
                 let o = y.to_u64() * across + x.to_u64()
                 if low[o] == VOID || names[o] != NONE { continue }
                 let far = (dx * dx + dy * dy).to_f64().sqrt() * room
-                if (low[o] - low[i]).abs().to_f64() > 0.1 + CLIMB * far { continue }
+                if (low[o] - low[i]).abs().to_f64() > RAMP_SLACK + CLIMB * far { continue }
                 names[o] = name
                 todo.push(o)
             } }
@@ -438,11 +537,11 @@ priv struct Layer { high: Vec<f32>, doubt: Vec<f32>, apart: Vec<f32>, cover: Vec
 pub fn Finder.finish(mut f: Finder) -> model.Terrain fails { model.Fault } {
     let layer = f.joined()
     f.entries = []
-    let rough = Pane { across: f.across, along: f.along, col: 0, row: 0, room: f.room, low: layer.high.clone() }
+    let rough = Pane { across: f.across, along: f.along, col: 0, row: 0, room: f.room, low: std.mem.take(mut layer.high) }
     rough.drop_strays()
-    rough.drop_things()
+    rough.drop_things(false)
     rough.drop_floating()
-    for i in 0..layer.high.len() { if rough.low[i] == VOID { layer.high[i] = VOID } }
+    layer.high = std.mem.take(mut rough.low)
     f.under_grass(mut layer)
     if f.noises.is_empty() { fail unply("no ground was found in it") }
     f.tale.noise = spread_of(mut f.noises, 0.5, 0.5).0
