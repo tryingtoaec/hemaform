@@ -24,4 +24,6 @@ echo 'Workspace { members: ["model", "app", "native", "pkg/**"], toolchain: "0.0
 cd "$lane"
 blood pkg lock --offline
 [ "${1:-}" != test ] || exec blood test app
-exec blood build native.main --release -o "$root/dist/hemaform"
+blood build native.main --release -o "$root/dist/hemaform"
+install -m755 native/hema-inbox "$root/dist/"
+install -m644 native/process-take.sh native/take-scale.awk native/poco-m5s.lens "$root/dist/"
