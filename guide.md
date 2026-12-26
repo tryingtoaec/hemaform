@@ -515,21 +515,23 @@ A section also depends on the pictures it looks into on either side: changing on
 - That placing says which frames look at the same ground at different times, and how a piece of ground seen in one looks from the other. The card searches for those pieces, bent to the other view, about a metre around where they should be, and three metres where that finds nothing. What a walk is off when it comes back is spread along it, and a second and a third adjustment close it.
 - The scale comes from the accelerometer and GPS, and was between 2 and 10 % small on the walks where it was checked. `hema metres` corrects it with the sheets.
 
-COLMAP and the learned matcher are not used then. Without `RECORDING`, or when the sensors cannot start the path, there is nothing to say which frames to compare: it says so, has COLMAP compare the sharpest ones, 4000 pairs at most, and place all of them, which takes many times longer.
+To check a return, Hema fits a correction on one set of patches and checks it against patches held back in other parts of the picture. If those disagree it keeps the old path.
 
-`hema place FOLDER LENS RECORDING` places the cameras again from what `hema poses` left in `FOLDER`, without following the video again. The points come out grey.
+Without `RECORDING`, or when the sensors cannot start the path, Hema uses the pictures alone. It compares local patches in both directions on the graphics card where tracks are weak or the walk appears to return, and checks the geometry before adding matches. It starts from two views with parallax, checks the frames between them and grows the path in both directions. A turn in place is not enough. Only cameras it can place are written. Without a scale reference the distances are not metres.
+
+`hema place FOLDER LENS [RECORDING]` places the cameras again from what `hema follow` or `hema poses` left in `FOLDER`, without following the video again. The points come out grey. The median and 95th percentile of reprojection errors say how well points fit the pictures in pixels, not how accurate heights are in metres.
 
 `SPACING%`, 4 unless you say it, is how far the picture moves between two chosen frames, as a part of its width.
 
 `LENS` is a text file with one value a line: `ancho` and `alto` (the size of the video in pixels), `f`, `cx`, `cy`, `k1`, `k2`, and `camara`, the folder its frames go to. Without it the lens is guessed and refined, and the cameras are less sure.
 
-It needs `ffmpeg` and `ffprobe` on the PATH and `libwgpu_native.so` of wgpu-native 29 (at `HEMA_GPU`, or `~/.local/share/hemaform/wgpu-29/lib/`). Without a recording it also needs `sqlite3` and COLMAP 4.2 or newer (at `HEMA_COLMAP`, or on the PATH); `HEMA_MODELS` is a folder with `aliked-n16rot.onnx` and `aliked-lightglue.onnx`; without it COLMAP downloads them.
+It needs `ffmpeg` and `ffprobe` on the PATH and `libwgpu_native.so` of wgpu-native 29 (at `HEMA_GPU`, or `~/.local/share/hemaform/wgpu-29/lib/`). It does not download weights or run an external matcher.
 
 ## Seeing how it goes
 
 `hemaform walk`, with the folder given to `hema poses`, shows in a window how the work is going: the frame being followed with its corners and where they came from, then the path of the camera over the land with its points, the frames that recognise an earlier place joined by an arc, the moment it goes into metres, and the dense cloud as it fills. It can be opened late or closed at any time. Drag to turn, the wheel to come closer, F to go back. When all is done, Space plays it again.
 
-It says the step, its counts and the time since the start. While COLMAP works it shows the counters of its log, and in the step that has none, what the log says it is doing. The time left is of this step only, from its own pace once there is one and from other runs before that; when neither holds, it says nothing. Without metres it shows no metres.
+It says the step, its counts and the time since the start. The time left is of this step only, from its own pace once there is one and from other runs before that; when neither holds, it says nothing. Without metres it shows no metres.
 
 `hema poses`, `hema follow`, `hema metres` and `hema cloud` tell what they do in `walk/progress.hemarun`, a line of small records that is only added to. `metres` and `cloud` add to it when it is beside the folder of the frames, and otherwise write nothing. If it cannot be written the work goes on without it. It holds the paths of the video and the frames. Telling took 0.14 % of the time of `follow` and 0.03 % of `cloud`; the window uses the card too, some 20 frames a second.
 
@@ -597,9 +599,11 @@ hema join field friday
 
 A take is a folder with the `frames` and `motion.txt` of `hema poses` and the binary model of `hema metres` in `metres`. With a recording, put it or a link to it in `recording`: it gives the GPS, the date, and what is needed to undo the rolling of the shutter. Without sensors run `hema sheets` on `metres` first, which gives it an up. A `date.txt` with one line dates a take that has no GPS.
 
-Each new take is matched against the pictures of the takes already in the map with ALIKED and LightGlue through COLMAP, only where GPS allows, and set down by the points both saw: ground, walls and objects, never the sheets. Then the takes that touch are adjusted together in pieces of a few metres, each kept level and continuous with its neighbours. Printed sheets hold the scale. A sheet found in the same place in two takes is shared; one that moved is another sheet, and `hema join` says by how far. Pictures already matched are not matched again.
+Hema looks for overlapping views using positions and, when available, the picture index. It matches patches against takes already in the map and sets each new take down by points both saw: ground, walls and objects, never the sheets. Then the takes that touch are adjusted together in pieces of a few metres, each kept level and continuous with its neighbours. Printed sheets hold the scale. A sheet found in the same place in two takes is shared; one that moved is another sheet, and `hema join` says by how far. Hema reuses previous matches for unchanged pairs of pictures.
 
-One in four of the shared points is kept out of the adjustment and used to judge it. Each side places those points on its own, and most of them have to land within 25 cm of each other, wrong matches included. If not, the take is refused with its numbers and the map stays as it was. Joining a take with the same folder name replaces it. `hema unjoin MAP NAME` takes one out and lets the others go back to what they say without it. `join` needs `HEMA_COLMAP` and `HEMA_MODELS` as `hema poses` does.
+One in four of the shared points is kept out of the adjustment and used to judge it. Each side places those points on its own, and most of them have to land within 25 cm of each other, wrong matches included. If not, the take is refused with its numbers and the map stays as it was. The median and 95th percentile of the height differences measure agreement between passes. Both passes can share the same error, so this is not an absolute accuracy claim.
+
+Joining a take with the same folder name replaces it. `hema unjoin MAP NAME` takes one out and lets the others go back to what they say without it.
 
 A take that by GPS looks at nothing within 15 m of the map starts a zone of its own, placed by GPS and gravity alone. `hema join` and `map.txt` call it APPROXIMATE and say how doubtful it is, often ten metres and several degrees: never measure from one zone to another. Inside a zone everything is measured. A later take that sees both zones ties them, and the GPS is no longer used for that. `map.txt` holds metres from the first take and no coordinates of the Earth.
 

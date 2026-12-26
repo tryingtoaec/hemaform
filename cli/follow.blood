@@ -8,7 +8,7 @@ priv struct Film { wide: u64, tall: u64, rate: f64, frames: u64 }
 
 struct Unfilmed { why: str }
 
-struct Chosen { name: str, number: u64, second: f64, sharp: f64, corners: u64, linked: u64 }
+struct Chosen { name: str, number: u64, second: f64, sharp: f64, corners: u64, linked: u64, sketch: Sketch = Sketch {} }
 
 struct Walk { lens: Lens, optics: Optics, recording: Option<Recording>, chosen: Vec<Chosen>, threads: Vec<Vec<Mark3>>, colors: Vec<u32>, teller: Teller }
 
@@ -65,6 +65,8 @@ struct Following {
     waiting: std.VecDeque<Held>,
     spare: Vec<Held> = [],
     best: Option<Held> = .None,
+    reserve: Reserve,
+    bridging: u64 = 0,
     anchor: Vec<u32> = [],
     far: Vec<f64> = [],
     chosen: Vec<Chosen> = [],
@@ -75,17 +77,35 @@ struct Following {
 priv fn Following.keep(mut f: Following, mut encoder: std.sys.PipeChild) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let .Some(best) = std.mem.take(mut f.best) else { return }
     let start = std.perf.now_ns()
-    encoder.write_all(best.pixels.view_of())?
-    let sent = std.perf.now_ns()
-    let second = best.number.to_f64() / f.film.rate
-    let name = "${f.prefix}${frame_name(f.stem, second)}"
-    let (corners, linked) = f.ledger.add(name, f.tracker, best.sight, best.pixels.view_of())?
-    f.tell(name, second, best, corners)
-    f.chosen.push(Chosen { name, number: best.number, second, sharp: best.sight.sharp, corners, linked })
+    let picked: u64 = if f.anchor.is_empty() { 0 } else { f.reserve.bridge(f.anchor.view_of(), best) }
+    f.spent.choosing += std.perf.now_ns() - start
+    loop {
+        let .Some(held) = f.reserve.before(best.number) else { break }
+        if picked & 1 == 1 {
+            f.save(mut encoder, held)?
+            f.bridging += 1
+        }
+        picked = picked >> 1
+        f.spare.push(move held)
+    }
+    f.save(mut encoder, best)?
     f.choice.taken()
     f.anchor.clear()
     f.anchor.append_copy(best.sight.words)
+    f.anchor.truncate((f.tracker.slots + 1) * 4)
+    f.reserve.start(best)
     f.spare.push(move best)
+}
+
+priv fn Following.save(mut f: Following, mut encoder: std.sys.PipeChild, held: Held) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.perf.now_ns()
+    encoder.write_all(held.pixels.view_of())?
+    let sent = std.perf.now_ns()
+    let second = held.number.to_f64() / f.film.rate
+    let name = "${f.prefix}${frame_name(f.stem, second)}"
+    let (corners, linked) = f.ledger.add(name, f.tracker, held.sight, held.pixels.view_of())?
+    f.tell(name, second, held, corners)
+    f.chosen.push(Chosen { name, number: held.number, second, sharp: held.sight.sharp, corners, linked, sketch: held.sight.sketch() })
     f.spent.saving += sent - start
     f.spent.writing += std.perf.now_ns() - sent
 }
@@ -104,18 +124,23 @@ priv fn Following.tell(mut f: Following, name: str, second: f64, best: Held, cor
     f.teller.say()
 }
 
+priv fn Following.lay_by(mut f: Following, move held: Held) {
+    if f.reserve.put(move held) is .Some(out) { f.spare.push(move out) }
+}
+
 priv fn Following.look(mut f: Following, mut encoder: std.sys.PipeChild) needs { Library, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let .Some(held) = f.waiting.pop_front() else { return }
     let start = std.perf.now_ns()
     f.tracker.take(mut held.sight)
+    f.reserve.note(mut held)
     let got = std.perf.now_ns()
     let far = if f.anchor.is_empty() { 1.0 } else { moved(f.anchor.view_of(), held.sight.words.view_of(), f.film.wide.to_f64() / f.tracker.shrink.to_f64(), mut f.far) }
     let verdict = f.choice.weigh(Glimpse { number: held.number, sharp: held.sight.sharp, clear: held.sight.clear, moved: far })
     f.log.push_str("${held.number} ${std.text.fmt_f64_fixed(held.number.to_f64() / f.film.rate, 2)} ${std.text.fmt_f64_fixed(held.sight.sharp, 1)} ${if held.sight.clear { "1" } else { "0" }} ${std.text.fmt_f64_fixed(far, 4)} ${f.far.len()}\n")
     let mine = f.choice.best is .Some(b) && b.number == held.number
     if mine {
-        if std.mem.replace(mut f.best, .Some(move held)) is .Some(old) { f.spare.push(move old) }
-    } else { f.spare.push(move held) }
+        if std.mem.replace(mut f.best, .Some(move held)) is .Some(old) { f.lay_by(move old) }
+    } else { f.lay_by(move held) }
     f.spent.waiting += got - start
     f.spent.choosing += std.perf.now_ns() - got
     if verdict == .Take { f.keep(mut encoder)? }
@@ -150,7 +175,7 @@ priv fn Following.run(mut f: Following, video: str, mut encoder: std.sys.PipeChi
     }
     while f.waiting.len() > 0 { f.look(mut encoder)? }
     f.keep(mut encoder)?
-    f.ledger.close()?
+    f.ledger.flush()?
     number
 }
 
@@ -197,10 +222,13 @@ fn followed(w: Wanted) -> Walk needs { Library, std.sys.Env, std.sys.Fs, std.sys
     if take != "" { recording = .Some(Recording.read(take)?) }
     let gpu = Gpu.open()?
     let focal = lens.focal
-    let ledger = Ledger.open(folder, lens, film.wide, film.tall)?
+    let ledger = Ledger.open(folder, SLOTS)?
+    let tracker = Tracker.open(move gpu, film.wide, film.tall, SLOTS)
+    let shrink = tracker.shrink.to_f64()
     let f = Following {
         lens: lens.optics(film.wide, film.tall), recording: move recording, film, stem, pictures: pictures.clone(), prefix,
-        tracker: Tracker.open(move gpu, film.wide, film.tall, SLOTS),
+        reserve: Reserve.new(SLOTS, film.wide.to_f64() / shrink, film.tall.to_f64() / shrink, film.rate, film.wide * film.tall * 3 / 2),
+        tracker: move tracker,
         choice: Choice { rate: film.rate, spacing },
         ledger: move ledger, teller: Teller.start(folder), body: std.bytes.Bytes.new(), waiting: std.VecDeque.new(), log: std.bytes.Bytes.new(),
     }
@@ -214,7 +242,7 @@ fn followed(w: Wanted) -> Walk needs { Library, std.sys.Env, std.sys.Fs, std.sys
         "-vf", "scale=$SMALL:-2:in_range=tv:out_range=pc", "-pix_fmt", "yuvj420p", "-q:v", "2", "-start_number", "0", std.path.join(small, "new-%06d.jpg")]), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
     let count = f.run(video, mut encoder) catch { std.sys.IoError { kind, path } => { std.sys.PipeChild.abort(move encoder); fail std.sys.IoError { kind, path } } }
     let last = std.perf.now_ns()
-    let Following { tracker, chosen, log, spent, ledger, teller, recording, .. } = move f
+    let Following { tracker, chosen, log, spent, ledger, teller, recording, bridging, .. } = move f
     let done = std.sys.PipeChild.close_exit(move encoder)?
     if !(done is .Code { code: 0 }) { fail Unfilmed { why: "ffmpeg cannot write the frames in $pictures" } }
     for i in 0..chosen.len() {
@@ -223,11 +251,12 @@ fn followed(w: Wanted) -> Walk needs { Library, std.sys.Env, std.sys.Fs, std.sys
         std.sys.Fs.rename(std.path.join(small, "new-${digits[1..7]}.jpg"), std.path.join(folder, "small/${chosen[i].name}"))?
     }
     std.sys.Fs.write_atomic(std.path.join(folder, "motion.txt"), log.view_of())?
+    write_sketches(folder, chosen.view_of())?
     tracker.close()
-    let Ledger { threads, colors, pairs, matches, .. } = move ledger
+    let Ledger { threads, colors, .. } = move ledger
     let end = std.perf.now_ns()
     let _ = print("""
-    $video: $count frames of ${film.wide} x ${film.tall}, ${chosen.len()} chosen, $pairs pairs that share $matches corners
+    $video: $count frames of ${film.wide} x ${film.tall}, ${chosen.len()} chosen, $bridging of them to hold weak cuts together
 
     opening the card  ${seconds(opened)} s
     decoding          ${seconds(spent.reading)} s

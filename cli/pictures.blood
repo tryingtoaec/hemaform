@@ -1,122 +1,169 @@
 namespace cli
 
-priv const STRONG: u64 = 15
-
 struct Unmatched { why: str }
-
-struct Darkroom { folder: str, colmap: str, models: str }
 
 @derive(Copy)
 struct Couple { one: u64, two: u64 }
 
 struct Matched { one: u64, two: u64, pairs: Vec<Couple> }
+struct Photo { path: str, wide: u64, tall: u64 }
+struct PictureMatches { points: Vec<Vec<model.V2>> = [], found: Vec<Matched> = [], reused: u64 = 0, compared: u64 = 0 }
 
-fn Darkroom.run(d: Darkroom, program: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Process } fails { Unmatched, std.sys.IoError } {
-    let cmd = std.sys.command(program.clone())
-    for a in args { std.sys.arg(mut cmd, a.clone()) }
-    std.sys.in_dir(mut cmd, d.folder.clone())
-    let ran = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Unmatched { why: "$program would not start: joining takes needs COLMAP and sqlite3" } }
-    let said = std.bytes.Bytes.new()
-    said.push_str(ran.stderr)
-    if program == d.colmap { said.push_str(ran.stdout) }
-    append(std.path.join(d.folder, "colmap.log"), mut said)?
-    if !(ran.status is .Code { code: 0 }) { fail Unmatched { why: "${std.path.file_name(program) ?? program} ${args[0]} failed, ${std.path.join(d.folder, "colmap.log")} says why" } }
-    ran.stdout.clone()
+// Each file is immutable for this recipe and these inputs. Store even an
+// empty result: rejecting the same pair on every visit is surprisingly dear.
+priv fn patch_key(photo: Photo) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = file_stamp(photo.path)?
+    data_stamp("card1 $PATCH_WORDS ${photo.wide} ${photo.tall} $source")
 }
 
-fn Darkroom.asked(d: Darkroom, query: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Unmatched, std.sys.IoError } {
-    d.run("sqlite3", ["-separator", "\t", "pictures.db", query.clone()])?
-}
-
-fn Darkroom.open(d: Darkroom) needs { std.sys.Fs, std.sys.Process } fails { Unmatched, std.sys.IoError } {
-    std.sys.Fs.make_dir_all(std.path.join(d.folder, "img"))?
-    if !std.sys.Fs.exists(std.path.join(d.folder, "pictures.db"))? {
-        let _ = d.run(d.colmap, ["database_creator", "--database_path", "pictures.db"])?
-    }
-}
-
-fn Darkroom.known(d: Darkroom) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Unmatched, std.sys.IoError } {
-    [name.clone() for name in d.asked("SELECT name FROM images JOIN keypoints USING (image_id)")?.lines() if name != ""]
-}
-
-fn Darkroom.features(d: Darkroom, link: str, names: [str], lens: Optics) needs { std.sys.Fs, std.sys.Process } fails { Unmatched, std.sys.IoError } {
-    let list = std.bytes.Bytes.new()
-    for n in names { list.push_str("$link/$n\n") }
-    std.sys.Fs.write_atomic(std.path.join(d.folder, "list.txt"), list.view_of())?
-    let words: Vec<str> = ["feature_extractor", "--database_path", "pictures.db", "--image_path", "img", "--image_list_path", "list.txt",
-        "--ImageReader.single_camera", "1", "--ImageReader.camera_model", "RADIAL", "--ImageReader.camera_params", "${lens.fx},${lens.cx},${lens.cy},${lens.bend[0]},${lens.bend[1]}",
-        "--FeatureExtraction.type", "ALIKED_N16ROT", "--FeatureExtraction.max_image_size", "1600", "--FeatureExtraction.num_threads", "1",
-        "--AlikedExtraction.max_num_features", "2048", "--AlikedExtraction.min_score", "0.1"]
-    d.with_model(mut words, "--AlikedExtraction.n16rot_model_path", "aliked-n16rot.onnx")
-    let _ = d.run(d.colmap, words.view_of())?
-}
-
-priv fn Darkroom.with_model(d: Darkroom, mut words: Vec<str>, flag: str, file: str) {
-    if d.models == "" { return }
-    words.push(flag.clone())
-    words.push(std.path.join(d.models, file))
-}
-
-fn Darkroom.matching(d: Darkroom, pairs: [(str, str)]) needs { std.sys.Fs, std.sys.Process } fails { Unmatched, std.sys.IoError } {
-    if pairs.len == 0 { return }
-    let list = std.bytes.Bytes.new()
-    for (a, b) in pairs { list.push_str("$a $b\n") }
-    std.sys.Fs.write_atomic(std.path.join(d.folder, "pairs.txt"), list.view_of())?
-    let words: Vec<str> = ["matches_importer", "--database_path", "pictures.db", "--match_list_path", "pairs.txt", "--match_type", "pairs",
-        "--FeatureMatching.type", "ALIKED_LIGHTGLUE", "--FeatureMatching.num_threads", "4"]
-    d.with_model(mut words, "--AlikedMatching.lightglue_model_path", "aliked-lightglue.onnx")
-    let _ = d.run(d.colmap, words.view_of())?
-}
-
-priv fn hex_word(hex: str, at: u64) -> u32 {
-    let out: u32 = 0
-    for k in 0..4u64 {
-        let high = hex.byte(at + 2 * k)
-        let low = hex.byte(at + 2 * k + 1)
-        let byte = (if high >= 65 { high - 55 } else { high - 48 }).to_u32() << 4 | (if low >= 65 { low - 55 } else { low - 48 }).to_u32()
-        out = out | byte << (8 * k).to_u32()
-    }
+priv fn packed_set(key: str, set: PatchSet) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(key.len() + 4 + 16 * set.pixels.len() + 4 * set.words.len())
+    out.push_str(key)
+    for p in set.pixels { out.push_u64_le(std.f64.to_bits(p.x)); out.push_u64_le(std.f64.to_bits(p.y)) }
+    for n in set.words { out.push_u32_le(n) }
+    seal(mut out)
     out
 }
 
-priv fn row_fields(line: str) -> Vec<str> { [f.clone() for f in line.split("\t")] }
-
-priv fn row_count(text: str) -> u64 fails { Unmatched } {
-    std.num.parse_u64(text) catch { _ => fail Unmatched { why: "sqlite3 answered $text where a number goes" } }
+priv fn unpack_set(bytes: [u8], key: str, photo: Photo) -> Option<PatchSet> {
+    let stride = 16 + PATCH_WORDS * 4
+    if !intact(bytes) || !std.bytes.starts_with(bytes, key) || bytes.len < key.len() + 4 { return .None }
+    let size = bytes.len - key.len() - 4
+    if size % stride != 0 || size / stride > PATCHES { return .None }
+    let n = size / stride
+    let r = std.bytes.Reader.new(bytes[key.len()..bytes.len - 4])
+    let set = PatchSet { pixels: Vec.with_capacity(n), words: Vec.with_capacity(n * PATCH_WORDS) }
+    for _ in 0..n {
+        let x = std.f64.from_bits(r.u64_le() ?? return .None)
+        let y = std.f64.from_bits(r.u64_le() ?? return .None)
+        if !(x >= 0.0 && y >= 0.0 && x < photo.wide.to_f64() && y < photo.tall.to_f64()) { return .None }
+        set.pixels.push(model.V2 { x, y })
+    }
+    for _ in 0..n * PATCH_WORDS { set.words.push(r.u32_le() ?? return .None) }
+    .Some(move set)
 }
 
-fn Darkroom.keypoints(d: Darkroom, numbers: Map<str, u64>, mut out: Vec<Vec<model.V2>>) needs { std.sys.Fs, std.sys.Process } fails { Unmatched, std.sys.IoError } {
-    let text = d.asked("SELECT i.name, k.rows, k.cols, hex(k.data) FROM keypoints k JOIN images i ON i.image_id = k.image_id")?
-    for line in text.lines() {
-        let f = row_fields(line)
-        if f.len() < 4 { continue }
-        let .Some(at) = numbers.lookup(f[0]) else { continue }
-        let rows = row_count(f[1])?
-        let cols = row_count(f[2])?
-        let hex = f[3].clone()
-        let points: Vec<model.V2> = Vec.with_capacity(rows)
-        for r in 0..rows {
-            let x = std.f32.from_bits(hex_word(hex, r * cols * 8)).to_f64()
-            let y = std.f32.from_bits(hex_word(hex, r * cols * 8 + 8)).to_f64()
-            points.push(model.V2 { x, y })
+priv fn packed_pairs(key: str, pairs: Vec<Couple>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(key.len() + 4 + 8 * pairs.len())
+    out.push_str(key)
+    for pair in pairs { out.push_u32_le(pair.one.to_u32()); out.push_u32_le(pair.two.to_u32()) }
+    seal(mut out)
+    out
+}
+
+priv fn unpack_pairs(bytes: [u8], key: str, one: u64, two: u64) -> Option<Vec<Couple>> {
+    if !intact(bytes) || !std.bytes.starts_with(bytes, key) || bytes.len < key.len() + 4 { return .None }
+    let size = bytes.len - key.len() - 4
+    if size % 8 != 0 || size / 8 > std.num.min(one, two) { return .None }
+    let r = std.bytes.Reader.new(bytes[key.len()..bytes.len - 4])
+    let out: Vec<Couple> = Vec.with_capacity(size / 8)
+    for _ in 0..size / 8 {
+        let a = (r.u32_le() ?? return .None).to_u64()
+        let b = (r.u32_le() ?? return .None).to_u64()
+        if a >= one || b >= two { return .None }
+        out.push(Couple { one: a, two: b })
+    }
+    .Some(move out)
+}
+
+priv fn patch_gpu() -> PatchCard needs { Library, std.sys.Env } fails { Unmatched } {
+    let gpu = Gpu.open() catch { NoGpu { why } => fail Unmatched { why: why.clone() } }
+    PatchCard.open(move gpu)
+}
+
+priv fn decode_sets(mut card: PatchCard, folder: str, photos: Vec<Photo>, missing: Vec<u64>, mut sets: Vec<PatchSet>) needs { Library, std.sys.Fs, std.sys.Process } fails { Unmatched, std.sys.IoError } {
+    let path = std.path.join(folder, "decode-${std.perf.now_ns()}.frames")
+    let list = std.bytes.Bytes.new()
+    for i in missing {
+        let file = std.sys.Fs.resolve(photos[i].path)?
+        if file.contains("\n") || file.contains("\r") { fail Unmatched { why: "a picture name contains a line break" } }
+        list.push_str("file 'file:${file.replace("'", "'\\''")}'\n")
+    }
+    std.sys.Fs.write_atomic(path, list.view_of())?
+    defer std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} }
+    // A bad JPEG must stop this batch, not silently move the other images up one.
+    let decoder = std.sys.spawn_stdout_raw(raw(["ffmpeg", "-v", "error", "-xerror", "-nostdin", "-noautorotate", "-threads", "1", "-f", "concat", "-safe", "0", "-i", path.clone(),
+        "-filter_threads", "1", "-vf", "scale=640:360:flags=area", "-pix_fmt", "gray", "-fps_mode", "passthrough", "-threads", "1", "-f", "rawvideo", "-"]), streaming())?
+    defer std.sys.ReadPipeChild.abort(move decoder)
+    let rest = std.bytes.Bytes.new()
+    let gray = std.bytes.Bytes.with_capacity(640 * 360 + 131072)
+    for i in missing {
+        if !read_frame(mut decoder, mut rest, mut gray, 640 * 360)? { fail Unmatched { why: "ffmpeg cannot decode ${photos[i].path}" } }
+        sets[i] = card.detect(gray.view_of(), photos[i].wide, photos[i].tall)
+    }
+}
+
+// Fast path: no GPU or decoder is opened when all the requested pairs exist.
+fn match_pictures(folder: str, photos: Vec<Photo>, asked: [(u64, u64)]) -> PictureMatches needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unmatched, std.sys.IoError } {
+    let cache = cache_enabled()
+    let keep: Set<(u64, u64)> = Set.new()
+    let wanted: Vec<(u64, u64)> = []
+    let used = Vec.filled(photos.len(), false)
+    for (a, b) in asked {
+        if a == b || !keep.insert((std.num.min(a, b), std.num.max(a, b))) { continue }
+        used[a] = true
+        used[b] = true
+        wanted.push((a, b))
+    }
+    let sets = [PatchSet { pixels: [], words: [] } for _ in photos]
+    let keys: Vec<str> = ["" for _ in photos]
+    let missing: Vec<u64> = []
+    for i in 0..photos.len() {
+        if !used[i] { continue }
+        if cache {
+            keys[i] = patch_key(photos[i])?
+            if (try std.sys.Fs.read(std.path.join(folder, "${keys[i]}.patch"))) is .Ok(bytes) {
+                if unpack_set(bytes.view_of(), keys[i], photos[i]) is .Some(set) {
+                    keys[i] = data_stamp(bytes.view_of())
+                    sets[i] = move set
+                    continue
+                }
+            }
         }
-        out[at] = move points
+        missing.push(i)
     }
-}
-
-fn Darkroom.found(d: Darkroom, numbers: Map<str, u64>) -> Vec<Matched> needs { std.sys.Fs, std.sys.Process } fails { Unmatched, std.sys.IoError } {
-    let text = d.asked("SELECT a.name, b.name, t.rows, hex(t.data) FROM two_view_geometries t JOIN images a ON a.image_id = t.pair_id / $PAIRS JOIN images b ON b.image_id = t.pair_id % $PAIRS WHERE t.rows >= $STRONG")?
-    let out: Vec<Matched> = []
-    for line in text.lines() {
-        let f = row_fields(line)
-        if f.len() < 4 { continue }
-        let .Some(one) = numbers.lookup(f[0]) else { continue }
-        let .Some(two) = numbers.lookup(f[1]) else { continue }
-        let rows = row_count(f[2])?
-        let hex = f[3].clone()
-        let pairs: Vec<Couple> = Vec.with_capacity(rows)
-        for r in 0..rows { pairs.push(Couple { one: hex_word(hex, r * 16).to_u64(), two: hex_word(hex, r * 16 + 8).to_u64() }) }
-        out.push(Matched { one, two, pairs: move pairs })
+    let out = PictureMatches {}
+    let pending: Vec<(u64, u64, str)> = []
+    if !missing.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+    let card: Option<PatchCard> = if missing.is_empty() { .None } else { .Some(patch_gpu()?) }
+    if std.mem.take(mut card) is .Some(c) {
+        decode_sets(mut c, folder, photos, missing, mut sets) catch {
+            Unmatched { why } => { c.close(); fail Unmatched { why: why.clone() } },
+            std.sys.IoError { kind, path } => { c.close(); fail std.sys.IoError { kind, path } },
+        }
+        card = .Some(move c)
+        if cache {
+            for i in missing {
+                let data = packed_set(keys[i], sets[i])
+                let _ = try std.sys.Fs.write_atomic(std.path.join(folder, "${keys[i]}.patch"), data.view_of())
+                keys[i] = data_stamp(data.view_of())
+            }
+        }
     }
+    for (one, two) in wanted {
+        let (a, b) = if cache && std.bytes.cmp(keys[one], keys[two]) == .Greater { (two, one) } else { (one, two) }
+        let key = if cache { data_stamp("pair1 ${keys[a]} ${keys[b]}") } else { "" }
+        if cache {
+            if (try std.sys.Fs.read(std.path.join(folder, "$key.pair"))) is .Ok(bytes) {
+                if unpack_pairs(bytes.view_of(), key, sets[a].pixels.len(), sets[b].pixels.len()) is .Some(pairs) {
+                    out.reused += 1
+                    if !pairs.is_empty() { out.found.push(Matched { one: a, two: b, pairs: move pairs }) }
+                    continue
+                }
+            }
+        }
+        pending.push((a, b, key))
+    }
+    if !pending.is_empty() && card is .None { card = .Some(patch_gpu()?) }
+    if std.mem.take(mut card) is .Some(c) {
+        defer PatchCard.close(move c)
+        for (a, b, key) in pending {
+            let pairs = c.pairs(sets[a], sets[b])
+            out.compared += 1
+            if cache { let _ = try std.sys.Fs.write_atomic(std.path.join(folder, "$key.pair"), packed_pairs(key, pairs).view_of()) }
+            if !pairs.is_empty() { out.found.push(Matched { one: a, two: b, pairs: move pairs }) }
+        }
+    }
+    for set in move sets { out.points.push(move set.pixels) }
     out
 }
