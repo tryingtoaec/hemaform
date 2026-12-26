@@ -619,8 +619,13 @@ In `MAP`, each take keeps its own folder with its date and a `model` in the coor
 
 ## Build
 
+Run these commands from the repository root with [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23). [Hemaform Studio](studio/CONTRIBUTING.md#development-tools) builds separately in `studio/` with Blood 0.0.20.
+
 ```sh
+blood pkg fetch
+mkdir -p dist
 blood test model
+blood test cli
 native/build.sh test
 blood test take
 blood build web --release --opt z --target wasm32-unknown-unknown --emit cdylib -o dist/hemaform.wasm
