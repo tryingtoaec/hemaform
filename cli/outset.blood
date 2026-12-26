@@ -1,0 +1,372 @@
+namespace cli
+
+const AXES: [f64; 9] = [0.0, -1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -1.0]
+priv const BIT: u32 = 12
+priv const A_FRAME: u64 = 80
+priv const BANDS: u64 = 4
+priv const STEADY: f64 = 6.0
+priv const LOOSE: f64 = 3.0
+priv const WALKED: f64 = 15.0
+priv const PULL: f64 = 100.0
+priv const LEAP_SHOTS: u64 = 3
+priv const RAYS: u64 = 100
+priv const FIRM: f64 = 0.0000003
+priv const SPEED_SLIP: f64 = 0.02
+priv const SHIFT_SLIP: f64 = 0.004
+
+@derive(Copy)
+struct Mark3 { shot: u32, u: f32, v: f32 }
+
+struct Picked { ids: Vec<u64> = [], tracks: Vec<Vec<Mark3>> = [] }
+
+struct Outset { shots: Vec<Body>, mount: Mount }
+
+@derive(Copy)
+priv struct Pairing { a: model.V3, b: model.V3 }
+
+@derive(Copy)
+priv struct Habit { spin: model.V3, whirl: model.V3, turn: [f64; 9] }
+
+fn spaced(track: Vec<Mark3>, most: u64, turn: u64) -> Vec<Mark3> {
+    let step = (track.len() + most - 1) / most
+    [track[i] for i in 0..track.len() if i % step == turn % step]
+}
+
+fn turn_between(beats: [Beat], from: f64, to: f64) -> [f64; 9] {
+    let out = UPRIGHT
+    let i = beat_before(beats, from)
+    let at = from
+    while at < to {
+        let end = if i + 1 < beats.len { std.f64.min(beats[i + 1].at, to) } else { to }
+        out = product(out, spin_of(beat_at(beats, i, 0.5 * (at + end)).spin.times(end - at)))
+        at = end
+        i += 1
+    }
+    out
+}
+
+fn Recording.seen_turn(r: Recording, before: u64, now: u64) -> Option<[f64; 9]> {
+    if now >= r.middles.len() || r.middles[before] < r.beats[0].at || r.middles[now] < r.middles[before] || r.middles[now] > r.beats[r.beats.len() - 1].at { return .None }
+    .Some(product(product(AXES, flipped(turn_between(r.beats.view_of(), r.middles[before], r.middles[now]))), flipped(AXES)))
+}
+
+priv fn band_of(m: Mark3, tall: f32) -> u64 { m.shot.to_u64() * BANDS + std.num.min((m.v / tall * BANDS.to_f32()).to_u64(), BANDS - 1) }
+
+fn enough(tracks: Vec<Vec<Mark3>>, shots: u64, need: u64, most: u64, tall: f32) -> Picked {
+    let ranks: Vec<Vec<u64>> = [[] for _ in 0..=shots]
+    for j in 0..tracks.len() { if tracks[j].len() > 2 { ranks[std.num.min(tracks[j].len(), shots)].push(j) } }
+    let count: Vec<u64> = Vec.filled(shots * BANDS, 0u64)
+    let out = Picked {}
+    for back in 0..shots {
+        for j in ranks[shots - back] {
+            let few = spaced(tracks[j], most, out.ids.len())
+            if few.len() < 3 || !few.any({ m => count[band_of(m, tall)] < need / BANDS }) { continue }
+            for m in few { count[band_of(m, tall)] += 1 }
+            out.ids.push(j)
+            out.tracks.push(move few)
+        }
+    }
+    out
+}
+
+priv fn aimed(m: Mark3, lens: Optics, rates: Vec<model.V3>, readout: f64) -> model.V3 {
+    let p = lens.straight(model.V2 { x: m.u.to_f64(), y: m.v.to_f64() })
+    let b = unrolled(Beam { shot: m.shot, u: p.x, v: p.y, late: 0.0 }, rates[m.shot.to_u64()], (m.v.to_f64() / lens.tall.to_f64() - 0.5) * readout)
+    v3(b.u, b.v, 1.0).unit()
+}
+
+priv fn turned_by(leap: Leap, h: Habit) -> [f64; 9] {
+    let bend = rotate(leap.turn_by_spin, h.spin.along(leap.spin, -1.0)).along(rotate(leap.turn_by_whirl, h.whirl.along(leap.whirl, -1.0)), 1.0)
+    product(leap.turn, spin_of(bend))
+}
+
+priv fn habit_step(h: Habit, held: [f64; 9], leaps: Vec<Leap>, pairs: Vec<Vec<Pairing>>, grain: f64) -> Habit {
+    let a: Vec<f64> = Vec.filled(81, 0.0f64)
+    let b: Vec<f64> = Vec.filled(9, 0.0f64)
+    for i in 0..pairs.len() {
+        if pairs[i].len() < 20 { continue }
+        let p = turned_by(leaps[i], h)
+        let into = product(h.turn, p)
+        let whole = product(into, flipped(h.turn))
+        let cloud = [0.0f64; 9]
+        for q in pairs[i] {
+            let n = q.a.cross(rotate(whole, q.b))
+            let w = 1.0 / (1.0 + n.dot(n) * grain * grain / 400.0)
+            let v = [n.x, n.y, n.z]
+            for r in 0..3u64 { for c in 0..3u64 { cloud[r * 3 + c] += w * v[r] * v[c] } }
+        }
+        let (t, _) = flattest(cloud)
+        let side = (if t.x.abs() < 0.6 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) }).cross(t).unit()
+        let other = t.cross(side)
+        let h9 = [0.0f64; 81]
+        let g9 = [0.0f64; 9]
+        let cross = [0.0f64; 18]
+        let (h2, g2) = ([0.0001f64, 0.0, 0.0, 0.0001], [0.0f64; 2])
+        for q in pairs[i] {
+            let y = unrotate(h.turn, q.b)
+            let far = rotate(whole, q.b)
+            let n = q.a.cross(far)
+            let e = t.dot(n) * grain
+            let w = 1.0 / (1.0 + e * e / 4.0)
+            let m = t.cross(q.a).times(grain)
+            let back = unrotate(into, m)
+            let near = unrotate(h.turn, m)
+            let by = y.cross(back)
+            let j = [0.0f64; 9]
+            let spin = unrotate(leaps[i].turn_by_spin, by)
+            let whirl = unrotate(leaps[i].turn_by_whirl, by)
+            let mount = rotate(p, y).cross(near).along(by, -1.0)
+            let parts = [spin, whirl, mount]
+            for k in 0..3u64 {
+                j[k * 3] = parts[k].x
+                j[k * 3 + 1] = parts[k].y
+                j[k * 3 + 2] = parts[k].z
+            }
+            let s = [side.dot(n) * grain, other.dot(n) * grain]
+            for r in 0..9u64 {
+                for c in 0..9u64 { h9[r * 9 + c] += w * j[r] * j[c] }
+                g9[r] += w * j[r] * e
+                cross[r * 2] += w * j[r] * s[0]
+                cross[r * 2 + 1] += w * j[r] * s[1]
+            }
+            h2[0] += w * s[0] * s[0]
+            h2[1] += w * s[0] * s[1]
+            h2[3] += w * s[1] * s[1]
+            g2[0] += w * s[0] * e
+            g2[1] += w * s[1] * e
+        }
+        let det = h2[0] * h2[3] - h2[1] * h2[1]
+        let i2 = [h2[3] / det, -h2[1] / det, h2[0] / det]
+        for r in 0..9u64 {
+            let x = cross[r * 2] * i2[0] + cross[r * 2 + 1] * i2[1]
+            let z = cross[r * 2] * i2[1] + cross[r * 2 + 1] * i2[2]
+            for c in 0..9u64 { a[r * 9 + c] += h9[r * 9 + c] - x * cross[c * 2] - z * cross[c * 2 + 1] }
+            b[r] -= g9[r] - x * g2[0] - z * g2[1]
+        }
+    }
+    let lean = turn_in(product(flipped(held), h.turn))
+    let now = [h.spin, h.whirl, lean]
+    for k in 0..3u64 {
+        let firm = 1.0 / (if k == 0 { 0.01 * 0.01 } else if k == 1 { 0.03 * 0.03 } else { 0.02 * 0.02 })
+        let v = [now[k].x, now[k].y, now[k].z]
+        for r in 0..3u64 {
+            a[(k * 3 + r) * 10] += firm
+            b[k * 3 + r] -= firm * v[r]
+        }
+    }
+    if !solved_dense(mut a, mut b) { return h }
+    Habit { spin: h.spin.along(v3(b[0], b[1], b[2]), 1.0), whirl: h.whirl.along(v3(b[3], b[4], b[5]), 1.0), turn: squared_up(product(h.turn, spin_of(v3(b[6], b[7], b[8])))) }
+}
+
+struct Net { system: model.Sparse, right: Vec<f64> }
+
+priv fn Net.rows(mut s: Net, nodes: [u64], j: [f64], r: [f64]) {
+    let wide = nodes.len * 6
+    for a in 0..nodes.len {
+        for k in 0..6u64 { for i in 0..r.len { s.right[nodes[a] * 6 + k] -= j[i * wide + a * 6 + k] * r[i] } }
+        for b in 0..=a {
+            let block = [0.0f64; 36]
+            for i in 0..r.len { for q in 0..6u64 { for p in 0..6u64 { block[p + q * 6] += j[i * wide + a * 6 + p] * j[i * wide + b * 6 + q] } } }
+            s.system.add(nodes[a], nodes[b], block)
+        }
+    }
+}
+
+priv fn put3(mut j: [f64; 108], row: u64, column: u64, b: [f64; 9], k: f64) {
+    for r in 0..3u64 { for c in 0..3u64 { j[(row + r) * 18 + column + c] = k * b[r * 3 + c] } }
+}
+
+priv fn strung(tracks: Vec<Vec<Mark3>>) -> Vec<Vec<Mark3>> {
+    let out: Vec<Vec<Mark3>> = []
+    for t in tracks {
+        let piece: Vec<Mark3> = []
+        for m in t {
+            if piece.len() > 0 && piece[0].shot / BIT != m.shot / BIT {
+                if piece.len() > 2 { out.push(piece.clone()) }
+                piece.clear()
+            }
+            piece.push(m)
+        }
+        if piece.len() > 2 { out.push(move piece) }
+    }
+    out
+}
+
+struct Stake { shot: u64, part: f64, at: model.V3 }
+
+struct Bones { phones: Vec<[f64; 9]>, up: model.V3, leaps: Vec<Leap>, shorts: Vec<Vec<Mark3>>, rates: Vec<model.V3>, lens: Optics, readout: f64, turn: [f64; 9] }
+
+priv fn Bones.stretched(o: Bones, pins: Vec<Stake>, level: [f64; 9]) -> Vec<f64> {
+    let n = o.phones.len()
+    let near: Vec<Vec<u64>> = [[] for _ in 0..=n]
+    let reach: Vec<u64> = [std.num.min(k + 1, n - 1) for k in 0..n]
+    for s in o.shorts { for m in s { reach[m.shot.to_u64()] = std.num.max(reach[m.shot.to_u64()], s[s.len() - 1].shot.to_u64()) } }
+    for k in 0..n {
+        for q in k + 1..=reach[k] {
+            near[k].push(q)
+            near[q].push(k)
+        }
+        near[k].push(n)
+        near[n].push(k)
+    }
+    let net = Net { system: model.Sparse.new(move near), right: Vec.filled((n + 1) * 6, 0.0f64) }
+    for k in 0..n - 1 {
+        let l = o.leaps[k]
+        let (t, slack) = (l.long, (l.long / 0.25).sqrt())
+        let (sv, sp) = (1.0 / (SPEED_SLIP * slack), 1.0 / (SHIFT_SLIP * slack))
+        let j = [0.0f64; 108]
+        put3(mut j, 0, 3, UPRIGHT, -sv)
+        put3(mut j, 0, 9, UPRIGHT, sv)
+        put3(mut j, 0, 12, UPRIGHT, -t * sv)
+        put3(mut j, 0, 15, product(o.phones[k], l.speed_by_push), -sv)
+        put3(mut j, 3, 0, UPRIGHT, -sp)
+        put3(mut j, 3, 6, UPRIGHT, sp)
+        put3(mut j, 3, 3, UPRIGHT, -t * sp)
+        put3(mut j, 3, 12, UPRIGHT, -0.5 * t * t * sp)
+        put3(mut j, 3, 15, product(o.phones[k], l.shift_by_push), -sp)
+        let (v, p) = (rotate(o.phones[k], l.speed).times(-sv), rotate(o.phones[k], l.shift).times(-sp))
+        net.rows([k, k + 1, n], j, [v.x, v.y, v.z, p.x, p.y, p.z])
+    }
+    let grain = FIRM * o.lens.fx * o.lens.fx
+    let held: Vec<[f64; 9]> = []
+    for s in o.shorts {
+        held.clear()
+        let sum = [0.0f64; 9]
+        for m in s {
+            let d = rotate(o.phones[m.shot.to_u64()], unrotate(o.turn, aimed(m, o.lens, o.rates, o.readout)))
+            let q = [1.0 - d.x * d.x, -d.x * d.y, -d.x * d.z, -d.y * d.x, 1.0 - d.y * d.y, -d.y * d.z, -d.z * d.x, -d.z * d.y, 1.0 - d.z * d.z]
+            held.push(q)
+            sum = added(sum, q, 1.0)
+        }
+        for k in 0..3u64 { sum[k * 4] += 0.0000001 }
+        let .Some(inverse) = invert3(sum) else { continue }
+        for a in 0..s.len() {
+            let half = product(held[a], inverse)
+            for b in 0..=a {
+                let part = grown(product(half, held[b]), -grain)
+                if a == b { part = added(part, held[a], grain) }
+                let block = [0.0f64; 36]
+                for r in 0..3u64 { for c in 0..3u64 { block[r + c * 6] = part[r * 3 + c] } }
+                net.system.add(s[a].shot.to_u64(), s[b].shot.to_u64(), block)
+            }
+        }
+    }
+    let first = [0.0f64; 36]
+    let last = [0.0f64; 36]
+    for k in 0..3u64 {
+        first[k * 7] = 1000000.0
+        last[k * 7] = PULL
+        last[(k + 3) * 7] = 4.0
+    }
+    for (k, way) in [(0u64, o.up.x), (1u64, o.up.y), (2u64, o.up.z)] { net.right[n * 6 + k] -= PULL * 9.7803 * way }
+    net.system.add(0, 0, first)
+    net.system.add(n, n, last)
+    for pin in pins {
+        let there = unrotate(level, pin.at)
+        let j = [0.0f64; 36]
+        let r = [0.0f64; 3]
+        for way in 0..2u64 {
+            let axis = [level[way * 3], level[way * 3 + 1], level[way * 3 + 2]]
+            for c in 0..3u64 {
+                j[way * 12 + c] = axis[c] * (1.0 - pin.part) / LOOSE
+                j[way * 12 + 6 + c] = axis[c] * pin.part / LOOSE
+            }
+            r[way] = -v3(axis[0], axis[1], axis[2]).dot(there) / LOOSE
+        }
+        net.rows([pin.shot, pin.shot + 1], j, r)
+    }
+    net.system.factor()
+    net.system.solve(net.right)
+}
+
+priv fn placed_at(x: Vec<f64>, level: [f64; 9], k: u64, part: f64) -> model.V3 {
+    rotate(level, six_at(x, k * 6).times(1.0 - part).along(six_at(x, k * 6 + 6), part))
+}
+
+priv fn matched_to(here: Vec<model.V3>, fixes: Vec<model.V3>) -> Vec<model.V3> {
+    let n = here.len().to_f64()
+    let (a, b) = (v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0))
+    for i in 0..here.len() { a = a.along(here[i], 1.0 / n); b = b.along(fixes[i], 1.0 / n) }
+    let (s, c) = (0.0f64, 0.0f64)
+    for i in 0..here.len() {
+        let (p, q) = (fixes[i].along(b, -1.0), here[i].along(a, -1.0))
+        s += p.x * q.y - p.y * q.x
+        c += p.x * q.x + p.y * q.y
+    }
+    let (sine, cosine) = std.f64.atan2(s, c).sin_cos()
+    [v3(cosine * (f.x - b.x) - sine * (f.y - b.y) + a.x, sine * (f.x - b.x) + cosine * (f.y - b.y) + a.y, 0.0) for f in fixes]
+}
+
+fn six_at(x: Vec<f64>, at: u64) -> model.V3 { v3(x[at], x[at + 1], x[at + 2]) }
+
+priv fn levelled(phones: Vec<[f64; 9]>, leaps: Vec<Leap>) -> (Vec<[f64; 9]>, model.V3) {
+    let sums: Vec<model.V3> = [v3(0.0, 0.0, 0.0)]
+    let times: Vec<f64> = [0.0]
+    for k in 0..leaps.len() {
+        sums.push(sums[k].along(rotate(phones[k], leaps[k].speed), 1.0))
+        times.push(times[k] + leaps[k].long)
+    }
+    let ups: Vec<model.V3> = []
+    let (a, b) = (0u64, 0u64)
+    for k in 0..phones.len() {
+        while times[a] < times[k] - STEADY { a += 1 }
+        while b + 1 < times.len() && times[b] < times[k] + STEADY { b += 1 }
+        ups.push(sums[b].along(sums[a], -1.0).unit())
+    }
+    ([squared_up(product(turn_from(ups[k], ups[0]), phones[k])) for k in 0..phones.len()], ups[0])
+}
+
+fn set_out(tracks: Vec<Vec<Mark3>>, lens: Optics, r: Recording, times: Vec<f64>) -> Option<Outset> {
+    let n = times.len()
+    let beats = r.beats.view_of()
+    let still = v3(0.0, 0.0, 0.0)
+    let rates = [rotate(AXES, beat_at(beats, beat_before(beats, t), t).spin) for t in times]
+    let shorts = strung(enough(tracks, n, A_FRAME, n, lens.tall.to_f32()).tracks)
+
+    let pairs: Vec<Vec<Pairing>> = [[] for _ in 0..std.num.max(n, LEAP_SHOTS) - LEAP_SHOTS]
+    for s in shorts {
+        for i in 0..s.len() {
+            for k in i + 1..s.len() {
+                if s[k].shot - s[i].shot != LEAP_SHOTS.to_u32() || pairs[s[i].shot.to_u64()].len() == RAYS { continue }
+                pairs[s[i].shot.to_u64()].push(Pairing { a: aimed(s[i], lens, rates, r.readout), b: aimed(s[k], lens, rates, r.readout) })
+            }
+        }
+    }
+    let spans = [leap_between(beats, times[k], times[k + LEAP_SHOTS], 0.0, still, still, still, Shake {}) for k in 0..pairs.len()]
+    let h = Habit { spin: still, whirl: still, turn: AXES }
+    for _ in 0..8u64 { h = habit_step(h, AXES, spans, pairs, lens.fx) }
+
+    let leaps = [leap_between(beats, times[k], times[k + 1], 0.0, h.spin, still, h.whirl, Shake {}) for k in 0..n - 1]
+    let phones: Vec<[f64; 9]> = [UPRIGHT]
+    for l in leaps { phones.push(squared_up(product(phones[phones.len() - 1], l.turn))) }
+    let (phones, up) = levelled(phones, leaps)
+
+    let o = Bones { phones: move phones, up, leaps: move leaps, shorts: move shorts, rates: move rates, lens, readout: r.readout, turn: h.turn }
+    let x = o.stretched([], UPRIGHT)
+    let fixes: Vec<model.V3> = []
+    let spots: Vec<(u64, f64)> = []
+    let k: u64 = 0
+    for (at, place, _, _) in r.fixes {
+        if at < times[0] || at >= times[n - 1] { continue }
+        while times[k + 1] <= at { k += 1 }
+        spots.push((k, (at - times[k]) / (times[k + 1] - times[k])))
+        fixes.push(place)
+    }
+    let wide: f64 = 0.0
+    for f in fixes { wide = std.f64.max(wide, f.along(fixes[0], -1.0).flat().size()) }
+    if fixes.len() > 30 && wide > WALKED {
+        for _ in 0..3u64 {
+            let level = turn_from(six_at(x, n * 6), v3(0.0, 0.0, -1.0))
+            let aims = matched_to([placed_at(x, level, shot, part) for (shot, part) in spots], fixes)
+            x = o.stretched([Stake { shot: spots[i].0, part: spots[i].1, at: aims[i] } for i in 0..aims.len()], level)
+        }
+    }
+    let g = six_at(x, n * 6)
+    if !(g.size() > 5.0 && g.size() < 15.0) { return .None }
+    let level = turn_from(g, v3(0.0, 0.0, -1.0))
+    let push = six_at(x, n * 6 + 3)
+    .Some(Outset {
+        shots: [Body { turn: product(product(h.turn, flipped(o.phones[k])), flipped(level)), centre: rotate(level, six_at(x, k * 6)), speed: rotate(level, six_at(x, k * 6 + 3)), push, spin: h.spin } for k in 0..n],
+        mount: Mount { turn: h.turn, arm: still, late: 0.0, whirl: h.whirl },
+    })
+}

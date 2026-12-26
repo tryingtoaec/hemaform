@@ -1,0 +1,337 @@
+namespace cli
+
+const PIECE: u64 = 8388608
+priv const LARGEST_FILE: u64 = 1099511627776
+priv const UNFINISHED: str = ".incompleto"
+priv const RECENT: u64 = 600000000000
+priv const BARRED: str = "<>:\"/\\|?*"
+
+pub shareable extern service Kernel {
+    fn volume(path: std.ffi.CStr, @ptr mut out: [u64]) -> i32 = "statvfs"
+    fn option(fd: i32, level: i32, name: i32, @ptr value: [u64], size: u32) -> i32 = "setsockopt"
+    fn peer(fd: i32, @ptr mut out: [u8], @ptr mut size: [u32]) -> i32 = "getpeername"
+    fn date(fd: i32, @ptr times: [i64]) -> i32 = "futimens"
+}
+
+struct Place { state: str, folder: str, disk: u64, keep: u64 }
+
+@derive(std.Json)
+struct Wish { name: str, size: u64, time: u64, marks: str }
+
+@derive(std.Json)
+struct Reply { stage: str, id: str = "", name: str = "", missing: Vec<u64> = [], room: u64 = 0 }
+
+@derive(Copy, Eq)
+enum Stage { Coming, Checking, Done }
+
+struct Arrival {
+    id: str,
+    size: u64,
+    time: u64,
+    began: i64,
+    from: str,
+    path: str,
+    sums: Vec<u32>,
+    held: Vec<bool>,
+    left: u64,
+    busy: u64 = 0,
+    seen: u64 = 0,
+    stage: Stage = .Coming,
+}
+
+struct Shelf { all: Vec<Arrival> = [] }
+
+@derive(Copy, Eq)
+enum Landing { Kept, Wrong, Unknown, Full, Broken }
+
+priv struct Job { id: str, path: str, size: u64, time: u64, sums: Vec<u32> }
+
+priv fn pieces_in(size: u64) -> u64 { (size + PIECE - 1) / PIECE }
+
+priv fn piece_size(size: u64, n: u64) -> u64 { std.num.min(PIECE, size - n * PIECE) }
+
+fn free_on(folder: str) -> u64 needs { Kernel } {
+    let out: Vec<u64> = Vec.filled(16, 0u64)
+    let asked = provide { std.mem.Arena } {
+        let name = try std.ffi.CStr.from_str(folder)
+        if name is .Ok(n) { Kernel.volume(n, mut out) } else { -1 }
+    }
+    if asked == 0 { out[1] * out[4] } else { 0 }
+}
+
+fn clean(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        if c == '/' || c == '\\' { out = "" }
+        else if c >= 32 && c != 127 {
+            if c < 128 && BARRED.contains(std.text.from_scalar(c)) { out.push("_") } else { out.push(std.text.from_scalar(c)) }
+        }
+    }
+    let kept = std.text.trim_matches(out, " .")
+    if kept == "" { return "archivo" }
+    let (stem, ending) = parted(kept)
+    let base = std.text.ascii_upper_str(stem)
+    if ["CON", "PRN", "AUX", "NUL"].any({ word => word == base }) || base.len() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) { return "_$kept" }
+    if kept.len() <= 180 { return kept }
+    if ending.len() > 20 { return "${kept[0..kept.floor_char_boundary(180)]}" }
+    "${stem[0..stem.floor_char_boundary(180 - ending.len())]}$ending"
+}
+
+priv fn parted(name: str) -> (str, str) {
+    let at = std.text.rfind(name, ".") ?? 0
+    if at == 0 { return (name.clone(), "") }
+    ("${name[0..at]}", "${name[at..name.len()]}")
+}
+
+priv fn vacant(folder: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (stem, ending) = parted(name)
+    let path = std.path.join(folder, name)
+    let n: u64 = 2
+    while std.sys.Fs.exists(path)? || std.sys.Fs.exists("$path$UNFINISHED")? {
+        path = std.path.join(folder, "$stem ($n)$ending")
+        n += 1
+    }
+    path
+}
+
+priv fn today() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    std.time.format_date((std.time.local(now) ?? std.time.utc(now)).date)
+}
+
+priv fn book(place: Place, id: str) -> str { std.path.join(place.state, "files/$id") }
+
+priv fn jot(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, std.bytes.of_str(line).view_of())?
+}
+
+priv fn remembered(id: str, text: str) -> Option<Arrival> needs { std.sys.Fs } {
+    let lines = text.split("\n")
+    lines.truncate(lines.len() - 1)
+    if lines.is_empty() { return .None }
+    let head = lines[0].split("\t")
+    if head.len() != 5 { return .None }
+    let size = std.num.parse_u64(head[0]) ?? 0
+    if size == 0 || size > LARGEST_FILE { return .None }
+    let count = pieces_in(size)
+    let a = Arrival {
+        id: id.clone(), size, time: std.num.parse_u64(head[1]) ?? 0, began: std.num.parse_i64(head[2]) ?? 0, from: head[3].clone(), path: head[4].clone(),
+        sums: Vec.filled(count, 0u32), held: Vec.filled(count, false), left: count,
+    }
+    for i in 1..lines.len() {
+        let words = lines[i].split("\t")
+        if words.len() == 3 && words[0] == "done" { return a.placed(words[2]) }
+        if words.len() != 3 || words[0] != "piece" { continue }
+        let n = std.num.parse_u64(words[1]) ?? count
+        if n < count { a.mark(n, std.num.parse_u64(words[2]) ?? 0) }
+    }
+    if a.left == 0 { a.stage = .Checking }
+    if std.sys.Fs.exists(a.path) ?? false { .Some(move a) } else { .None }
+}
+
+fn Arrival.mark(mut a: Arrival, n: u64, sum: u64) {
+    let holds = sum < 4294967296
+    if holds != a.held[n] { if holds { a.left -= 1 } else { a.left += 1 } }
+    a.held[n] = holds
+    if holds { a.sums[n] = sum.to_u32() }
+}
+
+fn Arrival.placed(a: Arrival, last: str) -> Option<Arrival> needs { std.sys.Fs } {
+    if std.sys.Fs.exists(a.path) ?? false { std.sys.Fs.rename(a.path, last) catch { std.sys.IoError { .. } => return .None } }
+    let found = std.sys.Fs.stat(last) catch { std.sys.IoError { .. } => return .None }
+    if found.len != a.size { return .None }
+    .Some(Arrival { id: a.id.clone(), size: a.size, time: a.time, began: a.began, from: a.from.clone(), path: last.clone(), sums: [], held: [], left: 0, stage: .Done })
+}
+
+fn Arrival.name(a: Arrival) -> str {
+    let name = std.path.file_name(a.path) ?? ""
+    std.text.strip_suffix(name, UNFINISHED) ?? name
+}
+
+fn Arrival.missing(a: Arrival) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in 0..a.held.len() {
+        if a.held[n] { continue }
+        let last = out.len()
+        if last > 0 && out[last - 1] == n { out[last - 1] = n + 1 } else { out.push(n); out.push(n + 1) }
+    }
+    out
+}
+
+fn Arrival.word(a: Arrival) -> str { match a.stage { .Coming => "coming", .Checking => "checking", .Done => "done" } }
+
+fn Shelf.open(place: Place) -> Shelf needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = Shelf {}
+    std.sys.Fs.make_dir_all(std.path.join(place.state, "files"))?
+    for found in std.sys.Fs.list(std.path.join(place.state, "files"))? {
+        s.recall(place, found.name)
+    }
+    s
+}
+
+priv fn Shelf.recall(mut s: Shelf, place: Place, id: str) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(book(place, id)) catch { std.sys.IoError { .. } => return, std.Malformed { .. } => return }
+    if remembered(id, text) is .Some(a) { s.all.push(a.clone()) }
+}
+
+priv fn mounted(place: Place) -> bool needs { std.sys.Fs } {
+    let found = std.sys.Fs.stat(place.folder) catch { std.sys.IoError { .. } => return false }
+    found.dev == place.disk
+}
+
+fn Shelf.room(s: Shelf, place: Place) -> u64 needs { Kernel, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let promised = place.keep
+    for a in s.all {
+        if a.stage != .Coming || a.seen == 0 || now - a.seen > RECENT { continue }
+        for n in 0..a.held.len() { if !a.held[n] { promised += piece_size(a.size, n) } }
+    }
+    let free = free_on(place.folder)
+    if free > promised { free - promised } else { 0 }
+}
+
+fn Shelf.find(s: Shelf, id: str) -> Option<u64> { s.all.find_index { a => a.id == id } }
+
+fn Shelf.about(s: Shelf, id: str, place: Place) -> Reply needs { Kernel, std.sys.Clock } {
+    let .Some(i) = s.find(id) else { return Reply { stage: "gone" } }
+    let a = s.all[i]
+    Reply { stage: a.word(), id: a.id.clone(), name: a.name(), missing: a.missing(), room: s.room(place) }
+}
+
+fn Shelf.begin(mut s: Shelf, place: Place, wish: Wish, from: str) -> Reply needs { Kernel, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if wish.size == 0 || wish.size > LARGEST_FILE { return Reply { stage: "refused" } }
+    if !mounted(place) { fail std.sys.io(.NotFound, place.folder) }
+    let id = std.text.to_hex(std.crypto.sha256(std.bytes.of_str("${wish.size} ${wish.marks}").view_of())[0..16].to_vec())
+    if s.find(id) is .None { s.recall(place, id) }
+    if s.find(id) is .Some(i) {
+        if std.sys.Fs.exists(s.all[i].path)? {
+            s.all[i].seen = std.sys.Clock.now()
+            return s.about(id, place)
+        }
+        let _ = s.all.swap_remove(i) ?? return Reply { stage: "gone" }
+    }
+    let room = s.room(place)
+    if room < wish.size { return Reply { stage: "full", room } }
+    let folder = std.path.join(place.folder, today())
+    std.sys.Fs.make_dir_all(folder)?
+    let path = "${vacant(folder, clean(wish.name))?}$UNFINISHED"
+    std.sys.Fs.close(std.sys.Fs.open(path, .CreateNew)?)?
+    let count = pieces_in(wish.size)
+    let a = Arrival {
+        id: id.clone(), size: wish.size, time: wish.time, began: std.sys.Clock.wall().ns, from: from.clone(), path,
+        sums: Vec.filled(count, 0u32), held: Vec.filled(count, false), left: count, seen: std.sys.Clock.now(),
+    }
+    std.sys.write_text(book(place, id), "${a.size}\t${a.time}\t${a.began}\t${a.from}\t${a.path}\n")?
+    s.all.push(move a)
+    s.about(id, place)
+}
+
+fn Shelf.claim(mut s: Shelf, id: str, n: u64, size: u64) -> (Landing, str) needs { std.sys.Clock } {
+    let .Some(i) = s.find(id) else { return (.Unknown, "") }
+    if s.all[i].stage != .Coming { return (.Kept, "") }
+    if n >= s.all[i].held.len() || size != piece_size(s.all[i].size, n) { return (.Wrong, "") }
+    s.all[i].seen = std.sys.Clock.now()
+    if s.all[i].held[n] { return (.Kept, "") }
+    s.all[i].busy += 1
+    (.Kept, s.all[i].path.clone())
+}
+
+fn Shelf.land(mut s: Shelf, place: Place, id: str, n: u64, sum: u32, written: bool) -> Landing needs { std.sys.Fs } {
+    let .Some(i) = s.find(id) else { return .Unknown }
+    s.all[i].busy -= 1
+    let kept = written && (try jot(book(place, id), "piece\t$n\t$sum\n")).is_ok()
+    if kept { s.all[i].mark(n, sum.to_u64()) }
+    if s.all[i].left == 0 && s.all[i].busy == 0 { s.all[i].stage = .Checking }
+    if kept { .Kept } else { .Broken }
+}
+
+fn receive(place: Place, shelf: std.sync.Mutex<Shelf>, id: str, n: u64, sum: u32, bytes: [u8]) -> Landing needs { Kernel, std.sys.Fs, std.sys.Clock } {
+    if std.hash.crc32(bytes) != sum { return .Wrong }
+    if !mounted(place) { return .Broken }
+    if free_on(place.folder) < place.keep + bytes.len { return .Full }
+    let (landing, path) = shelf.with { mut s => s.claim(id, n, bytes.len) }
+    if path == "" { return landing }
+    let written = (try put(path, n * PIECE, bytes)).is_ok()
+    shelf.with { mut s => s.land(place, id, n, sum, written) }
+}
+
+priv fn put(path: str, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .WriteOnly)?
+    defer std.sys.Fs.close_quiet(move file)
+    let done: u64 = 0
+    while done < bytes.len { done += std.sys.Fs.write_at(file, at + done, bytes[done..bytes.len])? }
+}
+
+priv fn verify(job: Job) -> (Vec<u64>, str) needs { Kernel, std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(job.path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.sync(file, .Ordered)?
+    std.sys.advise_file(file.borrow(), 0, 0, .DontNeed)?
+    let wrong: Vec<u64> = []
+    let whole = std.crypto.Sha256.new()
+    let held = std.bytes.Bytes.with_capacity(PIECE)
+    for n in 0..job.sums.len() {
+        let size = piece_size(job.size, n)
+        held.clear()
+        while held.len() < size { if std.sys.Fs.read_at(file, n * PIECE + held.len(), size - held.len(), mut held)? == 0 { break } }
+        if held.len() != size || std.hash.crc32(held.view_of()) != job.sums[n] { wrong.push(n) }
+        whole.update(held.view_of())
+    }
+    if job.time > 0 {
+        let seconds = (job.time / 1000).to_i64()
+        let rest = (job.time % 1000).to_i64() * 1000000
+        let _ = Kernel.date(file.borrow().raw_fd(), [seconds, rest, seconds, rest])
+    }
+    (move wrong, std.text.to_hex(whole.finish().to_vec()))
+}
+
+priv fn reserve(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.parent(path) ?? "."
+    let file = std.path.file_name(path) ?? ""
+    let last = std.path.join(folder, std.text.strip_suffix(file, UNFINISHED) ?? file)
+    if std.sys.Fs.exists(last)? { last = vacant(folder, std.path.file_name(last) ?? file)? }
+    std.sys.Fs.close(std.sys.Fs.open(last, .CreateNew)?)?
+    last
+}
+
+priv fn Shelf.finish(mut s: Shelf, place: Place, job: Job, whole: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(i) = s.find(job.id) else { return }
+    let last = reserve(job.path)?
+    jot(book(place, job.id), "done\t$whole\t$last\n")?
+    let .Some(done) = s.all[i].placed(last) else { fail std.sys.io(.NotFound, last) }
+    s.all[i] = move done
+    let now = std.sys.Clock.wall()
+    let took = (now.ns - s.all[i].began) / 1000000000
+    let clock = std.time.format_civil(std.time.local(now) ?? std.time.utc(now), "%Y-%m-%d %H:%M:%S")
+    jot(std.path.join(place.state, "llegadas.txt"), "$clock\t${s.all[i].name()}\t${job.size}\t$took\t${s.all[i].from}\t$whole\t$last\n")?
+}
+
+fn settle(place: Place, shelf: std.sync.Mutex<Shelf>) -> bool needs { Kernel, std.sys.Fs, std.sys.Clock } {
+    let due: Option<Job> = shelf.with { s =>
+        if s.all.find_index({ a => a.stage == .Checking }) is .Some(i) { .Some(Job { id: s.all[i].id.clone(), path: s.all[i].path.clone(), size: s.all[i].size, time: s.all[i].time, sums: s.all[i].sums.clone() }) } else { .None }
+    }
+    let .Some(job) = due else { return false }
+    let read = try verify(job)
+    if read is .Ok(found) && found.0.is_empty() {
+        let finished = shelf.with { mut s => (try s.finish(place, job, found.1)).is_ok() }
+        if !finished { std.sys.Clock.sleep(std.time.seconds(5)) }
+        return finished
+    }
+    let wrong = if read is .Ok(found) { found.0.clone() } else { [] }
+    if wrong.is_empty() && (!mounted(place) || (std.sys.Fs.exists(job.path) ?? true)) { return false }
+    shelf.with { mut s =>
+        if s.find(job.id) is .Some(i) {
+            if wrong.is_empty() { let _ = try s.all.swap_remove(i) }
+            else {
+                s.all[i].stage = .Coming
+                for n in wrong {
+                    s.all[i].mark(n, std.u64.MAX)
+                    let _ = try jot(book(place, job.id), "piece\t$n\tlost\n")
+                }
+            }
+        }
+    }
+    true
+}

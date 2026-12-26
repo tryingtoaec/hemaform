@@ -1,0 +1,406 @@
+namespace native
+
+priv const MILLI: u64 = 1000000
+priv const SETTLE: u64 = 200
+priv const HIDDEN: u64 = 100
+priv const NOTCH: f64 = 24.0
+priv const WHEEL: f64 = 100.0
+
+struct Desk {
+    seat: app.Seat,
+    stage: u64,
+    path: str,
+    stale: bool = true,
+    shown: bool = false,
+    looked: u64 = 0,
+    changed: i64 = 0,
+    size: u64 = 0,
+    save_at: u64 = 0,
+    seek_ground: bool = false,
+    helped: bool = false,
+    view: str = "",
+    view_at: u64 = 0,
+}
+
+fn stamp(text: str) -> str { "${std.hash.wyhash(std.bytes.of_str(text).view_of(), 0)}" }
+
+fn name_of(path: str) -> str { std.path.file_name(path) ?? path }
+
+priv fn Desk.follow(mut d: Desk, always: bool) -> bool needs { std.sys.Fs } {
+    if d.path == "" { return false }
+    try {
+        let file = std.sys.Fs.stat(d.path)?
+        if !always && file.modified.ns == d.changed && file.len == d.size && !d.seat.s.link.lost { return false }
+        let text = std.sys.Fs.read_text(d.path)?
+        d.changed = file.modified.ns
+        d.size = file.len
+        let now = stamp(text)
+        let news = now != d.seat.s.link.stamp || d.seat.s.link.lost
+        if now != d.seat.s.link.stamp { d.seat.s.heard(now, name_of(d.path), text) } else { d.seat.s.reach() }
+        news
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            let news = !d.seat.s.link.lost
+            d.seat.s.lose()
+            news
+        },
+    }
+}
+
+fn Desk.save(mut d: Desk) needs { std.sys.Fs } {
+    d.save_at = 0
+    if d.path == "" { return }
+    let _ = d.follow(true)
+    let .Some(text) = d.seat.s.to_save() else { return }
+    try {
+        std.sys.Fs.write_atomic(d.path, std.bytes.of_str(text).view_of())?
+        d.seat.s.saved(stamp(text))
+    } catch { std.sys.IoError { .. } => d.seat.s.lose() }
+}
+
+priv fn Desk.hear(mut d: Desk, ev: ui.engine.HostEvent) -> bool needs { ui.WindowHost } {
+    let mods = app.Mods { command: ev.mods & 1 != 0, shift: ev.mods & 2 != 0 }
+    let again = ev.mods & ui.engine.MOD_REPEAT != 0
+    let x = ev.a.to_f64() / 16.0
+    let y = ev.b.to_f64() / 16.0
+    match ev.kind {
+        ui.engine.EV_MOVE | ui.engine.EV_DOWN | ui.engine.EV_UP => {
+            let button = match ui.engine.button_from_mods(ev.mods) { .Left => 0u32, .Middle => 1u32, .Right => 2u32 }
+            d.seat.point(ev.kind, model.V2 { x, y }, button, mods)
+        },
+        ui.engine.EV_SCROLL => {
+            let notch = ev.mods & ui.engine.WHEEL_PRECISE == 0
+            let step = if notch { -WHEEL / NOTCH } else { -1.0 }
+            d.seat.wheel(d.seat.s.pointer, model.V2 { x: x * step, y: y * step }, notch && x == 0.0, mods)
+        },
+        ui.engine.EV_KEY => { let _ = d.seat.key(app.key_name(ev.a), mods, again) },
+        ui.engine.EV_TEXT => { let _ = d.seat.key(app.key_name(ev.b), mods, again) },
+        ui.engine.EV_RESIZE => d.seat.resize(x.to_f32(), y.to_f32()),
+        ui.engine.EV_TICK | ui.engine.EV_MODS => return false,
+        _ => d.seat.route(ev.kind, ev.mods, ev.a, ev.b),
+    }
+    true
+}
+
+priv fn Desk.wait(d: Desk, now: u64) -> u64 {
+    if d.stale { return 0 }
+    if d.seat.moving() { return if d.shown { 0 } else { HIDDEN } }
+    let until = d.looked + app.FOLLOW * MILLI
+    if d.save_at != 0 { until = std.num.min(until, d.save_at) }
+    if d.view_at != 0 { until = std.num.min(until, d.view_at) }
+    if d.seat.scene.next_deadline_ns() is .Some(due) { until = std.num.min(until, due) }
+    if until > now { (until - now) / MILLI + 1 } else { 0 }
+}
+
+priv fn Desk.fetch(mut d: Desk) -> bool needs { std.sys.Fs, std.sys.Process, Takes } {
+    let news = false
+    while d.seat.s.beside.next() is .Some((name, stamp)) {
+        news = true
+        let path = std.path.join(std.path.parent(d.path) ?? ".", name)
+        try {
+            let file = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+            let now = "${file.modified.ns}-${file.len}"
+            if d.seat.s.is_cloud(name) {
+                if d.seat.s.beside.kept(name, now) { Takes.seek(d.seat.s.scans.begin(name), path) }
+                continue
+            }
+            d.seat.s.beside.brought(name, now, if now == stamp { [] } else { read_beside(path)? })
+        } catch {
+            std.sys.IoError { .. } => d.seat.s.beside.missed(name, ""),
+            NoReader { why } => d.seat.s.beside.missed(name, why),
+        }
+    }
+    news
+}
+
+priv struct NoReader { why: str }
+
+priv fn read_beside(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, NoReader } {
+    if !std.text.ascii_lower_str(path).ends_with(".dwg") { return std.sys.Fs.read(path)? }
+    let hema = std.path.join(std.path.parent(std.sys.Process.self_path()?) ?? ".", "hema")
+    let cmd = std.sys.command(hema)
+    for a in ["drawing", path.clone(), "-"] { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail NoReader { why: "a DWG needs the program hema beside this one" } }
+    if out.status is .Code { code: 0 } { std.bytes.of_str(out.stdout) } else { fail NoReader { why: out.stderr.trim() } }
+}
+
+priv fn Desk.hand_out(mut d: Desk) -> bool needs { std.sys.Fs } {
+    let parcels = std.mem.take(mut d.seat.s.paper.outbox)
+    for parcel in parcels {
+        let path = std.path.join(std.path.parent(d.path) ?? ".", parcel.name)
+        let good = (try std.sys.Fs.write_atomic(path, parcel.bytes.view_of())) is .Ok(_)
+        d.seat.s.saved_sheets(parcel.name, good)
+    }
+    !parcels.is_empty()
+}
+
+fn Desk.turn(mut d: Desk) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, Under, Takes } {
+    let events = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 64]
+    let count = d.seat.shell.poll(d.wait(ui.WindowHost.now_ns()), mut events)
+    let fresh = d.stale
+    d.stale = false
+    for i in 0..count {
+        if events[i].kind == ui.engine.EV_QUIT { d.save(); d.keep_view(); return false }
+        if d.hear(events[i]) { fresh = true }
+    }
+    let now = ui.WindowHost.now_ns()
+    if now >= d.looked + app.FOLLOW * MILLI {
+        d.looked = now
+        if d.follow(false) { fresh = true }
+        d.seat.s.beside.look_again()
+    }
+    if d.grant() { fresh = true }
+    if d.fetch() { fresh = true }
+    if d.hear_takes() { fresh = true }
+    if d.hand_out() { fresh = true }
+    if d.view_at == 0 { if fresh && d.seat.s.scans.view.written() != d.view { d.view_at = now + SETTLE * MILLI } }
+    else if now >= d.view_at { d.keep_view() }
+    if d.seat.s.clip != "" { let _ = d.seat.shell.clipboard_write(std.mem.take(mut d.seat.s.clip)) }
+    if d.path == "" || !d.seat.s.unsaved() { d.save_at = 0 }
+    else if d.save_at == 0 { d.save_at = now + SETTLE * MILLI }
+    else if now >= d.save_at { d.save(); fresh = true }
+    if d.seat.scene.next_deadline_ns() is .Some(due) && now >= due { fresh = true }
+    if fresh || d.seat.moving() { d.frame() }
+    true
+}
+
+priv const HOW_TO: str = """
+hemaform                                 opens a list of the last projects
+hemaform FILE                            opens a building in a window and follows its file
+hemaform CLOUD.ply                       opens a cloud of points, in a building of the same name
+hemaform ONE.ply TWO.ply ...             opens several clouds of one folder together, in takes.hema
+hemaform FILE --picture OUT [WIDE TALL]  draws it to a PNG without a window
+
+hemaform FILE --pace [WIDE TALL]         turns once around it without a window and says how long a frame takes
+hemaform RUN                             shows how hema poses, metres and cloud are going, or how they went
+hemaform RUN --film OUT.mp4 [WIDE TALL] [SECONDSs] [--from SECOND] [--field FILE.hema] [--phone CLIP.mp4]
+                                         films how they went, riding the video from that second of it,
+                                         down to the ground of a field and after the screen of a phone
+
+Any but the last two can end with
+--sun 2026-06-21T08:00                   puts the sun there, and a day alone counts its hours of sun
+--keys 3o@420,300                        presses those keys first; @420,300 clicks there
+--view "colour height, dark yes"         sets how clouds look, in the words of ~/.local/share/hemaform/view
+"""
+
+struct Order { path: str, clouds: Vec<str> = [], view: str = "", sun: str = "", keys: str = "", picture: str = "", pace: bool = false, wide: f32 = 1490.0, tall: f32 = 900.0 }
+
+priv fn side(text: str) -> Option<f32> {
+    let size = std.num.parse_u64(text) ?? return .None
+    if size < 200 || size > 8192 { .None } else { .Some(size.to_f32()) }
+}
+
+priv fn ordered(args: [str]) -> Option<Order> {
+    if args.len > 2 && (args[args.len - 2] == "--sun" || args[args.len - 2] == "--keys" || args[args.len - 2] == "--view") {
+        let order = ordered(args[0..args.len - 2]) ?? return .None
+        let last = args[args.len - 1].clone()
+        match args[args.len - 2] { "--sun" => order.sun = move last, "--keys" => order.keys = move last, _ => order.view = move last }
+        return .Some(move order)
+    }
+    if args.len == 0 { return .Some(Order { path: "" }) }
+    if args[0].starts_with("--") && args[0] != "--home" { return .None }
+    let order = Order { path: if args[0] == "--home" { "" } else { args[0].clone() } }
+    let many: u64 = 0
+    while many < args.len && args[many].ends_with(".ply") { many += 1 }
+    if many > 0 { order = clouds_order(args[0..many]) ?? return .None }
+    let args = if many > 1 { args[many - 1..args.len] } else { args }
+    if args.len == 1 { return .Some(move order) }
+    if args[1] == "--pace" && (args.len == 2 || args.len == 4) {
+        order.pace = true
+        order.picture = "-"
+        if args.len == 4 {
+            order.wide = side(args[2]) ?? return .None
+            order.tall = side(args[3]) ?? return .None
+        }
+        return .Some(move order)
+    }
+    if args[1] != "--picture" || args.len != 3 && args.len != 5 { return .None }
+    order.picture = args[2].clone()
+    if args.len == 5 {
+        order.wide = side(args[3]) ?? return .None
+        order.tall = side(args[4]) ?? return .None
+    }
+    .Some(move order)
+}
+
+fn clouds_order(files: [str]) -> Option<Order> {
+    let folder = std.path.parent(files[0]) ?? ""
+    for file in files { if (std.path.parent(file) ?? "") != folder { return .None } }
+    .Some(Order { path: if files.len == 1 { beside_cloud(files[0]) } else { std.path.join(folder, "takes.hema") }, clouds: [file.clone() for file in files] })
+}
+
+priv fn beside_cloud(path: str) -> str { "${path[0..path.len() - 4]}.hema" }
+
+priv fn around_clouds(files: Vec<str>) -> str {
+    let lines = if files.len() == 1 { "cloud field = \"${name_of(files[0])}\"\n" } else { app.cloud_lines([name_of(file) for file in files], []) }
+    "$lines\n${model.Doc.new(model.LIBRARY).save()}"
+}
+
+priv fn with_clouds(text: str, files: Vec<str>) -> str {
+    let code = try model.Code.read(text)
+    if code is .Ok(known) { "${app.cloud_lines([name_of(file) for file in files], known.clouds)}$text" } else { text.clone() }
+}
+
+fn read(order: Order) -> (str, model.Doc) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, model.Fault } {
+    if order.path == "" { return ("", model.Doc.new(model.LIBRARY)) }
+    let there = std.sys.Fs.exists(order.path)?
+    let text = if there { std.sys.Fs.read_text(order.path)? } else if order.clouds.is_empty() { if order.picture != "" { std.sys.Fs.read_text(order.path)? } else { model.Doc.new(model.LIBRARY).save() } } else { around_clouds(order.clouds) }
+    let whole = if there && order.clouds.len() > 1 { with_clouds(text, order.clouds) } else { text.clone() }
+    if order.picture == "" && (!there || whole != text) { std.sys.write_text(order.path, whole)? }
+    text = move whole
+    if order.picture != "" { return (text, model.Doc.load(text)?) }
+    let doc = model.Doc.load(text) catch { model.Fault { .. } => model.Doc.new(model.LIBRARY) }
+    (move text, move doc)
+}
+
+priv const ROUND: u64 = 240
+
+priv fn print_pace(mut d: Desk) needs { std.sys.Stdio, ui.WindowHost, Under } {
+    if d.seat.s.stage_now() == .Land && d.seat.s.sight == .Plan { d.go_over(); return }
+    let far = d.seat.s.orbit.far
+    for share in [1.0f64, 0.3, 0.08] {
+        d.seat.s.orbit = app.Orbit { far: far * share, ..d.seat.s.orbit }
+        d.go_round()
+    }
+}
+
+priv fn Desk.go_over(mut d: Desk) needs { std.sys.Stdio, ui.WindowHost, Under } {
+    let start = d.seat.s.plan
+    d.time_frames("zooming over the plan") { mut seat, i =>
+        let turn = i.to_f64() * 2.0 * std.f64.PI / ROUND.to_f64()
+        seat.s.plan = app.Plan { x: start.x + turn.sin() * 80.0 / start.scale, y: start.y, scale: start.scale * (1.6 - 0.6 * turn.cos()) }
+    }
+}
+
+priv fn Desk.go_round(mut d: Desk) needs { std.sys.Stdio, ui.WindowHost, Under } {
+    d.time_frames("from ${(d.seat.s.orbit.far * 0.001).round().to_u64()} m") { mut seat, i => seat.s.orbit = app.Orbit { yaw: seat.s.orbit.yaw + 2.0 * std.f64.PI / ROUND.to_f64(), ..seat.s.orbit } }
+}
+
+priv fn Desk.time_frames(mut d: Desk, what: str, step: |mut app.Seat, u64| -> ()) needs { std.sys.Stdio, ui.WindowHost, Under } {
+    let size = d.seat.shell.pixel_size()
+    let pixels: Vec<u8> = Vec.filled(size.w.to_u64() * size.h.to_u64() * 4, 0u8)
+    let spent: Vec<u64> = []
+    let reading: u64 = 0
+    for i in 0..ROUND {
+        step(mut d.seat, i)
+        let start = std.perf.now_ns()
+        d.frame()
+        let _ = d.seat.shell.read_pixels(mut pixels.view_of_mut())
+        let drawn = std.perf.now_ns()
+        let _ = d.seat.shell.read_pixels(mut pixels.view_of_mut())
+        let again = std.perf.now_ns() - drawn
+        let whole = drawn - start
+        spent.push(if whole > again { whole - again } else { 0 })
+        reading += again
+    }
+    spent.sort_unstable()
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${size.w} x ${size.h} $what: ${in_ms(spent[ROUND / 2])} ms a frame, ${in_ms(spent[ROUND * 99 / 100])} ms one in a hundred, ${in_ms(spent[ROUND - 1])} ms the worst; reading it back, ${in_ms(reading / ROUND)} ms, is not counted\n").view_of())
+}
+
+priv fn in_ms(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1.0e6, 2) }
+
+priv fn Desk.settle(mut d: Desk) needs { std.sys.Fs, std.sys.Process, ui.WindowHost, Under, Takes } {
+    d.frame()
+    while d.fetch() || d.hear_takes() || d.seat.s.doc.busy || d.seat.s.field.busy || d.seat.s.under.busy || d.seat.s.scans.busy || d.seat.s.paper.busy || d.seat.s.counting() { d.frame() }
+    let _ = d.hand_out()
+    d.seat.s.arrive()
+    d.frame()
+    d.frame()
+}
+
+priv fn Desk.press_all(mut d: Desk, keys: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, Under, Takes } {
+    let parts = keys.split("@")
+    for i in 0..parts.len() {
+        let rest = parts[i].clone()
+        if i > 0 {
+            let end: u64 = 0
+            while end < rest.len() && (rest.byte(end) >= '0' && rest.byte(end) <= '9' || rest.byte(end) == ',') { end += 1 }
+            let spot = "${rest[0..end]}".split(",")
+            if spot.len() == 2 {
+                let at = model.V2 { x: (std.num.parse_u64(spot[0]) ?? 0).to_f64(), y: (std.num.parse_u64(spot[1]) ?? 0).to_f64() }
+                for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] { d.seat.point(kind, at, 0, app.Mods {}) }
+                if d.grant() { d.settle() }
+                if d.seek_ground { d.seek_now(); d.settle() }
+                d.frame()
+                d.seat.s.arrive()
+            }
+            rest = "${rest[end..rest.len()]}"
+        }
+        for key in rest.chars() { let _ = d.seat.key(match key { 9 => "Tab", 10 => "Enter", 27 => "Escape", _ => std.text.from_scalar(key) }, app.Mods {}, false); if d.grant() { d.settle() } }
+    }
+}
+
+shareable extern service Door { fn leave(code: i32) = "_exit" }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let code = provide { ui.WindowHost, Under, Beam, std.tasks.PoolTasks } { opened() }
+    provide { Door } { Door.leave(code.to_i32()) }
+    code
+}
+
+priv fn opened() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, ui.WindowHost, Under, Beam, std.tasks.Tasks } {
+    let args = std.os.args()
+    if filmed(args.view_of()) is .Some(asked) {
+        return try { film(asked)?; 0 } catch {
+            Unfilmed { why } => { std.sys.Stdio.eprintln(why); 1 },
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot go on with $path"); 1 },
+        }
+    }
+    let .Some(order) = ordered(args.view_of()) else {
+        std.sys.Stdio.eprintln(std.text.trim_end(HOW_TO))
+        return 2
+    }
+    if order.path != "" && is_run(order.path) {
+        if watch(order.path, order.picture, order.wide, order.tall) { return 0 }
+        std.sys.Stdio.eprintln("cannot open a window or a graphics card")
+        return 2
+    }
+    let (text, doc) = try { read(order)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { std.sys.Stdio.eprintln("cannot read ${order.path}"); return 2 },
+        model.Fault { line, text } => { std.sys.Stdio.eprintln("${order.path}, line $line: $text"); return 1 },
+    }
+    let name = name_of(order.path)
+    let mode: ui.SurfaceMode = if order.picture == "" { .Standard { min_w_pt: 720.0, min_h_pt: 480.0 } } else { .Headless { scale: .Scale1x } }
+    let shell = ui.Window.open(order.wide, order.tall, "Hemaform", .Light, mode)
+    if !shell.is_open() { std.sys.Stdio.eprintln("cannot open a window or a graphics card"); return 2 }
+    let sought: std.sync.Channel<Sought> = std.sync.Channel.unbounded()
+    let read: std.sync.Channel<Read> = std.sync.Channel.unbounded()
+    let code: u8 = 0
+    scope {
+        let reader = fork { read_takes(sought, read) }
+        code = provide { Reader(sought, read) } { seated(order, text, move doc, move shell) }
+        sought.close()
+        read.close()
+        std.tasks.Task.join_ok(move reader)
+    }
+    sought.release()
+    read.release()
+    code
+}
+
+priv fn seated(order: Order, text: str, move doc: model.Doc, move shell: ui.Window) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, ui.WindowHost, Under, Takes, std.tasks.Tasks } {
+    let name = name_of(order.path)
+    let d = Desk { seat: app.Seat.open(move doc, order.wide, order.tall, move shell), stage: std.hot.box_new<Stage>(Stage {}), path: order.path.clone() }
+    if order.path != "" { d.seat.s.heard(stamp(text), name, text) }
+    let kept = if order.picture == "" { kept_view() } else { "" }
+    d.seat.s.scans.view.hear(kept)
+    d.seat.s.scans.view.hear(order.view)
+    d.view = d.seat.s.scans.view.written()
+    if order.sun != "" && !d.seat.s.sun_at(order.sun) { std.sys.Stdio.eprintln("--sun takes a day like 2026-06-21 or an hour like 2026-06-21T08:00, and a file with a place"); return 2 }
+    if order.picture == "" {
+        d.settle_in()
+        d.press_all(order.keys)
+        d.work()
+        return 0
+    }
+    d.seat.s.home.can = true
+    if order.path == "" { d.settle_in() }
+    d.settle()
+    d.press_all(order.keys)
+    let _ = d.grant()
+    d.seat.s.look_from(order.view)
+    d.settle()
+    if order.pace { print_pace(mut d); return 0 }
+    if !d.shown || !d.seat.shell.screenshot(order.picture) { std.sys.Stdio.eprintln("cannot draw ${order.picture}"); return 1 }
+    0
+}

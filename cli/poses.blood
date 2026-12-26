@@ -1,0 +1,280 @@
+namespace cli
+
+priv const HOW_TO_PLACE: str = "hema poses VIDEO FOLDER [LENS] [RECORDING] [SPACING%]  follows a video and places every chosen frame, in FOLDER/models/0"
+priv const HOW_TO_PLACE_AGAIN: str = "hema place FOLDER LENS RECORDING  places again the cameras of a video that hema poses already followed, in FOLDER/models/0"
+priv const STRIDE: f64 = 2.0
+priv const COMPARED: u64 = 4000
+priv const FAR_APART: f64 = 3.0
+priv const TRUSTED: u64 = 30
+priv const WEAK: u64 = 200
+priv const NEAR: f64 = 2.0
+
+struct Unplaced { why: str }
+
+struct Desk3 { folder: str, colmap: str, models: str, teller: Teller, spent: Vec<(str, u64)> = [], ties: Vec<cloud.Tie> = [], miss: f64 = 0.0 }
+
+fn Desk3.run(d: Desk3, program: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Process } fails { Unplaced, std.sys.IoError } {
+    let cmd = std.sys.command(program.clone())
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    std.sys.in_dir(mut cmd, d.folder.clone())
+    let log = std.path.join(d.folder, "colmap.log")
+    if program == d.colmap {
+        cmd.stdout = .File { path: log.clone(), append: true }
+        cmd.stderr = .File { path: log.clone(), append: true }
+    }
+    let ran = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Unplaced { why: "this needs COLMAP and sqlite3, and $program would not start" } }
+    let said = std.bytes.Bytes.new()
+    said.push_str(ran.stderr)
+    append(log, mut said)?
+    if !(ran.status is .Code { code: 0 }) { fail Unplaced { why: "${std.path.file_name(program) ?? program} ${args[0]} failed, $log says why" } }
+    ran.stdout.clone()
+}
+
+fn Desk3.colmap_run(d: Desk3, move words: Vec<str>, model: str, file: str) needs { std.sys.Fs, std.sys.Process } fails { Unplaced, std.sys.IoError } {
+    if d.models != "" && model != "" {
+        words.push(model.clone())
+        words.push(std.path.join(d.models, file))
+    }
+    let _ = d.run(d.colmap, words.view_of())?
+}
+
+fn Desk3.done(mut d: Desk3, step: str, since: u64) -> u64 {
+    let now = std.perf.now_ns()
+    d.spent.push((step.clone(), now - since))
+    now
+}
+
+priv fn sharpest(chosen: [Chosen], stride: f64) -> Set<u64> {
+    let keys: Set<u64> = Set.new()
+    let best: u64 = 0
+    for i in 0..chosen.len {
+        if (chosen[i].second / stride).floor() != (chosen[best].second / stride).floor() {
+            keys.insert(best)
+            best = i
+        } else if chosen[i].sharp > chosen[best].sharp { best = i }
+    }
+    if chosen.len > 0 { keys.insert(best) }
+    keys
+}
+
+priv fn barely(chosen: [Chosen], i: u64) -> bool { i > 0 && chosen[i].linked < WEAK || i + 1 < chosen.len && chosen[i + 1].linked < WEAK }
+
+priv fn ask_for_ties(folder: str, chosen: [Chosen]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stride = STRIDE
+    let spread = sharpest(chosen, stride)
+    while spread.len() * spread.len() / 2 > COMPARED {
+        stride *= 1.25
+        spread = sharpest(chosen, stride)
+    }
+    let keys = [i for i in 0..chosen.len if spread.contains(i) || barely(chosen, i)]
+    let names = std.bytes.Bytes.new()
+    for k in keys { names.push_str("${chosen[k].name}\n") }
+    let pairs = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for i in 0..keys.len() {
+        for j in i + 1..keys.len() {
+            let (a, b) = (keys[i], keys[j])
+            let gap = chosen[b].second - chosen[a].second
+            let far = gap >= FAR_APART && spread.contains(a) && spread.contains(b)
+            if !far && !(gap <= NEAR && (barely(chosen, a) || barely(chosen, b))) { continue }
+            pairs.push_str("${chosen[a].name} ${chosen[b].name}\n")
+            count += 1
+        }
+    }
+    std.sys.Fs.write_atomic(std.path.join(folder, "keys.txt"), names.view_of())?
+    std.sys.Fs.write_atomic(std.path.join(folder, "pairs.txt"), pairs.view_of())?
+    count
+}
+
+priv fn nibble(c: u8) -> u64 { if c >= 65 { (c - 55).to_u64() } else { (c - 48).to_u64() } }
+
+priv fn word(hex: str, at: u64) -> u64 {
+    let out: u64 = 0
+    for k in 0..4u64 {
+        let byte = nibble(hex.byte(at + 2 * k)) << 4 | nibble(hex.byte(at + 2 * k + 1))
+        out = out | byte << (8 * k).to_u32()
+    }
+    out
+}
+
+priv fn row_number(text: str) -> u64 fails { Unplaced } {
+    std.num.parse_u64(text) catch { _ => fail Unplaced { why: "sqlite3 answered $text where a number goes" } }
+}
+
+fn Desk3.asked(d: Desk3, query: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Unplaced, std.sys.IoError } {
+    d.run("sqlite3", ["-readonly", "-separator", " ", "side.db", query.clone()])?
+}
+
+fn Desk3.tie(mut d: Desk3, chosen: [Chosen]) needs { std.sys.Fs, std.sys.Process } fails { Unplaced, std.sys.IoError } {
+    let ours: Map<str, u64> = Map.new()
+    for i in 0..chosen.len { ours.insert(chosen[i].name.clone(), i) }
+    let theirs: Map<u64, u64> = Map.new()
+    for line in d.asked("SELECT image_id, name FROM images")?.lines() {
+        let words = line.split(" ")
+        let name = std.text.join([words[i].clone() for i in 1..words.len()], " ")
+        if ours.lookup(name) is .Some(i) { theirs.insert(row_number(words[0])?, i) }
+    }
+
+    let sql = std.bytes.Bytes.new()
+    let blob = std.bytes.Bytes.new()
+    sql.push_str("BEGIN;\n")
+    for line in d.asked("SELECT image_id, rows, cols, hex(data) FROM keypoints")?.lines() {
+        let words = line.split(" ")
+        let .Some(at) = theirs.lookup(row_number(words[0])?) else { continue }
+        let rows = row_number(words[1])?
+        let cols = row_number(words[2])?
+        let hex = words[3].clone()
+        sql.push_str("UPDATE keypoints SET rows = rows + $rows, data = CAST(data || X'")
+        for row in 0..rows { sql.push_str(hex[row * cols * 8..row * cols * 8 + 16]) }
+        sql.push_str("' AS BLOB) WHERE image_id = ${at + 1};\n")
+    }
+    for line in d.asked("SELECT pair_id, rows, hex(data) FROM two_view_geometries WHERE rows >= $TRUSTED")?.lines() {
+        let words = line.split(" ")
+        let pair = row_number(words[0])?
+        let .Some(a) = theirs.lookup(pair / PAIRS) else { continue }
+        let .Some(b) = theirs.lookup(pair % PAIRS) else { continue }
+        let rows = row_number(words[1])?
+        let hex = words[2].clone()
+        let swapped = a > b
+        let (low, high) = if swapped { (b, a) } else { (a, b) }
+        blob.clear()
+        for row in 0..rows {
+            let (x, y) = (word(hex, row * 16), word(hex, row * 16 + 8))
+            let (x, y) = if swapped { (y, x) } else { (x, y) }
+            blob.push_u32_le((x + chosen[low].corners).to_u32())
+            blob.push_u32_le((y + chosen[high].corners).to_u32())
+        }
+        sql.push_str("INSERT INTO matches VALUES (${(low + 1) * PAIRS + high + 1}, $rows, 2, X'")
+        put_hex(mut sql, blob.view_of())
+        sql.push_str("') ON CONFLICT (pair_id) DO UPDATE SET rows = rows + excluded.rows, data = CAST(data || excluded.data AS BLOB);\n")
+        d.ties.push(cloud.Tie { a: low, b: high, shared: rows })
+    }
+    sql.push_str("COMMIT;\n")
+    std.sys.Fs.write_atomic(std.path.join(d.folder, "ties.sql"), sql.view_of())?
+    let _ = d.run("sqlite3", ["base.db", ".read ties.sql"])?
+}
+
+fn Desk3.clear(d: Desk3) needs { std.sys.Fs } fails { std.sys.IoError } {
+    d.fresh(["base.db", "side.db", "colmap.log"])?
+    let models = std.path.join(d.folder, "models")
+    if std.sys.Fs.exists(models)? { std.sys.Fs.remove_tree(models)? }
+    std.sys.Fs.make_dir_all(models)?
+}
+
+fn Desk3.place(mut d: Desk3, walk: Walk) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Unplaced, std.sys.IoError } {
+    let lens = walk.lens
+    let chosen = walk.chosen.view_of()
+    let at = std.perf.now_ns()
+    d.colmap_run(["database_creator", "--database_path", "base.db"], "", "")?
+    let _ = d.run("sqlite3", ["base.db", ".read tracks.sql"])?
+    at = d.done("importing         ", at)
+
+    let pairs = ask_for_ties(d.folder, chosen)?
+    std.sys.Stdio.eprintln("no path from sensors: COLMAP compares $pairs pairs of frames and places them all, which can take many minutes")
+    if pairs > 0 {
+        d.teller.step("features", 0)
+        d.colmap_run(["database_creator", "--database_path", "side.db"], "", "")?
+        let camera = if lens.known { ["--ImageReader.camera_params", "${lens.focal},${lens.x},${lens.y},${lens.k1},${lens.k2}"] } else { ["--ImageReader.default_focal_length_factor", "0.8"] }
+        let words: Vec<str> = ["feature_extractor", "--database_path", "side.db", "--image_path", "frames", "--image_list_path", "keys.txt",
+            "--ImageReader.single_camera", "1", "--ImageReader.camera_model", "RADIAL", camera[0].clone(), camera[1].clone(),
+            "--FeatureExtraction.type", "ALIKED_N16ROT", "--FeatureExtraction.max_image_size", "1600", "--FeatureExtraction.num_threads", "1",
+            "--AlikedExtraction.max_num_features", "2048", "--AlikedExtraction.min_score", "0.1"]
+        d.colmap_run(move words, "--AlikedExtraction.n16rot_model_path", "aliked-n16rot.onnx")?
+        at = d.done("features of keys  ", at)
+        d.teller.step("match", pairs)
+        d.colmap_run(["matches_importer", "--database_path", "side.db", "--match_list_path", "pairs.txt", "--match_type", "pairs",
+            "--FeatureMatching.type", "ALIKED_LIGHTGLUE", "--FeatureMatching.num_threads", "4"], "--AlikedMatching.lightglue_model_path", "aliked-lightglue.onnx")?
+        at = d.done("matching keys     ", at)
+        d.tie(chosen)?
+        d.teller.hold(.Ties, now_ms(), ties_body(d.ties).view_of())
+        at = d.done("tying             ", at)
+    }
+
+    d.teller.step("verify", 0)
+    d.colmap_run(["geometric_verifier", "--database_path", "base.db"], "", "")?
+    at = d.done("verifying         ", at)
+    d.teller.step("place", 0)
+    let words: Vec<str> = ["global_mapper", "--database_path", "base.db", "--image_path", "frames", "--output_path", "models",
+        "--GlobalMapper.track_required_tracks_per_view", "400", "--GlobalMapper.gp_max_num_iterations", "50"]
+    if lens.known {
+        for w in ["--GlobalMapper.ba_refine_focal_length", "0", "--GlobalMapper.ba_refine_extra_params", "0"] { words.push(w.clone()) }
+    }
+    d.colmap_run(move words, "", "")?
+    let _ = d.done("placing           ", at)
+}
+
+priv fn Desk3.tell_placed(mut d: Desk3, chosen: [Chosen]) needs { std.sys.Fs, std.sys.Clock } {
+    if d.teller.path == "" { return }
+    let .Ok(m) = (try read_model(std.path.join(d.folder, "models/0"))) else { return }
+    d.teller.hold(.Model, now_ms(), walk_body(walk_of(m, ordered_names(chosen))).view_of())
+    d.teller.step("placed", 0)
+}
+
+priv fn walked_again(folder: str, lens_file: str, take: str) -> Walk needs { std.sys.Fs, std.sys.Process } fails { Unfilmed, Unrecorded, std.sys.IoError } {
+    let text = std.sys.Fs.read_text(std.path.join(folder, "motion.txt")) catch { std.Malformed { .. } => "", _ => ? }
+    let sharp: Map<str, (u64, f64)> = Map.new()
+    for line in text.lines() {
+        let w = line.split(" ")
+        if w.len() > 2 { sharp.insert(w[1].clone(), (std.num.parse_u64(w[0]) ?? 0, std.num.parse_f64(w[2]) ?? 0.0)) }
+    }
+    let chosen: Vec<Chosen> = []
+    let threads: Vec<Vec<Mark3>> = []
+    let marks = std.sys.Fs.read_text(std.path.join(folder, "tracks.txt")) catch { std.Malformed { .. } => "", _ => ? }
+    for line in marks.lines() {
+        if line.starts_with("frame ") {
+            let name = "${line[6..line.len()]}"
+            let from = std.num.min((std.text.rfind(name, "__") ?? 0) + 2, name.len())
+            let second = "${name[from..std.num.max(name.len(), from + 5) - 5]}"
+            while second.len() > 4 && second.starts_with("0") { second = "${second[1..second.len()]}" }
+            let .Some((number, clear)) = sharp.lookup(second) else { fail Unfilmed { why: "motion.txt has no second $second for $name" } }
+            chosen.push(Chosen { name, number, second: std.num.parse_f64(second) ?? 0.0, sharp: clear, corners: 0, linked: 0 })
+            continue
+        }
+        let w = line.split(" ")
+        let id = std.num.parse_u64(w[0]) ?? 0
+        while threads.len() <= id { threads.push([]) }
+        threads[id].push(Mark3 { shot: (chosen.len() - 1).to_u32(), u: (std.num.parse_f64(w[1]) ?? 0.0).to_f32(), v: (std.num.parse_f64(w[2]) ?? 0.0).to_f32() })
+    }
+    if chosen.is_empty() { fail Unfilmed { why: "$folder has no tracks.txt of hema poses" } }
+    let film = probe(std.path.join(folder, "frames/${chosen[0].name}"))?
+    let glass = std.sys.Fs.read_text(lens_file) catch { std.Malformed { .. } => "", _ => ? }
+    let .Some(lens) = Lens.read(glass, film.wide, film.tall) else { fail Unfilmed { why: "$lens_file is not the lens of a video of ${film.wide} x ${film.tall}" } }
+    let colors: Vec<u32> = Vec.filled(threads.len(), 0xC0C0C0u32)
+    Walk { optics: lens.optics(film.wide, film.tall), lens: move lens, recording: .Some(Recording.read(take)?), chosen: move chosen, threads: move threads, colors: move colors, teller: Teller.none() }
+}
+
+fn place(args: [str]) -> u8 needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    if args.len != 3 { std.sys.Stdio.eprintln(HOW_TO_PLACE_AGAIN); return 2 }
+    placed_cameras(Wanted { video: "", folder: args[0].clone(), lens: args[1].clone(), recording: args[2].clone() })
+}
+
+fn poses(args: [str]) -> u8 needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(w) = wanted(args) else { std.sys.Stdio.eprintln(HOW_TO_PLACE); return 2 }
+    placed_cameras(w)
+}
+
+priv fn placed_cameras(w: Wanted) -> u8 needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let (folder, take) = (w.folder.clone(), w.recording.clone())
+    let start = std.perf.now_ns()
+    let d = Desk3 { folder: folder.clone(), colmap: std.sys.Env.var("HEMA_COLMAP") ?? "colmap", models: std.sys.Env.var("HEMA_MODELS") ?? "", teller: Teller.none() }
+    try {
+        let again = w.video == ""
+        let walk = if again { walked_again(folder, w.lens, take)? } else { followed(w)? }
+        d.teller = std.mem.replace(mut walk.teller, Teller.none())
+        d.spent.push((if again { "reading tracks    " } else { "following         " }, std.perf.now_ns() - start))
+        d.clear()?
+        let sensed = d.place_by_sensors(walk)?
+        if take != "" && !sensed { std.sys.Stdio.eprintln("the sensors of $take cannot start the path of this video") }
+        if again && !sensed { fail Unplaced { why: "nothing written" } }
+        if !sensed { d.place(walk)? }
+        d.tell_placed(walk.chosen.view_of())
+        let steps = std.text.join(["    $step${seconds(ns)} s" for (step, ns) in d.spent.view_of()], "\n")
+        print("\n${if sensed { "${to_places(d.miss, 2)} px, " } else { "" }}${d.ties.len()} pairs of far frames tied them, the cameras are in ${std.path.join(folder, "models/0")}\n\n$steps\n    in all            ${seconds(std.perf.now_ns() - start)} s\n")
+    } catch {
+        Unfilmed { why } => { std.sys.Stdio.eprintln(why); 1 },
+        Unrecorded { why } => { std.sys.Stdio.eprintln(why); 1 },
+        NoGpu { why } => { std.sys.Stdio.eprintln(why); 1 },
+        Unplaced { why } => { std.sys.Stdio.eprintln(why); 1 },
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot go on with $path"); 1 },
+    }
+}

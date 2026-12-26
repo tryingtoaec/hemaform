@@ -1,0 +1,194 @@
+namespace cli
+
+priv const HEAD_MOST: u64 = 16384
+priv const WISH_MOST: u64 = 65536
+priv const LINES: u64 = 32
+priv const SILENCE: u64 = 20
+priv const ADDRESS_EVERY: u64 = 40
+
+priv const APP: str = "hemaform-camera.apk"
+priv const APP_KIND: str = "application/vnd.android.package-archive"
+const APP_MARK: str = "<!--app-->"
+
+priv struct Gate { host: str, way: str, page: str, script: Vec<u8>, program: Vec<u8>, app: str }
+
+priv struct Ask { verb: str, path: str, host: str, origin: str, agent: str, sum: str, start: u64, size: u64 }
+
+priv fn heard(client: std.os.Fd, mut got: std.bytes.Bytes) -> Option<Ask> needs { std.sys.Net } {
+    let end = headed(got.view_of())
+    while end == 0 {
+        if got.len() > HEAD_MOST || !more(client, mut got, HEAD_MOST) { return .None }
+        end = headed(got.view_of())
+    }
+    let head = std.text.from_utf8_slice(got.view_range(0, end)) ?? ""
+    let words = (head.split("\r\n")[0]).split(" ")
+    let size = header(head, "content-length")
+    if words.len() != 3 || header(head, "transfer-encoding") != "" { return .None }
+    .Some(Ask {
+        verb: words[0].clone(), path: words[1].clone(), host: header(head, "host"), origin: header(head, "origin"), agent: header(head, "user-agent"),
+        sum: header(head, "x-sum"), start: end + 4, size: if size == "" { 0 } else { std.num.parse_u64(size) ?? return .None },
+    })
+}
+
+priv fn more(client: std.os.Fd, mut got: std.bytes.Bytes, most: u64) -> bool needs { std.sys.Net } {
+    let count = std.sys.Net.recv_upto(client, mut got, most) catch { std.sys.IoError { .. } => 0 }
+    count > 0
+}
+
+priv fn filled(client: std.os.Fd, mut got: std.bytes.Bytes, want: u64) -> bool needs { std.sys.Net } {
+    if got.len() < want { got.reserve(want - got.len()) }
+    while got.len() < want { if !more(client, mut got, want - got.len()) { return false } }
+    true
+}
+
+priv fn tell(client: std.os.Fd, status: str, kind: str, body: [u8]) -> bool needs { std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(body.len + 640)
+    out.push_str("HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${body.len}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; style-src 'unsafe-inline'; media-src data:; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n")
+    out.push_bytes(body)
+    (try std.sys.Net.send(client, out.view_of())).is_ok()
+}
+
+priv fn refuse(client: std.os.Fd, status: str) -> bool needs { std.sys.Net } {
+    let _ = tell(client, status, "text/plain", [])
+    false
+}
+
+priv fn inform(client: std.os.Fd, r: Reply) -> bool needs { std.sys.Net } {
+    tell(client, "200 OK", "application/json", std.bytes.of_str(std.json.encode(r)).view_of())
+}
+
+priv fn same(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let off: u8 = 0
+    for i in 0..a.len() { off |= a.byte(i) ^ b.byte(i) }
+    off == 0
+}
+
+priv fn front(gate: Gate) -> Vec<u8> needs { std.sys.Fs } {
+    let offered = std.sys.Fs.exists(gate.app) ?? false
+    let links = if offered { "<p class=\"app\"><a href=\"$APP\">Instalar la cámara Hemaform</a><a href=\"hemaform://bridge?http://${gate.host}${gate.way}\">Conectar la cámara a esta PC</a></p>" } else { "" }
+    std.bytes.of_str(gate.page.replace(APP_MARK, links))
+}
+
+priv fn caller(client: std.os.Fd, agent: str) -> str needs { Kernel } {
+    let out: Vec<u8> = Vec.filled(128, 0u8)
+    let size: Vec<u32> = Vec.filled(1, 128u32)
+    let _ = Kernel.peer(client.borrow().raw_fd(), mut out, mut size)
+    let kind = ["iPhone", "iPad", "Android"].find_index { k => agent.contains(k) }
+    "${out[4]}.${out[5]}.${out[6]}.${out[7]} ${if kind is .Some(i) { ["iPhone", "iPad", "Android"][i] } else { "otro" }}"
+}
+
+priv fn respond(client: std.os.Fd, ask: Ask, mut got: std.bytes.Bytes, gate: Gate, place: Place, shelf: std.sync.Mutex<Shelf>) -> bool needs { Kernel, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let way = gate.way.len()
+    if ask.path.len() < way || !same("${ask.path[0..ask.path.floor_char_boundary(way)]}", gate.way) { return refuse(client, "404 Not Found") }
+    if ask.host != gate.host || ask.origin != "" && ask.origin != "http://${gate.host}" { return refuse(client, "403 Forbidden") }
+    let parts = "${ask.verb}/${ask.path[way..ask.path.len()]}".split("/")
+    let end = ask.start + ask.size
+    if ask.verb == "GET" && ask.size == 0 {
+        if parts.len() == 3 && parts[1] == "state" { return inform(client, shelf.with { s => s.about(parts[2], place) }) }
+        if parts.len() == 2 {
+            if parts[1] == "" { return tell(client, "200 OK", "text/html; charset=utf-8", front(gate).view_of()) }
+            if parts[1] == APP {
+                let app = try std.sys.Fs.read(gate.app)
+                if app is .Ok(found) { return tell(client, "200 OK", APP_KIND, found.view_of()) }
+                return refuse(client, "404 Not Found")
+            }
+            if parts[1] == "boot.js" { return tell(client, "200 OK", "text/javascript", gate.script.view_of()) }
+            if parts[1] == "hemaform.wasm.deflate" { return tell(client, "200 OK", "application/octet-stream", gate.program.view_of()) }
+            if parts[1] == "room" { return inform(client, Reply { stage: "room", room: shelf.with { s => s.room(place) } }) }
+        }
+    }
+    if ask.verb == "POST" && parts.len() == 2 && parts[1] == "begin" && ask.size <= WISH_MOST {
+        if !filled(client, mut got, end) { return false }
+        let wish = std.json.decode<Wish>(std.text.from_utf8_slice(got.view_range(ask.start, end)) ?? "") catch { std.json.Bad { .. } => return refuse(client, "400 Bad Request") }
+        let from = caller(client, ask.agent)
+        let begun: Option<Reply> = shelf.with { mut s => (try s.begin(place, wish, from)).ok() }
+        if begun is .Some(r) { return inform(client, r) }
+        return tell(client, "503 No Disk", "text/plain", [])
+    }
+    if ask.verb == "PUT" && parts.len() == 4 && parts[1] == "piece" && ask.size > 0 && ask.size <= PIECE {
+        let n = std.num.parse_u64(parts[3]) ?? return refuse(client, "400 Bad Request")
+        let sum = std.num.parse_u64(ask.sum) ?? return refuse(client, "400 Bad Request")
+        if sum >= 4294967296 { return refuse(client, "400 Bad Request") }
+        if !filled(client, mut got, end) { return false }
+        let status = match receive(place, shelf, parts[2], n, sum.to_u32(), got.view_range(ask.start, end)) {
+            .Kept => "200 OK",
+            .Wrong => "409 Conflict",
+            .Unknown => "410 Gone",
+            .Full => "507 Insufficient Storage",
+            .Broken => "503 No Disk",
+        }
+        return tell(client, status, "text/plain", [])
+    }
+    refuse(client, "404 Not Found")
+}
+
+priv fn converse(client: std.os.Fd, gate: Gate, place: Place, shelf: std.sync.Mutex<Shelf>) needs { Kernel, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    for name in [20i32, 21] { let _ = Kernel.option(client.borrow().raw_fd(), 1, name, [SILENCE, 0], 16) }
+    let got = std.bytes.Bytes.with_capacity(HEAD_MOST)
+    while heard(client, mut got) is .Some(ask) {
+        if !respond(client, ask, mut got, gate, place, shelf) { return }
+        got.consume(ask.start + ask.size)
+    }
+}
+
+priv fn line(listener: std.os.Fd, gate: Gate, place: Place, shelf: std.sync.Mutex<Shelf>) needs { Kernel, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    while true {
+        let client = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(100)); continue } }
+        converse(client, gate, place, shelf)
+        std.sys.Net.close_quiet(move client)
+    }
+}
+
+priv fn lines(count: u64, listener: std.os.Fd, gate: Gate, place: Place, shelf: std.sync.Mutex<Shelf>) needs { Kernel, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if count == 0 { return }
+    scope {
+        let one = fork { line(listener, gate, place, shelf) }
+        lines(count - 1, listener, gate, place, shelf)
+        std.tasks.Task.join_ok(move one)
+    }
+}
+
+priv fn keep_house(ip: std.sys.Ipv4Addr, place: Place, shelf: std.sync.Mutex<Shelf>) needs { Kernel, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let turn: u64 = 0
+    while true {
+        if !settle(place, shelf) { std.sys.Clock.sleep(std.time.millis(250)) }
+        turn += 1
+        if turn % ADDRESS_EVERY != 0 || ip.octets()[0] == 127 { continue }
+        let mine = std.sys.Net.local_addrs() catch { std.sys.IoError { .. } => continue }
+        if !mine.any({ a => a.bits() == ip.bits() }) { std.sys.Process.exit(3) }
+    }
+}
+
+pub fn bridge(args: Vec<str>) -> u8 needs { Kernel, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    try {
+        let port = std.num.parse_u64(args[3])?
+        let ip = std.sys.Ipv4Addr.parse(args[2])?
+        let pages = std.sys.Env.var("HEMA_PAGES") ?? "phone"
+        let token = std.sys.Fs.read_text(std.path.join(args[1], "token"))?.trim()
+        if port == 0 || port > 65535 || token.len() < 16 { std.sys.Stdio.eprintln("the port or the token is not right"); return 2 }
+        std.sys.Fs.make_dir_all(args[4])?
+        let place = Place { state: args[1].clone(), folder: args[4].clone(), disk: std.sys.Fs.stat(args[4])?.dev, keep: std.num.parse_u64(args[5])? * 1000000000 }
+        let gate = Gate {
+            host: "${args[2]}:$port", way: "/$token/", page: std.sys.Fs.read_text(std.path.join(pages, "index.html"))?,
+            script: std.sys.Fs.read(std.path.join(pages, "boot.js"))?, program: std.compress.deflate.deflate(std.sys.Fs.read(std.path.join(pages, "phone.wasm"))?),
+            app: std.path.join(pages, APP),
+        }
+        let known = Shelf.open(place)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(ip, port.to_u16()), std.sys.ListenOptions {})?
+        let shelf = std.sync.Mutex.new(move known)
+        std.sys.Stdio.eprintln("receiving in ${place.folder} at ${gate.host}")
+        scope {
+            let house = fork { keep_house(ip, place, shelf) }
+            lines(LINES, listener, gate, place, shelf)
+            std.tasks.Task.join_ok(move house)
+        }
+        std.sys.Net.close_quiet(move listener)
+        let _ = std.sync.Mutex.into_inner(move shelf)
+        0
+    } catch {
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("cannot start: ${kind.message()} $path"); 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("the address, the port, the margin or the token is not right"); 2 },
+        std.Overflow {} => { std.sys.Stdio.eprintln("the port or the margin is too large"); 2 },
+    }
+}

@@ -1,0 +1,279 @@
+namespace app
+
+priv const TAN: f64 = 0.36
+priv const NEARER: f64 = 0.72
+priv const NEAREST: f64 = 1500.0
+priv const FARTHEST: f64 = 3000000.0
+
+@derive(Copy)
+pub struct Plan { pub x: f64 = 4000.0, pub y: f64 = 3000.0, pub scale: f64 = 0.07 }
+
+@derive(Copy)
+pub struct Orbit { pub x: f64 = 4000.0, pub y: f64 = 3000.0, pub z: f64 = 900.0, pub yaw: f64 = 1.05, pub pitch: f64 = 0.55, pub far: f64 = 19000.0 }
+
+fn Plan.same(a: Plan, b: Plan) -> bool { a.x == b.x && a.y == b.y && a.scale == b.scale }
+
+fn Orbit.same(a: Orbit, b: Orbit) -> bool { a.x == b.x && a.y == b.y && a.z == b.z && a.yaw == b.yaw && a.pitch == b.pitch && a.far == b.far }
+
+@derive(Copy, Eq)
+pub enum Look { Plan, Solid, Side, Sheet }
+
+@derive(Copy)
+pub struct Pane { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub look: Look }
+
+@derive(Copy)
+pub struct Eye {
+    pub right: model.V3, pub up: model.V3, pub ahead: model.V3, pub at: model.V3,
+    pub sx: f64, pub sy: f64, pub flat: bool, pub pane: Pane, pub sliced: bool = false, pub upright: bool = false,
+}
+
+fn v2(x: f64, y: f64) -> model.V2 { model.V2 { x, y } }
+
+fn v3(x: f64, y: f64, z: f64) -> model.V3 { model.V3 { x, y, z } }
+
+fn Eye.plan(e: Eye) -> bool { e.flat && !e.upright }
+
+priv fn plan_eye(p: Plan, pane: Pane) -> Eye {
+    Eye {
+        right: v3(1.0, 0.0, 0.0), up: v3(0.0, 1.0, 0.0), ahead: v3(0.0, 0.0, -1.0), at: v3(p.x, p.y, 60000.0),
+        sx: p.scale * 2.0 / pane.w, sy: p.scale * 2.0 / pane.h, flat: true, pane,
+    }
+}
+
+priv fn orbit_eye(o: Orbit, pane: Pane) -> Eye {
+    let ahead = v3(o.pitch.cos() * o.yaw.cos(), o.pitch.cos() * o.yaw.sin(), -o.pitch.sin())
+    Eye {
+        right: v3(o.yaw.sin(), -o.yaw.cos(), 0.0),
+        up: v3(o.pitch.sin() * o.yaw.cos(), o.pitch.sin() * o.yaw.sin(), o.pitch.cos()),
+        ahead, at: v3(o.x, o.y, o.z).along(ahead, -o.far),
+        sx: pane.h / pane.w / TAN, sy: 1.0 / TAN, flat: false, pane,
+    }
+}
+
+fn State.code_wide(s: State) -> f64 { if s.code { std.f64.min(CODE_WIDE, s.size.x * 0.6) } else { 0.0 } }
+
+pub fn State.panes(s: State) -> Vec<Pane> {
+    let left = s.code_wide()
+    let whole = Pane { x: left, y: BAR, w: std.f64.max(s.size.x - left - s.legend_wide(), 2.0), h: std.f64.max(s.size.y - BAR - s.strip_tall(), 1.0), look: .Plan }
+    let other: Look = if s.facing == .Around { .Solid } else { .Side }
+    match s.sight {
+        .Plan => [whole],
+        .Solid => [Pane { look: other, ..whole }],
+        .Sheets => [Pane { look: .Sheet, ..whole }],
+        .Both => {
+            let wide = (whole.w * 0.5).floor()
+            let tall = (whole.h * 0.5).floor()
+            if whole.w >= whole.h * 1.25 { [Pane { w: wide, ..whole }, Pane { x: left + wide, w: whole.w - wide, look: other, ..whole }] }
+            else { [Pane { h: tall, ..whole }, Pane { y: whole.y + tall, h: whole.h - tall, look: other, ..whole }] }
+        },
+    }
+}
+
+priv fn State.eye(s: State, pane: Pane) -> Eye {
+    match pane.look {
+        .Solid => Eye { sliced: s.sliced, ..orbit_eye(s.orbit, pane) },
+        .Side => s.side_eye(pane),
+        .Plan | .Sheet => plan_eye(s.plan, pane),
+    }
+}
+
+pub fn State.eyes(s: State) -> Vec<Eye> { [s.eye(pane) for pane in s.panes() if pane.look != .Sheet] }
+
+fn State.eye_at(s: State, at: model.V2) -> Option<Eye> {
+    for e in s.eyes() { if e.pane.holds(at, 0.0) { return .Some(e) } }
+    .None
+}
+
+fn Pane.holds(p: Pane, at: model.V2, margin: f64) -> bool {
+    at.x >= p.x + p.w * margin && at.x < p.x + p.w * (1.0 - margin) && at.y >= p.y + p.h * margin && at.y < p.y + p.h * (1.0 - margin)
+}
+
+fn Eye.ray(e: Eye, at: model.V2) -> (model.V3, model.V3) {
+    let across = ((at.x - e.pane.x) / e.pane.w * 2.0 - 1.0) / e.sx
+    let above = (1.0 - (at.y - e.pane.y) / e.pane.h * 2.0) / e.sy
+    if e.flat { return (e.at.along(e.right, across).along(e.up, above), e.ahead) }
+    let way = e.ahead.along(e.right, across).along(e.up, above)
+    (e.at, v3(0.0, 0.0, 0.0).along(way, 1.0 / way.dot(way).sqrt()))
+}
+
+fn Eye.ground(e: Eye, at: model.V2, level: f64) -> Option<model.V2> {
+    let (from, way) = e.ray(at)
+    if way.z.abs() < 0.0001 { return .None }
+    let far = (level - from.z) / way.z
+    if far < 0.0 || far > FARTHEST * 2.0 { return .None }
+    let p = from.along(way, far)
+    .Some(v2(p.x, p.y))
+}
+
+fn Eye.depth(e: Eye, p: model.V3) -> f64 { if e.flat { 1.0 } else { p.along(e.at, -1.0).dot(e.ahead) } }
+
+fn Eye.shows(e: Eye, p: model.V3) -> Option<model.V2> {
+    let depth = e.depth(p)
+    if depth < 1.0 { return .None }
+    let d = p.along(e.at, -1.0)
+    let x = d.dot(e.right) * e.sx / depth
+    let y = d.dot(e.up) * e.sy / depth
+    .Some(v2(e.pane.x + (x + 1.0) * 0.5 * e.pane.w, e.pane.y + (1.0 - y) * 0.5 * e.pane.h))
+}
+
+fn Eye.points_at(e: Eye, p: model.V3, at: model.V2, pixels: f64) -> bool { e.shows(p) is .Some(spot) && spot.less(at).size() < pixels }
+
+fn Eye.size_of(e: Eye, pixels: f64, p: model.V3) -> f64 { pixels * 2.0 / e.pane.h / e.sy * std.f64.max(e.depth(p), 1.0) }
+
+pub fn State.fit(mut s: State) {
+    s.fit_page()
+    if s.on_land() && s.field.box is .Some((low, high)) { s.fit_land(low, high); return }
+    let bounds = s.sky_box() ?? s.doc.bounds() ?? s.under.bounds() ?? s.scans.bounds() ?? (v3(0.0, 0.0, 0.0), v3(9000.0, 6500.0, 0.0))
+    s.show_box(bounds.0, bounds.1)
+}
+
+priv fn State.fit_land(mut s: State, low: model.V3, high: model.V3) {
+    let pane = s.panes()[0]
+    if pane.look != .Plan {
+        s.show_box(low, high)
+        if s.orbit_goal is .Some(o) { s.orbit_goal = .Some(Orbit { far: o.far * NEARER, ..o }) }
+        return
+    }
+    let left = if s.tools_area() is .Some(a) { a.x + a.w - pane.x + 10.0 } else { FRAME + 14.0 }
+    let room = v2(std.f64.max(pane.w - left - FRAME - 14.0, 60.0), std.f64.max(pane.h - (FRAME + 12.0) * 2.0, 60.0))
+    let size = high.flat().less(low.flat())
+    let scale = std.f64.min(room.x / std.f64.max(size.x, 3000.0), room.y / std.f64.max(size.y, 3000.0))
+    let middle = low.along(high, 1.0).times(0.5)
+    s.plan_goal = .Some(Plan { x: middle.x - (left - FRAME - 14.0) * 0.5 / scale, y: middle.y, scale })
+}
+
+fn State.approach(mut s: State, id: u64) {
+    let .Some(made) = s.doc.made_of(id) else { return }
+    if made.high.x <= made.low.x && made.notes.is_empty() { return }
+    s.show_box(made.low.along(v3(1.0, 1.0, 0.0), -1200.0), made.high.along(v3(1.0, 1.0, 0.0), 1200.0))
+}
+
+priv fn State.show_box(mut s: State, low: model.V3, high: model.V3) {
+    let middle = low.along(high, 1.0).times(0.5)
+    for pane in s.panes() {
+        if pane.look == .Solid {
+            let o = Orbit { x: middle.x, y: middle.y, z: low.z + (high.z - low.z) * 0.35, far: 6000.0, ..s.orbit }
+            while o.far < FARTHEST && !orbit_eye(o, pane).frames(low, high, s.dock_room(pane)) { o = Orbit { far: o.far * 1.05, ..o } }
+            s.orbit_goal = .Some(o)
+        } else if pane.look == .Plan { s.plan_goal = .Some(framed(low.flat(), high.flat(), pane, s.dock_room(pane))) }
+        else if pane.look == .Side {
+            let (from, to) = s.side_box(low, high)
+            s.side_goal = .Some(framed(from, to, pane, s.dock_room(pane)))
+        }
+    }
+}
+
+priv fn framed(low: model.V2, high: model.V2, pane: Pane, under: f64) -> Plan {
+    let middle = low.plus(high).times(0.5)
+    let across = std.f64.max(pane.w - 110.0, 40.0) / std.f64.max(high.x - low.x, 3000.0)
+    let up = std.f64.max(pane.h - 100.0 - under, 40.0) / std.f64.max(high.y - low.y, 3000.0)
+    let scale = std.f64.min(across, up)
+    Plan { x: middle.x, y: middle.y - under * 0.5 / scale, scale }
+}
+
+pub fn State.arrive(mut s: State) {
+    if s.plan_goal is .Some(p) { s.plan = p }
+    if s.side_goal is .Some(p) { s.side = p }
+    if s.paper.goal is .Some(p) { s.paper.eye = p }
+    s.side_goal = .None
+    s.paper.goal = .None
+    if s.orbit_goal is .Some(o) { s.orbit = o }
+    s.plan_goal = .None
+    s.orbit_goal = .None
+}
+
+pub fn State.travels(s: State) -> bool { s.plan_goal is .Some(_) || s.side_goal is .Some(_) || s.paper.goal is .Some(_) || s.orbit_goal is .Some(_) || s.sun.playing }
+
+pub fn State.travel(mut s: State, seconds: f64) {
+    s.play(seconds)
+    let k = 1.0 - (-std.num.clamp(seconds, 0.001, 0.05) * 14.0).exp()
+    s.plan.approach(mut s.plan_goal, k)
+    s.side.approach(mut s.side_goal, k)
+    s.paper.eye.approach(mut s.paper.goal, k)
+    if s.orbit_goal is .Some(g) {
+        let o = s.orbit
+        s.orbit = Orbit { x: o.x + (g.x - o.x) * k, y: o.y + (g.y - o.y) * k, z: o.z + (g.z - o.z) * k, yaw: o.yaw + (g.yaw - o.yaw) * k, pitch: o.pitch + (g.pitch - o.pitch) * k, far: o.far * eased(g.far / o.far, k) }
+        if (g.far / s.orbit.far - 1.0).abs() < 0.001 && v3(g.x - s.orbit.x, g.y - s.orbit.y, g.z - s.orbit.z).size() < g.far * 0.0005 { s.orbit = g; s.orbit_goal = .None }
+    }
+}
+
+priv fn Plan.approach(mut p: Plan, mut goal: Option<Plan>, k: f64) {
+    let .Some(g) = goal else { return }
+    p = Plan { x: p.x + (g.x - p.x) * k, y: p.y + (g.y - p.y) * k, scale: p.scale * eased(g.scale / p.scale, k) }
+    if (g.scale / p.scale - 1.0).abs() < 0.002 && v2(g.x - p.x, g.y - p.y).size() * g.scale < 0.4 { p = g; goal = .None }
+}
+
+fn Plan.panned(p: Plan, by: model.V2) -> Plan { Plan { x: p.x - by.x / p.scale, y: p.y + by.y / p.scale, ..p } }
+
+fn Plan.zoomed(p: Plan, at: model.V2, k: f64, least: f64, most: f64) -> Plan {
+    let scale = std.num.clamp(p.scale / k, least, most)
+    let hold = p.scale / scale
+    Plan { x: at.x + (p.x - at.x) * hold, y: at.y + (p.y - at.y) * hold, scale }
+}
+
+fn wheeled(by: f64) -> f64 { (std.num.clamp(by, -240.0, 240.0) * 0.0016).exp() }
+
+priv fn eased(ratio: f64, k: f64) -> f64 { (ratio.ln() * k).exp() }
+
+fn State.dock_room(s: State, pane: Pane) -> f64 { if s.on_land() { 0.0 } else if pane.y + pane.h >= s.size.y - 1.0 { s.dock_tall() + 46.0 } else { 0.0 } }
+
+priv fn Eye.frames(e: Eye, low: model.V3, high: model.V3, under: f64) -> bool {
+    for x in [low.x, high.x] {
+        for y in [low.y, high.y] {
+            for z in [low.z, high.z] {
+                let .Some(at) = e.shows(v3(x, y, z)) else { return false }
+                if !e.pane.holds(at, 0.05) || at.y > e.pane.y + e.pane.h - under - 18.0 { return false }
+            }
+        }
+    }
+    true
+}
+
+fn State.pan(mut s: State, look: Look, by: model.V2) {
+    match look {
+        .Plan => { s.plan = s.plan.panned(by); return },
+        .Side => { s.side = s.side.panned(by); return },
+        .Sheet => { s.paper.eye = s.paper.eye.panned(by); return },
+        .Solid => {},
+    }
+    for e in s.eyes() {
+        if e.flat { continue }
+        let o = s.orbit
+        let pixel = o.far * 2.0 / e.pane.h / e.sy
+        let deep = by.y * pixel / std.f64.max(o.pitch.sin(), 0.35)
+        s.orbit = Orbit { x: o.x - e.right.x * by.x * pixel + o.yaw.cos() * deep, y: o.y - e.right.y * by.x * pixel + o.yaw.sin() * deep, ..o }
+    }
+}
+
+fn State.turn(mut s: State, by: model.V2) {
+    s.orbit = Orbit { yaw: s.orbit.yaw - by.x * 0.0055, pitch: std.num.clamp(s.orbit.pitch + by.y * 0.0055, 0.03, 1.55), ..s.orbit }
+}
+
+fn State.zoom(mut s: State, e: Eye, at: model.V2, by: f64) {
+    let k = wheeled(by)
+    if e.flat {
+        let p = e.ray(at).0
+        if e.upright { s.side = s.side.zoomed(v2(p.dot(e.right), p.z), k, 0.0008, 8.0) } else { s.plan = s.plan.zoomed(p.flat(), k, 0.0008, 4.0) }
+        return
+    }
+    let o = s.orbit
+    let far = std.num.clamp(o.far * k, NEAREST, FARTHEST)
+    if s.scanned(at) is .Some(p) {
+        let kept = far / o.far
+        s.orbit = Orbit { x: p.x + (o.x - p.x) * kept, y: p.y + (o.y - p.y) * kept, z: p.z + (o.z - p.z) * kept, far, ..o }
+        return
+    }
+    let centre = v2(o.x, o.y)
+    let p = e.ground(at, o.z) ?? centre
+    if centre.less(p).size() > o.far * 2.0 { p = centre }
+    let to = p.plus(centre.less(p).times(far / o.far))
+    s.orbit = Orbit { x: to.x, y: to.y, far, ..o }
+}
+
+pub fn State.scroll(mut s: State, at: model.V2, by: model.V2, zoom: bool, mods: Mods) {
+    if s.sight == .Sheets { s.scroll_page(at, by, zoom); return }
+    let .Some(e) = s.eye_at(at) else { return }
+    if zoom { s.zoom(e, at, by.y) }
+    else if e.flat || mods.shift { s.pan(e.pane.look, by.times(-1.0)) }
+    else { s.turn(by.times(-1.0)) }
+}

@@ -1,0 +1,259 @@
+namespace app
+
+priv const REACH_OF_PICK: f64 = 5.0
+
+priv struct Swath {
+    file: str,
+    number: u64 = 0,
+    from: model.V3,
+    turn: f64,
+    bytes: Vec<u8> = [],
+    sorter: Option<cloud.Sorter> = .None,
+    held: cloud.Cloud,
+    told: u64 = 0,
+    many: u64 = 0,
+    reading: bool = false,
+    low: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 },
+    high: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 },
+    fault: str = "",
+}
+
+pub struct Scans { priv all: Vec<Swath> = [], priv awaited: bool = false, priv numbers: u64 = 0, priv gusts: Vec<Gust> = [], pub busy: bool = false, pub hidden: bool = false, pub thinned: bool = false, pub marks: Vec<model.V3> = [], pub view: CloudView = CloudView {} }
+
+priv fn spun(p: model.V3, turn: f64) -> model.V3 {
+    let (sin, cos) = (turn * std.f64.PI / 180.0).sin_cos()
+    v3(p.x * cos - p.y * sin, p.x * sin + p.y * cos, p.z)
+}
+
+priv fn Swath.out(c: Swath, p: model.V3) -> model.V3 { spun(p.times(1000.0).along(c.from, -1.0), c.turn) }
+
+priv fn Swath.into(c: Swath, p: model.V3) -> model.V3 { spun(p, -c.turn).along(c.from, 1.0).times(0.001) }
+
+fn State.scan(mut s: State) {
+    let lines = s.doc.code.clouds
+    if lines.is_empty() && s.scans.all.is_empty() { return }
+    for c in s.scans.all { if !lines.any({ line => line.file == c.file }) { s.scans.gusts.push(gone(c.number)) } }
+    s.scans.all.retain({ c => lines.any({ line => line.file == c.file }) })
+    for line in lines {
+        let at = s.scans.all.find_index({ c => c.file == line.file }) ?? s.scans.all.len()
+        if at == s.scans.all.len() { s.scans.all.push(Swath { file: line.file.clone(), from: line.from, turn: line.turn, held: cloud.Cloud.new() }) }
+        if s.scans.all[at].turn != line.turn || s.scans.all[at].from.along(line.from, -1.0).size() > 0.0 { s.scans.marks = [] }
+        s.scans.all[at].from = line.from
+        s.scans.all[at].turn = line.turn
+        if s.beside.take(line.file) is .Some(bytes) { s.start(line.file, move bytes) }
+    }
+}
+
+pub fn State.is_cloud(s: State, file: str) -> bool { s.doc.code.clouds.any({ line => line.file == file }) }
+
+pub fn Scans.begin(mut c: Scans, file: str) -> u64 {
+    let at = c.all.find_index({ one => one.file == file }) ?? return 0
+    c.numbers += 1
+    c.marks = []
+    if c.all[at].number != 0 { c.gusts.push(gone(c.all[at].number)) }
+    c.all[at].number = c.numbers
+    c.all[at].told = 0
+    c.all[at].many = 0
+    c.all[at].held = cloud.Cloud.new()
+    c.all[at].sorter = .None
+    c.all[at].reading = true
+    c.all[at].fault = ""
+    c.heed()
+    c.numbers
+}
+
+priv fn Scans.heed(mut c: Scans) { c.busy = c.awaited || c.all.any({ one => one.reading || one.told < one.held.blocks.len() }) }
+
+priv fn gone(number: u64) -> Gust { Gust { number, from: 0, words: [], boxes: [], blocks: 0 } }
+
+priv fn Scans.at(c: Scans, number: u64) -> Option<u64> { c.all.find_index({ one => one.number == number }) }
+
+pub fn State.cloud_opened(mut s: State, number: u64, many: u64, grid: cloud.Grid) {
+    let at = s.scans.at(number) ?? return
+    s.scans.all[at].many = many
+    s.scans.all[at].held.words.reserve((many + many / 16 + cloud.BLOCK_POINTS) * 2)
+    let fresh = s.scans.all[at].low.along(s.scans.all[at].high, -1.0).size() == 0.0
+    s.scans.all[at].low = grid.low
+    s.scans.all[at].high = grid.high
+    if fresh && s.doc.bounds() is .None { s.fit() }
+}
+
+pub fn Scans.hear(mut c: Scans, number: u64, move piece: cloud.Cloud) {
+    let at = c.at(number) ?? return
+    c.all[at].held.join(move piece)
+}
+
+pub fn Scans.done(mut c: Scans, number: u64, why: str) {
+    let at = c.at(number) ?? return
+    c.all[at].reading = false
+    if why != "" { c.all[at].fault = "${c.all[at].file}: $why" }
+    c.heed()
+}
+
+priv fn State.start(mut s: State, file: str, move bytes: Vec<u8>) {
+    let number = s.scans.begin(file)
+    let at = s.scans.at(number) ?? return
+    let sorter = try cloud.Sorter.new(bytes)
+    match move sorter {
+        .Ok(made) => {
+            s.cloud_opened(number, made.head.count, made.grid)
+            s.scans.all[at].sorter = .Some(move made)
+            s.scans.all[at].bytes = move bytes
+        },
+        .Err(fault) => s.scans.done(number, fault.text),
+    }
+}
+
+fn State.scan_step(mut s: State) {
+    let at = s.scans.all.find_index({ c => c.sorter is .Some(_) }) ?? return
+    let .Some(sorter) = std.mem.take(mut s.scans.all[at].sorter) else { return }
+    if sorter.work(s.scans.all[at].bytes) is .Some(piece) {
+        s.scans.all[at].held.join(move piece)
+        s.scans.all[at].sorter = .Some(move sorter)
+        return
+    }
+    s.scans.all[at].bytes = []
+    s.scans.done(s.scans.all[at].number, "")
+}
+
+fn State.sorting(s: State) -> bool { s.scans.all.any({ c => c.sorter is .Some(_) }) }
+
+pub fn Scans.bring(mut c: Scans, wanted: Vec<Want>) {
+    c.awaited = !wanted.is_empty()
+    c.heed()
+    let from: u64 = 0
+    while from < wanted.len() {
+        let number = wanted[from].number
+        let to = from
+        while to < wanted.len() && wanted[to].number == number { to += 1 }
+        if c.at(number) is .Some(at) {
+            let words: Vec<u32> = Vec.with_capacity((to - from) * PAGE * 2)
+            for w in wanted.view_of()[from..to] {
+                let first = (w.block * cloud.BLOCK_POINTS + w.nth * PAGE) * 2
+                for word in c.all[at].held.words.view_of()[first..first + PAGE * 2] { words.push(word) }
+            }
+            c.gusts.push(Gust { number, from: 0, words: move words, boxes: [], blocks: c.all[at].held.blocks.len(), pages: wanted.slice(from, to) })
+        }
+        from = to
+    }
+}
+
+fn Scans.part(c: Scans) -> Vec<Gust> { [gone(one.number) for one in c.all if one.number != 0] }
+
+fn Scans.send(mut c: Scans) -> Vec<Gust> {
+    for one in mut c.all {
+        let many = one.held.blocks.len()
+        if one.told == many { continue }
+        let boxes: Vec<u32> = []
+        for b in one.told..many { one.held.blocks[b].words(mut boxes) }
+        c.gusts.push(Gust { number: one.number, from: one.told, words: [], boxes: move boxes, blocks: many })
+        one.told = many
+    }
+    std.mem.take(mut c.gusts)
+}
+
+fn Scans.many(c: Scans, file: str) -> u64 { if c.all.find_index({ one => one.file == file }) is .Some(at) { c.all[at].many } else { 0 } }
+
+priv fn Scans.shows(c: Scans, one: Swath) -> bool { one.held.count > 0 && !c.view.hidden.contains(one.file) }
+
+fn Scans.drifts(c: Scans, ease: f64) -> Vec<Drift> {
+    if c.hidden { return [] }
+    let (low, high) = c.bounds() ?? (v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1000.0))
+    let out: Vec<Drift> = []
+    for i in 0..c.all.len() {
+        if c.shows(c.all[i]) { out.push(c.view.dressed(c.all[i].drift(c.view.crowd(ease)), c.all[i].file, c.all[i].many, i, low.z * 0.001, high.z * 0.001)) }
+    }
+    move out
+}
+
+priv fn Swath.drift(one: Swath, crowd: f64) -> Drift { Drift { number: one.number, shown: one.held.blocks.len() * cloud.BLOCK_POINTS, at: spun(one.from, one.turn).times(-1.0), turn: one.turn, crowd } }
+
+fn Scans.bounds(c: Scans) -> Option<(model.V3, model.V3)> {
+    let (low, high) = (v3(1.0e12, 1.0e12, 1.0e12), v3(-1.0e12, -1.0e12, -1.0e12))
+    for one in c.all {
+        if one.many == 0 { continue }
+        for x in [one.low.x, one.high.x] { for y in [one.low.y, one.high.y] { for z in [one.low.z, one.high.z] {
+            let p = one.out(v3(x, y, z))
+            low = low.lowest(p)
+            high = high.highest(p)
+        } } }
+    }
+    if low.x > high.x { .None } else { .Some((low, high)) }
+}
+
+fn State.scan_reading(s: State) -> str {
+    if s.scans.thinned { return "The card is full, so fewer points are drawn far away" }
+    for c in s.scans.all { if c.reading { return "Reading ${c.file}${if c.many > 0 { ", ${c.held.count * 100 / c.many} %" } else { "" }}" } }
+    ""
+}
+
+fn State.scan_troubles(s: State) -> str {
+    for c in s.scans.all {
+        let missing = s.beside.trouble(c.file)
+        if missing != "" { return missing }
+        if c.fault != "" { return c.fault.clone() }
+    }
+    ""
+}
+
+fn State.scan_height(s: State) -> f64 { if s.sliced { s.doc.cut * 0.001 } else { 1.0e6 } }
+
+fn State.scanned(s: State, at: model.V2) -> Option<model.V3> {
+    if s.scans.hidden { return .None }
+    let e = s.eye_at(at) ?? return .None
+    let (from, way) = e.ray(at)
+    let best: Option<model.V3> = .None
+    let nearest: f64 = 1.0e30
+    let pixel = 2.0 / e.pane.h / e.sy * REACH_OF_PICK
+    for i in 0..s.scans.all.len() {
+        let c = s.scans.all[i]
+        if !s.scans.shows(c) { continue }
+        let keep = s.scans.view.dressed(c.drift(1.0), c.file, c.many, i, 0.0, 1.0).keep(if e.flat { 1.0e6 } else { s.scan_height() })
+        let found = c.held.pick(c.into(from), spun(way, -c.turn), if e.flat { pixel * 0.001 } else { 0.0 }, if e.flat { 0.0 } else { pixel }, keep)
+        if found is .Some(p) {
+            let at = c.out(p.at)
+            let far = at.along(from, -1.0).dot(way)
+            if far < nearest { nearest = far; best = .Some(at) }
+        }
+    }
+    best
+}
+
+fn State.scan_press(mut s: State, at: model.V2) {
+    let p = s.scanned(at) ?? return
+    if s.scans.marks.len() == 2 { s.scans.marks = [] }
+    s.scans.marks.push(p)
+}
+
+priv fn placed_at(p: model.V3) -> str { "${metres(p.x)}, ${metres(p.y)}, high ${metres(p.z)}" }
+
+fn State.scan_said(s: State) -> str {
+    let marks = s.scans.marks
+    if marks.is_empty() { return "Click a point of the cloud to read it, and another to measure. Turn with the right button, zoom with the wheel" }
+    if marks.len() == 1 { return "Click another point to measure from this one. Esc clears it" }
+    let d = marks[1].along(marks[0], -1.0)
+    "${metres(d.size())} apart, ${metres(d.flat().size())} level and ${metres(d.z)} up. Esc clears them"
+}
+
+fn scan_marks(s: State, e: Eye, mut c: ui.canvas.Ctx) {
+    let marks = s.scans.marks
+    if marks.len() == 2 && e.shows(marks[0]) is .Some(a) && e.shows(marks[1]) is .Some(b) {
+        line(mut c, a, b, 4.0, paper())
+        line(mut c, a, b, 1.75, red(1.0))
+    }
+    for p in marks { if e.shows(p) is .Some(at) { dot(mut c, at, 8.0, red(1.0), paper()) } }
+}
+
+fn scan_labels(s: State, mut v: ui.View<Msg>) {
+    let marks = s.scans.marks
+    for e in s.eyes() {
+        for i in 0..marks.len() {
+            let at = e.shows(marks[i]) ?? continue
+            let lower = marks.len() == 2 && e.shows(marks[1 - i]) is .Some(other) && at.y > other.y
+            tag(mut v, e, placed_at(marks[i]), v2(at.x, at.y + (if lower { 22.0 } else { -22.0 })), ink(0.88))
+        }
+        if marks.len() == 2 && e.shows(marks[0]) is .Some(a) && e.shows(marks[1]) is .Some(b) {
+            tag(mut v, e, metres(marks[1].along(marks[0], -1.0).size()), a.plus(b).times(0.5), red(1.0))
+        }
+    }
+}

@@ -1,0 +1,220 @@
+namespace cloud
+
+pub const BLOCK_POINTS: u64 = 8192
+pub const BLOCK_WORDS: u64 = 8
+priv const FINE: f64 = 4095.0
+priv const APART_BY: f64 = 0.94
+pub const LEVEL_STEPS: f64 = 62.0
+priv const UNKNOWN: u32 = 63
+priv const HEAD_MOST: u64 = 65536
+priv const LISTENERS: u64 = 12
+
+@derive(Copy)
+pub struct Dot { pub at: model.V3, pub color: u32, pub wide: f32 = 0.0 }
+
+@derive(Copy)
+pub struct Block { pub low: model.V3, pub size: model.V3, pub count: u64, pub gap: f64, pub loose: bool = false }
+
+pub struct Cloud { pub words: Vec<u32> = [], pub blocks: Vec<Block> = [], pub count: u64 = 0, pub low: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 }, pub high: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 }, priv open: Vec<Dot> = [], priv seed: u32 = 1 }
+
+@derive(Copy)
+pub struct PlyHead { pub count: u64, pub start: u64, pub stride: u64, priv places: [u64; 7], priv wide: bool }
+
+priv fn sizeof_ply(kind: str) -> u64 {
+    match kind {
+        "char" | "uchar" | "int8" | "uint8" => 1,
+        "short" | "ushort" | "int16" | "uint16" => 2,
+        "int" | "uint" | "int32" | "uint32" | "float" | "float32" => 4,
+        "double" | "float64" => 8,
+        _ => 0,
+    }
+}
+
+fn unply(text: str) -> model.Fault { model.Fault { line: 0, text: text.clone() } }
+
+pub fn PlyHead.read(bytes: [u8]) -> PlyHead fails { model.Fault } {
+    let limit = std.num.min(bytes.len, HEAD_MOST)
+    let end = std.bytes.find(bytes, 0, limit, b"end_header\n")
+    if end == limit { fail unply("this is not a PLY with its whole heading") }
+    let text = std.text.from_utf8_slice(bytes[0..end]) catch { std.Malformed { .. } => fail unply("the heading of this PLY is not text") }
+    let h = PlyHead { count: 0, start: end + 11, stride: 0, places: [NO_PLACE; 7], wide: false }
+    let ours = false
+    let first = true
+    for line in text.lines() {
+        let words = [w.clone() for w in line.split(" ") if w != ""]
+        if first && (words.is_empty() || words[0] != "ply") { fail unply("this is not a PLY") }
+        first = false
+        if words.len() < 2 { continue }
+        if words[0] == "format" && words[1] != "binary_little_endian" { fail unply("only a binary little endian PLY is read") }
+        if words[0] == "element" {
+            ours = words[1] == "vertex"
+            if ours && words.len() > 2 { h.count = std.num.parse_u64(words[2]) ?? 0 }
+            else if !ours && h.stride == 0 { fail unply("the points have to come first in a PLY") }
+        }
+        if words[0] != "property" || !ours { continue }
+        let size = sizeof_ply(words[1])
+        if size == 0 || words.len() < 3 { fail unply("a point of this PLY has a list in it") }
+        for i in 0u64..7 { if words[2] == PLY_NAMES[i] { h.places[i] = h.stride; if i == 0 { h.wide = size == 8 } } }
+        h.stride += size
+    }
+    for i in 0u64..3 { if h.places[i] == NO_PLACE { fail unply("the points of this PLY have no x, y and z") } }
+    h
+}
+
+priv const NO_PLACE: u64 = 18446744073709551615
+priv const PLY_NAMES: [str; 7] = ["x", "y", "z", "red", "green", "blue", "nz"]
+
+priv fn PlyHead.axis(h: PlyHead, bytes: [u8], at: u64, k: u64) -> f64 {
+    if h.wide { std.f64.from_bits(std.bytes.load_u64_le(bytes, at + h.places[k])) } else { std.f32.from_bits(std.bytes.load_u32_le(bytes, at + h.places[k])).to_f64() }
+}
+
+pub fn PlyHead.dot(h: PlyHead, bytes: [u8], at: u64) -> Dot {
+    let color: u32 = 0xC0C0C0
+    if h.places[3] != NO_PLACE { color = bytes[at + h.places[3]].to_u32() | bytes[at + h.places[4]].to_u32() << 8 | bytes[at + h.places[5]].to_u32() << 16 }
+    let steep = if h.places[6] == NO_PLACE { UNKNOWN } else { steepness(h.axis(bytes, at, 6)) }
+    Dot { at: model.V3 { x: h.axis(bytes, at, 0), y: h.axis(bytes, at, 1), z: h.axis(bytes, at, 2) }, color: color | steep << 24 }
+}
+
+priv fn steepness(up: f64) -> u32 { if up.is_finite() { (std.f64.min(up.abs(), 1.0).acos() * 2.0 / std.f64.PI * LEVEL_STEPS + 0.5).to_u32() } else { UNKNOWN } }
+
+pub fn PlyHead.held(h: PlyHead, size: u64) -> u64 { if size <= h.start { 0 } else { std.num.min(h.count, (size - h.start) / h.stride) } }
+
+pub fn PlyHead.up(h: PlyHead, bytes: [u8], at: u64) -> f64 { if h.places[6] == NO_PLACE { 1.0 } else { h.axis(bytes, at, 6) } }
+
+pub fn Cloud.new() -> Cloud { Cloud {} }
+
+pub fn Cloud.add(mut c: Cloud, dot: Dot) {
+    if !whole(dot.at) { return }
+    c.open.push(dot)
+    if c.open.len() == BLOCK_POINTS { c.close() }
+}
+
+pub fn Cloud.join(mut c: Cloud, move more: Cloud) {
+    if more.count == 0 { return }
+    c.low = if c.count == 0 { more.low } else { c.low.lowest(more.low) }
+    c.high = if c.count == 0 { more.high } else { c.high.highest(more.high) }
+    c.count += more.count
+    c.blocks.append_move(std.mem.take(mut more.blocks))
+    c.words.append_move(std.mem.take(mut more.words))
+}
+
+pub fn Cloud.close(mut c: Cloud) {
+    let many = c.open.len()
+    if many == 0 { return }
+    let (low, high) = (c.open[0].at, c.open[0].at)
+    for d in c.open { low = low.lowest(d.at); high = high.highest(d.at) }
+    c.shuffle()
+    let size = high.along(low, -1.0)
+    c.low = if c.count == 0 { low } else { c.low.lowest(low) }
+    c.high = if c.count == 0 { high } else { c.high.highest(high) }
+    let gap = gap_among(c.open)
+    c.blocks.push(Block { low, size, count: many, gap })
+    let (kx, ky, kz) = (finely(size.x), finely(size.y), finely(size.z))
+    for d in c.open {
+        let x = ((d.at.x - low.x) * kx + 0.5).to_u32()
+        let y = ((d.at.y - low.y) * ky + 0.5).to_u32()
+        let z = ((d.at.z - low.z) * kz + 0.5).to_u32()
+        let luck = c.luck()
+        let (r, g, b) = (coarser(d.color & 255, luck & 3, 2), coarser(d.color >> 8 & 255, luck >> 2 & 1, 1), coarser(d.color >> 16 & 255, luck >> 3 & 3, 2))
+        c.words.push(x | y << 12 | (z & 255) << 24)
+        c.words.push(z >> 8 | r << 4 | g << 10 | b << 17 | d.color >> 24 << 23 | sparser(d.wide.to_f64(), gap) << 29)
+    }
+    for _ in many..BLOCK_POINTS { c.words.push(0); c.words.push(0) }
+    c.count += many
+    c.open.clear()
+}
+
+fn whole(p: model.V3) -> bool { p.x.is_finite() && p.y.is_finite() && p.z.is_finite() }
+
+priv fn finely(size: f64) -> f64 { if size > 0.0 { FINE / size } else { 0.0 } }
+
+priv fn sparser(wide: f64, gap: f64) -> u32 { if wide <= gap || gap <= 0.0 { 0 } else { std.num.min(((wide * APART_BY / gap).log2() * 2.0 + 0.5).to_u32(), 7) } }
+
+priv fn coarser(tone: u32, luck: u32, by: u32) -> u32 { std.num.min(tone + luck, 255) >> by }
+
+@overflow(wrap)
+priv fn Cloud.luck(mut c: Cloud) -> u32 {
+    c.seed = c.seed * 1664525 + 1013904223
+    c.seed >> 8
+}
+
+priv fn Cloud.shuffle(mut c: Cloud) {
+    let i = c.open.len()
+    while i > 1 {
+        let j = c.luck().to_u64() % i
+        i -= 1
+        let held = c.open[i]
+        c.open[i] = c.open[j]
+        c.open[j] = held
+    }
+}
+
+priv fn gap_among(dots: Vec<Dot>) -> f64 {
+    if dots.len() < 2 { return 0.01 }
+    let near: Vec<f64> = []
+    for k in 0..std.num.min(LISTENERS, dots.len()) {
+        let p = dots[k].at
+        let best: f64 = 1.0e30
+        for i in 0..dots.len() {
+            let q = dots[i].at
+            let (x, y, z) = (p.x - q.x, p.y - q.y, p.z - q.z)
+            let far = x * x + y * y + z * z
+            if far < best && i != k { best = far }
+        }
+        near.push(best)
+    }
+    near.sort_by({ (a: f64, b: f64) -> Ordering => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } })
+    near[near.len() / 2].sqrt() * 2.0
+}
+
+pub fn Cloud.dot(c: Cloud, block: u64, nth: u64) -> Dot {
+    let b = c.blocks[block]
+    let at = (block * BLOCK_POINTS + nth) * 2
+    let (one, two) = (c.words[at], c.words[at + 1])
+    let k = 1.0 / FINE
+    let place = model.V3 {
+        x: b.low.x + b.size.x * (one & 4095).to_f64() * k,
+        y: b.low.y + b.size.y * (one >> 12 & 4095).to_f64() * k,
+        z: b.low.z + b.size.z * (one >> 24 | (two & 15) << 8).to_f64() * k,
+    }
+    Dot { at: place, color: (two >> 4 & 63) << 2 | (two >> 10 & 127) << 9 | (two >> 17 & 63) << 18 | (two >> 23 & 63) << 24 }
+}
+
+pub fn Block.of(words: [u32]) -> Block {
+    let v = [std.f32.from_bits(words[i]).to_f64() for i in 0u64..8]
+    Block { low: model.V3 { x: v[0], y: v[1], z: v[2] }, size: model.V3 { x: v[4], y: v[5], z: v[6] }, count: (words[3] & 65535).to_u64(), gap: v[7], loose: words[3] >> 16 != 0 }
+}
+
+pub fn Block.words(b: Block, mut out: Vec<u32>) {
+    for v in [b.low.x, b.low.y, b.low.z] { out.push(std.f32.to_bits(v.to_f32())) }
+    out.push(b.count.to_u32() | (if b.loose { 65536u32 } else { 0 }))
+    for v in [b.size.x, b.size.y, b.size.z, b.gap] { out.push(std.f32.to_bits(v.to_f32())) }
+}
+
+pub struct Pick { pub at: model.V3, pub off: f64 }
+
+pub fn Cloud.pick(c: Cloud, from: model.V3, way: model.V3, wide: f64, spread: f64, keep: Keep) -> Option<Pick> {
+    let best: Option<Pick> = .None
+    let nearest: f64 = 1.0e30
+    for b in 0..c.blocks.len() {
+        let block = c.blocks[b]
+        if !keep.reaches(block) { continue }
+        let round = block.size.size() * 0.5
+        let middle = block.low.along(block.size, 0.5).along(from, -1.0)
+        let ahead = middle.dot(way)
+        if ahead + round < 0.0 || ahead - round > nearest { continue }
+        if middle.along(way, -ahead).size() > round + wide + spread * (ahead + round) { continue }
+        for i in 0..block.count {
+            let p = c.dot(b, i).at
+            let d = p.along(from, -1.0)
+            let z = d.dot(way)
+            if z <= 0.0 { continue }
+            let room = wide + spread * z
+            let off = d.along(way, -z).size()
+            if off > room || !keep.holds(p) { continue }
+            let rank = z + off * 4.0
+            if rank < nearest { nearest = rank; best = .Some(Pick { at: p, off }) }
+        }
+    }
+    best
+}

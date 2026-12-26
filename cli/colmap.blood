@@ -1,0 +1,203 @@
+namespace cli
+
+priv const PARAMS: [u64; 7] = [3, 4, 4, 5, 8, 8, 12]
+priv const NAMES: [str; 7] = ["SIMPLE_PINHOLE", "PINHOLE", "SIMPLE_RADIAL", "RADIAL", "OPENCV", "OPENCV_FISHEYE", "FULL_OPENCV"]
+priv const NONE: u64 = 18446744073709551615
+
+@derive(Copy)
+struct Optics { wide: u64 = 0, tall: u64 = 0, fx: f64 = 0.0, fy: f64 = 0.0, cx: f64 = 0.0, cy: f64 = 0.0, bend: [f64; 8] = [0.0; 8] }
+
+struct Shot { name: str, optics: u64, turn: [f64; 9], shift: [f64; 3], seen: Vec<u32> }
+
+struct Recon { optics: Vec<Optics> = [], shots: Vec<Shot> = [], points: Vec<[f64; 3]> = [], colors: Vec<u32> = [] }
+
+priv struct Index { cameras: Map<u64, u64>, points: Map<u64, u32> }
+
+priv fn optics(model: u64, wide: u64, tall: u64, p: [f64]) -> Optics fails { Unread } {
+    let o = Optics { wide, tall }
+    if model == 5 || model >= PARAMS.len || p.len < PARAMS[model] { fail Unread { why: "only pinhole, radial and OpenCV lenses are read" } }
+    let first: u64 = 1
+    o.fx = p[0]
+    o.fy = p[0]
+    if model == 1 || model >= 4 {
+        o.fy = p[1]
+        first = 2
+    }
+    o.cx = p[first]
+    o.cy = p[first + 1]
+    for i in first + 2..PARAMS[model] { o.bend[i - first - 2] = p[i] }
+    o
+}
+
+priv fn turn_of(w: f64, x: f64, y: f64, z: f64) -> [f64; 9] {
+    let k = 2.0 / (w * w + x * x + y * y + z * z)
+    [
+        1.0 - k * (y * y + z * z), k * (x * y - w * z), k * (x * z + w * y),
+        k * (x * y + w * z), 1.0 - k * (x * x + z * z), k * (y * z - w * x),
+        k * (x * z - w * y), k * (y * z + w * x), 1.0 - k * (x * x + y * y),
+    ]
+}
+
+priv fn cut() -> Unread { Unread { why: "the model is cut short" } }
+
+priv fn long(mut r: std.bytes.Reader) -> u64 fails { Unread } {
+    let .Some(v) = r.u64_le() else { fail cut() }
+    v
+}
+
+priv fn short(mut r: std.bytes.Reader) -> u64 fails { Unread } {
+    let .Some(v) = r.u32_le() else { fail cut() }
+    v.to_u64()
+}
+
+priv fn real(mut r: std.bytes.Reader) -> f64 fails { Unread } { std.f64.from_bits(long(mut r)?) }
+
+priv fn pass_(mut r: std.bytes.Reader, bytes: u64) fails { Unread } {
+    if r.skip(bytes) is .None { fail cut() }
+}
+
+priv fn text_until_zero(mut r: std.bytes.Reader) -> str fails { Unread } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let .Some(b) = r.u8() else { fail cut() }
+        if b == 0 { break }
+        out.push_byte(b)
+    }
+    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => fail Unread { why: "an image name is not text" } }
+}
+
+priv fn binary_cameras(bytes: [u8], mut m: Recon, mut ids: Index) fails { Unread } {
+    let r = std.bytes.Reader.new(bytes)
+    let p: Vec<f64> = []
+    for _ in 0..long(mut r)? {
+        let id = short(mut r)?
+        let model = short(mut r)?
+        let wide = long(mut r)?
+        let tall = long(mut r)?
+        p.clear()
+        for _ in 0..if model < PARAMS.len { PARAMS[model] } else { 0 } { p.push(real(mut r)?) }
+        ids.cameras.insert(id, m.optics.len())
+        m.optics.push(optics(model, wide, tall, p.view_of())?)
+    }
+}
+
+priv fn binary_points(bytes: [u8], mut m: Recon, mut ids: Index) fails { Unread } {
+    let r = std.bytes.Reader.new(bytes)
+    let count = long(mut r)?
+    for _ in 0..count {
+        let id = long(mut r)?
+        let at = [real(mut r)?, real(mut r)?, real(mut r)?]
+        let color = short(mut r)?.to_u32() & 0xFFFFFF
+        pass_(mut r, 7)?
+        let seen = long(mut r)?
+        pass_(mut r, seen * 8)?
+        ids.points.insert(id, m.points.len().to_u32())
+        m.points.push(at)
+        m.colors.push(color)
+    }
+}
+
+priv fn binary_shots(bytes: [u8], mut m: Recon, ids: Index) fails { Unread } {
+    let r = std.bytes.Reader.new(bytes)
+    for _ in 0..long(mut r)? {
+        pass_(mut r, 4)?
+        let (w, x, y, z) = (real(mut r)?, real(mut r)?, real(mut r)?, real(mut r)?)
+        let shift = [real(mut r)?, real(mut r)?, real(mut r)?]
+        let camera = short(mut r)?
+        let name = text_until_zero(mut r)?
+        let .Some(lens) = ids.cameras.lookup(camera) else { fail Unread { why: "$name was taken with a camera that is not there" } }
+        let marks = long(mut r)?
+        let seen: Vec<u32> = []
+        for _ in 0..marks {
+            pass_(mut r, 16)?
+            let point = long(mut r)?
+            if point != NONE && ids.points.lookup(point) is .Some(at) { seen.push(at) }
+        }
+        m.shots.push(Shot { name, optics: lens, turn: turn_of(w, x, y, z), shift, seen })
+    }
+}
+
+priv fn split_words(line: str) -> Vec<str> { [w.clone() for w in line.split(" ") if w != ""] }
+
+priv fn number(word: str) -> f64 fails { Unread } {
+    std.num.parse_f64(word) catch { std.Malformed { .. } => fail Unread { why: "$word is not a number" } }
+}
+
+priv fn count(word: str) -> u64 fails { Unread } {
+    std.num.parse_u64(word) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail Unread { why: "$word is not a number" },
+    }
+}
+
+priv fn rows(text: str) -> Vec<str> { [l.clone() for l in text.lines() if !l.starts_with("#")] }
+
+priv fn text_cameras(text: str, mut m: Recon, mut ids: Index) fails { Unread } {
+    for line in rows(text) {
+        let w = split_words(line)
+        if w.len() < 4 { continue }
+        let model: u64 = 0
+        while model < NAMES.len && NAMES[model] != w[1] { model += 1 }
+        let p: Vec<f64> = []
+        for i in 4..w.len() { p.push(number(w[i])?) }
+        ids.cameras.insert(count(w[0])?, m.optics.len())
+        m.optics.push(optics(model, count(w[2])?, count(w[3])?, p.view_of())?)
+    }
+}
+
+priv fn text_points(text: str, mut m: Recon, mut ids: Index) fails { Unread } {
+    for line in rows(text) {
+        let w = split_words(line)
+        if w.len() < 4 { continue }
+        ids.points.insert(count(w[0])?, m.points.len().to_u32())
+        m.points.push([number(w[1])?, number(w[2])?, number(w[3])?])
+        m.colors.push(if w.len() > 6 { (count(w[4])? | count(w[5])? << 8 | count(w[6])? << 16).to_u32() } else { 0xC0C0C0 })
+    }
+}
+
+priv fn text_shots(text: str, mut m: Recon, ids: Index) fails { Unread } {
+    let lines = rows(text)
+    let at: u64 = 0
+    while at + 1 < lines.len() {
+        let w = split_words(lines[at])
+        if w.len() < 10 { fail Unread { why: "images.txt has a line that is not an image" } }
+        let name = std.text.join([w[i].clone() for i in 9..w.len()], " ")
+        let .Some(lens) = ids.cameras.lookup(count(w[8])?) else { fail Unread { why: "$name was taken with a camera that is not there" } }
+        let marks = split_words(lines[at + 1])
+        let seen: Vec<u32> = []
+        let i: u64 = 2
+        while i < marks.len() {
+            if marks[i] != "-1" && ids.points.lookup(count(marks[i])?) is .Some(point) { seen.push(point) }
+            i += 3
+        }
+        let turn = turn_of(number(w[1])?, number(w[2])?, number(w[3])?, number(w[4])?)
+        m.shots.push(Shot { name, optics: lens, turn, shift: [number(w[5])?, number(w[6])?, number(w[7])?], seen })
+        at += 2
+    }
+}
+
+priv fn model_file(folder: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { Unread } {
+    let path = std.path.join(folder, name)
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Unread { why: "cannot read $path" } }
+}
+
+priv fn model_text(folder: str, name: str) -> str needs { std.sys.Fs } fails { Unread } {
+    let bytes = std.bytes.Bytes.from_vec(model_file(folder, name)?)
+    std.bytes.Bytes.into_str(move bytes) catch { std.Malformed { .. } => fail Unread { why: "$name is not text" } }
+}
+
+fn read_model(folder: str) -> Recon needs { std.sys.Fs } fails { Unread } {
+    let m = Recon {}
+    let ids = Index { cameras: Map.new(), points: Map.new() }
+    if std.sys.Fs.exists(std.path.join(folder, "cameras.bin")) ?? false {
+        binary_cameras(model_file(folder, "cameras.bin")?.view_of(), mut m, mut ids)?
+        binary_points(model_file(folder, "points3D.bin")?.view_of(), mut m, mut ids)?
+        binary_shots(model_file(folder, "images.bin")?.view_of(), mut m, ids)?
+    } else {
+        text_cameras(model_text(folder, "cameras.txt")?, mut m, mut ids)?
+        text_points(model_text(folder, "points3D.txt")?, mut m, mut ids)?
+        text_shots(model_text(folder, "images.txt")?, mut m, ids)?
+    }
+    if m.shots.len() < 2 { fail Unread { why: "the model in $folder has fewer than two images" } }
+    m.shots.sort_by({ (a: Shot, b: Shot) -> Ordering => std.bytes.cmp(a.name, b.name) })
+    m
+}

@@ -1,0 +1,281 @@
+namespace page
+
+fn paint_shader() -> str {
+    "
+struct Frame { size: vec2f, scale: f32, spare: f32 }
+struct Quad { rect: vec4f, clip: vec4f, kind: u32, flags: u32, radii: vec2u, border: vec2u, fill: vec2u, second: vec2u, shadow: vec2u }
+struct Tri { a: vec2f, b: vec2f, c: vec2f, ink_a: vec2u, ink_b: vec2u, ink_c: vec2u, info: vec4u }
+struct Picture { rect: vec4f, clip: vec4f, uv: vec4f, tint: vec2u, image: u32, flags: u32 }
+struct Stroke { ctrl: vec4f, end: vec4f, arc: vec2u, ink: vec2u, info: vec4u }
+struct Mark { at: vec2f, size: u32, spot: u32, ink: u32, clip: u32, flags: u32, spare: u32 }
+struct Clip { rect: vec4f, radii: vec4f }
+
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var<storage, read> quads: array<Quad>;
+@group(0) @binding(2) var<storage, read> tris: array<Tri>;
+@group(0) @binding(3) var<storage, read> pictures: array<Picture>;
+@group(0) @binding(4) var<storage, read> strokes: array<Stroke>;
+@group(0) @binding(5) var<storage, read> marks: array<Mark>;
+@group(0) @binding(6) var<storage, read> clips: array<Clip>;
+@group(0) @binding(7) var atlas: texture_2d<f32>;
+@group(1) @binding(0) var picture: texture_2d<f32>;
+@group(1) @binding(1) var smooth_sampler: sampler;
+
+struct Flat { @builtin(position) place: vec4f, @location(0) pt: vec2f, @location(1) @interpolate(flat) id: u32 }
+
+fn half4(v: vec2u) -> vec4f { return vec4f(unpack2x16float(v.x), unpack2x16float(v.y)); }
+fn corner(v: u32) -> vec2f { return vec2f(f32((0x1Au >> v) & 1u), f32((0x34u >> v) & 1u)); }
+fn ndc(pt: vec2f) -> vec4f { return vec4f(pt.x / frame.size.x * 2.0 - 1.0, 1.0 - pt.y / frame.size.y * 2.0, 0.0, 1.0); }
+fn spread(lo: vec2f, hi: vec2f, v: u32, id: u32) -> Flat {
+    let pt = mix(lo, hi, corner(v));
+    return Flat(ndc(pt), pt, id);
+}
+
+fn inside(c: Clip, pt: vec2f) -> f32 {
+    let lo = c.rect.xy;
+    let hi = c.rect.xy + c.rect.zw;
+    if (all(c.rect == vec4f(0.0))) { return 1.0; }
+    if (!(c.rect.z > 0.0 && c.rect.w > 0.0) || any(pt < lo) || any(pt > hi)) { return 0.0; }
+    if (max(max(c.radii.x, c.radii.y), max(c.radii.z, c.radii.w)) <= 0.01) { return 1.0; }
+    let edge = max(lo - pt, pt - hi);
+    var d = max(edge.x, edge.y);
+    let r = c.radii;
+    if (pt.x < lo.x + r.x && pt.y < lo.y + r.x) { d = max(d, length(pt - lo - vec2f(r.x)) - r.x); }
+    if (pt.x > hi.x - r.y && pt.y < lo.y + r.y) { d = max(d, length(pt - vec2f(hi.x - r.y, lo.y + r.y)) - r.y); }
+    if (pt.x > hi.x - r.z && pt.y > hi.y - r.z) { d = max(d, length(pt - hi + vec2f(r.z)) - r.z); }
+    if (pt.x < lo.x + r.w && pt.y > hi.y - r.w) { d = max(d, length(pt - vec2f(lo.x + r.w, hi.y - r.w)) - r.w); }
+    return clamp(0.5 - d * frame.scale, 0.0, 1.0);
+}
+fn inside_slot(slot: u32, pt: vec2f) -> f32 {
+    if (slot == 0xFFFFFFFFu) { return 1.0; }
+    return inside(clips[slot], pt);
+}
+fn inside_flags(flags: u32, clip: vec4f, pt: vec2f) -> f32 {
+    if ((flags & 32u) != 0u) { return inside(clips[flags >> 16u], pt); }
+    return inside(Clip(clip, vec4f(0.0)), pt);
+}
+
+fn bell(x: f32) -> f32 {
+    let a = abs(x);
+    let t = 1.0 / (1.0 + 0.3275911 * a);
+    return sign(x) * (1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-a * a));
+}
+fn shadow_at(p: vec2f, half: vec2f, r: f32, sigma: f32, sharp: bool) -> f32 {
+    let s = max(sigma * 0.5, 0.5);
+    let k = 1.0 / (1.41421356 * s);
+    let a = abs(p);
+    if (sharp) {
+        let gx = 0.5 * (bell((half.x - a.x) * k) + bell((half.x + a.x) * k));
+        let gy = 0.5 * (bell((half.y - a.y) * k) + bell((half.y + a.y) * k));
+        return clamp(gx * gy, 0.0, 1.0);
+    }
+    let rad = clamp(r, 0.0, min(half.x, half.y));
+    let q = a - half + vec2f(rad);
+    let d = length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - rad;
+    let base = 0.5 * (1.0 - bell(d * k));
+    let bend = 3.0 * s * s / (2.0 * max(rad, 1e-3));
+    let arc = 0.6666667 * base + 0.1666667 * (1.0 - bell((d + bend) * k));
+    var w = 0.0;
+    if (q.x > 0.0 && q.y > 0.0) { w = 1.0; }
+    else if (max(q.x, q.y) > 0.0) { w = clamp(0.5 + min(q.x, q.y) * 0.5 / s, 0.0, 1.0); }
+    return clamp(mix(base, arc, w), 0.0, 1.0);
+}
+fn rounded(p: vec2f, half: vec2f, r: f32, squircle: bool) -> f32 {
+    let least = min(half.x, half.y);
+    let rad = min(r, least);
+    let q = abs(p) - half + vec2f(rad);
+    let o = max(q, vec2f(0.0));
+    var outer = length(o);
+    if (squircle && rad > 1.5 && rad < least * 0.95 && o.x > 0.0 && o.y > 0.0) {
+        let e = mix(2.7, 2.0, smoothstep(0.55, 0.95, rad / least));
+        outer = pow(pow(o.x / rad, e) + pow(o.y / rad, e), 1.0 / e) * rad;
+    }
+    return outer + min(max(q.x, q.y), 0.0) - rad;
+}
+fn dithered(at: vec2f, c: vec4f) -> vec4f {
+    let n = (fract(52.9829189 * fract(dot(at, vec2f(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+    let slope = clamp(2.27488 * pow(max(c.rgb / max(c.a, 1e-6), vec3f(0.0031308)), vec3f(7.0 / 12.0)), vec3f(1.0 / 12.92), vec3f(1.0));
+    return vec4f(max(c.rgb + n * slope * c.a, vec3f(0.0)), c.a);
+}
+
+@vertex fn quad_vs(@builtin(vertex_index) v: u32, @builtin(instance_index) id: u32) -> Flat {
+    let q = quads[id];
+    let shade = half4(q.shadow);
+    let pad = vec2f(select(1.5, shade.x * 2.4 + abs(shade.y) + 2.0, q.kind == 0u && shade.x > 0.01 && shade.w > 0.001));
+    return spread(q.rect.xy - pad, q.rect.xy + q.rect.zw + pad, v, id);
+}
+@fragment fn quad_fs(in: Flat) -> @location(0) vec4f {
+    let q = quads[in.id];
+    let clip = inside_flags(q.flags, q.clip, in.pt);
+    if (clip <= 0.0005) { discard; }
+    let half = q.rect.zw * 0.5;
+    let p = in.pt - q.rect.xy - half;
+    let radii = half4(q.radii);
+    let side = select(radii.xw, radii.yz, p.x > 0.0);
+    let sharp = max(max(radii.x, radii.y), max(radii.z, radii.w)) <= 0.01;
+    let d = rounded(p, half, max(select(side.x, side.y, p.y > 0.0), 0.0), (q.flags & 1u) != 0u);
+    var cover = clamp(0.5 - d * frame.scale, 0.0, 1.0);
+    if (sharp) { cover = select(0.0, 1.0, all(abs(p) <= half)); }
+    let fill = half4(q.fill);
+    let second = half4(q.second);
+    let shade = half4(q.shadow);
+    let width = half4(q.border).x;
+    let ring = clamp(cover - clamp(0.5 - (d + width) * frame.scale, 0.0, 1.0), 0.0, 1.0);
+    if (q.kind == 5u) {
+        let t = clamp((in.pt - q.rect.xy) / max(q.rect.zw, vec2f(1.0)), vec2f(0.0), vec2f(1.0));
+        let rim = select(0.0, clamp(shade.y * ring, 0.0, 1.0), width > 0.01);
+        let c = (vec4f(rim) + mix(fill, second, select(t.x, t.y, shade.x > 0.5)) * max(cover - rim, 0.0)) * clip;
+        if (c.a <= 0.0005) { discard; }
+        return dithered(in.place.xy, c);
+    }
+    var edge = vec4f(0.0);
+    if (width > 0.01) { edge = second * ring; }
+    var c = edge + fill * max(cover - edge.a, 0.0);
+    let shaded = shade.x > 0.01 && shade.w > 0.001 && c.a < 1.0;
+    if (shaded) {
+        let at = p - vec2f(0.0, shade.y);
+        let s = max(shade.x * 0.5, 0.5);
+        let t = smoothstep(vec2f(-s), vec2f(s), at);
+        let r = mix(mix(radii.x, radii.y, t.x), mix(radii.w, radii.z, t.x), t.y);
+        c += vec4f(0.0, 0.0, 0.0, shadow_at(at, half, r, shade.x, sharp) * shade.w) * (1.0 - c.a);
+    }
+    c *= clip;
+    if (c.a <= 0.0005) { discard; }
+    if (shaded) { return dithered(in.place.xy, c); }
+    return c;
+}
+
+struct TriOut { @builtin(position) place: vec4f, @location(0) pt: vec2f, @location(1) ink: vec4f, @location(2) @interpolate(flat) clip: u32 }
+@vertex fn tri_vs(@builtin(vertex_index) v: u32, @builtin(instance_index) id: u32) -> TriOut {
+    let t = tris[id];
+    let pt = array(t.a, t.b, t.c)[v];
+    return TriOut(ndc(pt), pt, half4(array(t.ink_a, t.ink_b, t.ink_c)[v]), t.info.x);
+}
+@fragment fn tri_fs(in: TriOut) -> @location(0) vec4f {
+    let clip = inside_slot(in.clip, in.pt);
+    if (clip <= 0.0005) { discard; }
+    return in.ink * clip;
+}
+
+struct PictureOut { @builtin(position) place: vec4f, @location(0) pt: vec2f, @location(1) uv: vec2f, @location(2) @interpolate(flat) id: u32 }
+@vertex fn picture_vs(@builtin(vertex_index) v: u32, @builtin(instance_index) id: u32) -> PictureOut {
+    let m = pictures[id];
+    let o = corner(v);
+    let pt = m.rect.xy + o * m.rect.zw;
+    return PictureOut(ndc(pt), pt, mix(m.uv.xy, m.uv.zw, o), id);
+}
+@fragment fn picture_fs(in: PictureOut) -> @location(0) vec4f {
+    let m = pictures[in.id];
+    let clip = inside_flags(m.flags, m.clip, in.pt);
+    if (clip <= 0.0005) { discard; }
+    let c = textureSampleLevel(picture, smooth_sampler, in.uv, 0.0);
+    return vec4f(c.rgb * c.a, c.a) * half4(m.tint) * clip;
+}
+
+@vertex fn stroke_vs(@builtin(vertex_index) v: u32, @builtin(instance_index) id: u32) -> Flat {
+    let s = strokes[id];
+    var lo = min(s.ctrl.xy, min(s.ctrl.zw, s.end.xy));
+    var hi = max(s.ctrl.xy, max(s.ctrl.zw, s.end.xy));
+    if (s.info.w == 2u) {
+        lo = s.ctrl.xy - vec2f(s.end.x);
+        hi = s.ctrl.xy + vec2f(s.end.x);
+    }
+    let pad = vec2f(s.end.z + 2.0);
+    return spread(lo - pad, hi + pad, v, id);
+}
+fn curve(s: Stroke, t: f32) -> vec2f {
+    let m = 1.0 - t;
+    return m * m * s.ctrl.xy + 2.0 * m * t * s.ctrl.zw + t * t * s.end.xy;
+}
+@fragment fn stroke_fs(in: Flat) -> @location(0) vec4f {
+    let s = strokes[in.id];
+    let clip = inside_slot(s.info.x, in.pt);
+    if (clip <= 0.0005) { discard; }
+    let p = in.pt;
+    let round = (s.info.z & 1u) != 0u;
+    let a = s.ctrl.xy;
+    let b = s.end.xy;
+    var t = 0.0;
+    var d = 0.0;
+    if (s.info.w == 2u) {
+        let from_angle = s.ctrl.z;
+        let sweep = s.ctrl.w - from_angle;
+        let v = p - a;
+        d = abs(length(v) - b.x);
+        var turn = (atan2(v.y, v.x) - from_angle) % 6.2831853;
+        if (sweep >= 0.0 && turn < 0.0) { turn += 6.2831853; }
+        if (sweep < 0.0 && turn > 0.0) { turn -= 6.2831853; }
+        t = select(turn / sweep, 0.0, sweep == 0.0);
+        if (t > 1.0) {
+            if (!round) { discard; }
+            let last = s.ctrl.w;
+            d = min(length(v - b.x * vec2f(cos(from_angle), sin(from_angle))), length(v - b.x * vec2f(cos(last), sin(last))));
+        }
+    } else {
+        let along = b - a;
+        if (s.info.w == 0u) { t = clamp(dot(p - a, along) / max(dot(along, along), 1e-8), 0.0, 1.0); }
+        else {
+            t = 0.5;
+            for (var i = 0; i < 5; i++) {
+                let slope = 2.0 * (1.0 - t) * (s.ctrl.zw - a) + 2.0 * t * (b - s.ctrl.zw);
+                t = clamp(t - dot(curve(s, t) - p, slope) / (dot(slope, slope) + 1e-5), 0.0, 1.0);
+            }
+        }
+        d = length(p - curve(s, t));
+        if (!round) {
+            if (t <= 0.0 && dot(p - a, s.ctrl.zw - a) < 0.0) { discard; }
+            if (t >= 1.0 && dot(p - b, b - s.ctrl.zw) > 0.0) { discard; }
+        }
+    }
+    let period = half4(s.arc).w;
+    if ((s.info.z & 16u) != 0u && period > 0.01 && fract(t * s.end.w / period) > f32(s.info.y) / 255.0) { discard; }
+    let aa = 0.75 / max(frame.scale, 1.0);
+    let c = half4(s.ink) * clamp((s.end.z + 0.5 * aa - d) / aa, 0.0, 1.0) * clip;
+    if (c.a <= 0.0005) { discard; }
+    return c;
+}
+
+struct MarkOut { @builtin(position) place: vec4f, @location(0) cell: vec2f, @location(1) @interpolate(flat) id: u32, @location(2) @interpolate(flat) ink: vec4f, @location(3) @interpolate(flat) tone: vec2f }
+fn encoded(l: f32) -> f32 { return select(1.055 * pow(max(l, 0.0031308), 1.0 / 2.4) - 0.055, l * 12.92, l <= 0.0031308); }
+fn decoded(c: f32) -> f32 { return select(pow(max(c + 0.055, 0.09545) / 1.055, 2.4), c / 12.92, c <= 0.04045); }
+fn weighed(a: f32, tone: vec2f, ground: f32) -> f32 {
+    let g = decoded(ground);
+    if (abs(tone.x - g) < 0.02) { return a; }
+    return clamp((decoded(mix(ground, tone.y, a)) - g) / (tone.x - g), 0.0, 1.0);
+}
+@vertex fn mark_vs(@builtin(vertex_index) v: u32, @builtin(instance_index) id: u32) -> MarkOut {
+    let m = marks[id];
+    let base = floor(m.at);
+    let cell = corner(v) * (vec2f(f32(m.size & 0xFFFFu), f32(m.size >> 16u)) + ceil(m.at - base));
+    let c = unpack4x8unorm(m.ink);
+    let ink = vec3f(decoded(c.r), decoded(c.g), decoded(c.b));
+    let tone = dot(ink, vec3f(0.2126, 0.7152, 0.0722));
+    return MarkOut(ndc((base + cell) / frame.scale), cell, id, vec4f(ink * c.a, c.a), vec2f(tone, encoded(tone)));
+}
+fn texel(m: Mark, at: vec2i) -> f32 {
+    let size = vec2i(i32(m.size & 0xFFFFu), i32(m.size >> 16u));
+    if (any(at < vec2i(0)) || any(at >= size)) { return 0.0; }
+    return textureLoad(atlas, at + vec2i(i32(m.spot & 0xFFFFu), i32(m.spot >> 16u)), 0).a;
+}
+@fragment fn mark_fs(in: MarkOut) -> @location(0) vec4f {
+    let m = marks[in.id];
+    let pt = in.place.xy / frame.scale;
+    let c = clips[m.clip & 0xFFFFu];
+    var fade = inside(c, pt);
+    let feather = (m.clip >> 16u) & 0x3FFFu;
+    if (feather != 0u) { fade *= clamp(min(pt.y - c.rect.y, c.rect.y + c.rect.w - pt.y) * 64.0 / f32(feather), 0.0, 1.0); }
+    if (fade <= 0.0005) { discard; }
+    let at = vec2i(floor(in.cell));
+    var cover = texel(m, at);
+    let part = fract(m.at);
+    if (any(part > vec2f(0.0))) {
+        let above = mix(texel(m, at - vec2i(0, 1)), texel(m, at - vec2i(1, 1)), part.x);
+        cover = mix(mix(cover, texel(m, at - vec2i(1, 0)), part.x), above, part.y);
+    }
+    if (cover <= 0.002) { discard; }
+    let ground = m.clip >> 30u;
+    let dark = select(smoothstep(0.35, 0.65, in.tone.y), f32(ground - 1u), ground != 0u);
+    return in.ink * mix(weighed(cover, in.tone, 0.94), weighed(cover, in.tone, 0.06), dark) * fade;
+}
+"
+}

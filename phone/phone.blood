@@ -1,0 +1,601 @@
+namespace phone
+
+priv const PIECE: u64 = 8388608
+priv const LANES: u64 = 3
+priv const MARKS: u64 = 16
+priv const MARK: u64 = 65536
+priv const BEAT: u64 = 500
+priv const SILENCE: f64 = 30000.0
+priv const SLOW_READ: f64 = 120000.0
+priv const STALE: f64 = 5000.0
+priv const LONGEST_REST: u64 = 15000
+priv const REREADS: u64 = 3
+priv const ROUNDS: u64 = 5
+priv const WINDOW_MS: f64 = 10000.0
+priv const KEPT: str = "hemaform.phone.1"
+
+priv const ON_PICK: u32 = 1
+priv const ON_BEAT: u32 = 2
+priv const ON_SHOWN: u32 = 3
+priv const ON_LEAVE: u32 = 4
+priv const ON_FILM: u32 = 5
+priv const ON_TOUCH: u32 = 6
+priv const ON_BUTTON: u32 = 7
+priv const ON_ROOM: u32 = 8
+priv const ON_ROOM_TEXT: u32 = 9
+priv const ON_NOTHING: u32 = 10
+priv const TURN: u32 = 256
+
+priv const READ: u32 = 0
+priv const UNREAD: u32 = 1
+priv const ANSWERED: u32 = 2
+priv const UNANSWERED: u32 = 3
+priv const MOVED: u32 = 4
+priv const RESTED: u32 = 5
+
+@derive(Copy, Eq)
+priv enum Stage { Lost, Waiting, Opening, Coming, Checking, Done, Full, Unreadable, Broken, Empty, Removed }
+
+@derive(Copy, Eq)
+priv enum Work { Idle, Marking, Asking, Reading, Sending, Polling, Resting }
+
+@derive(Copy, Eq)
+priv enum Trouble { None, Network, Disk, Code }
+
+@derive(std.Json)
+priv struct Wish { name: str, size: u64, time: u64, marks: str }
+
+@derive(std.Json)
+priv struct Reply { stage: str, id: str = "", name: str = "", missing: Vec<u64> = [], room: u64 = 0 }
+
+@derive(std.Json)
+priv struct Kept { name: str, size: u64, sent: u64 }
+
+@derive(std.Json)
+priv struct Memory { files: Vec<Kept> = [] }
+
+priv struct Row {
+    file: u32,
+    name: str,
+    size: u64,
+    time: u64,
+    stage: Stage,
+    id: str = "",
+    saved: str = "",
+    missing: Vec<u64> = [],
+    sent: u64 = 0,
+    rereads: u64 = 0,
+    rounds: u64 = 0,
+    due: f64 = 0.0,
+    card: u32,
+    label: u32,
+    note: u32,
+    bar: u32,
+    button: u32,
+    shown: str = "",
+}
+
+@derive(Copy)
+priv struct Lane { work: Work = .Idle, turn: u32 = 1, row: u64 = 0, piece: u64 = 0, request: u32 = 0, heard: f64 = 0.0, loaded: u64 = 0 }
+
+@derive(Copy)
+priv struct Sample { at: f64, sent: u64 }
+
+priv struct Phone {
+    rows: Vec<Row> = [],
+    lanes: Vec<Lane>,
+    held: Vec<u8>,
+    samples: Vec<Sample> = [],
+    trouble: Trouble = .None,
+    fails: u64 = 0,
+    room: Option<u64> = .None,
+    film: u32,
+    list: u32,
+    pattern: u32,
+    title: u32,
+    detail: u32,
+    whole: u32,
+    advice: u32,
+    said: str = "",
+    kept: str = "",
+}
+
+priv fn after(promise: u32, token: u32, failed: u32) needs { page.Web } {
+    page.run(promise, "then", "[{\"%\":$token},{\"%\":$failed}]")
+    page.drop(promise)
+}
+
+priv fn hears(on: u32, name: str, token: u32) needs { page.Web } { page.run(on, "addEventListener", "[\"$name\",{\"%\":$token}]") }
+
+priv fn within(on: u32, name: str) -> u32 needs { page.Web } { page.call(on, "querySelector", "[\"$name\"]") }
+
+priv fn write(on: u32, text: str) needs { page.Web } { page.put(on, "textContent", page.quoted(text)) }
+
+priv fn piece_size(size: u64, n: u64) -> u64 { std.num.min(PIECE, size - n * PIECE) }
+
+priv fn token_of(p: Phone, lane: u64, kind: u32) -> u32 { p.lanes[lane].turn * TURN + lane.to_u32() * 16 + kind }
+
+priv fn turned(mut p: Phone, lane: u64, work: Work) needs { page.Web } {
+    page.drop(p.lanes[lane].request)
+    p.lanes[lane] = Lane { work, turn: p.lanes[lane].turn + 1, row: p.lanes[lane].row, piece: p.lanes[lane].piece, heard: page.Web.now() }
+}
+
+priv fn read(mut p: Phone, lane: u64, blob: u32, work: Work) needs { page.Web } {
+    turned(mut p, lane, work)
+    after(page.call(blob, "arrayBuffer", "[]"), token_of(p, lane, READ), token_of(p, lane, UNREAD))
+    page.drop(blob)
+}
+
+priv fn mark(mut p: Phone, lane: u64) needs { page.Web } {
+    let row = p.lanes[lane].row
+    let size = p.rows[row].size
+    let wide = std.num.min(MARK, size)
+    let parts: Vec<u32> = []
+    let list = ""
+    for i in 0..MARKS {
+        let from = (size - wide) * i / (MARKS - 1)
+        let part = page.call(p.rows[row].file, "slice", "[$from,${from + wide}]")
+        list.push(if i == 0 { "" } else { "," })
+        list.push("{\"$$\":$part}")
+        parts.push(part)
+    }
+    let maker = page.get(page.WINDOW, "Blob")
+    let blob = page.call(maker, "new", "[[$list]]")
+    page.drop(maker)
+    for part in parts { page.drop(part) }
+    read(mut p, lane, blob, .Marking)
+}
+
+priv fn send(mut p: Phone, lane: u64, work: Work, verb: str, way: str, sum: str, body: str) needs { page.Web } {
+    turned(mut p, lane, work)
+    let maker = page.get(page.WINDOW, "XMLHttpRequest")
+    let request = page.call(maker, "new", "[]")
+    page.drop(maker)
+    page.run(request, "open", "[\"$verb\",\"$way\"]")
+    page.put(request, "onload", "{\"%\":${token_of(p, lane, ANSWERED)}}")
+    page.put(request, "onerror", "{\"%\":${token_of(p, lane, UNANSWERED)}}")
+    if sum != "" {
+        page.run(request, "setRequestHeader", "[\"X-Sum\",\"$sum\"]")
+        let upload = page.get(request, "upload")
+        page.put(upload, "onprogress", "{\"%\":${token_of(p, lane, MOVED)}}")
+        page.drop(upload)
+    }
+    page.run(request, "send", "[$body]")
+    p.lanes[lane].request = request
+}
+
+priv fn rest(mut p: Phone, lane: u64, trouble: Trouble) needs { page.Web } {
+    give_back(mut p, lane)
+    turned(mut p, lane, .Resting)
+    p.trouble = trouble
+    p.fails += 1
+    let wait = std.num.min(LONGEST_REST, 500u64 << std.num.min(p.fails / LANES, 5)) + lane * 170
+    page.run(page.WINDOW, "setTimeout", "[{\"%\":${token_of(p, lane, RESTED)}},$wait]")
+}
+
+priv fn give_back(mut p: Phone, lane: u64) {
+    let l = p.lanes[lane]
+    match l.work {
+        .Reading | .Sending => {
+            let missing: Vec<u64> = [l.piece, l.piece + 1]
+            missing.append_copy(p.rows[l.row].missing)
+            p.rows[l.row].missing = move missing
+        },
+        .Marking | .Asking => if p.rows[l.row].stage == .Opening { p.rows[l.row].stage = .Waiting },
+        .Idle | .Polling | .Resting => {},
+    }
+}
+
+priv fn cut(mut p: Phone, lane: u64) needs { page.Web } {
+    if p.lanes[lane].request != 0 { page.run(p.lanes[lane].request, "abort", "[]") }
+    give_back(mut p, lane)
+    turned(mut p, lane, .Idle)
+}
+
+priv fn feed(mut p: Phone) needs { page.Web } {
+    for lane in 0..LANES { if p.lanes[lane].work == .Idle { start(mut p, lane) } }
+}
+
+priv fn start(mut p: Phone, lane: u64) needs { page.Web } {
+    let now = page.Web.now()
+    for i in 0..p.rows.len() {
+        let stage = p.rows[i].stage
+        if stage == .Waiting {
+            p.rows[i].stage = .Opening
+            p.lanes[lane].row = i
+            mark(mut p, lane)
+            return
+        }
+        if stage == .Coming && !p.rows[i].missing.is_empty() {
+            let n = p.rows[i].missing[0]
+            p.rows[i].missing[0] = n + 1
+            if n + 1 == p.rows[i].missing[1] { p.rows[i].missing = p.rows[i].missing.slice(2, p.rows[i].missing.len()) }
+            p.lanes[lane].row = i
+            p.lanes[lane].piece = n
+            let from = n * PIECE
+            read(mut p, lane, page.call(p.rows[i].file, "slice", "[$from,${from + piece_size(p.rows[i].size, n)}]"), .Reading)
+            return
+        }
+        if stage == .Checking && now >= p.rows[i].due {
+            p.rows[i].due = now + BEAT.to_f64() * 2.0
+            p.lanes[lane].row = i
+            let way = "state/${p.rows[i].id}"
+            send(mut p, lane, .Polling, "GET", way, "", "")
+            return
+        }
+    }
+}
+
+priv fn has_read(mut p: Phone, lane: u64, given: u32) needs { page.Web } {
+    let l = p.lanes[lane]
+    let size = page.number(given, "byteLength").to_u64()
+    if size > PIECE || l.work == .Reading && size != piece_size(p.rows[l.row].size, l.piece) { unread(mut p, lane); return }
+    let _ = page.Web.bytes(given, mut p.held)
+    p.rows[l.row].rereads = 0
+    if l.work == .Reading {
+        let sum = std.hash.crc32(p.held.view_of()[0..size])
+        let way = "piece/${p.rows[l.row].id}/${l.piece}"
+        send(mut p, lane, .Sending, "PUT", way, "$sum", "{\"$$\":$given}")
+        return
+    }
+    let wide = size / MARKS
+    let marks = ""
+    for i in 0..MARKS { marks.push("${std.hash.crc32(p.held.view_of()[i * wide..(i + 1) * wide])} ") }
+    let wish = Wish { name: p.rows[l.row].name.clone(), size: p.rows[l.row].size, time: p.rows[l.row].time, marks: marks.trim() }
+    send(mut p, lane, .Asking, "POST", "begin", "", page.quoted(std.json.encode(wish)))
+}
+
+priv fn unread(mut p: Phone, lane: u64) needs { page.Web } {
+    let row = p.lanes[lane].row
+    give_back(mut p, lane)
+    turned(mut p, lane, .Resting)
+    p.rows[row].rereads += 1
+    if p.rows[row].rereads >= REREADS { p.rows[row].stage = .Unreadable }
+    page.run(page.WINDOW, "setTimeout", "[{\"%\":${token_of(p, lane, RESTED)}},1000]")
+}
+
+priv fn learn(mut p: Phone, row: u64, r: Reply) needs { page.Web } {
+    if r.stage != "gone" && r.stage != "refused" { p.room = .Some(r.room) }
+    if r.id != "" { p.rows[row].id = r.id.clone() }
+    if r.name != "" { p.rows[row].saved = r.name.clone() }
+    if r.stage == "done" { p.rows[row].stage = .Done; p.rows[row].sent = p.rows[row].size }
+    else if r.stage == "full" { p.rows[row].stage = .Full }
+    else if r.stage == "gone" { p.rows[row].stage = .Waiting }
+    else if r.stage == "refused" { p.rows[row].stage = .Broken }
+    else if r.stage == "checking" {
+        p.rows[row].stage = .Checking
+        p.rows[row].sent = p.rows[row].size
+    } else {
+        if p.rows[row].stage == .Checking { p.rows[row].rounds += 1 }
+        p.rows[row].missing = r.missing.clone()
+        let left: u64 = 0
+        for i in 0..r.missing.len() / 2 { for n in r.missing[i * 2]..r.missing[i * 2 + 1] { left += piece_size(p.rows[row].size, n) } }
+        p.rows[row].sent = p.rows[row].size - left
+        p.rows[row].stage = if p.rows[row].rounds > ROUNDS { .Broken } else { .Coming }
+    }
+}
+
+priv fn answered(mut p: Phone, lane: u64) needs { page.Web } {
+    let l = p.lanes[lane]
+    let status = page.number(l.request, "status").to_u64()
+    if status == 404 { rest(mut p, lane, .Code); return }
+    if status == 507 {
+        give_back(mut p, lane)
+        p.rows[l.row].stage = .Full
+    } else if status == 410 { p.rows[l.row].stage = .Waiting }
+    else if status == 409 { give_back(mut p, lane) }
+    else if status != 200 { rest(mut p, lane, if status == 503 { .Disk } else { .Network }); return }
+    else if l.work == .Sending {
+        p.rows[l.row].sent += piece_size(p.rows[l.row].size, l.piece)
+        let more = !p.rows[l.row].missing.is_empty()
+        for i in 0..LANES { if i != lane && p.lanes[i].row == l.row && (p.lanes[i].work == .Reading || p.lanes[i].work == .Sending) { more = true } }
+        if !more && p.rows[l.row].stage == .Coming { p.rows[l.row].stage = .Checking }
+    } else {
+        let said = page.text(l.request, "responseText")
+        let r = std.json.decode<Reply>(said) catch { std.json.Bad { .. } => { rest(mut p, lane, .Network); return } }
+        learn(mut p, l.row, r)
+    }
+    p.trouble = .None
+    p.fails = 0
+    turned(mut p, lane, .Idle)
+}
+
+priv fn lane_event(mut p: Phone, token: u32, given: u32) needs { page.Web } {
+    let lane = (token % TURN / 16).to_u64()
+    if lane >= LANES || p.lanes[lane].turn != token / TURN { return }
+    match token % 16 {
+        READ => has_read(mut p, lane, given),
+        UNREAD => unread(mut p, lane),
+        ANSWERED => answered(mut p, lane),
+        UNANSWERED => rest(mut p, lane, .Network),
+        MOVED => {
+            p.lanes[lane].heard = page.Web.now()
+            p.lanes[lane].loaded = page.number(given, "loaded").to_u64()
+            return
+        },
+        _ => turned(mut p, lane, .Idle),
+    }
+    feed(mut p)
+}
+
+priv fn card(mut p: Phone, file: u32, name: str, size: u64, time: u64, stage: Stage) needs { page.Web } {
+    let card = page.call(p.pattern, "cloneNode", "[true]")
+    page.run(p.list, "append", "[{\"$$\":$card}]")
+    let button = within(card, "button")
+    page.put(button, "value", "\"${p.rows.len()}\"")
+    p.rows.push(Row { file, name: name.clone(), size, time, stage, card, label: within(card, "b"), note: within(card, "small"), bar: within(card, "i"), button })
+}
+
+priv fn pick(mut p: Phone, input: u32) needs { page.Web } {
+    let files = page.get(input, "files")
+    for i in 0..page.number(files, "length").to_u64() {
+        let file = page.call(files, "item", "[$i]")
+        let name = page.text(file, "name")
+        let size = page.number(file, "size").to_u64()
+        let time = std.f64.max(page.number(file, "lastModified"), 0.0).to_u64()
+        let known = p.rows.find_index { r => r.stage == .Lost && r.size == size }
+        if known is .None { known = p.rows.find_index { r => r.stage != .Removed && r.name == name && r.size == size && r.time == time } }
+        let .Some(k) = known else {
+            card(mut p, file, name, size, time, if size == 0 { .Empty } else { .Waiting })
+            continue
+        }
+        if !stopped(p.rows[k].stage) { page.drop(file); continue }
+        page.drop(p.rows[k].file)
+        p.rows[k].file = file
+        p.rows[k].name = move name
+        p.rows[k].time = time
+        again(mut p, k)
+    }
+    page.drop(files)
+    page.put(input, "value", "\"\"")
+}
+
+priv fn stopped(stage: Stage) -> bool { stage == .Lost || stage == .Full || stage == .Unreadable || stage == .Broken }
+
+priv fn again(mut p: Phone, row: u64) {
+    p.rows[row].stage = .Waiting
+    p.rows[row].rereads = 0
+    p.rows[row].rounds = 0
+}
+
+priv fn active(stage: Stage) -> bool { stage == .Waiting || stage == .Opening || stage == .Coming || stage == .Checking }
+
+priv fn awake(p: Phone) needs { page.Web } {
+    let paused = page.flag(p.film, "paused")
+    let wanted = p.rows.any { r => active(r.stage) }
+    if wanted && paused { after(page.call(p.film, "play", "[]"), ON_NOTHING, ON_NOTHING) }
+    if !wanted && !paused { page.run(p.film, "pause", "[]") }
+}
+
+priv fn wake(mut p: Phone) needs { page.Web } {
+    let now = page.Web.now()
+    p.fails = 0
+    for lane in 0..LANES {
+        let l = p.lanes[lane]
+        if l.work == .Resting || l.request != 0 && now - l.heard > STALE { cut(mut p, lane) }
+    }
+}
+
+priv fn beat(mut p: Phone) needs { page.Web } {
+    let now = page.Web.now()
+    for lane in 0..LANES {
+        let l = p.lanes[lane]
+        if l.request != 0 && now - l.heard > SILENCE {
+            page.run(l.request, "abort", "[]")
+            rest(mut p, lane, .Network)
+        }
+        if (l.work == .Reading || l.work == .Marking) && now - l.heard > SLOW_READ { unread(mut p, lane) }
+    }
+    feed(mut p)
+    awake(p)
+    remember(mut p)
+}
+
+priv fn remember(mut p: Phone) needs { page.Web } {
+    let files: Vec<Kept> = []
+    for r in p.rows { if active(r.stage) || stopped(r.stage) { files.push(Kept { name: r.name.clone(), size: r.size, sent: r.sent }) } }
+    let text = std.json.encode(Memory { files })
+    if text == p.kept { return }
+    let store = page.get(page.WINDOW, "localStorage")
+    page.run(store, "setItem", "[\"$KEPT\",${page.quoted(text)}]")
+    page.drop(store)
+    p.kept = move text
+}
+
+priv fn recall(mut p: Phone) needs { page.Web } {
+    let store = page.get(page.WINDOW, "localStorage")
+    let held = page.call(store, "getItem", "[\"$KEPT\"]")
+    page.drop(store)
+    if held == 0 { return }
+    let memory = std.json.decode<Memory>(page.text(held, "")) ?? Memory {}
+    page.drop(held)
+    for k in memory.files {
+        card(mut p, 0, k.name, k.size, 0, .Lost)
+        p.rows[p.rows.len() - 1].sent = std.num.min(k.sent, k.size)
+    }
+}
+
+priv fn amount(bytes: u64) -> str {
+    if bytes >= 1000000000 { return "${bytes / 1000000000},${bytes / 100000000 % 10} GB" }
+    if bytes >= 1000000 { return "${bytes / 1000000} MB" }
+    "${(bytes + 999) / 1000} KB"
+}
+
+priv fn lasting(seconds: u64) -> str {
+    let minutes = (seconds + 59) / 60
+    if minutes <= 1 { "menos de 1 minuto" } else if minutes < 60 { "unos $minutes minutos" } else { "unas ${minutes / 60} h ${minutes % 60} min" }
+}
+
+priv fn percent(sent: u64, size: u64) -> u64 { if size == 0 { 0 } else { sent * 100 / size } }
+
+priv fn flying(p: Phone, row: u64) -> u64 {
+    let out: u64 = 0
+    for l in p.lanes { if l.work == .Sending && l.row == row { out += std.num.min(l.loaded, piece_size(p.rows[row].size, l.piece)) } }
+    out
+}
+
+priv fn note(r: Row, sent: u64) -> str {
+    let part = "${percent(sent, r.size)} %"
+    match r.stage {
+        .Lost => "Quedó en $part. Vuelve a elegir este archivo y sigue desde ahí.",
+        .Waiting | .Opening => "${amount(r.size)} · en espera",
+        .Coming => "$part · ${amount(sent)} de ${amount(r.size)}",
+        .Checking => "Ya llegó. La PC lo está comprobando…",
+        .Done => if r.saved == r.name || r.saved == "" { "Completo y verificado · ${amount(r.size)}" } else { "Completo y verificado · en la PC se llama ${r.saved}" },
+        .Full => "Falta el ${100 - percent(sent, r.size)} %: no cabe en el disco de la PC. Libera espacio y toca Reintentar.",
+        .Unreadable => "Falta el ${100 - percent(sent, r.size)} %: el teléfono ya no deja leerlo. Vuelve a elegirlo y sigue desde ahí.",
+        .Broken => "No se pudo comprobar la copia. Toca Reintentar.",
+        .Empty => "Está vacío, o todavía no se descargó de la nube al teléfono.",
+        .Removed => "",
+    }
+}
+
+priv fn kind(stage: Stage) -> str {
+    match stage { .Done => "done", .Lost | .Full | .Unreadable | .Broken | .Empty => "stuck", .Removed => "removed", _ => "" }
+}
+
+priv fn draw(mut p: Phone) needs { page.Web } {
+    let size: u64 = 0
+    let sent: u64 = 0
+    let coming: u64 = 0
+    let (count, done, stuck, lost, busy) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    for i in 0..p.rows.len() {
+        let stage = p.rows[i].stage
+        let here = std.num.min(p.rows[i].sent + flying(p, i), p.rows[i].size)
+        let text = note(p.rows[i], here)
+        let look = "${p.rows[i].name}\n$text\n${kind(stage)}"
+        if look != p.rows[i].shown {
+            write(p.rows[i].label, p.rows[i].name)
+            write(p.rows[i].note, text)
+            page.put(p.rows[i].card, "className", page.quoted(kind(stage)))
+            write(p.rows[i].button, if stage == .Lost || stage == .Empty { "Quitar" } else { "Reintentar" })
+            let style = page.get(p.rows[i].bar, "style")
+            page.put(style, "width", "\"${percent(here, p.rows[i].size)}%\"")
+            page.drop(style)
+            p.rows[i].shown = move look
+        }
+        if stage == .Removed || stage == .Empty { continue }
+        count += 1
+        size += p.rows[i].size
+        sent += here
+        if stage == .Done { done += 1 }
+        if stopped(stage) { stuck += 1 }
+        if stage == .Lost { lost += 1 }
+        if active(stage) { busy += 1 }
+        if stage == .Waiting || stage == .Opening { coming += p.rows[i].size }
+    }
+    let now = page.Web.now()
+    if p.samples.is_empty() || now - p.samples[p.samples.len() - 1].at >= BEAT.to_f64() { p.samples.push(Sample { at: now, sent }) }
+    while p.samples.len() > 2 && now - p.samples[0].at > WINDOW_MS { let _ = p.samples.remove(0) ?? break }
+    let first = p.samples[0]
+    let speed = if sent > first.sent && now > first.at { (sent - first.sent).to_f64() / (now - first.at) * 1000.0 } else { 0.0 }
+    let title = if count == 0 { "Elige los videos y las fotos" }
+        else if busy > 0 { "Subiendo: $done de $count listos" }
+        else if stuck > 0 { "Faltan $stuck de $count" }
+        else { "Todo llegó a la PC" }
+    let detail = if p.trouble == .Code { "Esta dirección ya no sirve. Escanea otra vez el código de la PC." }
+        else if p.trouble == .Disk { "La PC no puede escribir en su disco. Se reintenta solo; revisa la PC." }
+        else if p.trouble == .Network { "Sin conexión con la PC. Se reintenta solo y sigue donde iba." }
+        else if count == 0 { if p.room is .Some(room) { if room == 0 { "En el disco de la PC no queda sitio. Libera espacio antes de empezar." } else { "En la PC caben ${amount(room)}." } } else { "Puedes escoger muchos a la vez." } }
+        else if busy == 0 { if lost > 0 && lost == stuck { "La página se cerró antes de terminar. Vuelve a elegir los mismos archivos y siguen donde iban." } else if stuck > 0 { "Mira abajo qué necesita cada uno." } else { "$done archivos completos y verificados, ${amount(size)}. Ya puedes cerrar esta página." } }
+        else if speed > 0.0 { "${amount(sent)} de ${amount(size)} · ${(speed / 1000000.0).round().to_u64()} MB/s · faltan ${lasting(((size - sent).to_f64() / speed).to_u64())}" }
+        else { "${amount(sent)} de ${amount(size)}" }
+    let advice = if busy == 0 { "" }
+        else if p.room is .Some(room) && coming > room { "Lo que falta por empezar pesa ${amount(coming)} y en la PC caben ${amount(room)}: algo quedará sin subir." }
+        else if page.flag(p.film, "paused") { "Deja esta página a la vista. Tu teléfono puede apagar la pantalla: si pasa, enciéndela y sigue sola." }
+        else { "Deja el teléfono enchufado y con esta página a la vista. Si se corta, sigue sola donde iba." }
+    let whole = percent(sent, size)
+    let said = "$title\n$detail\n$advice\n$whole"
+    if said == p.said { return }
+    write(p.title, title)
+    write(p.detail, detail)
+    write(p.advice, advice)
+    let style = page.get(p.whole, "style")
+    page.put(style, "width", "\"$whole%\"")
+    page.drop(style)
+    p.said = move said
+}
+
+priv fn heard(mut p: Phone, token: u32, given: u32) needs { page.Web } {
+    if token >= TURN {
+        lane_event(mut p, token, given)
+        if token % 16 != MOVED { draw(mut p) }
+        return
+    }
+    match token {
+        ON_PICK => {
+            let input = page.get(given, "target")
+            pick(mut p, input)
+            page.drop(input)
+            awake(p)
+            feed(mut p)
+        },
+        ON_BEAT => beat(mut p),
+        ON_SHOWN => {
+            wake(mut p)
+            awake(p)
+            feed(mut p)
+        },
+        ON_LEAVE => if p.rows.any({ r => active(r.stage) }) {
+            page.run(given, "preventDefault", "[]")
+            page.put(given, "returnValue", "true")
+        },
+        ON_FILM => if page.number(p.film, "currentTime") > 6.0 { page.put(p.film, "currentTime", "0.5") },
+        ON_TOUCH => after(page.call(p.film, "play", "[]"), ON_NOTHING, ON_NOTHING),
+        ON_BUTTON => {
+            let row = std.num.parse_u64(page.text(given, "target.value")) ?? p.rows.len()
+            if row < p.rows.len() {
+                if p.rows[row].stage == .Lost || p.rows[row].stage == .Empty { p.rows[row].stage = .Removed }
+                else if stopped(p.rows[row].stage) { again(mut p, row) }
+            }
+            feed(mut p)
+        },
+        ON_ROOM => { if page.number(given, "status") == 200.0 { after(page.call(given, "text", "[]"), ON_ROOM_TEXT, ON_NOTHING) } else { p.trouble = .Code } },
+        ON_ROOM_TEXT => if (try std.json.decode<Reply>(page.text(given, ""))).ok() is .Some(r) { p.room = .Some(r.room) },
+        _ => return,
+    }
+    draw(mut p)
+}
+
+@export("hf_start")
+pub fn hf_start() {
+    provide { page.Web } {
+        let document = page.get(page.WINDOW, "document")
+        let pattern = within(document, "template")
+        let film = within(document, "video")
+        page.put(film, "muted", if page.text(page.WINDOW, "navigator.vendor").contains("Apple") { "false" } else { "true" })
+        let p = Phone {
+            lanes: Vec.filled(LANES, Lane {}), held: Vec.filled(PIECE, 0u8), film, list: within(document, "ul"), pattern: page.get(pattern, "content.firstElementChild"),
+            title: within(document, "h1"), detail: within(document, "#detail"), whole: within(document, "#whole"), advice: within(document, "#advice"),
+        }
+        hears(film, "timeupdate", ON_FILM)
+        hears(p.list, "click", ON_BUTTON)
+        for name in ["#gallery", "#files"] {
+            let input = within(document, name)
+            hears(input, "change", ON_PICK)
+            hears(input, "click", ON_TOUCH)
+            page.drop(input)
+        }
+        hears(document, "visibilitychange", ON_SHOWN)
+        hears(page.WINDOW, "online", ON_SHOWN)
+        hears(page.WINDOW, "beforeunload", ON_LEAVE)
+        page.drop(pattern)
+        page.drop(document)
+        recall(mut p)
+        draw(mut p)
+        page.put(page.WINDOW, "hfPhone", page.quoted("${std.hot.box_new<Phone>(move p)}"))
+        page.run(page.WINDOW, "setInterval", "[{\"%\":$ON_BEAT},$BEAT]")
+        after(page.call(page.WINDOW, "fetch", "[\"room\"]"), ON_ROOM, ON_NOTHING)
+    }
+}
+
+@export("hf_back")
+pub fn hf_back(token: u32, given: u32) -> u32 {
+    provide { page.Web } {
+        let at = std.num.parse_u64(page.text(page.WINDOW, "hfPhone")) ?? 0u64
+        let .Some(p) = std.hot.try_box_take<Phone>(at) else { return 0u32 }
+        heard(mut p, token, given)
+        std.hot.box_put<Phone>(at, move p)
+    }
+    0u32
+}

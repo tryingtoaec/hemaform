@@ -1,0 +1,103 @@
+namespace cli
+
+priv const CONVERTER: str = "dwg2dxf"
+
+pub struct Unread { pub why: str }
+
+priv fn is_dwg(name: str) -> bool { std.text.ascii_lower_str(name).ends_with(".dwg") }
+
+priv fn converter() -> str needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let own = std.path.join(std.path.parent(std.sys.Process.self_path()?)?, CONVERTER)
+        if std.sys.Fs.exists(own)? { own } else { CONVERTER.clone() }
+    } catch { std.sys.IoError { .. } | std.NotFound { .. } => CONVERTER.clone() }
+}
+
+pub fn read_drawing(path: str, scratch: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { Unread } {
+    if !is_dwg(path) { return std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Unread { why: "cannot read $path" } } }
+    let out = std.path.join(scratch, "hema-${std.sys.Process.pid()}-${std.hash.wyhash(std.bytes.of_str(path).view_of(), 0)}.dxf")
+    let cmd = std.sys.command(converter())
+    for a in ["-y", "-o", out.clone(), path.clone()] { std.sys.arg(mut cmd, a) }
+    let ran = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail Unread { why: "a DWG needs the program $CONVERTER, from LibreDWG, beside hema or on the PATH; or save the drawing as DXF" },
+    }
+    defer { std.sys.Fs.remove(out) catch { std.sys.IoError { .. } => {} } }
+    let bytes = std.sys.Fs.read(out) catch { std.sys.IoError { .. } => [] }
+    if bytes.is_empty() {
+        let said = [line.trim() for line in ran.stderr.split("\n") if line.starts_with("ERROR")]
+        fail Unread { why: "$CONVERTER cannot turn $path into a DXF${if said.is_empty() { "" } else { ": ${said[said.len() - 1]}" }}" }
+    }
+    move bytes
+}
+
+pub struct Sibling { pub stamp: str, pub bytes: Vec<u8> = [] }
+
+pub fn sibling(desk: Desk, name: str, since: str) -> Sibling needs { std.sys.Fs, std.sys.Process } fails { Unread } {
+    if !model.beside(name) { fail Unread { why: "$name is not a file beside the building" } }
+    let path = try {
+        let folder = std.path.parent(std.path.resolve(desk.file)?)?
+        let path = std.path.resolve(std.path.join(folder, name))?
+        if std.path.parent(path)? == folder { path } else { "" }
+    } catch { std.sys.IoError { .. } | std.NotFound { .. } => "" }
+    if path == "" { fail Unread { why: "there is no $name beside the building" } }
+    let file = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail Unread { why: "there is no $name beside the building" } }
+    if !(file.kind is .File) { fail Unread { why: "$name is not a file" } }
+    let stamp = "${file.modified.ns}-${file.len}"
+    if stamp == since { Sibling { stamp } } else { Sibling { stamp, bytes: read_drawing(path, desk.scratch)? } }
+}
+
+fn laid(made: model.Made) -> str { std.text.join(["lays ${if t.file == "" { "nothing yet" } else { t.file }} to draw over" for t in made.traces], ", ") }
+
+fn unlaid(d: model.Doc, file: str) -> Vec<(u64, str)> needs { std.sys.Fs } {
+    let out: Vec<(u64, str)> = []
+    let folder = std.path.parent(file) ?? "."
+    for id in d.traced {
+        let .Some(made) = d.made_of(id) else { continue }
+        for t in made.traces {
+            if t.file == "" { continue }
+            let there = model.beside(t.file) && (std.sys.Fs.exists(std.path.join(folder, t.file)) catch { std.sys.IoError { .. } => false })
+            if !there { out.push((id, "there is no ${t.file} beside the building")) }
+        }
+    }
+    move out
+}
+
+priv fn corner(p: model.V2) -> str { "(${thousandths(p.x)}, ${thousandths(p.y)})" }
+
+priv fn thousandths(n: f64) -> str { model.Value.Number(n).written() }
+
+priv fn listed(name: str, d: dxf.Drawing) -> str {
+    let unit = if d.unit == 0.0 { "it does not say its unit, so one unit is taken as 1 mm" } else { "it says one of its units is ${thousandths(d.unit)} mm" }
+    let out = "$name: ${d.entities} things, ${d.strokes.len()} lines, from ${corner(d.low)} to ${corner(d.high)}\n$unit, and everything here is in those millimetres, before any scale\n\nlayers\n"
+    for layer in d.layers { if layer.strokes > 0 { out.push("  ${layer.name}  ${model.hex(layer.color)}  ${layer.strokes} lines${if layer.shown { "" } else { ", turned off" }}\n") } }
+    let parts = d.parts()
+    out.push("\nparts that stand apart, with the lower left corner, the size and the lines of each\n")
+    for i in 0..std.num.min(parts.len(), 40) {
+        let p = parts[i]
+        let size = p.high.less(p.low)
+        out.push("  ${corner(p.low)}  ${thousandths(size.x)} x ${thousandths(size.y)}  ${p.strokes} lines\n")
+    }
+    if parts.len() > 40 { out.push("  and ${parts.len() - 40} smaller ones\n") }
+    if !d.skipped.is_empty() { out.push("\nnot shown: ${skipped(d)}\n") }
+    move out
+}
+
+priv fn skipped(d: dxf.Drawing) -> str { std.text.join(["${s.1} ${s.0}" for s in d.skipped], ", ") }
+
+priv fn whole(move bytes: Vec<u8>) -> dxf.Drawing fails { model.Fault } {
+    let r = dxf.Dxf.new(move bytes)?
+    while !r.read(1 << 30) {}
+    r.drawing()
+}
+
+pub fn drawing(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.len == 0 || args.len > 2 { std.sys.Stdio.eprintln("hema drawing FILE [OUT.dxf]  says what is in a DXF or DWG, or writes it as DXF; - writes it here"); return 2 }
+    let bytes = read_drawing(args[0], std.sys.temp_dir()) catch { Unread { why } => { std.sys.Stdio.eprintln(why); return 1 } }
+    if args.len == 2 {
+        if args[1] == "-" { std.sys.Stdio.write_out(bytes.view_of()) catch { std.sys.IoError { .. } => return 1 }; return 0 }
+        std.sys.Fs.write_atomic(args[1], bytes.view_of()) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot write ${args[1]}"); return 1 } }
+        return 0
+    }
+    let d = whole(move bytes) catch { model.Fault { line, text } => { std.sys.Stdio.eprintln("${args[0]}, line $line: $text"); return 1 } }
+    print(listed(args[0], d))
+}

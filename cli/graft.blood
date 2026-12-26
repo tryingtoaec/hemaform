@@ -1,0 +1,414 @@
+namespace cli
+
+priv const GIVE: f64 = 0.03
+priv const CLOSE_BY: f64 = 0.1
+priv const LANES: u64 = 16
+priv const SPRIGS: u64 = 256
+priv const FLOORS: u64 = 4
+priv const ROUNDS: [(u64, u64); 5] = [(3, 30), (3, 90), (2, 7), (1, 6), (0, 5)]
+priv const FARTHEST_GROUND: f64 = 6.0
+priv const TRIES: u64 = 60
+priv const AGREED: f64 = 2.0
+priv const COARSE: u64 = 12
+priv const FEWEST: u64 = 16
+priv const LIKENESS: f64 = 0.4
+priv const CELLS_ACROSS: u64 = 40
+priv const CELLS_DOWN: u64 = 22
+
+priv struct Lane { job: u64, spots: u64, hits: u64, raw: [u64; 2], steps: Vec<Step>, seek: u64 }
+
+@derive(Copy)
+struct Sprig { point: u64, x: model.V3, normal: model.V3, from: model.V2, to: model.V2, warp: [f64; 4], ray: model.V3, found: model.V2, alike: f64, good: bool }
+
+struct Graft { point: u64, shot: u32, u: f64, v: f64 }
+
+@derive(Copy)
+struct Pull { a: u64, b: u64, by: model.V3, shared: u64 = 0 }
+
+struct Grafter { gpu: Gpu, wide: u64, tall: u64, lanes: Vec<Lane>, seek: Program, shelf: Shelfful }
+
+fn Grafter.open(move gpu: Gpu, wide: u64, tall: u64) -> Grafter needs { Library } {
+    let code = gpu.shader(GRAFTER)
+    let lift = gpu.kernel(code, "lift")
+    let halve = gpu.kernel(code, "halve")
+    let seek = gpu.kernel(code, "seek")
+    let lanes: Vec<Lane> = []
+    for _ in 0..LANES {
+        let job = gpu.buffer(16)
+        let spots = gpu.buffer(SPRIGS * 32)
+        let hits = gpu.buffer(SPRIGS * 16)
+        let raw = [gpu.texture(wide, tall, 1, BYTES), gpu.texture(wide, tall, 1, BYTES)]
+        let floors = [gpu.texture(wide, tall, FLOORS, FLOATS), gpu.texture(wide, tall, FLOORS, FLOATS)]
+        let steps: Vec<Step> = []
+        for side in 0..2u64 {
+            steps.push(Step { kernel: lift, group: gpu.group(lift, [(6, Bind.View(gpu.view(raw[side], BYTES, 0, 1))), (7, Bind.View(gpu.view(floors[side], FLOATS, 0, 1)))]), x: (wide + 7) / 8, y: (tall + 7) / 8 })
+            for l in 1..FLOORS {
+                let (from, to) = (gpu.view(floors[side], FLOATS, l - 1, 1), gpu.view(floors[side], FLOATS, l, 1))
+                steps.push(Step { kernel: halve, group: gpu.group(halve, [(1, Bind.View(from)), (3, Bind.Smooth), (7, Bind.View(to))]), x: ((wide >> l.to_u32()) + 7) / 8, y: ((tall >> l.to_u32()) + 7) / 8 })
+            }
+        }
+        let (left, right) = (gpu.view(floors[0], FLOATS, 0, FLOORS), gpu.view(floors[1], FLOATS, 0, FLOORS))
+        let group = gpu.group(seek, [(0, Bind.Buffer(job)), (1, Bind.View(left)), (2, Bind.View(right)), (3, Bind.Smooth), (4, Bind.Buffer(spots)), (5, Bind.Buffer(hits))])
+        lanes.push(Lane { job, spots, hits, raw, steps: move steps, seek: group })
+    }
+    let shelf = gpu.shelf(LANES * SPRIGS * 16)
+    Grafter { gpu: move gpu, wide, tall, lanes: move lanes, seek, shelf: move shelf }
+}
+
+priv fn Grafter.round(mut g: Grafter, spots: Vec<Vec<Sprig>>, idle: Vec<bool>, level: u64, reach: u64, fresh: bool, scale: f64, mut words: Vec<u32>) needs { Library } {
+    let batch = g.gpu.batch()
+    for i in 0..spots.len() {
+        g.gpu.write(g.lanes[i].job, [spots[i].len().to_u32(), level.to_u32(), reach.to_u32(), 0])
+        if idle[i] || spots[i].is_empty() { continue }
+        let out: Vec<u32> = Vec.with_capacity(spots[i].len() * 8)
+        for s in spots[i] {
+            for x in [s.from.x * scale, s.from.y * scale, s.to.x * scale, s.to.y * scale, s.warp[0], s.warp[1], s.warp[2], s.warp[3]] { out.push(std.f32.to_bits(x.to_f32())) }
+        }
+        g.gpu.write(g.lanes[i].spots, out.view_of())
+        if fresh { for s in g.lanes[i].steps { g.gpu.run(mut batch, s.kernel, s.group, s.x, s.y) } }
+        g.gpu.run(mut batch, g.seek, g.lanes[i].seek, spots[i].len(), 1)
+    }
+    for i in 0..spots.len() { g.gpu.gather(mut batch, g.lanes[i].hits, g.shelf, i * SPRIGS * 16, SPRIGS * 16) }
+    let index = g.gpu.send(move batch)
+    g.gpu.expect(mut g.shelf, index)
+    g.gpu.fetch(g.shelf, mut words)
+}
+
+fn Weave.eased(mut w: Weave, pulls: Vec<Pull>) {
+    let n = w.shots.len()
+    let near: Vec<Vec<u64>> = [[] for _ in 0..n]
+    for k in 1..n {
+        near[k].push(k - 1)
+        near[k - 1].push(k)
+    }
+    for p in pulls {
+        if near[p.a].contains(p.b) { continue }
+        near[p.a].push(p.b)
+        near[p.b].push(p.a)
+    }
+    let net = Net { system: model.Sparse.new(move near), right: Vec.filled(n * 6, 0.0f64) }
+    let x: Vec<f64> = Vec.filled(n * 6, 0.0f64)
+    let wide = FARTHEST_GROUND
+    for _ in 0..12u64 {
+        net.system.clear()
+        for k in 0..net.right.len() { net.right[k] = 0.0 }
+        for k in 0..n {
+            let block = [0.0f64; 36]
+            for c in 0..6u64 { block[c * 7] = if k == 0 || c > 2 { 1000000.0 } else { 0.0001 } }
+            net.system.add(k, k, block)
+            if k > 0 { net.bound(k - 1, k, v3(0.0, 0.0, 0.0), 1.0 / (GIVE * GIVE)) }
+        }
+        for p in pulls {
+            let left = p.by.along(six_at(x, p.b * 6), -1.0).along(six_at(x, p.a * 6), 1.0)
+            let doubt = 1.0 + left.dot(left) / (wide * wide)
+            net.bound(p.a, p.b, p.by, 1.0 / (CLOSE_BY * CLOSE_BY * doubt * doubt))
+        }
+        net.system.factor()
+        x = net.system.solve(net.right)
+        wide = std.f64.max(0.5 * wide, CLOSE_BY)
+    }
+    for k in 0..n { w.shots[k].centre = w.shots[k].centre.along(six_at(x, k * 6), 1.0) }
+}
+
+priv fn Net.bound(mut s: Net, a: u64, b: u64, by: model.V3, weight: f64) {
+    let own = [0.0f64; 36]
+    let cross = [0.0f64; 36]
+    for c in 0..3u64 {
+        own[c * 7] = weight
+        cross[c * 7] = -weight
+    }
+    s.system.add(a, a, own)
+    s.system.add(b, b, own)
+    s.system.add(b, a, cross)
+    let v = [by.x, by.y, by.z]
+    for c in 0..3u64 {
+        s.right[b * 6 + c] += weight * v[c]
+        s.right[a * 6 + c] -= weight * v[c]
+    }
+}
+
+fn Weave.lands(w: Weave, k: u64, s: Body, x: model.V3) -> Option<model.V2> {
+    let late: f64 = 0.0
+    let out = model.V2 { x: 0.0, y: 0.0 }
+    for _ in 0..3u64 {
+        let p = rotate(s.turn, x.along(s.centre, -1.0).along(w.flows[k], -late))
+        if p.z < 0.2 { return .None }
+        let q = rotate(spin_of(w.rates[k].times(-late)), p)
+        let (a, b) = (q.x / q.z, q.y / q.z)
+        let r2 = a * a + b * b
+        if r2 > 1.0 { return .None }
+        let bend = w.glass.f * (1.0 + r2 * (w.glass.k1 + r2 * w.glass.k2))
+        out = model.V2 { x: a * bend + w.glass.x, y: b * bend + w.glass.y }
+        late = (out.y / w.tall - 0.5) * w.readout * (1.0 + w.glass.slow)
+    }
+    .Some(out)
+}
+
+priv fn Weave.ray_at(w: Weave, k: u64, p: model.V2) -> model.V3 {
+    let (x, y) = w.glass.straight(p.x, p.y)
+    let b = unrolled(Beam { shot: 0, u: x, v: y, late: 0.0 }, w.rates[k], (p.y / w.tall - 0.5) * w.readout * (1.0 + w.glass.slow))
+    v3(b.u, b.v, 1.0)
+}
+
+priv fn Weave.warped(w: Weave, a: Body, b: Body, s: Sprig, pa: model.V3) -> Option<[f64; 4]> {
+    let facing = s.normal.dot(b.centre.along(s.x, -1.0))
+    if facing.abs() < 0.001 { return .None }
+    let step = 24.0 / w.glass.f
+    let p = rotate(b.turn, s.x.along(b.centre, -1.0))
+    let (u, v) = (p.x / p.z, p.y / p.z)
+    let out = [0.0f64; 4]
+    for k in 0..2u64 {
+        let d = unrotate(b.turn, v3(if k == 0 { u + step } else { u }, if k == 1 { v + step } else { v }, 1.0))
+        let far = s.x.along(b.centre, -1.0).dot(s.normal) / d.dot(s.normal)
+        if !(far > 0.1) { return .None }
+        let q = rotate(a.turn, b.centre.along(d, far).along(a.centre, -1.0))
+        if q.z < 0.1 { return .None }
+        out[k * 2] = (q.x / q.z - pa.x / pa.z) / step
+        out[k * 2 + 1] = (q.y / q.z - pa.y / pa.z) / step
+    }
+    let grown = (out[0] * out[3] - out[1] * out[2]).abs()
+    if grown < 0.2 || grown > 5.0 { return .None }
+    .Some(out)
+}
+
+priv fn leaned(a: Body, x: model.V3, near: Vec<model.V3>) -> model.V3 {
+    let n = near.len().to_f64()
+    let middle = v3(0.0, 0.0, 0.0)
+    for p in near { middle = middle.along(p, 1.0 / n) }
+    let sum = [0.0f64; 9]
+    for p in near {
+        let d = p.along(middle, -1.0)
+        let v = [d.x, d.y, d.z]
+        for r in 0..3u64 { for c in 0..3u64 { sum[r * 3 + c] += v[r] * v[c] } }
+    }
+    let (flat, sizes) = flattest(sum)
+    let view = x.along(a.centre, -1.0)
+    let out = if sizes[0] < 0.05 * sizes[1] { flat } else { v3(0.0, 0.0, 1.0) }
+    if (out.dot(view) / view.size()).abs() < 0.12 { view.unit() } else { out }
+}
+
+fn Weave.grafted(w: Weave, grafts: Vec<Graft>) -> Picked {
+    let slot: Vec<u64> = Vec.filled(w.points.len(), 0u64)
+    let out = Picked {}
+    for g in grafts {
+        if slot[g.point] == 0 {
+            let own = [Mark3 { shot: w.beams[i].shot, u: w.pixels[i].0.to_f32(), v: w.pixels[i].1.to_f32() } for i in w.starts[g.point]..w.starts[g.point + 1] if w.kept[i]]
+            out.ids.push(g.point)
+            out.tracks.push(spaced(own, VIEWS, g.point))
+            slot[g.point] = out.ids.len()
+        }
+        if out.tracks[slot[g.point] - 1].any({ m => m.shot == g.shot }) { continue }
+        out.tracks[slot[g.point] - 1].push(Mark3 { shot: g.shot, u: g.u.to_f32(), v: g.v.to_f32() })
+    }
+    out
+}
+
+struct Garden { seen: Vec<Vec<(u64, model.V2)>> }
+
+fn Weave.garden(w: Weave) -> Garden {
+    let g = Garden { seen: [[] for _ in 0..w.shots.len()] }
+    for j in 0..w.points.len() {
+        for i in w.starts[j]..w.starts[j + 1] { if w.kept[i] { g.seen[w.beams[i].shot.to_u64()].push((j, model.V2 { x: w.pixels[i].0, y: w.pixels[i].1 })) } }
+    }
+    g
+}
+
+priv fn Weave.sprigs(w: Weave, g: Garden, k: Kin) -> Vec<Sprig> {
+    let (a, b) = (w.shots[k.a], w.shots[k.b])
+    let (wide, tall) = (2.0 * w.glass.x, w.tall)
+    let cells: Vec<bool> = Vec.filled(CELLS_ACROSS * CELLS_DOWN, false)
+    let out: Vec<Sprig> = []
+    let near: Vec<model.V3> = []
+    let mine = g.seen[k.a]
+    let step = 7919 % std.num.max(mine.len(), 1)
+    let at: u64 = 0
+    for turn in 0..mine.len() {
+        if out.len() == SPRIGS { break }
+        at = (at + if step == 0 { 1 } else { step }) % mine.len()
+        let _ = turn
+        let (j, from) = mine[at]
+        let x = w.points[j]
+        let (p, q) = (a.centre.along(x, -1.0), b.centre.along(x, -1.0))
+        if p.dot(q) < 0.82 * p.size() * q.size() { continue }
+        let .Some(to) = w.lands(k.b, b, x) else { continue }
+        if to.x < 0.03 * wide || to.y < 0.03 * tall || to.x > 0.97 * wide || to.y > 0.97 * tall { continue }
+        let cell = (to.y / tall * CELLS_DOWN.to_f64()).to_u64() * CELLS_ACROSS + (to.x / wide * CELLS_ACROSS.to_f64()).to_u64()
+        if cells[cell] { continue }
+        near.clear()
+        for (i, o) in mine { if (o.x - from.x).abs() < 0.05 * wide && (o.y - from.y).abs() < 0.05 * wide && w.points[i].along(x, -1.0).size() < 0.25 * p.size() { near.push(w.points[i]) } }
+        let s = Sprig { point: j, x, normal: if near.len() > 5 { leaned(a, x, near) } else { v3(0.0, 0.0, 1.0) }, from, to, warp: [1.0, 0.0, 0.0, 1.0], ray: v3(0.0, 0.0, 1.0), found: to, alike: 0.0, good: false }
+        if near.len() < 6 && (p.unit().z).abs() < 0.12 { s.normal = p.unit() }
+        let .Some(warp) = w.warped(a, b, s, rotate(a.turn, x.along(a.centre, -1.0))) else { continue }
+        s.warp = warp
+        cells[cell] = true
+        out.push(s)
+    }
+    out
+}
+
+priv fn fitted_pose(start: Body, spots: Vec<Sprig>, who: Vec<u64>, turns: u64, grain: f64, robust: bool) -> Body {
+    let s = start
+    for _ in 0..turns {
+        let a: Vec<f64> = Vec.filled(36, 0.0f64)
+        let b: Vec<f64> = Vec.filled(6, 0.0f64)
+        for i in who {
+            let p = rotate(s.turn, spots[i].x.along(s.centre, -1.0))
+            if p.z < 0.1 { continue }
+            let (u, v) = (p.x / p.z, p.y / p.z)
+            let e = [(u - spots[i].ray.x) * grain, (v - spots[i].ray.y) * grain]
+            let k = grain / p.z
+            let by = [v3(k, 0.0, -u * k), v3(0.0, k, -v * k)]
+            let e2 = e[0] * e[0] + e[1] * e[1]
+            let weight = if robust { 1.0 / ((1.0 + e2) * (1.0 + e2)) } else { 1.0 }
+            for r in 0..2u64 {
+                let turned = p.cross(by[r])
+                let j = [turned.x, turned.y, turned.z, by[r].x, by[r].y, by[r].z]
+                for m in 0..6u64 {
+                    b[m] -= weight * j[m] * e[r]
+                    for n in 0..6u64 { a[m * 6 + n] += weight * j[m] * j[n] }
+                }
+            }
+        }
+        for m in 0..6u64 { a[m * 7] += 0.0001 * a[m * 7] + 0.000000001 + if m < 3 { grain * grain * 0.0000001 } else { 0.0 } }
+        if !solved_dense(mut a, mut b) { return s }
+        let turn = squared_up(product(spin_of(v3(b[0], b[1], b[2])), s.turn))
+        let centre = rotate(s.turn, s.centre)
+        let shift = v3(b[3], b[4], b[5])
+        let moved = unrotate(turn, rotate(spin_of(v3(b[0], b[1], b[2])), centre).along(shift, -1.0))
+        s.turn = turn
+        s.centre = moved
+    }
+    s
+}
+
+priv fn strayed(s: Body, spot: Sprig, grain: f64) -> f64 {
+    let p = rotate(s.turn, spot.x.along(s.centre, -1.0))
+    if p.z < 0.1 { return 1.0e9 }
+    let (e, f) = ((p.x / p.z - spot.ray.x) * grain, (p.y / p.z - spot.ray.y) * grain)
+    e * e + f * f
+}
+
+priv fn voted(start: Body, spots: Vec<Sprig>, grain: f64) -> Body {
+    let live = [i for i in 0..spots.len() if spots[i].alike > LIKENESS]
+    if live.len() < 6 { return start }
+    let best = start
+    let most: f64 = -1.0
+    let state: u64 = 88172645463325252
+    let who: Vec<u64> = [0, 0, 0]
+    for _ in 0..TRIES {
+        for k in 0..3u64 {
+            state = state ^ state << 13
+            state = state ^ state >> 7
+            state = state ^ state << 17
+            who[k] = live[state % live.len()]
+        }
+        if who[0] == who[1] || who[1] == who[2] || who[0] == who[2] { continue }
+        let s = fitted_pose(start, spots, who, 4, grain, false)
+        if s.centre.along(start.centre, -1.0).size() > FARTHEST_GROUND { continue }
+        let sum: f64 = 0.0
+        for i in live { sum += 1.0 / (1.0 + strayed(s, spots[i], grain)) }
+        if sum > most {
+            most = sum
+            best = s
+        }
+    }
+    best
+}
+
+fn Grafter.graft(mut g: Grafter, w: Weave, kin: Vec<Kin>, pictures: Vec<Vec<u8>>, picture_of: Vec<u64>) -> (Vec<Graft>, Vec<Pull>) needs { Library } {
+    let out: Vec<Graft> = []
+    let pulls: Vec<Pull> = []
+    let garden = w.garden()
+    let scale = g.wide.to_f64() / (2.0 * w.glass.x)
+    let words: Vec<u32> = Vec.filled(LANES * SPRIGS * 4, 0u32)
+    let first: u64 = 0
+    while first < kin.len() {
+        let some = std.num.min(LANES, kin.len() - first)
+        let spots = [w.sprigs(garden, kin[first + i]) for i in 0..some]
+        let poses = [w.shots[kin[first + i].b] for i in 0..some]
+        let sure: Vec<bool> = Vec.filled(some, false)
+        for i in 0..some {
+            g.gpu.paint(g.lanes[i].raw[0], g.wide, g.tall, pictures[picture_of[kin[first + i].a]].view_of())
+            g.gpu.paint(g.lanes[i].raw[1], g.wide, g.tall, pictures[picture_of[kin[first + i].b]].view_of())
+        }
+        for r in 0..ROUNDS.len {
+            let (level, reach) = ROUNDS[r]
+            let idle = [if r == 0 { false } else if r == 1 { sure[i] } else { !sure[i] } for i in 0..some]
+            g.round(spots, idle, level, reach, r == 0, scale, mut words)
+            let unit = (1u64 << level.to_u32()).to_f64()
+            for i in 0..some {
+                if idle[i] { continue }
+                let b = kin[first + i].b
+                for k in 0..spots[i].len() {
+                    let at = (i * SPRIGS + k) * 4
+                    let s = spots[i][k]
+                    s.found = model.V2 { x: std.f32.from_bits(words[at]).to_f64() / scale, y: std.f32.from_bits(words[at + 1]).to_f64() / scale }
+                    s.alike = std.f32.from_bits(words[at + 2]).to_f64()
+                    if s.alike > LIKENESS { s.ray = w.ray_at(b, s.found) }
+                    spots[i][k] = s
+                }
+                let live = [k for k in 0..spots[i].len() if spots[i][k].alike > LIKENESS]
+                let grain = w.glass.f * scale / (AGREED * unit)
+                if r < 2 { poses[i] = voted(w.shots[b], spots[i], grain) }
+                poses[i] = fitted_pose(poses[i], spots[i], live, 8, grain, true)
+                for k in 0..spots[i].len() {
+                    let s = spots[i][k]
+                    s.good = s.alike > LIKENESS && strayed(poses[i], s, grain) < 1.0
+                    if w.lands(b, poses[i], s.x) is .Some(to) { s.to = to }
+                    spots[i][k] = s
+                }
+                if r > 1 { continue }
+                let held: u64 = 0
+                for s in spots[i] { if s.good { held += 1 } }
+                sure[i] = held >= COARSE && held * 6 > spots[i].len()
+                if sure[i] { continue }
+                for k in 0..spots[i].len() {
+                    let s = spots[i][k]
+                    if w.lands(b, w.shots[b], s.x) is .Some(to) { s.to = to }
+                    spots[i][k] = s
+                }
+            }
+        }
+        for i in 0..some {
+            let count: u64 = 0
+            for s in spots[i] { if s.good { count += 1 } }
+            if !sure[i] || count < FEWEST { continue }
+            pulls.push(Pull { a: kin[first + i].a, b: kin[first + i].b, by: poses[i].centre.along(w.shots[kin[first + i].b].centre, -1.0), shared: count })
+            for s in spots[i] { if s.good { out.push(Graft { point: s.point, shot: kin[first + i].b.to_u32(), u: s.found.x, v: s.found.y }) } }
+        }
+        first += some
+    }
+    (move out, move pulls)
+}
+
+fn Grafter.close(move g: Grafter) needs { Library } { Gpu.close(move g.gpu) }
+
+fn small_pictures(folder: str, chosen: [Chosen], kin: Vec<Kin>, wide: u64, tall: u64) -> (Vec<Vec<u8>>, Vec<u64>) needs { std.sys.Fs, std.sys.Process } fails { Unplaced, std.sys.IoError } {
+    let wanted: Vec<bool> = Vec.filled(chosen.len, false)
+    for k in kin {
+        wanted[k.a] = true
+        wanted[k.b] = true
+    }
+    let list = std.bytes.Bytes.new()
+    let place: Vec<u64> = Vec.filled(chosen.len, 0u64)
+    let count: u64 = 0
+    for k in 0..chosen.len {
+        if !wanted[k] { continue }
+        place[k] = count
+        count += 1
+        list.push_str("file 'file:${std.path.join(folder, "small/${chosen[k].name}").replace("'", "'\\''")}'\n")
+    }
+    let file = std.path.join(folder, "small.frames")
+    std.sys.Fs.write_atomic(file, list.view_of())?
+    defer { std.sys.Fs.remove(file) catch { std.sys.IoError { .. } => {} } }
+    let decoder = std.sys.spawn_stdout_raw(raw(["ffmpeg", "-v", "error", "-nostdin", "-noautorotate", "-f", "concat", "-safe", "0", "-i", file.clone(), "-f", "rawvideo", "-pix_fmt", "gray", "-fps_mode", "passthrough", "-"]), streaming())?
+    defer std.sys.ReadPipeChild.abort(move decoder)
+    let rest = std.bytes.Bytes.new()
+    let out: Vec<Vec<u8>> = []
+    for _ in 0..count {
+        let frame = std.bytes.Bytes.with_capacity(wide * tall + 131072)
+        if !read_frame(mut decoder, mut rest, mut frame, wide * tall)? { fail Unplaced { why: "ffmpeg cannot read the frames in $folder/small" } }
+        out.push(std.bytes.Bytes.into_vec(move frame))
+    }
+    (move out, move place)
+}

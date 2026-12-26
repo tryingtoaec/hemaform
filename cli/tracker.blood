@@ -1,0 +1,164 @@
+namespace cli
+
+priv const CELL: u64 = 24
+priv const TRACK_BYTES: u64 = 64
+priv const PATCH_BYTES: u64 = 1764
+priv const LAG: u64 = 3
+priv const NEAR_LEVEL: f32 = 2.0
+priv const FINEST: u64 = 1920
+
+priv struct Step { kernel: Program, group: u64, x: u64, y: u64 }
+
+struct Tracker {
+    gpu: Gpu,
+    wide: u64,
+    tall: u64,
+    shrink: u64,
+    slots: u64,
+    luma: u64,
+    report: u64,
+    turn: u64,
+    sides: Vec<Vec<Step>>,
+    shelves: Vec<Shelfful>,
+    fed: u64 = 0,
+    read: u64 = 0,
+}
+
+@derive(Copy)
+struct Mark { id: u32, x: f64, y: f64, alike: f64, coast: u32 }
+
+struct Sight { sharp: f64 = 0.0, clear: bool = false, words: Vec<u32> }
+
+fn Tracker.open(move gpu: Gpu, wide: u64, tall: u64, slots: u64) -> Tracker needs { Library } {
+    let shrink = std.num.max(1u64, (wide + FINEST / 2) / FINEST)
+    let across = wide / shrink
+    let down = tall / shrink
+    let levels: u64 = 1
+    while levels < 5 && std.num.min(across, down) >> levels.to_u32() >= 24 { levels += 1 }
+    let (columns, rows) = (across / CELL, down / CELL)
+
+    let look = gpu.buffer(32)
+    gpu.write(look, [
+        std.f32.to_bits(across.to_f32()), std.f32.to_bits(down.to_f32()), columns.to_u32(), rows.to_u32(),
+        slots.to_u32(), shrink.to_u32(), levels.to_u32(), 0,
+    ])
+    let turn = gpu.buffer(48)
+    let tracks = gpu.buffer(slots * TRACK_BYTES)
+    let patches = gpu.buffer(slots * PATCH_BYTES)
+    let light = gpu.buffer(36)
+    let cells = gpu.buffer(columns * rows * 4)
+    let births = gpu.buffer(columns * rows * 16)
+    let report = gpu.buffer((slots + 1) * 16)
+    let luma = gpu.texture(wide, tall, 1, BYTES)
+    let source = gpu.view(luma, BYTES, 0, 1)
+    let layers = [gpu.texture(across, down, levels, FLOATS), gpu.texture(across, down, levels, FLOATS)]
+    let kept = gpu.texture(across, down, levels, FLOATS)
+    let anchor = Bind.View(gpu.view(kept, FLOATS, 0, levels))
+    let whole = [gpu.view(layers[0], FLOATS, 0, levels), gpu.view(layers[1], FLOATS, 0, levels)]
+
+    let code = gpu.shader(TRACKER)
+    let shrinks = gpu.kernel(code, "shrink")
+    let halves = gpu.kernel(code, "halve")
+    let gauge = gpu.kernel(code, "gauge")
+    let follow = gpu.kernel(code, "follow")
+    let empty = gpu.kernel(code, "empty")
+    let claim = gpu.kernel(code, "claim")
+    let thin = gpu.kernel(code, "thin")
+    let seek = gpu.kernel(code, "seek")
+    let birth = gpu.kernel(code, "give_birth")
+    let imprint = gpu.kernel(code, "imprint")
+    let keep = gpu.kernel(code, "keep")
+    let tell = gpu.kernel(code, "tell")
+
+    let sides: Vec<Vec<Step>> = []
+    for i in 0..2u64 {
+        let now = Bind.View(whole[i])
+        let before = Bind.View(whole[1 - i])
+        let side: Vec<Step> = []
+        side.push(Step { kernel: shrinks, group: gpu.group(shrinks, [(0, Bind.Buffer(look)), (1, Bind.View(source)), (7, Bind.Buffer(light)), (10, Bind.View(gpu.view(layers[i], FLOATS, 0, 1)))]), x: (across + 7) / 8, y: (down + 7) / 8 })
+        side.push(Step { kernel: gauge, group: gpu.group(gauge, [(0, Bind.Buffer(look)), (7, Bind.Buffer(light))]), x: 1, y: 1 })
+        for l in 1..levels {
+            let from = gpu.view(layers[i], FLOATS, l - 1, 1)
+            let to = gpu.view(layers[i], FLOATS, l, 1)
+            side.push(Step { kernel: halves, group: gpu.group(halves, [(2, Bind.View(from)), (4, Bind.Smooth), (10, Bind.View(to))]), x: ((across >> l.to_u32()) + 7) / 8, y: ((down >> l.to_u32()) + 7) / 8 })
+        }
+        side.push(Step { kernel: follow, group: gpu.group(follow, [(0, Bind.Buffer(look)), (2, now), (3, before), (4, Bind.Smooth), (5, Bind.Buffer(tracks)), (6, Bind.Buffer(patches)), (7, Bind.Buffer(light)), (12, anchor), (13, Bind.Buffer(turn))]), x: slots, y: 1 })
+        side.push(Step { kernel: empty, group: gpu.group(empty, [(0, Bind.Buffer(look)), (8, Bind.Buffer(cells))]), x: (columns * rows + 63) / 64, y: 1 })
+        side.push(Step { kernel: claim, group: gpu.group(claim, [(0, Bind.Buffer(look)), (5, Bind.Buffer(tracks)), (8, Bind.Buffer(cells))]), x: (slots + 63) / 64, y: 1 })
+        side.push(Step { kernel: thin, group: gpu.group(thin, [(0, Bind.Buffer(look)), (5, Bind.Buffer(tracks)), (8, Bind.Buffer(cells))]), x: (slots + 63) / 64, y: 1 })
+        side.push(Step { kernel: seek, group: gpu.group(seek, [(0, Bind.Buffer(look)), (2, now), (5, Bind.Buffer(tracks)), (7, Bind.Buffer(light)), (8, Bind.Buffer(cells)), (9, Bind.Buffer(births))]), x: columns, y: rows })
+        side.push(Step { kernel: birth, group: gpu.group(birth, [(0, Bind.Buffer(look)), (5, Bind.Buffer(tracks)), (7, Bind.Buffer(light)), (9, Bind.Buffer(births))]), x: 1, y: 1 })
+        side.push(Step { kernel: imprint, group: gpu.group(imprint, [(0, Bind.Buffer(look)), (2, now), (3, before), (4, Bind.Smooth), (5, Bind.Buffer(tracks)), (6, Bind.Buffer(patches)), (7, Bind.Buffer(light)), (12, anchor)]), x: (slots + 15) / 16, y: 1 })
+        for l in 0..levels {
+            let from = gpu.view(layers[i], FLOATS, l, 1)
+            let to = gpu.view(kept, FLOATS, l, 1)
+            side.push(Step { kernel: keep, group: gpu.group(keep, [(2, Bind.View(from)), (7, Bind.Buffer(light)), (10, Bind.View(to))]), x: ((across >> l.to_u32()) + 7) / 8, y: ((down >> l.to_u32()) + 7) / 8 })
+        }
+        side.push(Step { kernel: tell, group: gpu.group(tell, [(0, Bind.Buffer(look)), (5, Bind.Buffer(tracks)), (7, Bind.Buffer(light)), (11, Bind.Buffer(report))]), x: (slots + 63) / 64, y: 1 })
+        sides.push(move side)
+    }
+    let shelves: Vec<Shelfful> = []
+    for _ in 0..LAG { shelves.push(gpu.shelf((slots + 1) * 16)) }
+    Tracker { gpu: move gpu, wide, tall, shrink, slots, luma, report, turn, sides: move sides, shelves: move shelves }
+}
+
+@derive(Copy)
+struct Spin { turn: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], focal: f64 = 1.0, x: f64 = 0.0, y: f64 = 0.0, known: bool = false }
+
+priv fn Spin.words(s: Spin, shrink: u64) -> [u32; 12] {
+    let k = 1.0 / shrink.to_f64()
+    let (f, x, y) = (s.focal * k, s.x * k, s.y * k)
+    let r = s.turn
+    let out = [0u32; 12]
+    for i in 0..3u64 {
+        let own = [r[i * 3], r[i * 3 + 1], r[i * 3 + 2]]
+        let far = [r[6], r[7], r[8]]
+        for c in 0..3u64 { own[c] = if i == 0 { f * own[c] + x * far[c] } else if i == 1 { f * own[c] + y * far[c] } else { far[c] } }
+        let row = [own[0] / f, own[1] / f, own[2] - (own[0] * x + own[1] * y) / f]
+        for c in 0..3u64 { out[i * 4 + c] = std.f32.to_bits(row[c].to_f32()) }
+    }
+    out[11] = std.f32.to_bits(if s.known { NEAR_LEVEL } else { 9.0 })
+    out
+}
+
+fn Tracker.waiting(t: Tracker) -> u64 { t.fed - t.read }
+
+fn Tracker.full(t: Tracker) -> bool { t.waiting() == LAG }
+
+fn Tracker.feed(mut t: Tracker, luma: [u8], turn: Spin) needs { Library } {
+    assert !t.full()
+    t.gpu.write(t.turn, turn.words(t.shrink))
+    t.gpu.paint(t.luma, t.wide, t.tall, luma)
+    let batch = t.gpu.batch()
+    for s in t.sides[t.fed % 2] { t.gpu.run(mut batch, s.kernel, s.group, s.x, s.y) }
+    let shelf = t.fed % LAG
+    t.gpu.gather(mut batch, t.report, t.shelves[shelf], 0, t.shelves[shelf].size)
+    let index = t.gpu.send(move batch)
+    t.gpu.expect(mut t.shelves[shelf], index)
+    t.fed += 1
+}
+
+fn Tracker.sight(t: Tracker) -> Sight { Sight { words: Vec.filled((t.slots + 1) * 4, 0u32) } }
+
+fn Tracker.take(mut t: Tracker, mut into: Sight) needs { Library } {
+    assert t.waiting() > 0
+    t.gpu.fetch(t.shelves[t.read % LAG], mut into.words)
+    into.sharp = std.f32.from_bits(into.words[0]).to_f64()
+    into.clear = into.words[1] == 1
+    t.read += 1
+}
+
+fn Tracker.mark(t: Tracker, sight: Sight, slot: u64) -> Mark {
+    let at = (slot + 1) * 4
+    let k = t.shrink.to_f64()
+    let last = sight.words[at + 3]
+    Mark {
+        id: sight.words[at],
+        x: std.f32.from_bits(sight.words[at + 1]).to_f64() * k,
+        y: std.f32.from_bits(sight.words[at + 2]).to_f64() * k,
+        alike: (last & 0xFFFF).to_f64() / 1000.0,
+        coast: last >> 16,
+    }
+}
+
+fn Tracker.close(move t: Tracker) needs { Library } { Gpu.close(move t.gpu) }

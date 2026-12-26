@@ -1,0 +1,186 @@
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -1195,6 +1195,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
+         if (xcb_connection_has_error(s->xcb)) shell_die(s);
+     }
+ 
++    if (s->kind == UI_SURFACE_WAYLAND && s->frame_cb && !s->frame_skipped) (void)wayland_frame_ready(s);
+     uint64_t now = mono_ns();
+     pthread_mutex_lock(&s->mu);
+     bool is_dead = atomic_load_explicit(&s->dead, memory_order_acquire);
+@@ -1794,6 +1795,13 @@ uint64_t blood_linux_post_next(uint64_t host, UiLinuxPostPass fn, void *ctx) {
+     return s && s->gpu && ui_gpu_post_next(s->gpu, fn, ctx);
+ }
+ 
++uint64_t blood_linux_under_next(uint64_t host, UiLinuxUnderPass fn, void *ctx) {
++    BORROW_SHELL(s, host);
++    if (!s || !s->gpu) return 0u;
++    ui_gpu_under_next(s->gpu, fn, ctx);
++    return 1u;
++}
++
+ uint64_t blood_linux_read_pixels(uint64_t host, uint8_t *dst, uint64_t dst_cap) {
+     BORROW_SHELL(s, host);
+     if (!s || !s->gpu) return 0uLL;
+--- a/pkg/ui/linux/ui_linux.h
++++ b/pkg/ui/linux/ui_linux.h
+@@ -202,6 +202,11 @@ typedef void (*UiLinuxPostPass)(void *ctx, void *device, void *encoder, void *ta
+                                 uint32_t width, uint32_t height);
+ bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx);
+ uint64_t blood_linux_post_next(uint64_t host, UiLinuxPostPass fn, void *ctx);
++// Encodes what the next frame is drawn over, on a window or offscreen: the frame then loads the view instead of clearing it.
++typedef void (*UiLinuxUnderPass)(void *ctx, void *device, void *encoder, void *view,
++                                 uint32_t format, uint32_t width, uint32_t height);
++void     ui_gpu_under_next(UiGpu *g, UiLinuxUnderPass fn, void *ctx);
++uint64_t blood_linux_under_next(uint64_t host, UiLinuxUnderPass fn, void *ctx);
+ 
+ UiGpu   *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
+ // The most pixels a side this GPU makes an image or a window; UI_MAX_IMAGE_DIM before there is one.
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -573,18 +573,19 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t,
+     (void)p; (void)t;
+     LinuxShell *s = d;
+     if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
+-    if (button == 0x110u) {
++    // Bits 16 and 17: 0 left, 1 right, 2 middle, as ui.engine.button_from_mods reads them.
++    if (button - 0x110u < 3u) {
+         s->ptr_down = state == WL_POINTER_BUTTON_STATE_PRESSED;
+-        push_point(s, s->ptr_down ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st), s->ptr_x, s->ptr_y);
++        push_point(s, s->ptr_down ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st) | (button - 0x110u) << 16, s->ptr_x, s->ptr_y);
+     }
+ }
+ // Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
+ static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
+     (void)p; (void)t;
+     LinuxShell *s = d;
+-    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+-    double dy = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4);
+-    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = xkb_mods(s->xkb_st), .b = clamp_fp16(dy), .t_ns = mono_ns() });
++    int32_t by = clamp_fp16(-wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4));
++    bool down = axis == WL_POINTER_AXIS_VERTICAL_SCROLL;
++    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = xkb_mods(s->xkb_st) | (s->axis_fine ? UI_WHEEL_PRECISE : 0u), .a = down ? 0 : by, .b = down ? by : 0, .t_ns = mono_ns() });
+ }
+ static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+ static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {
+--- a/pkg/ui/linux/wgpu_linux.c
++++ b/pkg/ui/linux/wgpu_linux.c
+@@ -90,6 +90,8 @@ static void on_device_lost(WGPUDevice const *d, WGPUDeviceLostReason reason, WGP
+ struct UiGpu {
+     UiLinuxPostPass     post_next;
+     void               *post_ctx;
++    UiLinuxUnderPass    under_next;
++    void               *under_ctx;
+     WGPUInstance        instance;
+     WGPUSurface         surface;
+     WGPUAdapter         adapter;
+@@ -360,6 +362,43 @@ bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx) {
+     return true;
+ }
+ 
++void ui_gpu_under_next(UiGpu *g, UiLinuxUnderPass fn, void *ctx) {
++    g->under_next = fn;
++    g->under_ctx = ctx;
++}
++
++static void on_room(WGPUPopErrorScopeStatus st, WGPUErrorType type, WGPUStringView msg, void *u1, void *u2) {
++    (void)msg; (void)u2;
++    if (st == WGPUPopErrorScopeStatus_Success) *(WGPUErrorType *)u1 = type;
++}
++
++static WGPUBuffer buffer_if_room(WGPUDevice d, uint64_t size, uint64_t usage) {
++    WGPUErrorType fault = WGPUErrorType_Unknown;
++    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
++    bd.usage = usage;
++    bd.size = size;
++    wgpuDevicePushErrorScope(d, WGPUErrorFilter_OutOfMemory);
++    WGPUBuffer b = wgpuDeviceCreateBuffer(d, &bd);
++    WGPUPopErrorScopeCallbackInfo pop = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
++    pop.mode = WGPUCallbackMode_AllowSpontaneous;
++    pop.callback = on_room;
++    pop.userdata1 = &fault;
++    wgpuDevicePopErrorScope(d, pop);
++    if (b && fault != WGPUErrorType_NoError) { wgpuBufferRelease(b); b = NULL; }
++    return b;
++}
++
++// A buffer, or 0 when making it would leave the card with less than 512 MB for everything else.
++uint64_t blood_linux_slab(uint64_t device, uint64_t size, uint64_t usage) {
++    WGPUDevice d = (WGPUDevice)(uintptr_t)device;
++    WGPUBuffer spare[2] = { NULL, NULL };
++    bool room = true;
++    for (int i = 0; i < 2 && room; i++) room = (spare[i] = buffer_if_room(d, 268435456u, usage)) != NULL;
++    WGPUBuffer b = room ? buffer_if_room(d, size, usage) : NULL;
++    for (int i = 0; i < 2; i++) if (spare[i]) wgpuBufferRelease(spare[i]);
++    return (uint64_t)(uintptr_t)b;
++}
++
+ static bool is_device_lost(const UiGpu *g) {
+     return g && g->device_lost && atomic_load_explicit(&g->device_lost->lost, memory_order_acquire);
+ }
+@@ -1464,11 +1503,15 @@ uint64_t ui_gpu_render_scene(
+         return 0;
+     }
+ 
++    UiLinuxUnderPass under = g->under_next;
++    g->under_next = NULL;
++    if (under) under(g->under_ctx, g->device, enc, view, (uint32_t)g->view_fmt, g->px_w, g->px_h);
++
+     bool transparent = g->alpha_mode == WGPUCompositeAlphaMode_Premultiplied ||
+                        g->alpha_mode == WGPUCompositeAlphaMode_Inherit;
+     WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+     ca.view = view;
+-    ca.loadOp = WGPULoadOp_Clear;
++    ca.loadOp = under ? WGPULoadOp_Load : WGPULoadOp_Clear;
+     ca.storeOp = WGPUStoreOp_Store;
+     ca.clearValue = (transparent || g->post_next) ? (WGPUColor){0}
+         : g->theme_light
+--- a/pkg/ui/linux/x11_linux.c
++++ b/pkg/ui/linux/x11_linux.c
+@@ -1336,21 +1336,22 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
+         } else if (type == XCB_LEAVE_NOTIFY) {
+             if (!s->ignores_mouse) {
+                 const xcb_leave_notify_event_t *ln = (const xcb_leave_notify_event_t *)ev;
+-                // Keep drags on button 1 intact; X11 sends UNGRAB if release lands outside.
++                // Keep drags on buttons 1 to 3 intact; X11 sends UNGRAB if release lands outside.
+                 // Skip GRAB (e.g. click-to-focus replay) and child-window (INFERIOR) crossings.
+                 if (ln->event == s->xwin
+                     && ln->detail != XCB_NOTIFY_DETAIL_INFERIOR
+                     && (ln->mode == XCB_NOTIFY_MODE_UNGRAB
+                         || (ln->mode == XCB_NOTIFY_MODE_NORMAL
+-                            && ((uint32_t)ln->state & XCB_BUTTON_MASK_1) == 0u))) {
++                            && ((uint32_t)ln->state & (XCB_BUTTON_MASK_1 | XCB_BUTTON_MASK_2 | XCB_BUTTON_MASK_3)) == 0u))) {
+                     push_point(s, EV_MOVE, x11_pointer_mods(s, ln->state), -1.0, -1.0);
+                 }
+             }
+         } else if (type == XCB_BUTTON_PRESS || type == XCB_BUTTON_RELEASE) {
+             if (!s->ignores_mouse) {
+                 const xcb_button_press_event_t *bp = (const xcb_button_press_event_t *)ev;
+-                if (bp->detail == 1) {
+-                    push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state),
++                if (bp->detail >= 1 && bp->detail <= 3) {
++                    uint32_t button = bp->detail == 1 ? 0u : bp->detail == 3 ? 1u : 2u;
++                    push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state) | button << 16,
+                                bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
+                 } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
+                     // EV_SCROLL carries no point; emit EV_MOVE first with the same timestamp so
+--- a/pkg/ui/package.blood
++++ b/pkg/ui/package.blood
+@@ -13,7 +13,6 @@ Package {
+         Dep { name: "ui.render_plan" },
+         Dep { name: "ui.tokens" },
+     ]
+-    test_deps: [Dep { name: "verify" }]
+     ffi: .Some { value: Ffi {
+         symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*"]
+         // Common C sources would root desktop callbacks even in a zero-import WebAssembly build.
+@@ -29,7 +28,8 @@ Package {
+         // entries without forcing `-l<lib>` on headless builds where the headers/libs are absent.
+         linux: Link {
+             c_sources: ["linux/wayland_stubs.c", "linux/shell_linux.c", "linux/wgpu_linux.c", "linux/text_linux.c", "linux/a11y_linux.c", "linux/protocols_linux.c"]
+-            include_dirs: ["linux", "linux/third_party", "mac"]
++            include_dirs: ["linux", "linux/third_party", "mac", "include"]
++            lib_dirs: ["lib"]
+             c_flags: ["-std=c23", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz", "-I/usr/local/include"]
+             libs: [
+                 "m",

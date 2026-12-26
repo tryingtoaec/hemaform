@@ -1,0 +1,448 @@
+namespace page
+
+const ATLAS_WIDE: u32 = 4096
+const ATLAS_TALL: u32 = 1024
+const ATLAS_MOST: u32 = 4096
+priv const STAGE_TALL: u32 = 512
+priv const WORDS_MOST: u64 = 8192
+priv const WORDS_ROOM: u64 = 262144
+priv const WORD_LONG: u64 = 2048
+
+priv struct Word { hash: u64, at: u64, length: u64, font: u32, extra: u32 }
+
+priv struct Words { slots: Vec<u32>, rows: Vec<Word>, bytes: Vec<u8> }
+
+priv fn Words.open() -> Words {
+    Words { slots: Vec.filled(WORDS_MOST * 2, 0u32), rows: Vec.with_capacity(WORDS_MOST), bytes: Vec.with_capacity(WORDS_ROOM) }
+}
+
+priv fn Words.forget(mut w: Words) {
+    for slot in mut w.slots { slot = 0 }
+    w.rows.clear()
+    w.bytes.clear()
+}
+
+priv fn Words.find(mut w: Words, text: [u8], font: u32, extra: u32) -> (u64, bool) {
+    if w.rows.len() * 2 > w.slots.len() {
+        let size = w.slots.len() * 2
+        w.slots = Vec.filled(size, 0u32)
+        for i in 0..w.rows.len() {
+            let slot = w.rows[i].hash & (size - 1)
+            while w.slots[slot] != 0 { slot = (slot + 1) & (size - 1) }
+            w.slots[slot] = i.to_u32() + 1
+        }
+    }
+    let mask = w.slots.len() - 1
+    let hash = std.hash.wyhash(text, (font.to_u64() << 32) | extra.to_u64())
+    let slot = hash & mask
+    while w.slots[slot] != 0 {
+        let row = w.slots[slot].to_u64() - 1
+        let word = w.rows[row]
+        if word.hash == hash && word.font == font && word.extra == extra && std.bytes.eq(w.bytes.view_range(word.at, word.at + word.length), text) {
+            return (row, false)
+        }
+        slot = (slot + 1) & mask
+    }
+    let row = w.rows.len()
+    w.slots[slot] = row.to_u32() + 1
+    w.rows.push(Word { hash, at: w.bytes.len(), length: text.len, font, extra })
+    w.bytes.push_bytes(text)
+    (row, true)
+}
+
+@derive(Copy)
+priv struct Face { rise: f32, fall: f32, cap: f32 }
+
+@derive(Copy)
+struct Type { id: u32, face: u64, size: f32, rise: f32, fall: f32, cap: f32, pad: u32, top: u32, tall: u32 }
+
+@derive(Copy)
+priv struct Spot { x: u32, y: u32, wide: u32 }
+
+@derive(Copy)
+priv struct Look { ink: u32, clip: u32, flags: u32, shift_x: f32, shift_y: f32, loose: f32 }
+
+struct Text {
+    canvas: u32,
+    pen: u32,
+    atlas: u32 = 0,
+    rows: u32 = ATLAS_TALL,
+    scale: f32 = 1.0,
+    font: u32 = 0xFFFFFFFF,
+    faces: Vec<Face> = [],
+    widths: Words = Words.open(),
+    measured: Vec<f32> = Vec.with_capacity(WORDS_MOST),
+    spots: Words = Words.open(),
+    placed: Vec<Spot> = [],
+    x: u32 = 0,
+    y: u32 = 0,
+    tall: u32 = 0,
+    base: u32 = 0,
+    left: u32 = 0,
+    right: u32 = 0,
+    first: u32 = 0,
+    waiting: bool = false,
+    line: Vec<u8> = [],
+}
+
+fn Text.open() -> Text needs { Web } {
+    let maker = get(WINDOW, "OffscreenCanvas")
+    let canvas = call(maker, "new", "[$ATLAS_WIDE,$STAGE_TALL]")
+    let pen = call(canvas, "getContext", "[\"2d\",{\"willReadFrequently\":true}]")
+    drop(maker)
+    put(pen, "fillStyle", "\"#fff\"")
+    put(pen, "textRendering", "\"geometricPrecision\"")
+    let t = Text { canvas, pen }
+    for face in 0u64..7 {
+        t.select(face, 4000)
+        let around = call(pen, "measureText", "[\"H\"]")
+        t.faces.push(Face {
+            rise: number(around, "fontBoundingBoxAscent").to_f32() / 1000.0,
+            fall: number(around, "fontBoundingBoxDescent").to_f32() / 1000.0,
+            cap: number(around, "actualBoundingBoxAscent").to_f32() / 1000.0,
+        })
+        drop(around)
+    }
+    move t
+}
+
+priv fn lay(mut out: [u8], mut at: u64, bytes: [u8]) {
+    for b in bytes {
+        out[at] = b
+        at += 1
+    }
+}
+
+priv fn lay_quarters(mut out: [u8], mut at: u64, quarters: u32) {
+    let whole = quarters / 4
+    let unit = 1u32
+    while whole / unit >= 10 { unit = unit * 10 }
+    while unit > 0 {
+        out[at] = '0' + (whole / unit % 10).to_u8()
+        at += 1
+        unit = unit / 10
+    }
+    if quarters % 4 == 1 { lay(mut out, mut at, b".25") }
+    if quarters % 4 == 2 { lay(mut out, mut at, b".5") }
+    if quarters % 4 == 3 { lay(mut out, mut at, b".75") }
+}
+
+priv fn lay_words(mut out: [u8], mut at: u64, words: [u8]) {
+    lay(mut out, mut at, b"[\"")
+    for b in words {
+        if b == '"' || b == '\\' { lay(mut out, mut at, b"\\") }
+        out[at] = if b < 32 { ' ' } else { b }
+        at += 1
+    }
+    lay(mut out, mut at, b"\"")
+}
+
+priv fn Text.select(t: Text, face: u64, quarters: u32) needs { Web } {
+    provide { std.mem.Arena } {
+        let out: [u8] = std.slice.new<u8>(80, 0)
+        let at = 0u64
+        lay(mut out, mut at, b"\"")
+        lay_quarters(mut out, mut at, [400u32, 500, 600, 700, 400, 300, 400][face] * 4)
+        lay(mut out, mut at, b" ")
+        lay_quarters(mut out, mut at, quarters)
+        if face == ui.FACE_MONO.to_u64() || face == ui.FACE_TABULAR_MONO.to_u64() { lay(mut out, mut at, b"px ui-monospace, monospace\"") }
+        else { lay(mut out, mut at, b"px system-ui, sans-serif\"") }
+        Web.put(t.pen, b"font", out[0..at])
+    }
+}
+
+fn Text.kind(t: Text, face: u64, sixteenths: u32) -> Type {
+    let known = if face < t.faces.len() { face } else { 0 }
+    let quarters = std.num.clamp(std.f32.round(std.f32.max(sixteenths.to_f32() / 16.0, 6.0) * t.scale * 4.0), 24.0, 1280.0)
+    let size = quarters / 4.0
+    let f = t.faces[known]
+    let top = std.f32.ceil(std.f32.max(f.rise, 1.0) * size).to_u32() + 1
+    Type {
+        id: (known.to_u32() << 16) | quarters.to_u32(), face: known, size,
+        rise: std.f32.ceil(f.rise * size), fall: std.f32.ceil(f.fall * size), cap: f.cap * size,
+        pad: 2 + (size / 8.0).to_u32(), top, tall: top + std.f32.ceil(std.f32.max(f.fall, 0.3) * size).to_u32() + 1,
+    }
+}
+
+priv fn Text.load(mut t: Text, kind: Type) needs { Web } {
+    if t.font == kind.id { return }
+    t.font = kind.id
+    t.select(kind.face, kind.id & 0xFFFF)
+}
+
+fn Text.trim(mut t: Text) {
+    if t.widths.rows.len() < WORDS_MOST && t.widths.bytes.len() + WORD_LONG <= WORDS_ROOM { return }
+    t.widths.forget()
+    t.measured.clear()
+}
+
+priv fn Text.measure(mut t: Text, words: [u8], kind: Type) -> f32 needs { Web } {
+    t.load(kind)
+    provide { std.mem.Arena } {
+        let out: [u8] = std.slice.new<u8>(words.len * 2 + 8, 0)
+        let at = 0u64
+        lay_words(mut out, mut at, words)
+        lay(mut out, mut at, b"]")
+        let around = Web.call(t.pen, b"measureText", out[0..at], [])
+        let wide = Web.number(around, b"width").to_f32()
+        Web.drop(around)
+        wide
+    }
+}
+
+fn Text.width(mut t: Text, words: [u8], kind: Type) -> f32 needs { Web } {
+    if words.len == 0 { return 0.0 }
+    if words.len > WORD_LONG { return t.measure(words, kind) }
+    let (row, fresh) = t.widths.find(words, kind.id, 0)
+    if !fresh { return t.measured[row] }
+    let wide = t.measure(words, kind)
+    t.measured.push(wide)
+    wide
+}
+
+priv fn Text.fit(mut t: Text, words: [u8], kind: Type, room: f32) -> u64 needs { Web } {
+    let (row, fresh) = t.widths.find(words, kind.id, std.f32.to_bits(room) | 1)
+    if !fresh { return t.measured[row].to_u64() }
+    t.measured.push(0.0)
+    let low = 0u64
+    let high = words.len
+    while low < high {
+        let middle = ui.next_utf8_cluster(words, ui.snap_utf8_cluster(words, low, high, (low + high) / 2), high)
+        if t.width(words[0..middle], kind) <= room { low = middle }
+        else { high = ui.prev_utf8_cluster(words, low, middle) }
+    }
+    t.measured[row] = low.to_f32()
+    low
+}
+
+fn Text.restart(mut t: Text) needs { Web } {
+    t.spots.forget()
+    t.placed.clear()
+    t.x = 0
+    t.y = 0
+    t.tall = 0
+    if t.waiting { run(t.pen, "clearRect", "[0,0,$ATLAS_WIDE,$STAGE_TALL]") }
+    t.waiting = false
+}
+
+priv fn Text.stamp(t: Text, queue: u32, x: u32, y: u32, wide: u32, tall: u32) needs { Web } {
+    if wide == 0 || tall == 0 { return }
+    let picture = call(t.pen, "getImageData", "[$x,${y - t.base},$wide,$tall]")
+    let bytes = get(picture, "data")
+    run(queue, "writeTexture", "[{\"texture\":${held(t.atlas)},\"origin\":[$x,$y]},${held(bytes)},{\"bytesPerRow\":${wide * 4}},[$wide,$tall]]")
+    drop(bytes)
+    drop(picture)
+}
+
+fn Text.flush(mut t: Text, queue: u32) needs { Web } {
+    if !t.waiting { return }
+    t.waiting = false
+    t.stamp(queue, t.left, t.base, t.right - t.left, t.first)
+    let below = t.base + t.first
+    if t.y >= below { t.stamp(queue, 0, below, ATLAS_WIDE, t.y + t.tall - below) }
+    run(t.pen, "clearRect", "[0,0,$ATLAS_WIDE,${t.y + t.tall - t.base}]")
+}
+
+priv fn Text.place(mut t: Text, queue: u32, words: [u8], kind: Type, phase: u32) -> Option<Spot> needs { Web } {
+    let wide = std.num.min(std.f32.ceil(t.width(words, kind)).to_u32() + 1 + 2 * kind.pad, ATLAS_WIDE)
+    let (row, fresh) = t.spots.find(words, kind.id, phase)
+    if !fresh { return .Some(t.placed[row]) }
+    if t.x + wide > ATLAS_WIDE {
+        t.y += t.tall
+        t.x = 0
+        t.tall = 0
+    }
+    if t.y + kind.tall > t.rows { return .None }
+    if t.waiting && t.y + kind.tall - t.base > STAGE_TALL { t.flush(queue) }
+    if !t.waiting {
+        t.waiting = true
+        t.base = t.y
+        t.left = t.x
+    }
+    let spot = Spot { x: t.x, y: t.y, wide }
+    t.load(kind)
+    provide { std.mem.Arena } {
+        let out: [u8] = std.slice.new<u8>(words.len * 2 + 32, 0)
+        let at = 0u64
+        lay_words(mut out, mut at, words)
+        lay(mut out, mut at, b",")
+        lay_quarters(mut out, mut at, (spot.x + kind.pad) * 4 + phase)
+        lay(mut out, mut at, b",")
+        lay_quarters(mut out, mut at, (spot.y - t.base + kind.top) * 4)
+        lay(mut out, mut at, b"]")
+        let _ = Web.call(t.pen, b"fillText", out[0..at], [])
+    }
+    t.x += wide
+    t.tall = std.num.max(t.tall, kind.tall)
+    if t.y == t.base {
+        t.right = t.x
+        t.first = t.tall
+    }
+    t.placed.push(spot)
+    .Some(spot)
+}
+
+priv fn Text.mark(mut t: Text, queue: u32, words: [u8], kind: Type, x: f32, base: f32, look: Look, mut marks: Vec<u32>) -> bool needs { Web } {
+    if words.len == 0 { return true }
+    let column = std.f32.floor(x)
+    let phase = ((x - column) * 4.0).to_u32()
+    let line = std.f32.round(base)
+    let .Some(spot) = t.place(queue, words, kind, phase) else { return false }
+    marks.push(std.f32.to_bits(column - kind.pad.to_f32() + look.shift_x + look.loose * (x - column - phase.to_f32() * 0.25)))
+    marks.push(std.f32.to_bits(line - kind.top.to_f32() + look.shift_y + look.loose * (base - line)))
+    marks.push(spot.wide | (kind.tall << 16))
+    marks.push(spot.x | (spot.y << 16))
+    marks.push(look.ink)
+    marks.push(look.clip)
+    marks.push(look.flags)
+    marks.push(0)
+    true
+}
+
+priv fn Text.single(mut t: Text, queue: u32, words: [u8], kind: Type, box: [f32; 4], align: u8, look: Look, mut marks: Vec<u32>) -> bool needs { Web } {
+    let wide = t.width(words, kind)
+    let most = ATLAS_WIDE.to_f32() - 2.0 * kind.pad.to_f32() - 2.0
+    let room = std.f32.min(box[2], most)
+    let cut = wide > most || (wide > box[2] + t.scale && box[2] > 20.0 * t.scale)
+    let shown = words.len
+    if cut {
+        let dots = t.width(b"\xE2\x80\xA6", kind)
+        shown = t.fit(words, kind, room - dots)
+        wide = t.width(words[0..shown], kind) + dots
+    }
+    let spare = std.f32.max(box[2] - wide, 0.0)
+    let x = box[0] + (if (align & 3) == 1 { spare * 0.5 } else if (align & 3) == 2 { spare } else { 0.0 })
+    let ink = if (align & ui.engine.RUN_TRIM_CAP) != 0 && kind.cap > 0.0 { kind.cap } else { kind.rise - kind.fall }
+    let base = box[1] + (box[3] + ink) * 0.5
+    if !cut { return t.mark(queue, words, kind, x, base, look, mut marks) }
+    let line = std.mem.take(mut t.line)
+    line.clear()
+    line.push_bytes(words[0..shown])
+    line.push_bytes(b"\xE2\x80\xA6")
+    let done = t.mark(queue, line.view_of(), kind, x, base, look, mut marks)
+    t.line = move line
+    done
+}
+
+priv fn Text.wrapped(mut t: Text, queue: u32, words: [u8], kind: Type, box: [f32; 4], look: Look, mut marks: Vec<u32>) -> bool needs { Web } {
+    let room = box[2] + 0.25
+    let pitch = kind.rise + kind.fall
+    let base = box[1] + kind.rise
+    let space = t.width(b" ", kind)
+    let start = 0u64
+    while start <= words.len {
+        let close = start
+        while close < words.len && words[close] != '\n' { close += 1 }
+        loop {
+            if base + kind.fall > box[1] + box[3] + 0.5 { return true }
+            let end = start
+            let next = close
+            let used: f32 = 0.0
+            let at = start
+            loop {
+                let stop = at
+                while stop < close && words[stop] != ' ' { stop += 1 }
+                let wide = used + (if at > start { space } else { 0.0 }) + t.width(words[at..stop], kind)
+                if wide > room {
+                    next = at
+                    if at == start {
+                        end = std.num.max(t.fit(words[at..stop], kind, room) + at, ui.next_utf8_cluster(words, at, stop))
+                        next = end
+                    }
+                    break
+                }
+                used = wide
+                end = stop
+                next = stop
+                if stop >= close { break }
+                at = stop + 1
+            }
+            if !t.mark(queue, words[start..end], kind, box[0], base, look, mut marks) { return false }
+            base += pitch
+            start = next
+            if start >= close { break }
+        }
+        start = close + 1
+    }
+    true
+}
+
+fn sixteenths(size: f32) -> u32 { std.num.clamp(std.f32.round(size * 16.0), 1.0, 65535.0).to_u32() }
+
+priv fn cut_corner(r: f32, across: f32, down: f32) -> f32 {
+    if !(r > 0.01) || across >= r || down >= r { return 0.0 }
+    let x = r - across
+    let y = r - down
+    if x * x + y * y <= r * r { return 0.0 }
+    std.f32.max(r - std.f32.max(across, down), 0.0)
+}
+
+priv fn table_push(mut table: Vec<u32>, box: [f32; 4], outer: Option<ui.engine.ClipRect>) {
+    let cut = box
+    let radii: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    if outer is .Some(o) {
+        let r = std.simd.f32x4.to_array(o.rect)
+        let c = std.simd.f32x4.to_array(o.radii)
+        let right = std.f32.min(box[0] + box[2], r[0] + r[2])
+        let bottom = std.f32.min(box[1] + box[3], r[1] + r[3])
+        cut[0] = std.f32.max(box[0], r[0])
+        cut[1] = std.f32.max(box[1], r[1])
+        cut[2] = right - cut[0]
+        cut[3] = bottom - cut[1]
+        let near = [cut[0] - r[0], cut[1] - r[1], r[0] + r[2] - right, r[1] + r[3] - bottom]
+        radii = [cut_corner(c[0], near[0], near[1]), cut_corner(c[1], near[2], near[1]), cut_corner(c[2], near[2], near[3]), cut_corner(c[3], near[0], near[3])]
+    }
+    for i in 0..4 { table.push(std.f32.to_bits(cut[i])) }
+    for i in 0..4 { table.push(std.f32.to_bits(radii[i])) }
+}
+
+fn Text.run(mut t: Text, queue: u32, r: ui.engine.TextRun, letters: [u8], clips: [ui.engine.ClipRect], mut table: Vec<u32>, mut marks: Vec<u32>) -> bool needs { Web } {
+    let from = r.byte_off.to_u64()
+    let to = from + r.byte_len.to_u64()
+    let rect = std.simd.f32x4.to_array(r.rect)
+    let shift = std.simd.f32x2.to_array(r.shift)
+    if r.size_milli == 0 || from == to || to > letters.len || r.rgba[3] == 0 { return true }
+    if !(rect[2] > 1.0) || !(rect[3] > 1.0) || !std.f32.is_finite(rect[0] + rect[1] + rect[2] + rect[3] + shift[0] + shift[1]) { return true }
+    let slot = (table.len() / CLIP_WORDS).to_u32()
+    if slot >= 65535 { return true }
+    let given = std.simd.f32x4.to_array(r.clip)
+    let outer: Option<ui.engine.ClipRect> = .None
+    let band: u32 = 0
+    if (r.align & ui.engine.RUN_CLIP_INDEX) != 0 {
+        let at = std.f32.to_bits(given[0])
+        if (r.align & ui.engine.RUN_BANDED) != 0 { band = std.f32.to_bits(given[1]) & 255 }
+        if at != ui.engine.NO_CLIP {
+            if at.to_u64() >= clips.len { return true }
+            outer = .Some(clips[at.to_u64()])
+        }
+    } else {
+        outer = .Some(ui.engine.ClipRect { rect: r.clip, radii: std.simd.f32x4.splat(0.0) })
+    }
+    if outer is .Some(o) && std.simd.f32x4.to_array(o.rect) == [0.0, 0.0, 0.0, 0.0] { outer = .None }
+    let shown = [rect[0] + shift[0], rect[1] + shift[1], rect[2], rect[3]]
+    let feather: u32 = 0
+    if outer is .Some(o) {
+        let edge = std.simd.f32x4.to_array(o.rect)
+        let wide = std.f32.min(shown[0] + shown[2], edge[0] + edge[2]) - std.f32.max(shown[0], edge[0])
+        let tall = std.f32.min(shown[1] + shown[3], edge[1] + edge[3]) - std.f32.max(shown[1], edge[1])
+        if !(wide > 0.5) || !(tall > 0.5) { return true }
+        if r.fade_y > 0.0 {
+            feather = std.f32.round(std.f32.min(r.fade_y, 255.0) * 64.0).to_u32()
+            shown[1] = edge[1]
+            shown[3] = edge[3]
+        }
+    }
+    table_push(mut table, shown, outer)
+    let ground: u32 = if (r.align & ui.engine.RUN_ON_LIGHT) != 0 { 1 } else if (r.align & ui.engine.RUN_ON_DARK) != 0 { 2 } else { 0 }
+    let look = Look {
+        ink: r.rgba[0].to_u32() | (r.rgba[1].to_u32() << 8) | (r.rgba[2].to_u32() << 16) | (r.rgba[3].to_u32() << 24),
+        clip: slot | (feather << 16) | (ground << 30),
+        flags: (if (r.align & 128) != 0 { OVERLAY } else { 0 }) | (band << 8),
+        shift_x: shift[0] * t.scale, shift_y: shift[1] * t.scale, loose: r.loose,
+    }
+    let kind = t.kind(r.face.to_u64(), r.size_milli.to_u32())
+    let box = [rect[0] * t.scale, rect[1] * t.scale, rect[2] * t.scale, rect[3] * t.scale]
+    let words = letters[from..to]
+    if (r.align & ui.engine.RUN_TRIM_CAP) == 0 && rect[3] > r.size_milli.to_f32() / 16.0 * 2.2 { t.wrapped(queue, words, kind, box, look, mut marks) }
+    else { t.single(queue, words, kind, box, r.align, look, mut marks) }
+}

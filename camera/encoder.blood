@@ -1,0 +1,145 @@
+namespace camera
+
+priv const HEVC_RATE: i32 = 50000000
+priv const SMALL_RATE: i32 = 15000000
+priv const AVC_RATE: i32 = 80000000
+priv const BT601: i32 = 2
+priv const SURFACE_COLOR: i32 = 0x7F000789
+
+pub struct Encoder {
+    pub codec: u64
+    pub window: u64
+    pub kind: take.Codec
+    pub rate: u64
+    pub name: str
+}
+
+pub fn Encoder.make(kind: take.Codec, size: Size) -> Option<Encoder> needs { Droid, std.Unsafe } {
+    provide { std.mem.Arena } {
+        let mime = if kind == .Hevc { "video/hevc" } else { "video/avc" }
+        let rate = if size.width < 3840 { SMALL_RATE } else if kind == .Hevc { HEVC_RATE } else { AVC_RATE }
+        let codec = Droid.encoder(c_text(mime))
+        if codec == 0 { return .None }
+        let format = Droid.format()
+        Droid.format_text(format, c"mime", c_text(mime))
+        for (key, value) in [("width", size.width.to_u32().to_i32()), ("height", size.height.to_u32().to_i32()), ("color-format", SURFACE_COLOR),
+            ("bitrate", rate), ("frame-rate", 30), ("i-frame-interval", 1), ("bitrate-mode", 1), ("max-bframes", 0), ("priority", 0),
+            ("color-standard", BT601), ("color-transfer", 3), ("color-range", 2)] {
+            Droid.format_int(format, c_text(key), value)
+        }
+        let done = Droid.configure(codec, format, 0, 0, 1)
+        let _ = Droid.drop_format(format)
+        let surface: Vec<u64> = [0]
+        if done != 0 || Droid.input_surface(codec, mut surface) != 0 {
+            let _ = Droid.drop_codec(codec)
+            return .None
+        }
+        let held: Vec<u64> = [0]
+        let name = if Droid.codec_name(codec, mut held) == 0 && held[0] != 0 {
+            let found = text_at(held[0])
+            Droid.drop_codec_name(codec, held[0])
+            found
+        } else { "?" }
+        .Some(Encoder { codec, window: surface[0], kind, rate: rate.to_u32().to_u64(), name })
+    }
+}
+
+pub fn Encoder.drop(e: Encoder) needs { Droid } {
+    Droid.drop_surface(e.window)
+    let _ = Droid.drop_codec(e.codec)
+}
+
+priv const CONFIG_FLAG: u64 = 2
+priv const KEY_FLAG: u64 = 1
+priv const END_FLAG: u64 = 4
+priv const DEQUEUE_US: i64 = 10000
+priv const GIVE_UP_NS: u64 = 3000000000
+
+pub struct Drain { pub codec: u64, pub kind: take.Codec, pub size: Size, pub video: str, pub index: str, pub board: Board }
+
+priv fn new_file(path: str) -> u64 needs { Droid } {
+    let fd = provide { std.mem.Arena } { Droid.create_file(c_text(path), 420) }
+    if fd < 0 { 0 } else { fd.to_u32().to_u64() }
+}
+
+priv fn drain(job: Drain) needs { Droid, std.Unsafe } {
+    let shared = job.board
+    let video = new_file(job.video)
+    let index = new_file(job.index)
+    let _ = write_all(index, std.bytes.of_str("${take.VIDEO_HEAD}\n").view_of())
+    let movie = take.Movie.new(job.kind, job.size.width, job.size.height)
+    let config = std.bytes.Bytes.new()
+    let frame = std.bytes.Bytes.with_capacity(4194304)
+    let out = std.bytes.Bytes.with_capacity(16777216)
+    let headed = false
+    let written: u64 = 0
+    let count: u64 = 0
+    let stopped_at: u64 = 0
+    let info: Vec<u64> = [0, 0, 0]
+    let size: Vec<u64> = [0]
+    while true {
+        let index_of = Droid.output_index(job.codec, mut info, DEQUEUE_US)
+        if index_of < 0 {
+            if shared.read(ENCODER_STOP) != 0 {
+                if stopped_at == 0 { stopped_at = now_ns(MONOTONIC) }
+                if now_ns(MONOTONIC) - stopped_at > GIVE_UP_NS { break }
+            }
+            continue
+        }
+        let offset = info[0] & 0xFFFFFFFF
+        let length = info[0] >> 32
+        let pts = info[1]
+        let flags = info[2] & 0xFFFFFFFF
+        let buffer = Droid.output_buffer(job.codec, index_of.to_u64(), mut size)
+        frame.resize(if buffer == 0 { 0 } else { length }, 0)
+        if frame.len() > 0 {
+            let _ = Droid.copy(mut frame.slice_mut(0, length), buffer + offset, length)
+        }
+        let _ = Droid.release_output(job.codec, index_of.to_u64(), false)
+        if frame.len() > 0 {
+            if flags & CONFIG_FLAG != 0 {
+                config.clear()
+                config.push_bytes(frame.view_of())
+            } else {
+                if !headed { headed = movie.head(config.view_of(), mut out) }
+                let key = flags & KEY_FLAG != 0
+                if headed { movie.add(frame.view_of(), pts, key, mut out) }
+                let flag: u64 = if key { 1 } else { 0 }
+                let line = "$count,$pts,${frame.len()},$flag\n"
+                let _ = write_all(index, std.bytes.of_str(line).view_of())
+                count += 1
+                shared.write(ENCODED, count)
+            }
+        }
+        if out.len() > 0 {
+            if !write_all(video, out.view_of()) { shared.write(CAMERA_FAULT, 1000) }
+            written += out.len()
+            shared.write(ENCODED_BYTES, written)
+            out.clear()
+        }
+        if flags & END_FLAG != 0 { break }
+    }
+    movie.finish(mut out)
+    let _ = write_all(video, out.view_of())
+    let _ = Droid.close(video.to_u32().to_i32())
+    let _ = Droid.close(index.to_u32().to_i32())
+    shared.write(ENCODER_DONE, 1)
+}
+
+@c_fn("camera_encoder_thread")
+pub fn encoder_thread(box: u64) -> u64 {
+    let job = std.hot.box_take<Drain>(box)
+    provide { std.Unsafe } { provide { Droid } { drain(job) } }
+    0
+}
+
+pub fn start_drain(move job: Drain) -> u64 needs { Droid, Hooks, std.Unsafe } {
+    job.board.write(ENCODER_STOP, 0)
+    job.board.write(ENCODER_DONE, 0)
+    job.board.write(ENCODED, 0)
+    job.board.write(ENCODED_BYTES, 0)
+    let box = std.hot.box_new_shared<Drain>(move job)
+    let id: Vec<u64> = [0]
+    let _ = Droid.spawn(mut id, 0, Hooks.encoder_thread(), box)
+    id[0]
+}

@@ -1,0 +1,209 @@
+namespace cli
+
+priv const HELD_A_FRAME: u64 = 120
+priv const SHOWN_A_FRAME: u64 = 800
+const VIEWS: u64 = 10
+priv const SECOND_KEYS: f64 = 1.0
+priv const KIN_A_KEY: f64 = 1.4
+const SMALL: u64 = 1600
+
+fn Lens.optics(l: Lens, wide: u64, tall: u64) -> Optics {
+    let o = Optics { wide, tall, fx: l.focal, fy: l.focal, cx: l.x, cy: l.y }
+    o.bend[0] = l.k1
+    o.bend[1] = l.k2
+    o
+}
+
+fn weave_of(tracks: Vec<Vec<Mark3>>, lens: Optics, r: Recording, times: Vec<f64>, start: Outset) -> Weave {
+    let w = Weave { shots: start.shots.clone(), points: [], starts: [0], beams: [], kept: [], grain: lens.fx, mount: start.mount, held: start.mount, tall: lens.tall.to_f64(), readout: r.readout, times: times.clone(), beats: r.beats.clone() }
+    w.held.whirl = v3(0.0, 0.0, 0.0)
+    w.known = Glass { f: lens.fx, x: lens.cx, y: lens.cy, k1: lens.bend[0], k2: lens.bend[1] }
+    w.glass = w.known
+    w.open = true
+    for (at, place, flat, tall) in r.fixes {
+        if at < w.times[0] || at >= w.times[w.times.len() - 1] { continue }
+        let k: u64 = 0
+        while w.times[k + 1] <= at { k += 1 }
+        w.fixes.push(Fix { shot: k.to_u32(), part: (at - w.times[k]) / (w.times[k + 1] - w.times[k]), at: place, flat: 5.0 * flat, tall: 5.0 * tall })
+    }
+    if w.fixes.len() < 10 { w.fixes.clear() }
+    for t in tracks {
+        for m in t {
+            w.pixels.push((m.u.to_f64(), m.v.to_f64()))
+            w.beams.push(Beam { shot: m.shot, u: 0.0, v: 0.0, late: 0.0 })
+            w.kept.push(true)
+        }
+        w.starts.push(w.beams.len())
+    }
+    w
+}
+
+fn Weave.scene(w: Weave, lens: Optics, names: Vec<str>, colors: Vec<u32>) -> Scene {
+    let glass = lens
+    glass.fx = w.glass.f
+    glass.fy = w.glass.f
+    glass.cx = w.glass.x
+    glass.cy = w.glass.y
+    glass.bend[0] = w.glass.k1
+    glass.bend[1] = w.glass.k2
+    let s = Scene { lens: glass, names: names.clone(), shots: w.shots.clone(), points: [], misses: [], colors: [], tracks: [] }
+    for j in 0..w.points.len() {
+        let track: Vec<Mark3> = []
+        let sum: f64 = 0.0
+        for i in w.starts[j]..w.starts[j + 1] {
+            if !w.kept[i] { continue }
+            sum += w.miss2(w.beams[i], w.points[j]).sqrt()
+            track.push(Mark3 { shot: w.beams[i].shot, u: w.pixels[i].0.to_f32(), v: w.pixels[i].1.to_f32() })
+        }
+        if track.len() < 2 { continue }
+        s.points.push(w.points[j])
+        s.misses.push(sum / track.len().to_f64() / w.grain * w.glass.f)
+        s.colors.push(if j < colors.len() { colors[j] } else { 0xC0C0C0 })
+        s.tracks.push(move track)
+    }
+    s
+}
+
+fn Desk3.place_by_sensors(mut d: Desk3, walk: Walk) -> bool needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Unplaced, NoGpu, std.sys.IoError } {
+    let at = std.perf.now_ns()
+    let .Some(r) = walk.recording else { return false }
+    d.teller.step("place", 0)
+    let lens = walk.optics
+    let (tall, n) = (lens.tall.to_f32(), walk.chosen.len())
+    let times = [if c.number < r.middles.len() { r.middles[c.number] } else { -1.0 } for c in walk.chosen]
+    let (first, last) = (r.beats[0].at + 0.05, r.beats[r.beats.len() - 1].at - 0.05)
+    for t in times { if t < first || t > last { fail Unplaced { why: "the recording has no sensor samples around every frame: is it the recording of this video?" } } }
+    let start = set_out(walk.threads, lens, r, times) ?? return false
+    let base = weave_of(enough(walk.threads, n, HELD_A_FRAME, VIEWS, tall).tracks, lens, r, times, start)
+    let open = base.laced([])
+    if !(open.settled() * lens.fx < 10.0) { return false }
+    at = d.done("first placing     ", at)
+
+    let shown = enough(walk.threads, n, SHOWN_A_FRAME, n, tall)
+    let whole = weave_of(shown.tracks, lens, r, times, start)
+    let keys = sharp_keys(walk.chosen.view_of())
+    let seen_at = [c.second for c in walk.chosen]
+    let g = Grafter.open(Gpu.open()?, SMALL, SMALL * lens.tall / lens.wide)
+    let ties = Picked {}
+    for turn in 0..2u64 {
+        whole.spread(open)
+        let kin = open.kin(lens, keys, seen_at, (KIN_A_KEY * keys.len().to_f64()).to_u64())
+        if kin.is_empty() { break }
+        d.teller.step("match", 0)
+        let (pictures, places) = small_pictures(d.folder, walk.chosen.view_of(), kin, g.wide, g.tall)?
+        let (grafts, pulls) = g.graft(whole, kin, pictures, places)
+        d.ties = [cloud.Tie { a: p.a, b: p.b, shared: p.shared } for p in pulls]
+        ties = whole.grafted(grafts)
+        at = d.done(if turn == 0 { "matching far views" } else { "matching again    " }, at)
+        d.teller.step("place", 0)
+        if ties.ids.is_empty() { break }
+        open = open.guiding(base).laced(ties.tracks)
+        open.eased(pulls)
+        let _ = open.close()
+        at = d.done(if turn == 0 { "second placing    " } else { "third placing     " }, at)
+    }
+    g.close()
+    d.teller.hold(.Ties, now_ms(), ties_body(d.ties).view_of())
+    d.miss = open.glass.f / open.grain
+    let last = whole.laced(ties.tracks)
+    last.spread(open)
+    let colors = [walk.colors[j] for j in shown.ids]
+    for j in ties.ids { colors.push(colors[j]) }
+    last.scene(lens, [c.name.clone() for c in walk.chosen], colors).save(std.path.join(d.folder, "models/0"))?
+    let _ = d.done("writing the model ", at)
+    true
+}
+
+fn sharp_keys(chosen: [Chosen]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..chosen.len {
+        if i > 0 && (chosen[i].second / SECOND_KEYS).floor() == (chosen[i - 1].second / SECOND_KEYS).floor() {
+            if chosen[i].sharp > chosen[out[out.len() - 1]].sharp { out[out.len() - 1] = i }
+        } else { out.push(i) }
+    }
+    out
+}
+
+fn Desk3.fresh(d: Desk3, names: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in names {
+        for tail in ["", "-shm", "-wal"] {
+            let path = std.path.join(d.folder, "$name$tail")
+            if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        }
+    }
+}
+
+fn Weave.laced(w: Weave, ties: Vec<Vec<Mark3>>) -> Weave {
+    let out = Weave {
+        shots: w.shots.clone(), times: w.times.clone(), points: [], starts: w.starts.clone(), beams: w.beams.clone(), kept: w.kept.clone(), pixels: w.pixels.clone(), grain: w.grain,
+        beats: w.beats.clone(), mount: w.mount, held: w.held, fixes: w.fixes.clone(), compass: w.compass, tall: w.tall, readout: w.readout, glass: w.glass, base: w.base, known: w.known, open: w.open,
+        first: w.first.clone(), flows: w.flows.clone(),
+    }
+    for t in ties {
+        for m in t {
+            out.pixels.push((m.u.to_f64(), m.v.to_f64()))
+            out.beams.push(Beam { shot: m.shot, u: 0.0, v: 0.0, late: 0.0 })
+            out.kept.push(true)
+        }
+        out.starts.push(out.beams.len())
+    }
+    out
+}
+
+fn Weave.guiding(w: Weave, other: Weave) -> Weave {
+    let out = other.laced([])
+    out.shots = w.shots.clone()
+    out.mount = w.mount
+    out.glass = w.glass
+    out.compass = w.compass
+    out.grain = w.grain
+    out.first = w.first.clone()
+    out.flows = w.flows.clone()
+    out
+}
+
+fn Weave.spread(mut w: Weave, solved: Weave) {
+    for i in 0..w.kept.len() { w.kept[i] = true }
+    w.follow(solved)
+}
+
+fn Weave.settled(mut w: Weave) -> f64 needs { std.tasks.Tasks } {
+    w.flows = [v3(0.0, 0.0, 0.0) for _ in 0..w.shots.len()]
+    w.first = [w.shots[0]]
+    w.open = false
+    w.refract()
+    w.orient()
+    w.reflow()
+    w.raise()
+    let _ = w.sift(6.0)
+    for round in 0..4u64 {
+        w.open = round > 0
+        w.reflow()
+        let _ = w.settle(if round < 2 { 10 } else { 30 }, if round < 3 { 0.00003 } else { 0.000002 })
+        let _ = w.sift(4.0)
+    }
+    w.reflow()
+    1.0 / w.grain
+}
+
+fn Weave.close(mut w: Weave) -> f64 needs { std.tasks.Tasks } {
+    for coarse in [8.0f64, 2.0] {
+        w.grain = w.glass.f / coarse
+        w.reflow()
+        for i in 0..w.kept.len() { w.kept[i] = true }
+        w.raise()
+        let _ = w.settle(12, 0.00003)
+    }
+    w.reflow()
+    for i in 0..w.kept.len() { w.kept[i] = true }
+    w.raise()
+    let _ = w.sift(6.0)
+    for enough in [0.00003f64, 0.000002] {
+        w.reflow()
+        let _ = w.settle(20, enough)
+        let _ = w.sift(4.0)
+    }
+    w.reflow()
+    1.0 / w.grain
+}
+

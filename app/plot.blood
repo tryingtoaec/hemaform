@@ -1,0 +1,257 @@
+namespace app
+
+priv const BED_STEP: f64 = 120.0
+priv const BED_SIDE: u64 = 512
+priv const NO_BED: f64 = -1.0e7
+priv const CLOSE_TONES: f64 = 2.0
+priv const NO_LINES: f64 = -1.0
+
+struct Rise { high: f64, heavy: bool, line: Vec<model.V3>, long: f64 }
+
+pub struct Plot {
+    s: State,
+    solids: Scene,
+    edge: Vec<model.V2>,
+    slice: Vec<model.V2>,
+    pad: u64,
+    pad_edge: Vec<model.V2>,
+    pad_high: f64,
+    middle: model.V3,
+    half: f64,
+    uphill: f64,
+    low: f64,
+    high: f64,
+    every: f64,
+    rises: Vec<Rise>,
+    ground: Vec<Vec<model.V3>>,
+    leveled: f64 = -1.0,
+}
+
+pub struct Unplotted { pub why: str }
+
+pub fn field_state(move doc: model.Doc, size: model.V2) -> State {
+    let s = State.open(move doc, size)
+    s.stage = .Land
+    s.sight = .Solid
+    s.measure()
+    s
+}
+
+priv fn holds(ring: Vec<model.V2>, p: model.V2) -> bool {
+    let odd = false
+    for i in 0..ring.len() {
+        let (a, b) = (ring[i], ring[(i + 1) % ring.len()])
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) { odd = !odd }
+    }
+    odd
+}
+
+priv fn reached(ring: Vec<model.V2>, way: model.V2, limit: f64) -> Vec<model.V2> {
+    let out: Vec<model.V2> = []
+    for i in 0..ring.len() {
+        let (a, b) = (ring[i], ring[(i + 1) % ring.len()])
+        let (u, w) = (a.dot(way) - limit, b.dot(way) - limit)
+        if u <= 0.0 { out.push(a) }
+        if (u < 0.0 && w > 0.0) || (u > 0.0 && w < 0.0) { out.push(a.along(b.less(a), u / (u - w))) }
+    }
+    out
+}
+
+priv fn middle_of(ring: Vec<model.V2>) -> model.V2 {
+    let out = v2(0.0, 0.0)
+    for p in ring { out = out.along(p, 1.0 / ring.len().to_f64()) }
+    out
+}
+
+priv fn longest_side(ring: Vec<model.V2>) -> model.V2 {
+    let best = v2(1.0, 0.0)
+    let size: f64 = 0.0
+    for i in 0..ring.len() {
+        let side = ring[(i + 1) % ring.len()].less(ring[i])
+        if side.size() > size { size = side.size(); best = side.unit() }
+    }
+    best
+}
+
+priv fn long_of(line: Vec<model.V3>) -> f64 {
+    let long: f64 = 0.0
+    for i in 1..line.len() { long += line[i].along(line[i - 1], -1.0).size() }
+    long
+}
+
+pub fn Plot.open(move s: State) -> Plot fails { Unplotted } {
+    while s.field.busy { s.grain_step() }
+    let (land, slice, pad) = (0u64, 0u64, 0u64)
+    for id in 1..=s.doc.last() {
+        let .Some(e) = s.doc.get(id) else { continue }
+        if e.kind == "land" { land = id } else if e.kind == "profile" { slice = id } else if e.kind == "platform" { pad = id }
+    }
+    if s.surveyed() is .None { fail Unplotted { why: "the field file has no ground that could be read" } }
+    for (id, name) in [(land, "land with an edge"), (slice, "profile"), (pad, "platform")] { if id == 0 { fail Unplotted { why: "the field file needs a $name" } } }
+    let edge = s.doc.element(land).points()
+    if edge.len() < 3 { fail Unplotted { why: "the land of the field file needs an edge" } }
+    let line = s.doc.element(slice).points()
+    let pad_edge = s.doc.element(pad).points()
+    let pad_high = if s.doc.value(pad, "high") is .Some(v) && v is .Number(n) { n } else { 0.0 }
+    s.doc.apply(s.doc.drop(slice))
+    s.picked = 0
+    s.measure()
+    let p = Plot { s: move s, solids: Scene.new(), edge: move edge, slice: move line, pad, pad_edge: move pad_edge, pad_high, middle: v3(0.0, 0.0, 0.0), half: 1.0, uphill: 0.0, low: 0.0, high: 0.0, every: 1000.0, rises: [], ground: [] }
+    p.look_over()
+    p.raise()
+    p.level(0.0)
+    p
+}
+
+priv fn Plot.look_over(mut p: Plot) {
+    let .Some(survey) = p.s.surveyed() else { return }
+    let (low, high) = (p.edge[0], p.edge[0])
+    for q in p.edge { low = low.lowest(q); high = high.highest(q) }
+    let centre = low.plus(high).times(0.5)
+    let (least, most, sum, lean, count) = (1.0e12f64, -1.0e12f64, 0.0f64, v2(0.0, 0.0), 0.0f64)
+    for j in 0u64..40 { for i in 0u64..40 {
+        let at = v2(low.x + (high.x - low.x) * (i.to_f64() + 0.5) / 40.0, low.y + (high.y - low.y) * (j.to_f64() + 0.5) / 40.0)
+        if !holds(p.edge, at) { continue }
+        let .Some(f) = survey.footing(at) else { continue }
+        least = std.f64.min(least, f.at.z)
+        most = std.f64.max(most, f.at.z)
+        sum += f.at.z
+        lean = lean.along(f.normal.flat(), -1.0)
+        count += 1.0
+    } }
+    p.low = least
+    p.high = most
+    p.middle = centre.high(sum / std.f64.max(count, 1.0))
+    p.half = high.less(low).size() * 0.5
+    let side = longest_side(p.edge)
+    let across = if side.left().dot(lean) >= 0.0 { side.left() } else { side.left().times(-1.0) }
+    p.uphill = std.f64.atan2(across.y, across.x)
+    p.ground = survey.profile(p.slice)
+}
+
+priv fn Plot.raise(mut p: Plot) {
+    p.every = p.s.field.every
+    for t in p.s.field.trails {
+        let line: Vec<model.V3> = []
+        for q in t.line {
+            if holds(p.edge, q.flat()) { line.push(q); continue }
+            if line.len() > 1 { p.rises.push(Rise { high: t.high, heavy: t.heavy, long: long_of(line), line: std.mem.take(mut line) }) }
+            line = []
+        }
+        if line.len() > 1 { p.rises.push(Rise { high: t.high, heavy: t.heavy, long: long_of(line), line: move line }) }
+    }
+}
+
+pub fn Plot.bed(p: Plot, way: f64) -> Vec<u32> {
+    let (low, high) = (p.edge[0], p.edge[0])
+    for q in p.edge { low = low.lowest(q); high = high.highest(q) }
+    let step = std.f64.max(BED_STEP, std.f64.max(high.x - low.x, high.y - low.y) / BED_SIDE.to_f64())
+    let (wide, tall) = (((high.x - low.x) / step).ceil().to_u64(), ((high.y - low.y) / step).ceil().to_u64())
+    let out: Vec<u32> = []
+    for value in [low.x * 0.001, low.y * 0.001, step * 0.001, wide.to_f64(), tall.to_f64(), p.middle.x * 0.001, p.middle.y * 0.001, way] { out.push(std.f32.to_bits(value.to_f32())) }
+    for j in 0..tall { for i in 0..wide {
+        let at = low.plus(v2((i.to_f64() + 0.5) * step, (j.to_f64() + 0.5) * step))
+        let high = if holds(p.edge, at) && p.s.surveyed() is .Some(survey) && survey.footing(at) is .Some(f) { f.at.z } else { NO_BED }
+        out.push(std.f32.to_bits((high * 0.001).to_f32()))
+    } }
+    out
+}
+
+fn Plot.pad_now(p: Plot, share: f64) -> Vec<model.V2> {
+    if share >= 1.0 { return p.pad_edge.clone() }
+    let way = longest_side(p.pad_edge)
+    let (from, to) = (1.0e12f64, -1.0e12f64)
+    for q in p.pad_edge { from = std.f64.min(from, q.dot(way)); to = std.f64.max(to, q.dot(way)) }
+    reached(p.pad_edge, way, from + (to - from) * share)
+}
+
+pub fn Plot.level(mut p: Plot, share: f64) {
+    if share == p.leveled { return }
+    p.leveled = share
+    let ring = p.pad_now(share)
+    if share < 0.004 || ring.len() < 3 { p.s.doc.apply(p.s.doc.drop(p.pad)) }
+    else {
+        let edge = model.Value.List([model.Value.Point(q.high(0.0)) for q in ring])
+        let next = model.Element { kind: "platform", values: [model.Given { name: "edge", value: move edge }, model.Given { name: "high", value: .Number(p.pad_high) }] }
+        p.s.doc.apply(model.Edit { changes: [model.Change { id: p.pad, element: move next }] })
+    }
+    p.s.check()
+    p.s.measure()
+    while p.s.doc.busy { p.s.measure() }
+}
+
+fn Plot.works(p: Plot, share: f64) -> model.Works {
+    let ring = p.pad_now(share)
+    if share < 0.004 || ring.len() < 3 { return model.Works {} }
+    if p.s.surveyed() is .Some(survey) { survey.works(ring, p.pad_high) } else { model.Works {} }
+}
+
+pub fn Plot.send(mut p: Plot) -> (Vec<Batch>, u64) {
+    let batches = p.solids.refresh(mut p.s.doc, .None, .None)
+    (move batches, p.solids.used)
+}
+
+pub fn Plot.shot(mut p: Plot, eye: Eye) -> Shot {
+    let ground = p.s.doc.code.ground ?? 0.0
+    let (_, low) = p.s.doc.relief() ?? (0.0, ground)
+    let (ruler, hours) = p.s.land_grain()
+    Shot { eyes: [eye], picked: 0, hover: 0, cut: p.s.doc.cut, every: NO_LINES, floor: std.f64.min(low, ground), light: p.s.light(), ruler, hours: move hours, toning: Toning { mode: 1, low: p.low, high: p.high, step: CLOSE_TONES, sheet: true, grained: ruler.wide > 0 } }
+}
+
+fn Plot.draw_rises(p: Plot, mut out: Vec<u32>, done: f64, fade: f64, share: f64, scale: f64) {
+    let middle = middle_of(p.pad_edge)
+    let ring = if share >= 0.004 { [q.along(q.less(middle), 0.04) for q in p.pad_now(share)] } else { [] }
+    for r in p.rises {
+        let late = std.f64.clamp((r.high - p.low) / std.f64.max(p.high - p.low, 1.0), 0.0, 1.0) * 0.55
+        let left = r.long * soft(std.f64.clamp((done - late) / 0.45, 0.0, 1.0))
+        for i in 1..r.line.len() {
+            if left <= 0.0 { break }
+            let (a, b) = (r.line[i - 1], r.line[i])
+            let long = b.along(a, -1.0).size()
+            let to = if long > left { mixed3(a, b, left / long) } else { b }
+            left -= long
+            if ring.len() > 2 && holds(ring, a.along(to, 1.0).times(0.5).flat()) { continue }
+            put_stroke(mut out, lifted(a), lifted(to), INK_TONE, fade * (if r.heavy { 1.0 } else { 0.62 }), -(if r.heavy { 4.2 } else { 2.1 }) * scale)
+        }
+    }
+}
+
+priv fn lifted(p: model.V3) -> model.V3 { v3(p.x * 0.001, p.y * 0.001, p.z * 0.001 + 0.015) }
+
+fn Plot.draw_slice(p: Plot, mut out: Vec<u32>, done: f64, fade: f64, scale: f64) {
+    let from = p.slice[0]
+    let limit = p.slice[1].less(from).size() * done
+    for run in p.ground { for i in 1..run.len() {
+        let far = run[i].flat().less(from).size()
+        if far > limit { break }
+        put_stroke(mut out, lifted(run[i - 1]), lifted(run[i]), BRAND, fade, -6.0 * scale)
+    } }
+}
+
+fn Plot.draw_pad(p: Plot, mut out: Vec<u32>, done: f64, fade: f64, scale: f64) {
+    let .Some(survey) = p.s.surveyed() else { return }
+    let ring = p.pad_edge.clone()
+    ring.push(ring[0])
+    let runs = survey.profile(ring)
+    let left: f64 = 0.0
+    for run in runs { left += long_of(run) }
+    left *= done
+    for run in runs { for i in 1..run.len() {
+        if left <= 0.0 { return }
+        left -= run[i].along(run[i - 1], -1.0).size()
+        put_stroke(mut out, lifted(run[i - 1]), lifted(run[i]), BRAND, fade, -4.0 * scale)
+    } }
+}
+
+fn Plot.slice_ends(p: Plot) -> (f64, f64) {
+    if p.ground.is_empty() { return (0.0, 0.0) }
+    let last = p.ground.len() - 1
+    (p.ground[0][0].z, p.ground[last][p.ground[last].len() - 1].z)
+}
+
+fn Plot.pad_size(p: Plot) -> (f64, f64) {
+    let way = longest_side(p.pad_edge)
+    let (low, high) = (v2(1.0e12, 1.0e12), v2(-1.0e12, -1.0e12))
+    for q in p.pad_edge { let at = v2(q.dot(way), q.dot(way.left())); low = low.lowest(at); high = high.highest(at) }
+    ((high.x - low.x) * 0.001, (high.y - low.y) * 0.001)
+}

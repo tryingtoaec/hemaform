@@ -1,0 +1,267 @@
+namespace dxf
+
+priv const NEARBY: u64 = 24
+
+@derive(Copy)
+priv struct Rule { low: model.V2, cell: f64, wide: u64, tall: u64 }
+
+pub struct Net { priv rule: Rule, priv starts: Vec<u32>, priv items: Vec<u32> = [], priv next: Vec<u32> = [] }
+
+priv fn Rule.new(low: model.V2, high: model.V2, cell: f64) -> Rule {
+    Rule { low, cell, wide: ((high.x - low.x) / cell).floor().to_u64() + 1, tall: ((high.y - low.y) / cell).floor().to_u64() + 1 }
+}
+
+priv fn Net.new(low: model.V2, high: model.V2, count: u64) -> Net {
+    let size = high.less(low)
+    let each = std.f64.max(count.to_f64() * 0.5, 1.0)
+    let cell = std.f64.max(std.f64.max((size.x * size.y / each).sqrt(), std.f64.max(size.x, size.y) / 1000.0), 0.000001)
+    let rule = Rule.new(low, high, cell)
+    Net { rule, starts: Vec.filled(rule.wide * rule.tall + 1, 0u32) }
+}
+
+priv fn Net.count(mut n: Net, a: model.V2, b: model.V2) {
+    let rule = n.rule
+    rule.walk(a, b, { at => n.starts[at + 1] += 1 })
+}
+
+priv fn Net.sum(mut n: Net) {
+    for i in 1..n.starts.len() { n.starts[i] += n.starts[i - 1] }
+    n.items = Vec.filled(n.starts[n.starts.len() - 1].to_u64(), 0u32)
+    n.next = n.starts.clone()
+}
+
+priv fn Net.put(mut n: Net, i: u64, a: model.V2, b: model.V2) {
+    let rule = n.rule
+    rule.walk(a, b, { at =>
+        n.items[n.next[at].to_u64()] = i.to_u32()
+        n.next[at] += 1
+    })
+}
+
+priv fn Rule.column(n: Rule, x: f64) -> u64 { std.num.min(std.f64.max((x - n.low.x) / n.cell, 0.0).to_u64(), n.wide - 1) }
+
+priv fn Rule.row(n: Rule, y: f64) -> u64 { std.num.min(std.f64.max((y - n.low.y) / n.cell, 0.0).to_u64(), n.tall - 1) }
+
+priv fn Rule.walk(n: Rule, a: model.V2, b: model.V2, visit: |u64| -> ()) {
+    let (from, to) = if a.x <= b.x { (a, b) } else { (b, a) }
+    let first = n.column(from.x)
+    let last = n.column(to.x)
+    let slope = if to.x > from.x { (to.y - from.y) / (to.x - from.x) } else { 0.0 }
+    for column in first..=last {
+        let left = n.low.x + column.to_f64() * n.cell
+        let start = if column == first { from.y } else { from.y + (left - from.x) * slope }
+        let end = if column == last { to.y } else { from.y + (left + n.cell - from.x) * slope }
+        for row in n.row(std.f64.min(start, end))..=n.row(std.f64.max(start, end)) { visit(row * n.wide + column) }
+    }
+}
+
+priv fn Net.near(n: Net, p: model.V2, reach: f64, visit: |u64| -> ()) {
+    let r = n.rule
+    if p.x + reach < r.low.x || p.y + reach < r.low.y || n.items.is_empty() { return }
+    if p.x - reach > r.low.x + r.cell * r.wide.to_f64() || p.y - reach > r.low.y + r.cell * r.tall.to_f64() { return }
+    for row in r.row(p.y - reach)..=r.row(p.y + reach) {
+        for column in r.column(p.x - reach)..=r.column(p.x + reach) {
+            let at = row * r.wide + column
+            for i in n.starts[at].to_u64()..n.starts[at + 1].to_u64() { visit(n.items[i].to_u64()) }
+        }
+    }
+}
+
+pub struct Cut {
+    pub strokes: Vec<Stroke>,
+    pub low: model.V2,
+    pub high: model.V2,
+    priv hooks: Vec<Hook>,
+    priv lines: Net,
+    priv points: Net,
+}
+
+pub fn Cut.none() -> Cut { Cut { strokes: [], low: ORIGIN, high: ORIGIN, hooks: [], lines: Net.new(ORIGIN, ORIGIN, 0), points: Net.new(ORIGIN, ORIGIN, 0) } }
+
+@derive(Copy, Eq)
+priv enum Phase { Choose, Count, Put, Over }
+
+pub struct Cutter { priv trace: model.Trace, priv shown: Vec<bool>, priv cut: Cut, priv phase: Phase = .Choose, priv next: u64 = 0 }
+
+pub fn Drawing.cutter(d: Drawing, trace: model.Trace) -> Cutter {
+    let shown = [if trace.layers.is_empty() { layer.shown } else { trace.layers.contains(layer.name) } for layer in d.layers]
+    Cutter { trace: trace.clone(), shown: move shown, cut: Cut.none() }
+}
+
+pub fn Cutter.take(mut k: Cutter) -> Cut { std.mem.replace(mut k.cut, Cut.none()) }
+
+pub fn Cutter.work(mut k: Cutter, d: Drawing, most: u64) -> bool {
+    if k.phase == .Over { return true }
+    let size = if k.phase == .Choose { d.strokes.len() } else { k.cut.strokes.len() }
+    let end = std.num.min(k.next + most, size)
+    for i in k.next..end {
+        match k.phase {
+            .Choose => k.choose(d.strokes[i]),
+            .Count => k.cut.lines.count(k.cut.strokes[i].a, k.cut.strokes[i].b),
+            .Put => k.cut.lines.put(i, k.cut.strokes[i].a, k.cut.strokes[i].b),
+            .Over => {},
+        }
+    }
+    k.next = end
+    if end < size { return false }
+    k.next = 0
+    match k.phase {
+        .Choose => { k.frame(d); k.phase = .Count },
+        .Count => { k.cut.lines.sum(); k.phase = .Put },
+        .Put | .Over => { k.cut.lines.next = []; k.phase = .Over },
+    }
+    false
+}
+
+priv fn Cutter.choose(mut k: Cutter, s: Stroke) {
+    if !k.shown[s.layer.to_u64()] { return }
+    let .Some(kept) = cropped(s, k.trace) else { return }
+    if k.cut.strokes.is_empty() { k.cut.low = kept.a; k.cut.high = kept.a }
+    k.cut.low = k.cut.low.lowest(kept.a).lowest(kept.b)
+    k.cut.high = k.cut.high.highest(kept.a).highest(kept.b)
+    k.cut.strokes.push(kept)
+}
+
+priv fn Cutter.frame(mut k: Cutter, d: Drawing) {
+    for h in d.hooks { if k.shown[h.layer.to_u64()] && k.trace.holds(h.at) { k.cut.hooks.push(h) } }
+    k.cut.lines = Net.new(k.cut.low, k.cut.high, k.cut.strokes.len())
+    k.cut.points = Net.new(k.cut.low, k.cut.high, k.cut.hooks.len())
+    for h in k.cut.hooks { k.cut.points.count(h.at, h.at) }
+    k.cut.points.sum()
+    for i in 0..k.cut.hooks.len() { k.cut.points.put(i, k.cut.hooks[i].at, k.cut.hooks[i].at) }
+}
+
+priv fn cropped(s: Stroke, trace: model.Trace) -> Option<Stroke> {
+    if trace.holds(s.a) && trace.holds(s.b) { return .Some(s) }
+    if s.role == .Dot { return .None }
+    let dir = s.b.less(s.a)
+    let far = dir.dot(dir)
+    let .Some((a, b)) = clipped(Endless { at: s.a, dir, back: false, layer: 0, color: 0 }, trace.low, trace.high) else { return .None }
+    if a.less(s.a).dot(dir) >= far { return .None }
+    .Some(Stroke { a, b: if b.less(s.a).dot(dir) > far { s.b } else { b }, role: if s.role == .Line { .Curve } else { s.role }, ..s })
+}
+
+@derive(Copy)
+pub struct Found { pub at: model.V2, pub hold: model.Hold }
+
+priv struct Near { gap: f64, at: u64 }
+
+priv fn keep(mut all: Vec<Near>, gap: f64, at: u64) {
+    if all.len() == NEARBY && gap >= all[NEARBY - 1].gap { return }
+    let place = all.len()
+    for i in 0..all.len() {
+        if all[i].at == at { return }
+        if place == all.len() && gap < all[i].gap { place = i }
+    }
+    if all.len() == NEARBY { all.truncate(NEARBY - 1) }
+    all.push(Near { gap, at })
+    let i = all.len() - 1
+    while i > place { all.swap(i, i - 1); i -= 1 }
+}
+
+pub fn Cut.nearest(c: Cut, p: model.V2, reach: f64, step: f64, from: Option<model.V2>) -> Option<Found> {
+    let end: Option<model.V2> = .None
+    let middle: Option<model.V2> = .None
+    let end_gap = reach
+    let middle_gap = reach * 0.7
+    let near: Vec<Near> = []
+    c.lines.near(p, reach, { i =>
+        let s = c.strokes[i]
+        if s.role != .Mark {
+            let gap = p.gap(s.a, s.b)
+            if gap < reach { keep(mut near, gap, i) }
+            if gap < reach && s.role == .Line {
+                for q in [s.a, s.b] { if q.less(p).size() < end_gap && !(from is .Some(f) && f.less(q).size() < reach * 0.02) { end_gap = q.less(p).size(); end = .Some(q) } }
+                let q = s.a.plus(s.b).times(0.5)
+                if q.less(p).size() < middle_gap { middle_gap = q.less(p).size(); middle = .Some(q) }
+            }
+        }
+    })
+    c.points.near(p, reach, { i =>
+        let h = c.hooks[i]
+        let gap = h.at.less(p).size()
+        if h.hold == .Middle { if gap < middle_gap { middle_gap = gap; middle = .Some(h.at) } }
+        else if gap < end_gap { end_gap = gap; end = .Some(h.at) }
+    })
+    for i in 0..near.len() {
+        for k in i + 1..near.len() {
+            let .Some(q) = crossing(c.strokes[near[i].at], c.strokes[near[k].at]) else { continue }
+            if q.less(p).size() < end_gap - 0.000001 { end_gap = q.less(p).size(); end = .Some(q) }
+        }
+    }
+    if end is .Some(at) { return .Some(Found { at, hold: .End }) }
+    if middle is .Some(at) { return .Some(Found { at, hold: .Middle }) }
+    if near.is_empty() { return .None }
+    let s = c.strokes[near[0].at]
+    let long = s.b.less(s.a).size()
+    let along = p.less(s.a).dot(s.b.less(s.a).unit())
+    .Some(Found { at: s.a.along(s.b.less(s.a).unit(), std.f64.clamp(if s.role == .Line { model.stepped(along, step) } else { along }, 0.0, long)), hold: .Body })
+}
+
+pub fn Cut.meets(c: Cut, from: model.V2, dir: model.V2, p: model.V2, reach: f64) -> Option<model.V2> {
+    let along = p.less(from).dot(dir)
+    let best = reach
+    let found: Option<model.V2> = .None
+    let line = Stroke { a: p.along(dir, -reach), b: p.along(dir, reach), layer: 0, color: 0, whole: 0, role: .Line }
+    let ruler = Stroke { a: from.along(dir, along - reach), b: from.along(dir, along + reach), ..line }
+    c.lines.near(p, reach, { i =>
+        if c.strokes[i].role != .Mark && crossing(ruler, c.strokes[i]) is .Some(q) && q.less(from.along(dir, along)).size() < best {
+            best = q.less(from.along(dir, along)).size()
+            found = .Some(q)
+        }
+    })
+    found
+}
+
+priv fn crossing(s: Stroke, t: Stroke) -> Option<model.V2> {
+    if s.whole == t.whole { return .None }
+    let d = s.b.less(s.a)
+    let e = t.b.less(t.a)
+    let turn = d.cross(e)
+    if turn.abs() <= 0.02 * d.size() * e.size() { return .None }
+    let gap = t.a.less(s.a)
+    let u = gap.cross(e) / turn
+    let v = gap.cross(d) / turn
+    if u < -0.000001 || u > 1.000001 || v < -0.000001 || v > 1.000001 { .None } else { .Some(s.a.along(d, u)) }
+}
+
+pub struct Part { pub low: model.V2, pub high: model.V2, pub strokes: u64 }
+
+pub fn Drawing.parts(d: Drawing) -> Vec<Part> {
+    let own = d.strokes.len() - d.endless
+    if own == 0 { return [] }
+    let ends = [(d.strokes[i].a, d.strokes[i].b) for i in 0..own]
+    let size = d.high.less(d.low)
+    let net = Rule.new(d.low, d.high, std.f64.max(std.f64.max(size.x, size.y) / 400.0, 0.000001))
+    let owner: Vec<u32> = Vec.filled(net.wide * net.tall, 0u32)
+    for (a, b) in ends { net.walk(a, b, { at => owner[at] = 1 }) }
+    let count: u32 = 1
+    for start in 0..owner.len() {
+        if owner[start] != 1 { continue }
+        count += 1
+        owner[start] = count
+        let open: Vec<u64> = [start]
+        while !open.is_empty() {
+            let at = open[open.len() - 1]
+            open.truncate(open.len() - 1)
+            let column = at % net.wide
+            let row = at / net.wide
+            for y in (if row == 0 { 0 } else { row - 1 })..std.num.min(row + 2, net.tall) {
+                for x in (if column == 0 { 0 } else { column - 1 })..std.num.min(column + 2, net.wide) {
+                    if owner[y * net.wide + x] != 1 { continue }
+                    owner[y * net.wide + x] = count
+                    open.push(y * net.wide + x)
+                }
+            }
+        }
+    }
+    let parts: Vec<Part> = [Part { low: d.high, high: d.low, strokes: 0 } for _ in 2..=count]
+    for (a, b) in ends {
+        let at = owner[net.row(a.y) * net.wide + net.column(a.x)].to_u64() - 2
+        parts[at].low = parts[at].low.lowest(a).lowest(b)
+        parts[at].high = parts[at].high.highest(a).highest(b)
+        parts[at].strokes += 1
+    }
+    parts.sort_by({ (a: Part, b: Part) -> Ordering => if a.strokes > b.strokes { Ordering.Less } else { Ordering.Greater } })
+    move parts
+}

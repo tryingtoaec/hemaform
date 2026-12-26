@@ -1,0 +1,444 @@
+namespace page
+
+priv const LANE_QUADS: u64 = 0
+priv const LANE_TRIS: u64 = 1
+priv const LANE_IMAGES: u64 = 2
+priv const LANE_STROKES: u64 = 3
+priv const LANE_MARKS: u64 = 4
+priv const CLIPS: u64 = 5
+const OVERLAY: u32 = 4
+const CLIP_WORDS: u64 = 8
+priv const LAYERS: u64 = 512
+priv const PICTURES_MOST: u64 = 4096
+
+priv shareable extern service Memory {
+    fn quads(@ptr of: [ui.engine.QuadInst]) -> u32 = "hf_at"
+    fn tris(@ptr of: [ui.engine.TriInst]) -> u32 = "hf_at"
+    fn runs(@ptr of: [ui.engine.TextRun]) -> u32 = "hf_at"
+    fn strokes(@ptr of: [ui.engine.StrokeInst]) -> u32 = "hf_at"
+    fn images(@ptr of: [ui.engine.ImageInst]) -> u32 = "hf_at"
+    fn clips(@ptr of: [ui.engine.ClipRect]) -> u32 = "hf_at"
+    fn bytes(@ptr of: [u8]) -> u32 = "hf_at"
+    fn words(@ptr of: [u32]) -> u32 = "hf_at"
+    fn differ(@ptr held: [u32], from: u32, size: u32) -> i32 = "memcmp"
+    fn keep(@ptr mut held: [u32], from: u32, size: u32) -> u32 = "memmove"
+    fn send(on: u32, name: [u8], args: [u8], from: u32, count: u32) -> u32 = "hf_call"
+}
+
+@export("hf_at")
+pub fn hf_at(at: u32) -> u32 { at }
+
+priv struct Lane {
+    stride: u64,
+    flags: u64 = 0,
+    clip: u64 = 0,
+    held: Vec<u32> = [],
+    used: u64 = 0,
+    sorted: Vec<u32> = [],
+    starts: Vec<u32> = [],
+    ordered: bool = true,
+}
+
+priv fn Lane.new(stride: u64, flags: u64, clip: u64) -> Lane {
+    Lane { stride, flags, clip, starts: Vec.filled(LAYERS + 2, 0u32) }
+}
+
+priv fn Lane.take(mut lane: Lane, from: u32, size: u64) -> bool needs { Memory } {
+    if lane.used == size && (size == 0 || Memory.differ(lane.held.view_of(), from, size.to_u32()) == 0) { return false }
+    let words = (size + 3) / 4
+    if words > lane.held.len() { lane.held = Vec.filled(words + words / 2, 0u32) }
+    lane.used = size
+    if size != 0 { let _ = Memory.keep(mut lane.held, from, size.to_u32()) }
+    true
+}
+
+priv fn Lane.layer(lane: Lane, at: u64, clips: u64) -> u64 {
+    let flags = lane.held[at + lane.flags]
+    let known = if lane.clip == lane.flags { (flags & ui.engine.QUAD_CLIP_INDEX) == 0 || (flags >> 16).to_u64() < clips }
+        else { lane.held[at + lane.clip] == ui.engine.NO_CLIP || lane.held[at + lane.clip].to_u64() < clips }
+    if !known { return LAYERS }
+    ((flags & OVERLAY).to_u64() << 6) | ((flags >> 8) & 255).to_u64()
+}
+
+priv fn Lane.order(mut lane: Lane, clips: u64) {
+    let size = lane.used / 4
+    for start in mut lane.starts { start = 0 }
+    lane.ordered = true
+    let last = 0u64
+    loop (at: u64 = 0) {
+        if at >= size { break }
+        let layer = lane.layer(at, clips)
+        if layer < last { lane.ordered = false }
+        last = layer
+        lane.starts[layer + 1] += 1
+        continue(at + lane.stride)
+    }
+    for i in 1..lane.starts.len() { lane.starts[i] += lane.starts[i - 1] }
+    if lane.ordered { return }
+    if lane.sorted.len() < lane.held.len() { lane.sorted = Vec.filled(lane.held.len(), 0u32) }
+    loop (at: u64 = 0) {
+        if at >= size { break }
+        let layer = lane.layer(at, clips)
+        let to = lane.starts[layer].to_u64() * lane.stride
+        lane.starts[layer] += 1
+        for i in 0..lane.stride { lane.sorted[to + i] = lane.held[at + i] }
+        continue(at + lane.stride)
+    }
+    loop (i: u64 = lane.starts.len() - 1) {
+        if i == 0 { break }
+        lane.starts[i] = lane.starts[i - 1]
+        continue(i - 1)
+    }
+    lane.starts[0] = 0
+}
+
+@derive(Copy)
+priv struct Store { buffer: u32 = 0, room: u64 = 0 }
+
+@derive(Copy)
+priv struct Picture { texture: u32 = 0, group: u32 = 0, width: u64 = 0, height: u64 = 0, gone: bool = false }
+
+pub struct Painter {
+    device: u32,
+    queue: u32,
+    context: u32,
+    canvas: u32,
+    view: str,
+    pub target: str,
+    shared: u32,
+    single: u32,
+    uniform: u32,
+    sampler: u32,
+    pipes: [u32; 5],
+    group: u32 = 0,
+    lanes: Vec<Lane>,
+    stores: [Store; 6] = [Store {}; 6],
+    runs: Lane,
+    letters: Lane,
+    clips: Lane,
+    table: Vec<u32> = [],
+    text: Text,
+    pictures: Vec<Picture> = [],
+    width: u32 = 0,
+    height: u32 = 0,
+    stale: bool = true,
+    released: bool = false,
+}
+
+pub fn held(handle: u32) -> str { "{\"$\":$handle}" }
+
+pub fn Painter.open(device: u32, context: u32, width_px: u32, height_px: u32, scale: f32) -> Painter needs { Web } {
+    let gpu = get(WINDOW, "navigator.gpu")
+    let chosen = call(gpu, "getPreferredCanvasFormat", "[]")
+    let format = text(chosen, "")
+    drop(chosen)
+    drop(gpu)
+    run(context, "configure", "[{\"device\":${held(device)},\"format\":\"$format\",\"viewFormats\":[\"$format-srgb\"],\"alphaMode\":\"opaque\"}]")
+    let entries = "{\"binding\":0,\"visibility\":3,\"buffer\":{\"type\":\"uniform\"}}"
+    for i in 1..7 { entries.push(",{\"binding\":$i,\"visibility\":3,\"buffer\":{\"type\":\"read-only-storage\"}}") }
+    let shared = call(device, "createBindGroupLayout", "[{\"entries\":[$entries,{\"binding\":7,\"visibility\":2,\"texture\":{}}]}]")
+    let single = call(device, "createBindGroupLayout", "[{\"entries\":[{\"binding\":0,\"visibility\":2,\"texture\":{}},{\"binding\":1,\"visibility\":2,\"sampler\":{}}]}]")
+    let plain = call(device, "createPipelineLayout", "[{\"bindGroupLayouts\":[${held(shared)}]}]")
+    let pictured = call(device, "createPipelineLayout", "[{\"bindGroupLayouts\":[${held(shared)},${held(single)}]}]")
+    let shader = call(device, "createShaderModule", "[{\"code\":${quoted(paint_shader())}}]")
+    let blend = "{\"srcFactor\":\"one\",\"dstFactor\":\"one-minus-src-alpha\"}"
+    let names = ["quad", "tri", "picture", "stroke", "mark"]
+    let pipes = [0u32; 5]
+    for i in 0..5 {
+        let layout = if i == LANE_IMAGES { pictured } else { plain }
+        pipes[i] = call(device, "createRenderPipeline", "[{\"layout\":${held(layout)},\"vertex\":{\"module\":${held(shader)},\"entryPoint\":\"${names[i]}_vs\"},\"fragment\":{\"module\":${held(shader)},\"entryPoint\":\"${names[i]}_fs\",\"targets\":[{\"format\":\"$format-srgb\",\"blend\":{\"color\":$blend,\"alpha\":$blend}}]}}]")
+    }
+    for made in [plain, pictured, shader] { drop(made) }
+    let p = Painter {
+        device,
+        queue: get(device, "queue"),
+        context,
+        canvas: get(context, "canvas"),
+        view: "[{\"format\":\"$format-srgb\"}]",
+        target: "$format-srgb",
+        shared,
+        single,
+        uniform: call(device, "createBuffer", "[{\"size\":16,\"usage\":72}]"),
+        sampler: call(device, "createSampler", "[{\"magFilter\":\"linear\",\"minFilter\":\"linear\"}]"),
+        pipes,
+        lanes: [Lane.new(20, 9, 9), Lane.new(16, 13, 12), Lane.new(16, 15, 15), Lane.new(16, 14, 12), Lane.new(8, 6, 6)],
+        runs: Lane { stride: 16 },
+        letters: Lane { stride: 1 },
+        clips: Lane { stride: CLIP_WORDS },
+        text: Text.open(),
+    }
+    for slot in 0..6 { p.reserve(slot, 65536) }
+    p.atlas(ATLAS_TALL)
+    p.resize(width_px, height_px, scale)
+    move p
+}
+
+pub fn Painter.resize(mut p: Painter, width_px: u32, height_px: u32, scale: f32) needs { Web } {
+    let width = std.num.max(width_px, 1)
+    let height = std.num.max(height_px, 1)
+    if p.width == width && p.height == height && p.text.scale == scale { return }
+    if p.text.scale != scale {
+        p.text.scale = scale
+        p.text.restart()
+        p.runs.used = 0
+    }
+    p.width = width
+    p.height = height
+    p.stale = true
+    put(p.canvas, "width", "$width")
+    put(p.canvas, "height", "$height")
+    let frame: Vec<u8> = []
+    for size in [width.to_f32() / scale, height.to_f32() / scale, scale, 0.0] { frame.push_u32_le(std.f32.to_bits(size)) }
+    drop(send(p.queue, "writeBuffer", "[${held(p.uniform)},0,{\"#\":1}]", frame.view_of()))
+}
+
+priv fn Painter.fill(p: Painter, buffer: u32, words: [u32], size: u64) needs { Web, Memory } {
+    let args = std.bytes.of_str("[${held(buffer)},0,{\"#\":1}]")
+    let _ = Memory.send(p.queue, b"writeBuffer", args.view_of(), Memory.words(words), size.to_u32())
+}
+
+priv fn Painter.store(mut p: Painter, slot: u64, words: [u32], size: u64) needs { Web, Memory } {
+    if size == 0 { return }
+    if size > p.stores[slot].room {
+        p.reserve(slot, size)
+        p.bind()
+    }
+    p.fill(p.stores[slot].buffer, words, size)
+}
+
+priv fn Painter.reserve(mut p: Painter, slot: u64, size: u64) needs { Web } {
+    let old = p.stores[slot]
+    let room = std.num.max(old.room, 65536)
+    while room < size { room = room * 2 }
+    let buffer = call(p.device, "createBuffer", "[{\"size\":$room,\"usage\":136}]")
+    discard(old.buffer)
+    p.stores[slot] = Store { buffer, room }
+}
+
+pub fn submit(queue: u32, encoder: u32) needs { Web } {
+    let commands = call(encoder, "finish", "[]")
+    run(queue, "submit", "[[${held(commands)}]]")
+    drop(commands)
+    drop(encoder)
+}
+
+pub fn discard(resource: u32) needs { Web } {
+    if resource == 0 { return }
+    run(resource, "destroy", "[]")
+    drop(resource)
+}
+
+priv fn Painter.atlas(mut p: Painter, rows: u32) needs { Web } {
+    discard(p.text.atlas)
+    p.text.atlas = call(p.device, "createTexture", "[{\"size\":[$ATLAS_WIDE,$rows],\"format\":\"rgba8unorm\",\"usage\":6}]")
+    p.text.rows = rows
+    p.bind()
+}
+
+priv fn Painter.bind(mut p: Painter) needs { Web } {
+    let entries = "{\"binding\":0,\"resource\":{\"buffer\":${held(p.uniform)}}}"
+    for slot in 0..6 { entries.push(",{\"binding\":${slot + 1},\"resource\":{\"buffer\":${held(p.stores[slot].buffer)}}}") }
+    let view = call(p.text.atlas, "createView", "[]")
+    drop(p.group)
+    p.group = call(p.device, "createBindGroup", "[{\"layout\":${held(p.shared)},\"entries\":[$entries,{\"binding\":7,\"resource\":${held(view)}}]}]")
+    drop(view)
+}
+
+priv fn Painter.frame(mut p: Painter, quads: [ui.engine.QuadInst], tris: [ui.engine.TriInst], runs: [ui.engine.TextRun], letters: [u8], strokes: [ui.engine.StrokeInst], images: [ui.engine.ImageInst], clips: [ui.engine.ClipRect]) needs { Web, Memory } {
+    let table = std.num.min(clips.len, ui.engine.MAX_CLIPS)
+    let resized = p.clips.used != table * CLIP_WORDS * 4
+    let clipped = p.clips.take(Memory.clips(clips), table * CLIP_WORDS * 4)
+    let from = [Memory.quads(quads), Memory.tris(tris), Memory.images(images), Memory.strokes(strokes)]
+    let count = [quads.len, tris.len, images.len, strokes.len]
+    for i in 0..LANE_MARKS {
+        let taken = p.lanes[i].take(from[i], count[i] * p.lanes[i].stride * 4)
+        if taken || resized { p.arrange(i, table) }
+    }
+    let moved = p.runs.take(Memory.runs(runs), runs.len * 64)
+    let said = p.letters.take(Memory.bytes(letters), letters.len)
+    if moved || said || clipped { p.write(runs, letters, clips[0..table]) }
+    if p.released { p.sweep() }
+}
+
+priv fn Painter.arrange(mut p: Painter, i: u64, clips: u64) needs { Web, Memory } {
+    p.stale = true
+    p.lanes[i].order(clips)
+    let ordered = p.lanes[i].ordered
+    let words = if ordered { std.mem.take(mut p.lanes[i].held) } else { std.mem.take(mut p.lanes[i].sorted) }
+    p.store(i, words.view_of(), p.lanes[i].used)
+    if ordered { p.lanes[i].held = move words } else { p.lanes[i].sorted = move words }
+}
+
+priv fn Painter.write(mut p: Painter, runs: [ui.engine.TextRun], letters: [u8], clips: [ui.engine.ClipRect]) needs { Web, Memory } {
+    p.text.trim()
+    let again = false
+    let room = true
+    loop {
+        p.table.clear()
+        for i in 0..clips.len * CLIP_WORDS { p.table.push(p.clips.held[i]) }
+        p.lanes[LANE_MARKS].held.clear()
+        room = true
+        for r in runs {
+            if room { room = p.text.run(p.queue, r, letters, clips, mut p.table, mut p.lanes[LANE_MARKS].held) }
+        }
+        if room { break }
+        if p.text.rows < ATLAS_MOST { p.atlas(p.text.rows * 2) }
+        else if again { break }
+        else { again = true }
+        p.text.restart()
+    }
+    p.text.flush(p.queue)
+    if !room { p.text.restart() }
+    p.lanes[LANE_MARKS].used = p.lanes[LANE_MARKS].held.len() * 4
+    p.arrange(LANE_MARKS, 0)
+    let table = std.mem.take(mut p.table)
+    p.store(CLIPS, table.view_of(), table.len() * 4)
+    p.table = move table
+}
+
+@derive(Copy)
+pub struct Sheet { pub view: u32, pub encoder: u32, priv target: u32 }
+
+pub fn Painter.begin(mut p: Painter) -> Sheet needs { Web } {
+    let target = call(p.context, "getCurrentTexture", "[]")
+    Sheet { target, view: call(target, "createView", p.view), encoder: call(p.device, "createCommandEncoder", "[]") }
+}
+
+pub fn Painter.finish(mut p: Painter, sheet: Sheet) needs { Web } {
+    p.stale = false
+    let pass = call(sheet.encoder, "beginRenderPass", "[{\"colorAttachments\":[{\"view\":${held(sheet.view)},\"loadOp\":\"load\",\"storeOp\":\"store\"}]}]")
+    run(pass, "setBindGroup", "[0,${held(p.group)}]")
+    let using = p.lanes.len()
+    for layer in 0..LAYERS {
+        for i in 0..p.lanes.len() {
+            let first = p.lanes[i].starts[layer]
+            let end = p.lanes[i].starts[layer + 1]
+            if first == end { continue }
+            if using != i { run(pass, "setPipeline", "[${held(p.pipes[i])}]") }
+            using = i
+            if i == LANE_IMAGES { p.show(pass, first, end) }
+            else { run(pass, "draw", "[${if i == LANE_TRIS { 3u32 } else { 6u32 }},${end - first},0,$first]") }
+        }
+    }
+    run(pass, "end", "[]")
+    submit(p.queue, sheet.encoder)
+    for made in [pass, sheet.view, sheet.target] { drop(made) }
+}
+
+priv fn Painter.show(p: Painter, pass: u32, first: u32, end: u32) needs { Web } {
+    let lane = p.lanes[LANE_IMAGES]
+    let words = if lane.ordered { lane.held.view_of() } else { lane.sorted.view_of() }
+    for i in first..end {
+        let id = words[i.to_u64() * lane.stride + 14].to_u64()
+        if id == 0 || id > p.pictures.len() || p.pictures[id - 1].group == 0 { continue }
+        run(pass, "setBindGroup", "[1,${held(p.pictures[id - 1].group)}]")
+        run(pass, "draw", "[6,1,0,$i]")
+    }
+}
+
+priv fn Painter.slot(mut p: Painter, id: u64) -> u64 {
+    let found = if id != 0 { id }
+        else { (p.pictures.find_index { at => at.texture == 0 } ?? p.pictures.len()) + 1 }
+    if found > PICTURES_MOST { return 0 }
+    while p.pictures.len() < found { p.pictures.push(Picture {}) }
+    found
+}
+
+priv fn Painter.hang(mut p: Painter, id: u64, texture: u32, width: u64, height: u64) needs { Web } {
+    let view = call(texture, "createView", "[]")
+    drop(p.pictures[id - 1].group)
+    let group = call(p.device, "createBindGroup", "[{\"layout\":${held(p.single)},\"entries\":[{\"binding\":0,\"resource\":${held(view)}},{\"binding\":1,\"resource\":${held(p.sampler)}}]}]")
+    drop(view)
+    p.pictures[id - 1] = Picture { texture, group, width, height }
+    p.stale = true
+}
+
+priv fn Painter.upload(mut p: Painter, wanted: u64, rgba: [u8], width: u64, height: u64) -> u64 needs { Web } {
+    if width == 0 || height == 0 || rgba.len < width * height * 4 { return 0 }
+    let id = p.slot(wanted)
+    if id == 0 { return 0 }
+    let old = p.pictures[id - 1]
+    if old.texture == 0 || old.gone || old.width != width || old.height != height {
+        let texture = call(p.device, "createTexture", "[{\"size\":[$width,$height],\"format\":\"rgba8unorm-srgb\",\"usage\":6}]")
+        discard(old.texture)
+        p.hang(id, texture, width, height)
+    }
+    let made = send(p.queue, "writeTexture", "[{\"texture\":${held(p.pictures[id - 1].texture)}},{\"#\":1},{\"bytesPerRow\":${width * 4}},[$width,$height]]", rgba[0..width * height * 4])
+    drop(made)
+    p.stale = true
+    id
+}
+
+priv fn Painter.release(mut p: Painter, id: u64) -> bool {
+    if id == 0 || id > p.pictures.len() || p.pictures[id - 1].texture == 0 { return false }
+    p.pictures[id - 1].gone = true
+    p.released = true
+    p.stale = true
+    true
+}
+
+priv fn Painter.sweep(mut p: Painter) needs { Web } {
+    p.released = false
+    for i in 0..p.pictures.len() {
+        if !p.pictures[i].gone { continue }
+        discard(p.pictures[i].texture)
+        drop(p.pictures[i].group)
+        p.pictures[i] = Picture {}
+    }
+}
+
+@export("blood_ui_image")
+pub fn host_image(host: u64, id: u64, rgba: [u8], width: u64, height: u64) -> u64 {
+    let made = provide { Web } { std.hot.try_with_box_mut<Painter, u64>(host) { mut p => p.upload(id, rgba, width, height) } }
+    made ?? 0
+}
+
+@export("blood_ui_image_release")
+pub fn host_image_release(host: u64, id: u64) -> u64 {
+    let gone = std.hot.try_with_box_mut<Painter, bool>(host) { mut p => p.release(id) }
+    if gone ?? false { 1 } else { 0 }
+}
+
+@export("blood_ui_present_frame")
+pub fn host_present_frame(host: u64, quads: [ui.engine.QuadInst], tris: [ui.engine.TriInst], icons: [ui.engine.IconRun], runs: [ui.engine.TextRun], letters: [u8], strokes: [ui.engine.StrokeInst], images: [ui.engine.ImageInst], clips: [ui.engine.ClipRect], flags: u64, sidebar: u64) -> u64 {
+    let shown = provide { Web, Memory } {
+        std.hot.try_with_box_mut<Painter, u64>(host) { mut p =>
+            p.frame(quads, tris, runs, letters, strokes, images, clips)
+            1
+        }
+    }
+    shown ?? 0
+}
+
+@export("blood_ui_measure_text")
+pub fn host_measure_text(host: u64, words: [u8], size: f32, face: u64, family: [u8]) -> f32 {
+    if words.len == 0 || !(size > 0.0) { return 0.0 }
+    let wide = provide { Web } {
+        std.hot.try_with_box_mut<Painter, f32>(host) { mut p =>
+            p.text.trim()
+            p.text.width(words, p.text.kind(face, sixteenths(size))) / p.text.scale
+        }
+    }
+    wide ?? 0.0
+}
+
+@export("blood_ui_font_metrics")
+pub fn host_font_metrics(host: u64, size: f32, face: u64, mut out: [f32]) -> u64 {
+    if out.len < 4 || !(size > 0.0) { return 0 }
+    let found = std.hot.try_with_box<Painter, (Type, f32)>(host) { p => (p.text.kind(face, sixteenths(size)), p.text.scale) }
+    let .Some(it) = found else { return 0 }
+    out[0] = it.0.rise / it.1
+    out[1] = it.0.fall / it.1
+    out[2] = 0.0
+    out[3] = it.0.cap / it.1
+    4
+}
+
+@export("blood_ui_field_offsets")
+pub fn host_field_offsets(host: u64, words: [u8], size: f32, face: u64, at: [u64], mut out: [f32]) -> u64 { 0 }
+
+@export("blood_ui_font")
+pub fn host_font(host: u64, face: u64, spec: [u8], weight: u64) -> u64 { 0 }
+
+@export("blood_ui_font_features")
+pub fn host_font_features(host: u64, face: u64, features: [u8]) -> u64 { 0 }
