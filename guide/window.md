@@ -41,7 +41,7 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
   - Several become a group, each with its place and height, and what stands on a wall that is kept goes with it. A click places the group on the floor that is seen, and another click one more. Each piece of it can then be changed alone.
   - They are there for every project, and the first time one is placed its text is written in the file: the project opens anywhere, without your pieces. Where the project already has another piece called the same, yours comes under a second name, like `dining_set_table`. A material called the same is the one of the project.
   - Each is a `.hema` of its own in `~/.local/share/hemaform/pieces`, so one can be copied to another computer, with its name as it is. "Take out of My pieces", over the drawing while one is in hand, moves it to `old` in that folder, and so does keeping another under its name. The projects that have it keep it, and saying no to what an agent wrote leaves the ones you placed. A file there that cannot be read says so when the library opens. In a browser there are none.
-- **Over the drawing** are the name of what is picked or being drawn, what can be done with the floor, and how many windows there are.
+- **Over the drawing** are the name of what is picked or being drawn, what can be done with the floor, and how many windows there are. In a narrow window, More has what does not fit.
 - **Under it** is what a click does now, and the length of what is picked or being drawn.
 - **The panel** at the right has the sizes, the materials and the sheets. The next part tells it.
 
@@ -186,6 +186,7 @@ Shift and a click adds a piece to what is picked, or takes it out. Shift and a d
 
 - **Drag** one of them and they all go; with Ctrl they stay and a copy goes. The doors and windows of a wall go with it, and a door or a window alone, or its copy, goes to the wall under the pointer.
 - **Move** and **Copy** are exact: click the point to hold by, like a corner, and then where it goes, or type how far and press Enter. Copy goes on giving one more with each click until Esc.
+- **Repeat** leaves several at the same distance, in one of three ways. [The next part](#repeating-them) tells it.
 - **Turn**, **Mirror** and **Align** open a small menu. The turns of 45°, a quarter and a half, and Mirror, go around the middle of what is picked.
 - **Any angle** (Shift+T), in Turn: click the point to turn around, like a corner, or press Enter for the middle of what is picked.
   - Then type the degrees and press Enter: `30` is to the left, `-22.5` to the right.
@@ -207,6 +208,18 @@ A wall dragged sideways, in the plan or in 3D, stays straight and what is joined
 What stands on the walls, slabs and roofs that get longer or shorter stays where it was, and so do the `columns` of `confined_wall`. A door or a window that would be left out is pushed in up to the corner, one that no longer fits stays out with a warning, and a column that would be left out goes away.
 
 A side stays when the wall takes only part of it, when another wall or a railing is nearer to it, or when it would leave less than 50 mm of slab. So do the walls, beams and footings above and below, columns, pipes and conduits, the lot, and what is locked. A slab that counts places from its edge, like `over` of `ribbed_slab`, goes on counting them from the new one: look at them. Several pieces picked together move alone.
+
+### Repeating them
+
+Pick a piece, or several, and press Repeat over the drawing. How many go in all, with what was picked, is said there, and One more (+) and One fewer (-) change it. What will be placed is seen before the click, and what is typed is under the drawing. There is room for 200 at once.
+
+- **In a row**: click the point to hold by, like a corner, and then where the next one goes. The rest follow at that same distance. Windows and doors picked without their wall go along it, as many as fit whole.
+- **Around a point**: click the middle of the circle, like a table for its chairs. They share the whole turn. With Turn them too off, they all keep looking the same way.
+- **Along a line**: click where the line starts, beside what is picked, then each corner, and the last one again to finish, or the first one to close it. They are spread over all of it, from end to end. With Turn them too they follow the line at its corners. Windows and doors without their wall take from the line only how far it goes along the wall.
+
+Type how many go in all, an `x` and how far apart they are, and press Enter: `6x1200` is six, 1.20 m from one to the next. `6x` is only how many and `1200` only how far, which along a line places as many as fit. Around a point the second number is degrees, against the clock: `5x15`. Distances are read as in the rest of the window: under 50, or with a point, they are in metres.
+
+They all stay picked, so Repeat again makes a row of rows. Each one is a line of its own in the file, and can be changed alone.
 
 ### Cutting, lengthening and splitting
 
