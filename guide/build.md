@@ -36,6 +36,14 @@ phone/build.sh
 camera/build.sh
 ```
 
+`./pack.sh` does what `setup.sh` does and leaves in `dist` what is handed out: `hemaform-VERSION-linux-x86_64.tar.gz` and `SHA256SUMS`. The same folder is there unpacked, to try it with [`hemaform install`](install.md).
+
+To publish a version:
+
+1. Raise `VERSION` in `cli/install.blood`. It is three numbers, and a computer takes only a higher one than its own.
+2. Run `./pack.sh` on Ubuntu 24.04. A package made on a newer system may not start on an older one.
+3. Make a release of the repository, marked as the latest, with those two files and with no other `SHA256SUMS`. Call its tag `VERSION`, without a `v`: a tag that begins with `v` builds the old Studio.
+
 Serve `web/page/index.html`, `web/page/boot.js` and the module as raw deflate, named `hemaform.wasm.deflate`.
 
-`native/build.sh` makes `dist/hemaform-view`. It builds its own copy of the `ui` toolkit with `native/ui.patch`, which adds sideways scrolling, dragging out of an X11 window with any button, drawing under the interface, and several windows that wait for each other, share what is copied and draw with one device of the graphics card. `native/hemaform.svg` and `native/hemaform.desktop` are its icon and its entry in the menus: they go to `~/.local/share/icons/hicolor/scalable/apps` and `~/.local/share/applications`. It needs the headers of Wayland, xcb, xkbcommon, HarfBuzz, FreeType and Fontconfig, and `$WGPU` naming the `wgpu-linux-x86_64-release.zip` of wgpu-native 29.0.1.1. `native/build.sh test` runs the tests of `app` over that same copy.
+`native/build.sh` makes `dist/hemaform-view`. It builds its own copy of the `ui` toolkit with `native/ui.patch`, which adds sideways scrolling, dragging out of an X11 window with any button, drawing under the interface, and several windows that wait for each other, share what is copied and draw with one device of the graphics card. It needs the headers of Wayland, xcb, xkbcommon, HarfBuzz, FreeType and Fontconfig, and `$WGPU` naming the `wgpu-linux-x86_64-release.zip` of wgpu-native 29.0.1.1. `native/build.sh test` runs the tests of `app` over that same copy.
