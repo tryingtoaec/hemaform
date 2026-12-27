@@ -1,6 +1,6 @@
 # Pieces ready to use: walls, slabs, stairs, roofs, doors, furniture
 
-`pieces/` has pieces ready to use, each built of what a builder buys: bricks, bars, studs, boards. `hemaform pieces .` puts their files in the folder of the project, since `include` reads from the same folder, and leaves as it is one of them that you changed. Give other names to the files of the project: when one is called like a file of the table below, such as `structure.hema`, nothing is written until it has another. Include them all or only what is needed:
+`pieces/` has pieces ready to use, each built of what a builder buys: bricks, bars, studs, boards. `hemaform pieces .` puts their files in the folder of the project, since `include` reads from the same folder, and leaves as it is one of them that you changed, while it keeps half of its pieces. Give other names to the files of the project: when one is called like a file of the table below, such as `structure.hema`, nothing is written until it has another. Include them all or only what is needed:
 
 ```
 hema 1
