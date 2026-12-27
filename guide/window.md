@@ -13,7 +13,7 @@ Around the drawing:
 - **The type** is chosen over the drawing once a tool is in hand: with Wall, each kind of wall that the project has, and after them the ready ones. The tool comes back to the last one used. A kind belongs to a tool by the last word of its name, as in `sliding_door`.
 - **The tree** beside it has the views, the sheets and what is already placed, floor by floor and in families: rooms, walls, doors and windows, structure and so on, told apart by the last word of the name of the kind, as in `sliding_door`. Notes and tables have a place of their own at the end. A piece is called by its `name`, by what follows its `@`, or by its kind and length. A click opens a view or a sheet, or picks a piece and goes to it; a piece picked in the drawing is found in the tree too. Type at its top to find a view, a sheet or a piece by its name. Ctrl+B closes the tree and opens it again. The code (C) and the changes to approve take its place while they are open, and a window under 1080 wide shows only a list of the floors.
 - **The library** (/) is the other tab of the tree, with a picture of every piece that is no tool: furniture, kitchen and bathroom, trees, people and cars, pipes, and the pieces that you or an agent wrote. The ready ones of the folder `pieces` are there from the start, and the tools offer theirs as types: a brick wall, a hinged door, a concrete column. The first time one is placed, its text and the materials it takes are written in the file, which goes on needing no other; one that was only looked at leaves nothing. In a browser there are only those of the project and the plain ones that every new project starts with. Drag one to the plan or to the 3D, or click it and then click where it goes. Pressing / also starts a search by name, which finds the types of the tools too; Enter takes the first one.
-- **Over the drawing** are the name of what is picked or being drawn, what can be done with the floor, and the views.
+- **Over the drawing** are the name of what is picked or being drawn, what can be done with the floor, and how many windows there are.
 - **Under it** is what a click does now, and the length of what is picked or being drawn.
 
 Show has the same choices as a menu with their keys. Quantities count what exists too.
@@ -24,7 +24,17 @@ The name of the file opens a menu with the last projects. Ctrl+O shows them all,
 
 Copy this floor up repeats a floor on top of itself. On a land, Floor from the ground (9) makes the floor being drawn start at the height of the ground that is clicked.
 
-Plan, 3D, or both side by side. Front (5) looks at the building from the front, and again from the right, the back and the left. Section (6) asks for a line on the plan and shows the building cut there, looking to the left of the line, as a `section` on paper does: what is cut is heavy and has the colour of its material. Drag the line to move the cut, its ends to turn it, and click its middle to look the other way.
+### Windows and what each shows
+
+The five small pictures over the drawing choose the windows: one, two side by side, two one over the other, a big one and two, or four. Drag the border between them to give one more room. Land always has one.
+
+What each window shows is chosen in it, whatever the others show. The two buttons in its corner say what it is (a plan, the 3D, an elevation, a section or a sheet) and which: the floor of a plan, the side of an elevation, the sheet, or whether the 3D is whole or cut at the floor. So two floors, the 3D and a sheet can be in sight at once. Each window keeps its own floor, its own camera and its own tabs: + adds one, x closes it. The window in hand has a red line on its tab. It is the last one clicked, and what is drawn on a plan goes to the floor of that plan.
+
+- A click on a view in the tree goes to the window that already has it. When none does, it opens where there is one like it: a floor in a window with a plan, a side in the one that has the 3D.
+- 1 leaves the plan alone and 3 the 3D; 2 brings all the windows back.
+- Front (5) is the elevation, and again the right, the back and the left.
+- Section (6) asks for a line on the plan and shows the building cut there, looking to the left of the line, as a `section` on paper does: what is cut is heavy and has the colour of its material. Drag the line to move the cut, its ends to turn it, and click its middle to look the other way. Two windows with a section have a line each.
+- Sheets (7) puts a sheet alone, and Esc goes back. From the tree, or from the button of a window, the sheet stays beside the model. One window at a time shows sheets. A click on a drawing of the sheet opens that section or that floor.
 
 Pieces are picked and moved in these views too, with their height. The program tries the sizes, points and outlines of a piece to find which ones lift it, and changes those: `base` and `top` in one, `sill` in another. When none does, it writes `level`. Each size that moves an end up or down has a dot on that end, and a dot dragged close to a corner of another piece takes its exact place.
 

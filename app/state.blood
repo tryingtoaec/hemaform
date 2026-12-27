@@ -1,24 +1,25 @@
 namespace app
 
 @derive(Copy, Eq)
-pub enum Sight { Plan, Both, Solid, Sheets }
+pub enum Sight { Plan, Solid, Sheets }
 
 @derive(Copy)
 pub struct Mods { pub command: bool = false, pub shift: bool = false }
 
 pub enum Grab {
     None,
-    Pan { look: Look, last: model.V2 },
+    Pan { nth: u64, last: model.V2 },
+    Seam { across: bool, up: bool },
     Box { from: model.V2 },
     Several { from: model.V3, copy: bool },
-    Turn { last: model.V2 },
+    Turn { nth: u64, last: model.V2 },
     Span { id: u64, from: model.V2, level: f64 },
     Whole { id: u64, from: model.V2, level: f64 },
     Seated { id: u64 },
     End { at: model.V2, other: Option<model.V2>, level: f64 },
     Raise { id: u64, from: model.V3 },
     Tip { id: u64, nth: u64 },
-    Cut { part: u64, from: model.V2, a: model.V2, b: model.V2 },
+    Cut { nth: u64, part: u64, from: model.V2, a: model.V2, b: model.V2 },
 }
 
 pub enum Msg {
@@ -31,7 +32,7 @@ pub enum Msg {
     Around, Face, Section, Scans, View(Viewing), Sheet(str), Turn(i64), Save(Wanted), FirstSheet, Shelf, SeekPiece, Tape,
     Haul(bool), Spin(f64), Mirror(bool), Align(model.Edge), Alike,
     Review, Change(str), Approve, Reject(str), Earlier(str),
-    Tree, Branch(str), Seek(str), Storey(f64), Facing(Facing),
+    Tree, Branch(str), Seek(str), Storey(f64), Facing(Facing), Window(Arrange),
 }
 
 pub struct Pointed { pub id: u64, pub body: u64, pub part: model.Part }
@@ -54,7 +55,8 @@ pub struct State {
     pub readings: Readings = Readings {},
     pub finding: str = "",
     pub home: Home = Home {},
-    pub sight: Sight = .Both,
+    pub windows: Windows = Windows {},
+    pub sight: Sight = .Plan,
     pub facing: Facing = .Around,
     pub sides: Sides = Sides {},
     pub side: Plan = Plan {},
@@ -65,7 +67,6 @@ pub struct State {
     pub code: bool = false,
     pub code_from: u64 = 0,
     pub inside: bool = false,
-    pub sliced: bool = false,
     pub count: bool = false,
     pub amounts: Vec<model.Amount> = [],
     pub listed: bool = false,
@@ -181,8 +182,9 @@ pub fn State.on(mut s: State, move msg: Msg) {
             s.tool = if tool == s.tool { "" } else { tool }
             if s.tool != "" { s.picked = 0; s.close_review() }
         },
-        .Sight(sight) => { s.sight = sight; s.chart.forget(); s.stop_cutting(); s.fit() },
-        .Around => { s.sight = .Solid; s.facing = .Around; s.chart.forget(); s.stop_cutting(); s.fit() },
+        .Sight(sight) => s.look_alone(sight),
+        .Around => s.look_alone(.Solid),
+        .Window(asked) => s.arrange(move asked),
         .Face => s.face(),
         .Section => s.section(),
         .Sheet(name) => s.open_sheets(name),
@@ -199,28 +201,28 @@ pub fn State.on(mut s: State, move msg: Msg) {
             s.inside = !s.inside
             if s.inside && s.picked != 0 { s.approach(s.picked) }
         },
-        .Slice => s.sliced = !s.sliced,
+        .Slice => s.slice(),
         .Warnings => s.warned = !s.warned,
         .Show(id) => {
             if s.sight == .Sheets || s.on_land() && !is_field_kind(s.doc.element(id).kind) { s.to_model() }
             s.tool = ""
             s.picked = id
-            if !s.on_land() { s.level = s.doc.level(id) }
+            if !s.on_land() { s.stand_on(s.doc.level(id)) }
             s.approach(id)
         },
         .Tree => { s.close_review(); if s.code { s.code = false; s.tree.shut = false } else { s.tree.shut = !s.tree.shut }; s.fit() },
         .Branch(key) => { s.turn_branch(key); return },
         .Seek(text) => { s.seek_branch(move text); return },
-        .Storey(level) => { s.to_model(); if s.sight == .Solid { s.sight = .Plan; s.stop_cutting(); s.fit() }; s.level = level },
+        .Storey(level) => { s.to_model(); s.stop_cutting(); s.open_view(Tab { level }) },
         .Facing(facing) => {
             s.to_model()
-            if facing == .Cut { s.section() } else { s.facing = facing; if s.sight != .Both { s.sight = .Solid }; s.stop_cutting(); s.fit() }
+            if facing == .Cut { s.section() } else { s.stop_cutting(); s.open_view(Tab { sight: .Solid, facing }) }
         },
-        .Floor(level) => s.level = level,
+        .Floor(level) => s.stand_on(level),
         .CopyFloor => {
             let up = s.doc.top_of(s.level)
             s.doc.apply(s.doc.copy_floor(s.level, up))
-            s.level = up
+            s.stand_on(up)
             s.picked = 0
             s.fit()
         },
@@ -244,8 +246,8 @@ pub fn State.on(mut s: State, move msg: Msg) {
 }
 
 pub fn State.measure(mut s: State) {
-    s.doc.look_inside(if !s.inside || s.sight == .Sheets || s.crowded() { .Off } else if s.only() != 0 { .One(s.picked) } else { .All })
-    s.doc.cut_at(s.level + model.CUT)
+    s.doc.look_inside(if !s.inside || s.sheet_shows() || s.crowded() { .Off } else if s.only() != 0 { .One(s.picked) } else { .All })
+    s.doc.cut_at(s.cut_heights())
     s.hear_beside()
     s.study_ground()
     s.study_field()
@@ -328,9 +330,9 @@ pub fn State.hint(s: State) -> str {
         if s.buried() { return "Some pieces are under the ground, drawn at 0. Write how high it is in the code, like ground = -600" }
         if s.loads { return s.loads_hint() }
         if s.scans.busy { return s.scan_reading() }
-        if !s.doc.code.clouds.is_empty() && !s.scans.hidden && !s.inside && !s.sliced { return s.scan_said() }
+        if !s.doc.code.clouds.is_empty() && !s.scans.hidden && !s.inside && !s.is_sliced() { return s.scan_said() }
         return if s.inside { "You are looking inside every piece. Press X to close them" }
-            else if s.sliced { "The model is cut at the height of the plan. Pick a floor on the left, press K to close it" }
+            else if s.is_sliced() { "The model is cut at the height of the plan. Pick a floor on the left, press K to close it" }
             else { "Click a piece to change it, drag it to move it. Shift+click picks several, Shift+drag what is in a box. Turn with the right button" }
     }
     if s.crowd() { return "Drag one to move them all, with Ctrl to leave a copy. Shift+click takes one out, Delete removes them" }
@@ -341,7 +343,7 @@ pub fn State.hint(s: State) -> str {
     "Drag to move it, with Ctrl to leave a copy. Change its sizes on the right, Delete removes it, Shift+click picks more"
 }
 
-fn State.buried(s: State) -> bool { s.facing == .Around && s.sight != .Plan && s.doc.code.ground is .None && s.doc.surveys.is_empty() && s.sides.box is .Some(b) && b.0.z < -300.0 }
+fn State.buried(s: State) -> bool { s.sees(.Solid) is .Some(_) && s.doc.code.ground is .None && s.doc.surveys.is_empty() && s.sides.box is .Some(b) && b.0.z < -300.0 }
 
 pub fn State.crowded(s: State) -> bool { s.inside && s.picked == 0 && s.doc.count > OPEN_MOST }
 
