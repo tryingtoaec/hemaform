@@ -69,17 +69,18 @@ It follows the method of equal static forces, chapter 4 of E.030 as RM 183-2026-
 
 ## When it does not judge
 
-Only a regular building of up to five storeys and 15 m gets numbers. In any other, or when something is missing, it says "It is not judged, neither well nor badly", and each reason is a warning that names its piece. Under them come the walls that are missing columns, if it got that far. That is not a building that fails: it is one that needs an engineer to work it out in another way. So it is when:
+Only a regular building of up to five storeys and 15 m gets numbers. In any other, or when something is missing, it says "It is not judged, neither well nor badly", and each reason is a warning that names its piece. Under them come the walls that are missing columns. Where the building is too far from a regular one to look at them, it says that too. That is not a building that fails: it is one that needs an engineer to work it out in another way. So it is when:
 
 - the norm gives no number: S5, S4 in zone 4, a hospital of class A1, and a school or a cinema on S3 or S4 in zone 4 with no measured period of its ground;
 - the plan has a corner cut in by more than a fifth both ways, holes over half of a floor, less than half of its width left somewhere, or is over four times as long as wide;
-- there are two buildings with a joint between them, also when a wall crosses it: each goes in a file of its own;
-- a floor slopes, is in steps, is not of concrete, or rests on beams and columns, or on nothing that is drawn, and not on walls. A roof of light sheet on brick walls is not judged either;
+- a floor is in parts that do not rest together on walls along half of the smaller one, like two buildings with a joint between them, also when a wall crosses it or one stands in the hollow of the other, or a floor that a stair cuts from front to back. Two buildings go in two files;
+- a floor slopes, is in steps, is not of concrete, or rests on beams and columns and not on walls. A roof of light sheet on brick walls is not judged either;
+- what stands over a floor and does not rest on walls that say `bearing`, like a terrace on posts, a floor in panels or walls of 2300 mm or more on the roof, weighs over a tenth of that floor. Lighter than that, like a roof of sheet over the terrace, it counts as weight;
 - an upper wall that takes over 10 % of the push has no wall under it, or is off its middle by over a quarter of its length;
-- a storey is much softer, weaker, heavier or shorter than its neighbour, or the building turns when it is pushed, by the numbers of tables 11 and 12 of E.030. A room on the roof of over a tenth of the floor counts as a storey, and a smaller one as weight on it. For the weak one, the walls of both storeys are taken alike, each with the moment of its own, and where the plain numbers say otherwise it tells;
+- a storey is much softer, weaker, heavier or shorter than its neighbour, or the building turns when it is pushed, by the numbers of tables 11 and 12 of E.030. A room on the roof of over a tenth of the floor counts as a storey, and a smaller one as weight on it. For the weak one, the walls of both storeys are taken alike, each with the moment of its own. Where the plain numbers say otherwise it tells both, and whoever signs decides;
 - a wall is not square with the others, goes up through two floors in one solid, begins over 100 mm higher or lower than the others of its storey, or stands on something that does not go down to the ground; the first storey is under the ground or stands over it. A line like `ground = -150` says that its lowest walls go down to it, drawn footing or not;
-- a wall that says `bearing` is 1800 mm high or more and no floor rests on it, or any wall over the last floor is 2000 mm high or more;
-- there is a wall of concrete among those of brick, 600 mm long or more, like the box of a lift;
+- a wall that says `bearing` is 1800 mm high or more and no floor rests on it;
+- there is a wall of concrete among those of brick, 600 mm long or more, like the box of a lift, whether it says `bearing` or not;
 - two walls are drawn in the same place, or the building is over 100 km away from 0, 0;
 - a floor or a wall that bears does not say what it weighs, or a brick what it holds, or it says it in kg/cm²;
 - a way has no wall of 1200 mm that goes from floor to floor.
