@@ -60,7 +60,7 @@ The file is copied beside the project, and the points of the film stay with the 
 
 ## The land on a sheet
 
-Land draws the ground as it will be printed, with its metres along the frame, a scale and the north, and beside it the same land as a block, whose sides are where the measuring ends, not cliffs. They are windows like the others: each can show the plan, the 3D, a side, a section or a sheet. What is built stays grey over it. The panel at the right says what is seen and changes it; L folds it away.
+Land draws the ground as it will be printed, with its metres along the frame, a scale and the north, and beside it the same land as a block, whose sides are where the measuring ends, not cliffs. They are windows like the others: each can show the plan, the 3D, a side, a section or a sheet. What is built stays grey over it. The panel at the right says what is seen and changes it; L folds it away. With a piece picked, or a platform or a trench in hand, it has [its sizes](window.md) instead.
 
 - *Surface* (T) colours it by height, in steps of one contour; by slope, over about a metre and a half; by its relief alone; or not at all. `+` and `-` change how far apart the contours are, which is the `every` of the file, so the printed sheet follows. The button in the corner of the plan and of the 3D chooses the same.
 - *Earth to move* is what all the pieces dig and fill, by what they count as `excavation` and as `fill` or `backfill`, and what is left over or has to be brought. With a piece picked it is only of that one, under its sizes.
