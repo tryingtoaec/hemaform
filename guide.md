@@ -508,6 +508,21 @@ piece cut_mark(of = "Section A", name = "A", size = 3.5) {
 piece quantities(on_sheet = "S-01", at: point = (400, 380)) { table [["Material", "Amount"]] + amounts() as "Quantities" on on_sheet at at }
 ```
 
+`amount(PIECES, MATERIAL)` is a number: what those pieces take of a material, `use` included, in the unit of the material, so it can be added. `all("footing")` gives the pieces of a kind, `all("footing beam")` those of two, and `[p]` is one. Like the three lists, it is counted only when a sheet is made: anywhere else it is 0, so do not divide by it without looking.
+
+```
+piece concrete_list(on_sheet = "S-01", at: point = (400, 300)) {
+    let rows = [["Element", "Concrete, m³"]]
+    let sum = 0
+    for kind in ["footing", "beam", "slab"] {
+        let much = amount(all(kind), concrete)
+        rows = rows + [[kind, fixed(much, 2)]]
+        sum = sum + much
+    }
+    table rows + [["Total", fixed(sum, 2)]] as "Concrete by element" on on_sheet at at
+}
+```
+
 A solid cannot depend on any of these.
 
 `hemaform export FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns when a view does not fit, when it lies over another, or when its page does not exist.
