@@ -14,6 +14,8 @@ A `foot` and a `face` are both given as `face(@north, 0, 1500, 0)`: the piece, i
 
 What follows `//` on a line is a comment. A size has a starting value, `thick = 200`. A type can be written with it or alone: `hole: ring = []`, `name: text = "A"`; the others are `number`, `material`, `color` and `flag`. The pointer draws only what has no starting value.
 
+`piece masonry(a: point, b: point) as "IfcWall" { }` says what the piece is for other programs, when its name does not: see [Export](export.md).
+
 A point may have a height: `tube(a: (0, 0, 450), b: (3m, 0, 1200))` slopes. It is measured from the `level` of the piece, so what is drawn on a floor starts at that floor, and moving an end in the plan keeps its height.
 
 Sizes are millimetres; `2.7m` and `15cm` also work. Inside a piece placed on another, x runs along it, y goes up, z comes out, `deep` is how thick it is there and `on.up` how high on it the piece was placed. The face is at z = 0, so the piece it stands on goes from z = `-deep` to 0: `open box(0, 0, -deep, wide, high, deep)` goes through it.
@@ -27,7 +29,7 @@ Sizes are millimetres; `2.7m` and `15cm` also work. Inside a piece placed on ano
 - `across(outline, from, to)` is a prism lying down: draw the outline as seen from the side, x along and z up, and it runs from one y to another. `across([(0, 0), (4m, 0), (4m, 500)], 0, 1200)` is a ramp, `across([(0, 0), (4m, 0), (2m, 1500)], 0, 200)` a gable. `solid * across(...)` gives any solid that profile.
 - `hull([a, b, c, d])` is the smallest solid without hollows that holds all the points of a list, up to 1000: a wedge from its six corners, a cut stone, the pyramid of a roof. Points inside it change nothing.
 - `+`, `-` and `*` join, subtract and intersect solids. `move(solid, (x, y, z))`, `turn(solid, degrees, (x, y))`, `trim(solid, point, direction)` keeps what is behind a plane, `paint(solid, material)`.
-- `along a to b { }` works from `a`: inside it x runs towards `b`, y to its left and z up. When `b` is higher everything inside tilts: `along (0, 0) to (4m, 0, 1m) { }` is how to lay bars or boards on a slope.
+- `along a to b { }` works from `a`: inside it x runs towards `b`, y to its left and z up. When `b` is higher everything inside tilts: `along (0, 0) to (4m, 0, 1m) { }` is how to lay bars or boards on a slope. A solid stays where it was made: one made before the block, like `let shape = across(...)`, does not turn with it, so make it inside.
 - `let`, `name = value`, `for i in 0..5 step 2 { }`, which stops before 5 (`0..3` is 0, 1 and 2), `if`, `else`, `and`, `or`, `not`, and any other piece by its name. An `if` can give a value: `let far = if tail > 0 { tail } else { high }`.
 - `move` and `turn` also take an outline, `inset` works on any shape, and `low(outline)` and `high(outline)` give its corners, as `low(@north)` and `high(@north)` give those of the box a piece fills, wherever it is written in the file. A `ring` is a list of points, so `for p in edge` goes through it. `+` joins two lists, so a loop can draw an outline: `shape = shape + [(x, z)]`.
 - `min max abs floor ceil round sqrt sin cos tan length unit count`. Angles are degrees. A point has `.x .y .z`; a list is read with `[i]`.
