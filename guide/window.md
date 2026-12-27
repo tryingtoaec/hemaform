@@ -49,6 +49,16 @@ The floors of the tree are the levels that the file names. Where it names none, 
 
 The name of the file opens a menu with the last projects. Ctrl+O shows them all, with the day each was last written by the clock of this computer, and looks for others in the folders; Ctrl+N makes a new one. `hemaform view` alone starts there. In an [installed](install.md) program, New version (U) at its top looks for a newer one, checks it and installs it. In a browser a page is one file, so there is no list.
 
+### Exporting and importing
+
+The same menu, the one of the name of the file, has Export and Import.
+
+- **Export** writes the PDF or the DXF of the sheets, the IFC, the GLB, the HTML for the phone or the CSV, beside the project and with its name. `hemaform export` writes them, so they are the same files: a project without sheets gets the set made for it, and exporting again writes over the last one. An IFC or a DXF that another program made, or a drawing that lies under the project, is never written over: the file is then `house-2.ifc`. A card says where the file is, and what could not be counted or read. You can keep drawing while it is made.
+- **PNG, this view** saves the view in hand, with its camera and nothing around it, at twice the size it has in the window. It never writes over another: the next is `house-2.png`.
+- **Import IFC, DXF or DWG** shows the files of those kinds in the folders. An IFC becomes a project of its own beside it, `house-2.hema` for `house.ifc`, so that exporting it leaves the first alone, and the card says how many pieces came in and what did not. A drawing goes under the project that is open, as an `underlay`, and the card says what is not shown. It is copied beside the project when it is not there. A drawing made more than a kilometre from its zero comes with its lower left corner at (0, 0), and any other keeps its place, so that several of one site match.
+
+Open a file (Ctrl+O) opens these three too, each as a new project. A DWG needs `dwg2dxf`, as [Drawings to draw over](underlay.md) tells. In a browser the menu has none of this.
+
 Copy this floor up repeats a floor on top of itself. On a land, Floor from the ground (9) makes the floor being drawn start at the height of the ground that is clicked.
 
 ### Drawing faster
@@ -64,6 +74,7 @@ The panel at the right says what is picked, or what the tool in hand is about to
 
 - **Click a number and type another.** The piece changes while you type, and beside it is what was understood, like "= 15 cm". Tab goes to the next size and Enter ends. One without a unit takes the one that was shown: `3` over "2.70 m" is three metres, and `15` over "13 cm" is fifteen centimetres. Where that would be far from what it was, it is read in millimetres, centimetres or metres, whichever stays nearer: `150` over "13 cm" is 15 cm, `2850` over "2.70 m" is 2.85 m, and `1.2` over "90 cm" is 1.20 m. With its unit, as in `150 mm` or `1.5 m`, there is nothing to guess.
 - The first sizes are in sight and "more sizes" opens the rest. A click on Yes makes it No, and the materials and the floor open a list, which the wheel rolls.
+- **Locked** (Ctrl+L) is for a piece you decided. The commands and the tools that an agent uses refuse to change it and say why, and so does the window, until Ctrl+L or No unlocks it. It is `locked: true` on the line of the piece, it goes for all that is picked at once, and a copy comes without it. Undo works as always. A piece of an included file is locked in that file, and locking one that a `for` places takes that `for` apart, as any change to it does.
 - **On it** are the doors, windows and whatever else stands on the piece: click one to pick it.
 - **Materials** (Q) is what the pieces picked take, or the whole project when nothing is. Copy leaves it ready to paste in a spreadsheet, and Parts opens the list of cuts, of that piece or of the whole project.
 - Under them are the sheets where the piece is drawn. With nothing picked, the panel says how large the project is.
@@ -90,7 +101,7 @@ A project that says its `language` ([sheets](sheets.md)) is shown in it. Any oth
 
 - The names of kinds, sizes, materials and parts change too, and a piece of the library is found by either name, with its accents or without them. The file stays as it is: nothing in it is translated.
 - What the file calls a piece is shown as it is written. So is a kind, a size or a material whose name is not one of those of the ready pieces.
-- Three things stay in English: the warnings, the faults of the code and why a file could not be read, which are those of `hemaform check` and an agent reads too; what is told to the agent; and the window that follows a video, with its film.
+- Three things stay in English: the warnings, the faults of the code and why a file could not be read or what of it did not come in, which are those of `hemaform check` and an agent reads too; what is told to the agent; and the window that follows a video, with its film.
 - `Hemaform Project` and `Hemaform Sizes`, the titles of the windows that are taken out, do not change, so the rules of the desktop still find them.
 
 ### Windows and what each shows
@@ -187,6 +198,8 @@ The arrows go from one line to the next, and Esc lets go of it. For a picture, `
 ## Approving what someone else did
 
 While a project is open, Studio follows its file, and what an agent or another program writes there shows at once. It is also kept apart until you say yes: "5 to approve" appears in the bar, and that or `=` opens the list. What you draw yourself in the window is yours and does not wait.
+
+An agent can still write in the file by itself. When what it changed had a lock, the bar says so, like "5 to approve, 1 locked", also the next time you open the project; the list names those pieces before anything else, and each one has "locked" on its line. The first time that a project is opened on a computer there is nothing to compare it with, so that starts then.
 
 With the list open the building turns to a pale veil and only the difference has colour:
 
