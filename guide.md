@@ -301,7 +301,17 @@ Members join where their solids touch, within 5 mm, and nowhere else: a tube dra
 
 `hemaform loads FILE` prints each member with the share it uses of what is safe, its axial force, shear, bending and sag, and what each support takes. Above 1 it is a warning on its piece, also in `hemaform check FILE` and, in the app, while Loads is on. There O colours each member by its use, red above 1, draws how it moves many times larger and says the numbers under the pointer.
 
-It is a first check, not a signed design. It takes 1.67 off the strength, off buckling between joints and off the whole giving way sideways, 1 in 240 for sag and 200 for slenderness, with steel in mind. It is linear, loads every floor at once, and does not look at joints, soil, earthquakes, reinforced concrete, or the twist of open sections like angles. For timber write the strength for loads that stay, not the one of the laboratory.
+Then it follows the load down: what each kind of piece hands to the next, from the roof to the ground, under the combination that weighs most. `hemaform loads FILE post@a1`, or `post` for all of them, says it for one piece: its members, what it takes and from which piece, what it hands on and to which.
+
+```
+soil = 100
+```
+
+A line like this outside the pieces says what the soil holds, in kN/m² (1 kg/cm² is 98): the number of its soil study, not one of Hemaform. With it, each solid that says `support` is judged as a footing, so say it of the one that touches the ground. It warns when it presses more than that, when it is pulled up with more than it weighs, and when it tips over because its load falls outside its base. Without the line the same table is written and nothing is judged.
+
+What comes down on a footing is what its supports take and its own weight. A push from the side turns it over the whole height down to its base. The pressure is that load over the part of the base that has it in its middle, the length and the width less twice what the load is off, after Meyerhof (1953). It leaves out the earth on top and at the sides, sliding, settling and the steel of the concrete, and takes no margin on tipping and lifting: the engineer who signs decides those.
+
+It is a first check, not a signed design. It takes 1.67 off the strength, off buckling between joints and off the whole giving way sideways, 1 in 240 for sag and 200 for slenderness, with steel in mind. It is linear, loads every floor at once, and does not look at joints, earthquakes, reinforced concrete, or the twist of open sections like angles. For timber write the strength for loads that stay, not the one of the laboratory.
 
 ## Drawings
 
