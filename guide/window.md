@@ -186,7 +186,11 @@ Shift and a click adds a piece to what is picked, or takes it out. Shift and a d
 
 - **Drag** one of them and they all go; with Ctrl they stay and a copy goes. The doors and windows of a wall go with it, and a door or a window alone, or its copy, goes to the wall under the pointer.
 - **Move** and **Copy** are exact: click the point to hold by, like a corner, and then where it goes, or type how far and press Enter. Copy goes on giving one more with each click until Esc.
-- **Turn**, **Mirror** and **Align** open a small menu. They turn and mirror around the middle of what is picked.
+- **Turn**, **Mirror** and **Align** open a small menu. The turns of 45°, a quarter and a half, and Mirror, go around the middle of what is picked.
+- **Any angle** (Shift+T), in Turn: click the point to turn around, like a corner, or press Enter for the middle of what is picked.
+  - Then type the degrees and press Enter: `30` is to the left, `-22.5` to the right.
+  - Or click where to turn from, like the end of a wall, and then where that goes. It holds on to the ends and the middles of the other pieces, so a wall can be left looking exactly at a corner. Away from them it goes by whole degrees, and stops easily at every 15.
+  - What is picked is seen turned before the last click. It works on a plan and in 3D, and the doors and windows of a wall go with it.
 - **Ctrl+C** and **Ctrl+V** place a copy where the next click goes, on the floor of the plan that is clicked. A door or a window alone needs a wall there. **Delete** removes them all.
 - When they are all of one kind, the sizes at the right are for all of them: one that says "varies" is not the same in each, and writing there makes it the same.
 
@@ -203,9 +207,13 @@ Doors, windows and the rest stay where they were, except what is on the very end
 
 ### Sheets
 
-With a sheet in sight, over the drawing are New sheet, Copy it, Delete it and Number them all. A new sheet goes after the last one, with the next number, and takes the paper, the scale and the strip of titles of the one in sight, without its title. A copy takes its drawings and its tables too. What is deleted takes its drawings with it, and the marks that other sheets had of its sections. Number them all counts each series from 1 in the order of the file: `A-01`, `A-02`, then `S-01`. The last two digits are the number, so `A-101` and `A-201` are two series, and a name without a number stays.
+With a sheet in sight, over the drawing are Add a drawing, New sheet, Copy it, Delete it and Number them all. A new sheet goes after the last one, with the next number, and takes the paper, the scale and the strip of titles of the one in sight, without its title. A copy takes its drawings and its tables too. What is deleted takes its drawings with it, and the marks that other sheets had of its sections. Number them all counts each series from 1 in the order of the file: `A-01`, `A-02`, then `S-01`. The last two digits are the number, so `A-101` and `A-201` are two series, and a name without a number stays.
 
-A click where the paper is bare picks the sheet, and its name, title, project, date, size and scale are at the right. When its name changes, its drawings follow it, and two sheets cannot have the same one. Delete takes it away, and Esc lets it go. A sheet of an included file is changed in that file, but a new one can be made like it in the file that is open. A sheet whose piece also builds something, or makes other sheets, is taken away in the code, and a name written inside a piece is changed there.
+A click where the paper is bare picks the sheet, and its name, title, project, date, size and scale are at the right. When its name changes, its drawings follow it, and two sheets cannot have the same one. Its paper, from A4 to A0, and its scale can also be chosen over the drawing. Delete takes it away, and Esc lets it go. A sheet of an included file is changed in that file, but a new one can be made like it in the file that is open. A sheet whose piece also builds something, or makes other sheets, is taken away in the code, and a name written inside a piece is changed there.
+
+Add a drawing lists what the project can show: the plan of each floor, the roof, the sections, the four sides, the details of a wall, the overview and the tables. Beside each one is the sheet that already has it. The drawings share the sheet with it, or it goes beside them where there is room, with a smaller scale if it does not fit, and a section leaves its mark on the plans. When the sheet is full it stays over the others, and the line below says so. The pieces that it needs go in the file if they were not there.
+
+A click on the title under a drawing, or anywhere on a table, picks it, and dragging it from there moves it. It holds on to the edges of the others, to line up with them. The others stay where they were, so moving one writes the place of all the ones that had none. Over the sheet are the Scale of the drawing, Take it off, and Share the sheet evenly, which forgets the places of the drawings and spreads them as at the start: the tables stay. A drawing with a lock stays where it is, and one that takes its place inside its piece is moved in the code.
 
 Measure (H) says how far apart two points are, and how much of that is across and how much is up. On the plan it holds on to what is drawn; in the 3D, a front or a section, to the corners and edges of the piece under the pointer. It writes nothing in the file: a dimension does.
 
@@ -266,6 +274,7 @@ hemaform view examples/shed/shed.hema --picture section.png 1600 1000 --keys 6 -
 hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --clean
 ```
 
+- `--real` or `--night` at the end follows the light as it goes, for a realistic picture: see [real](real.md).
 - A big building without a graphics card takes its time: one of 1500 pieces, about 20 seconds for a plan or a section and 50 for 3D, with 4 cores. Give the command two minutes, and ask for several pictures one after another, not at once.
 - The name of a view kept in the project goes to it: `--view "The street"`. It is a piece that builds nothing, `viewpoint(eye: (4m, -8m, 1.6m), at: (4m, 0, 1.5m), name: "The street")`: `eye` is who looks `at` what they look at, and `angle`, which can be left out, how tall they see in degrees. One kept while walking has the eye and the angle of who walks. It is in `drawings.hema` of the [ready pieces](pieces.md), and the window brings it when it keeps the first one.
 - `from TURN TILT` turns the 3D view and keeps the whole building in it: `270 30` is the back seen from above, and `235 30` one of its corners. On Land the view is closer, and leaves out the edges of the land unless the line ends with `--clean`.
