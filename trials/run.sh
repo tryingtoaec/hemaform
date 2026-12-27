@@ -37,7 +37,8 @@ grade() {
     { cat "$file"; echo; cat "$task/grade.hema"; } > "$graded/project.hema"
     "$hemaform" check "$graded/project.hema" grade > "$work/said" || true
     while read -r line; do case "$line" in warning*|line*) miss "${line#warning  }" ;; esac; done < "$work/said"
-    pages="$("$hemaform" export "$file" "$graded" 2>/dev/null)" || miss "sheets with nothing wrong: $(echo "$pages" | grep '^warning' | head -n 3)"
+    pages="$("$hemaform" export "$file" "$graded" 2>/dev/null)" || miss "sheets that can be drawn"
+    ! echo "$pages" | grep -q '^warning' || miss "sheets with nothing wrong: $(echo "$pages" | grep '^warning' | head -n 3)"
     while read -r what a b c d; do
         case "$what" in
             loads)
