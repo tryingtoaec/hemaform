@@ -93,6 +93,7 @@ The panel at the right says what is picked, or what the tool in hand is about to
 - **On it** are the doors, windows and whatever else stands on the piece: click one to pick it.
 - **Materials** (Q) is what the pieces picked take, or the whole project when nothing is. When they do not all fit, the wheel rolls them. Copy leaves it ready to paste in a spreadsheet, and Parts opens the list of cuts, of that piece or of the whole project.
 - Under them are the sheets where the piece is drawn. With nothing picked, the panel says how large the project is.
+- **Values**, with nothing picked, are the `let` written outside the pieces, in the file and in the ones it includes, with their names. Type another number or text over one, and with Enter, Tab or a click elsewhere everything that takes it changes at once, in one step for Undo, as `hemaform set FILE NAME=VALUE` does. Escape leaves it as it was. One that is worked out, like `back = long + 2m`, has its formula under it and is only to read: change the ones it is made of, or the formula in the file. So are points and lists, a name with two `let`, and in a browser the ones of an included file, with that file under them.
 - At its foot is what can be done with the piece: see inside it, set the size of a drawing on a sheet, delete it.
 
 Ctrl+I, or Sizes in Show, folds the panel, and the drawing takes its place. Then, and in a window too narrow for it, the sizes of what is picked float over the drawing.
@@ -268,7 +269,8 @@ Opening a project, looking at it and closing it writes nothing. When you change 
 - A piece that changes keeps its line, and in it only the number that changed is another. One that you delete takes its line with it, with the comment at the end of that line.
 - A new piece goes after the last one of its kind, or at the end.
 - A piece without a name gets one the first time it changes, or when something is put on it.
-- A size written with a `let`, like `(length, 0)`, becomes a plain number when you change it, and a line says so: "wall@south no longer follows length". The `let` stays for the others.
+- A size written with a `let`, like `(length, 0)`, becomes a plain number when you change it, and a line says so: "wall@south no longer follows length". The `let` stays for the others. To change them all, change the `let` itself in Values: only its line is written, in the file where it is.
+- When someone else writes the file just before a new value is saved, both changes go in it. If they wrote that same line, what they wrote stays, and a line says so.
 - What a `for` or an `if` places cannot change alone, and neither can what a `let` holds, like `let base = post((0, 0))`. **Not saved yet** opens at the bottom and says which line and how many pieces it has. **Save it** takes that `for` apart, with one line for each piece. Until you answer nothing is saved, not even what you change after that. **Go back to the file** leaves the building as the file has it, without all that was not saved, and a line says if Undo or Redo brings it back.
 - When a change cannot be written that way at all, the same card says that saving leaves one line for each piece, without the `let`, the `for` and the comments beside them. It is rare, like a `for` that counts with a `let` written below it.
 - Closing the window without an answer saves the change, and the file as it was before stays in the menu as "Open earlier", `for` included. When the file cannot be read or written at that moment, what you had is kept there instead. A browser cannot keep it, so the page asks before it closes.
