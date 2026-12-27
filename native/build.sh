@@ -18,7 +18,7 @@ if ! cat package.lock native/ui.patch | cmp -s - "$lane/stamp"; then
     patch -s -p1 -d "$lane" < native/ui.patch
     cat package.lock native/ui.patch > "$lane/stamp"
 fi
-rsync -a --delete model app native "$lane/"
+rsync -a --delete model app native pieces "$lane/"
 sed -i 's/, source: .Blood\(, allow_ffi: true\).*\]/\1/' "$lane/app/package.blood" "$lane/native/package.blood"
 echo 'Workspace { members: ["model", "app", "native", "pkg/**"], toolchain: "0.0.24" }' > "$lane/workspace.blood"
 cd "$lane"
