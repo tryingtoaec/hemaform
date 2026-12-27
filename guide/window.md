@@ -9,8 +9,10 @@ The bar has four places, and Tab goes to the next one. Each shows only what it n
 
 Around the drawing:
 
-- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking, deleting, a section (6) and fitting in the window (F); then what is seen: the inside of the pieces (X), a cut at the plan (K), the sun (4), loads (O) and quantities (Q); and then the pieces, drawn from their own code and kept together by the file that defines them. It changes with the place: Land has its measuring tools, and Sheets turns pages and saves them.
+- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting and measuring (H); then what is drawn: room (M), wall (W), door (D), window (I), slab (S), roof (R), stair (T), railing (G), column (L), beam (B), footing (U), dimension (E) and text (A). It changes with the place: Land has its measuring tools, and Sheets turns pages and saves them.
+- **The type** is chosen over the drawing once a tool is in hand: with Wall, each kind of wall that the project has. The tool comes back to the last one used. A kind belongs to a tool by the last word of its name, as in `sliding_door`. When the project has none, the tool writes in the file a plain one that comes with the program, and a tool with neither does not show.
 - **The tree** beside it has the views, the sheets and what is already placed, floor by floor and in families: rooms, walls, doors and windows, structure and so on, told apart by the last word of the name of the kind, as in `sliding_door`. Notes and tables have a place of their own at the end. A piece is called by its `name`, by what follows its `@`, or by its kind and length. A click opens a view or a sheet, or picks a piece and goes to it; a piece picked in the drawing is found in the tree too. Type at its top to find a view, a sheet or a piece by its name. Ctrl+B closes the tree and opens it again. The code (C) and the changes to approve take its place while they are open, and a window under 1080 wide shows only a list of the floors.
+- **The library** (/) is the other tab of the tree, with a picture of every piece of the project that is no tool: furniture, fixtures, what is outside, and the pieces that you or an agent wrote. Drag one to the plan or to the 3D, or click it and then click where it goes. Pressing / also starts a search by name, which finds the types of the tools too; Enter takes the first one.
 - **Over the drawing** are the name of what is picked or being drawn, what can be done with the floor, and the views.
 - **Under it** is what a click does now, and the length of what is picked or being drawn.
 
@@ -32,7 +34,7 @@ ground = -620
 
 A line like this outside the pieces says how high the ground is when it was not measured; without it, it is at 0. A piece can read it as `ground`.
 
-When there are more kinds of piece than fit, the strip keeps the last ones used and the ones there are most of. The plus at its end (/) opens them all in groups, and typing part of a name finds one.
+Measure (H) says how far apart two points are, and how much of that is across and how much is up. On the plan it holds on to what is drawn; in the 3D, a front or a section, to the corners and edges of the piece under the pointer. It writes nothing in the file: a dimension does.
 
 ## Approving what someone else did
 
