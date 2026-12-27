@@ -344,7 +344,7 @@ The size is that of the box around what the two share, along x, y and z, and the
 - So two pieces of concrete that are poured together clash while one is drawn inside the other. End the beam at the face of its column, and a wall that meets the middle of another at its face.
 - What a piece draws only while `detailed` is true can go into others: the bars of a beam that end inside its column do not clash. Two pieces whose outsides meet are looked at with all their parts, so a pipe between the studs of a wall does not clash and one through a stud does.
 - It does not look at the ground, which `open SOLID from land` digs, at the solids of one piece among themselves, nor at two pieces that both have `existing: true`.
-- Room that a piece needs empty is said with `free`, and what goes into it clashes with the `free room` of that piece. The usual `stair` keeps its headroom, `head` over every step and 600 mm before the first and past the last, so a slab that closes the way up is told even if it does not touch the stair: that slab needs the `climb` of the stair as its `top`. The usual `door` keeps 600 mm on each side. Nothing looks for the way from one door to another.
+- Room that a piece needs empty is said with `free`, and what goes into it clashes with the `free room` of that piece. The usual `stair` and those of [Shared pieces](#shared-pieces) keep their headroom, `head` over every step and 600 mm before the first and past the last, so a slab that closes the way up is told even if it does not touch the stair: that slab needs the `climb` of the stair as its `top`. Doors keep 600 mm on each side of their wall. Nothing looks for the way from one door to another.
 - Write a `free` where someone has to pass, open a drawer or read a meter, and not inside `if detailed`, where it is not seen. `hemaform check FILE NAME` says which room a piece keeps free. Two free rooms can be in the same place, and when the pieces themselves clash their rooms are not told until that is mended.
 - What has to stay inside a plot is the same thing the other way round, with the room outside it free. Here it is free for 100 m around, above and below. With `existing: true` it lets the houses next door be, when they have it too:
 
@@ -425,7 +425,7 @@ Change their sizes where they are placed. To change one inside, copy it into the
 | `materials.hema` | the materials all the others use |
 | `structure.hema` | `concrete_column` `round_column` `concrete_beam` `rebar_cage` `pad_footing` `strip_footing` `pile` `solid_slab` `ribbed_slab` `ground_slab` `retaining_wall` `steel_beam` `steel_column` `timber_post` `timber_beam` `joist_floor` |
 | `walls.hema` | `brick_wall` `confined_wall` `block_wall` `stud_wall` `partition` `concrete_wall` `sandwich_wall` `gable_wall` `stud_gable` `brick_panel` |
-| `stairs.hema` | `straight_stair` `corner_stair` `return_stair` `open_stair` `spiral_stair` `concrete_ramp` `railing` `timber_railing` `glass_railing` `flight` |
+| `stairs.hema` | `straight_stair` `corner_stair` `return_stair` `open_stair` `spiral_stair` `concrete_ramp` `railing` `timber_railing` `glass_railing` `flight` `headroom` |
 | `roofs.hema` | `slope_roof` `gable_roof` `hip_roof` `vault_roof` `flat_roof` `skylight` `scupper` `truss` |
 | `openings.hema` | `hinged_door` `double_door` `sliding_door` `garage_door` `fixed_window` `sliding_window` `casement_window` `lintel` `framed_opening` `curtain_wall` `glass_screen` |
 | `fixtures.hema` | `toilet` `basin` `shower` `bathtub` `cabinet` `worktop` `fridge` `cooker` |
