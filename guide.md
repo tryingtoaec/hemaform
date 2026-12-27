@@ -398,7 +398,13 @@ With a place the shadows follow a day and an hour, and the plan has a north arro
 
 `hemaform` is one command with an action after it, and `hemaform --help` lists them. `check`, `parts`, `loads`, `sun`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
 
-`hemaform check FILE` reads a building and prints each piece, its size, the lowest corner of the box it fills and what its notes say, every mistake with its line, what each one and all of them take to build, and the cut list. Volumes and weights under ten have three decimals, to compare with a calculation by hand. `hemaform serve FILE` opens it in the browser and follows it: what an agent writes in the file appears in the drawing, and what a person draws is written to the file.
+`hemaform check FILE` reads a building and prints only what is wrong, how many pieces there are and what all of them take to build. A mistake in the text of the file is said with its line, and nothing else is.
+
+- `hemaform check FILE wall@north` prints one piece: its size, the lowest corner of the box it fills, what its notes say, what is wrong with it and what it takes to build. `hemaform check FILE wall` prints the same for every wall.
+- `hemaform parts FILE` prints the cut list and what to buy.
+- `--json` at the end of any `check` writes the answer for a program: `count`, `warnings` and `takes` for the whole building, `pieces` when a name is asked for, and `mistake` with its `line` and `text` when the file cannot be read as a building. Sizes are in millimetres.
+
+It ends with 0 when nothing is wrong in what it prints, 1 when something is, and 2 when there is no such file or piece. Volumes and weights under ten have three decimals, to compare with a calculation by hand. `hemaform serve FILE` opens it in the browser and follows it: what an agent writes in the file appears in the drawing, and what a person draws is written to the file.
 
 `hemaform view FILE` opens it in its own window instead, with no server or browser. `hemaform view FILE --picture OUT.png [WIDE TALL]` draws the same view to a picture without opening anything, so an agent can look at what it built. `--keys 3o` at the end presses those keys first: 3 for 3D, 5 for the front, 7 for the sheets, O for loads. `@420,300` among them clicks there, so `--keys 'p@300,400@700,380'` draws a profile. `hemaform view` alone, or `--home` before `--picture`, is the list of projects.
 
