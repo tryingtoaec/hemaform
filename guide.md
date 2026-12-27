@@ -41,7 +41,7 @@ A piece asks for places and has sizes. What it asks for decides how it is drawn:
 | a `foot` | a click along the base of another piece |
 | a `face` | a click anywhere on another piece |
 
-A `foot` and a `face` are both given as `face(@north, 0, 1500, 0)`: the piece, its side, how far along and how high. Doors and windows of the usual pieces have their middle there.
+A `foot` and a `face` are both given as `face(@north, 0, 1500, 0)`: the piece, its side, how far along and how high. Doors and windows of the usual pieces have their middle that far along, and the height is added to their `sill`.
 
 What follows `//` on a line is a comment. A size has a starting value, `thick = 200`. A type can be written with it or alone: `hole: ring = []`, `name: text = "A"`; the others are `number`, `material`, `color` and `flag`. The pointer draws only what has no starting value.
 
@@ -86,6 +86,29 @@ A line like this outside the pieces says which version of the language a file is
 - The number goes up when the language gains or changes something that an earlier `hemaform` cannot read.
 - A file with a higher number than `hemaform` knows is not opened, and the mistake says to update it. Studio does not write over such a file.
 - A lower number opens the same while `hemaform` still reads that version. When it no longer does, the mistake says so, and this section will say what to change in the file.
+
+### Several files
+
+```
+hema 1
+
+include "base.hema"
+include "walls.hema"
+
+window(on: face(@north, 0, 1500, 0))
+```
+
+`include` outside the pieces reads another `.hema` as if it were written there: its materials, its pieces, what it places and its survey. That is how a big project is split, and how several projects share the same pieces.
+
+- The file has to be in the same folder. An included file can include others, and each one is read once however many ask for it.
+- To split a project, put the materials and pieces in one file, `base.hema`, and begin each of the others with `include "base.hema"`. Each part then opens and is checked by itself, and a file that includes them all is the whole project: `hemaform check`, `parts`, `loads` and `export` on that one count everything. A part alone can warn that nothing holds it, or that a window has lost what it was placed on, when that is in another file: check the whole before mending it.
+- To share pieces between projects of one folder, include the same file in each. A change in it reaches all of them.
+- A material goes above what starts with it, so its `include` does too.
+- An included file does not see a `let` written outside the pieces of the file that includes it.
+- Names are shared. `@north` can be in another file, and one name in two files is a mistake that says both places. Two pieces or two materials called the same are a mistake too: to have your own version of a shared piece, give it another name.
+- A mistake in an included file says which one: `walls.hema, line 12: ...`. `hemaform check FILE NAME` says which file a piece is in, `wall@north in walls.hema`.
+- What a file includes is changed in that file. Studio shows it, measures it and lets you stand things on it, but does not move it; when the included file changes, it does too. Name a piece, like `wall@north`, before something in another file stands on it.
+- `hema 1` and the `include` lines are kept as they are when Studio saves, and what is included is never copied in.
 
 ## Looking at it
 
@@ -304,7 +327,7 @@ A piece can say that its solids carry load. Each of these gives back the same so
 
 - `member(solid, a, b)` carries from one point to the other: `add member(rod(a, b, rect(100, 100), wall: 3), a, b) in steel`. Its section is what a cut through its middle shows, so it always is what is drawn. Its ends are rigid, like a weld; `member(solid, a, b, "pinned")` is free to bend where it meets others, like a bolt, though it cannot spin.
 - `support(solid, at)` is held by the ground at that point and cannot turn there. With `"pinned"` it holds the member by its middle line, and the member can bend there but not roll over.
-- `load(solid, 30)` rests on the members it touches, with its own weight and 30 kg on each square metre of its largest side. `load(solid, 0)` is only its weight. Each part of it goes to the nearest member.
+- `load(solid, 30)` rests on the members it touches, with its own weight and 30 kg on each square metre of its largest side. `load(solid, 0)` is only its weight. Each part of it goes to the nearest member. Where another piece takes it out with `open` it carries and weighs nothing, and where some of its thickness stays it still carries all its load. A `member` keeps its own weight whole.
 - `push(solid, at, (100, 0, 0))` is a force of 100 kg on the member it touches, or on itself when it is one.
 
 ```
@@ -321,6 +344,83 @@ Members join where their solids touch, within 5 mm, and nowhere else: a tube dra
 `hemaform loads FILE` prints each member with the share it uses of what is safe, its axial force, shear, bending and sag, and what each support takes. Above 1 it is a warning on its piece, also in `hemaform check FILE` and, in the app, while Loads is on. There O colours each member by its use, red above 1, draws how it moves many times larger and says the numbers under the pointer.
 
 It is a first check, not a signed design. It takes 1.67 off the strength, off buckling between joints and off the whole giving way sideways, 1 in 240 for sag and 200 for slenderness, with steel in mind. It is linear, loads every floor at once, and does not look at joints, soil, earthquakes, reinforced concrete, or the twist of open sections like angles. For timber write the strength for loads that stay, not the one of the laboratory.
+
+## Shared pieces
+
+`pieces/` has pieces ready to use, each built of what a builder buys: bricks, bars, studs, boards. Change their sizes where they are placed, or copy one under another name and change its text.
+
+| File | Pieces |
+|---|---|
+| `materials.hema` | the materials all the others use |
+| `structure.hema` | `concrete_column` `round_column` `concrete_beam` `rebar_cage` `pad_footing` `strip_footing` `pile` `solid_slab` `ribbed_slab` `ground_slab` `retaining_wall` `steel_beam` `steel_column` `timber_post` `timber_beam` `joist_floor` |
+| `walls.hema` | `brick_wall` `confined_wall` `block_wall` `stud_wall` `partition` `concrete_wall` `sandwich_wall` |
+
+- Walls go from `a` to `b` along their middle, stand from `base` up `high`, and meet in corners. Where one ends against the side of another, end it at that face and not at its middle.
+- `top` is the upper face of a slab or a beam, `bottom` the underside of a footing. Both are heights, so what is under the ground is negative.
+- `concrete_beam` goes between the middles of two columns; `start` and `end` are how much of it is inside them, and only its bars go in there. The concrete of a beam and a slab is counted twice where they are drawn in the same place: give the beam the `top` of the underside of the slab.
+- `brick_wall(a, b, thick: 400, long: 400, tall: 100, joint: 20, finish: adobe)` is a wall of adobe. `coat: 0` leaves bricks bare.
+- `confined_wall` has a column at each end and one every `spacing` or less. Where another wall meets it halfway, choose the ends or the `spacing` so that a column falls there.
+- `concrete_column` and `confined_wall` send their bars down by `root` into what is under them, and do not know how thick it is: for a column on a `pad_footing` 500 thick `root: 400`, and for a `confined_wall` over a `strip_footing` the height of its stem and 300 more. On an upper floor use `root: 0`, and `lap` in the column below.
+- An opening takes the bricks, studs and bars in its way and puts nothing round itself: lintels, trimmers and extra bars are other pieces.
+- Bars, stirrups and boards are drawn and counted inside: X shows them, `hemaform parts` lists them.
+- The steel in concrete is what is usual in small buildings, not a design. Its sizes are for an engineer to say.
+
+## Norms
+
+```
+norms = "peru" for "house"
+```
+
+With a line like this outside the pieces, `hemaform check` and the app also warn about what breaks the norms of that country. Each warning says the norm, the article, what it asks and what there is: `A.010 art. 23.2.c: stair riser at most 180 mm, and here it is 200 mm`. A file without the line hears of no norm.
+
+Peru is the only country so far, with rules of A.010, A.020 and A.120 of its building code, the RNE. The use is `"house"` for one family, `"apartments"` for two or more, `"hotel"`, `"office"`, `"shop"`, `"school"`, `"health"`, `"community"`, `"industry"`, `"recreation"` or `"transport"`. A file has one use.
+
+- `hemaform norms` lists every rule with its article, the uses it is for, the words of the norm in Spanish and the link to its official text.
+- `hemaform norms FILE` says which rules of its use are met, which are broken, which are out of range, like the one for a drop of 11 m in a house of 3 m, and which found nothing to measure. `check` ends with the count, and names the measures that no rule asks for or that miss the one they need.
+- A thing that is missing gives no warning: without a railing, the rules of guards are only not measured. Read what `hemaform norms FILE` could not measure before you call a project done.
+
+A rule only sees what a piece says it measures. In the library `stair`, `door` and `window` do. A file keeps its own copy of those pieces: one made before has to get the `measure` lines, by copying the pieces from a new file. In a piece of yours, name the measure as `hemaform norms` writes it:
+
+```
+piece ramp(a: point, b: point, wide = 1200, rise = 300) {
+    let long = length(b - a)
+    measure "ramp rise" = rise
+    measure "ramp slope" = rise / long * 100
+    measure "ramp width" = wide
+    along a to b { add across([(0, 0), (long, 0), (long, rise)], -wide / 2, wide / 2) in concrete }
+}
+```
+
+A railing is a piece of yours too. `guard drop` goes first, because the others need it:
+
+```
+piece railing(a: point, b: point, high = 1020, gap = 100, drop = 3m) {
+    let long = length(b - a)
+    let n = ceil(long / (gap + 20))
+    measure "guard drop" = drop
+    measure "guard height" = high - 20
+    measure "guard gap" = (long - 20) / n - 20
+    along a to b {
+        add box(0, -20, high - 40, long, 40, 40) in steel
+        for i in 0..n + 1 { add box(i * (long - 20) / n, -10, 0, 20, 20, high - 40) in steel }
+    }
+}
+```
+
+- `guard height` goes from the finished floor to the axis of the handrail, half its thickness below the top, as A.120 measures it; A.010 only says from the floor. `drop = 3m` is only where it starts: write how far one falls in each place, since the height asked for depends on it. `guard gap` is the clear space between bars. On the flight of a stair measure `"stair guard height"`, upright from the edge of a step. On a roof measure `"roof guard height"`.
+- Lengths are in millimetres and slopes in percent. A name no rule asks for is not a mistake, but look at it: it may be misspelt, or belong to another use.
+- Some rules hold only with another measure, like the height of a guard with its `guard drop`, how far one would fall. Write that one before, in the same piece. Without it the rule judges nothing, and `check` names the one that is missing. With `--json` that text is in `norms`.
+- The width of a `door` is that of its opening, frame included. It takes `into`, what it is for: `"entrance"` is the door of a dwelling, `"building"` the main door of any other building, also of one with apartments. `"room"` is for bedrooms, living rooms and kitchens, `"bath"` and `"accessible bath"` for those, and `"shared inner"` for the inner doors apartments share. Without it only its height is looked at. A.010 lets a certified fire door be lower: take the `measure "door height"` line out of a piece for it.
+- `window` takes `guarded: true` when its glass below one metre is fixed or has a rail. Its sill counts from the foot of the wall: `on.up` is how high on its face a piece was placed.
+- A stair in a dwelling is taken as open on one side, or as two flights with no wall between. A flight between two walls, also one of two with a wall between them, should also measure `"stair width between walls"`.
+- In `"apartments"` what the neighbours share has names of its own, like `"shared stair width between walls"`, `"shared guard height"` and `"shared ramp slope"`. Take them for the whole railing: `"shared guard drop"`, `"shared stair guard height"` and `"shared guard gap"`. The ramp ones are for the entrance hall, and for the rest where the building must have a lift; any other ramp uses the plain names. `"outside stair width between walls"` is for the one that only serves two dwellings.
+- A ramp rises and runs from one landing to the next. The table of A.120 ends at 720 mm of rise, so split one that rises more in a building it covers; past that only the 12 % of A.010 is looked at.
+- Do not measure a `guard` where the norm asks for none, as in a loading dock or a curtain wall.
+- What has `existing: true` is not looked at, also inside another piece.
+
+These are some rules and not the whole norm: `0 broken` does not mean that a project complies, and who signs it answers for the rest. The plan of the town, fire, exits and the sizes of rooms are not looked at.
+
+A country is a file of data like `model/peru.blood`. A rule goes in only with its article and its words, read in the official text.
 
 ## Drawings
 
@@ -412,9 +512,35 @@ A solid cannot depend on any of these.
 
 `hemaform export FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns when a view does not fit, when it lies over another, or when its page does not exist.
 
+### A page for the phone
+
+`hemaform export FILE OUT.html` writes the whole project in one page that opens in the browser of a phone or a computer. It asks for nothing else: no program, no network, no other file. Its words are in Spanish or in English, as the browser is.
+
+- *3D* is the building with everything it is made of. One finger turns it, two move it and bring it closer, a tap says what a piece is, how big it is and what it takes, and two taps go to that place. With a mouse, the right button moves it and the wheel brings it closer. When it stops moving, the shadows and the light of the sky are drawn little by little.
+- The slider cuts the building at any height, and each `level` has a button that cuts it 1.1 m above, like a plan. What is cut is dark. The ground is cut too, so a basement shows. *Ground* hides it.
+- *Sheets* are the pages of the file, as they are printed, at any zoom. A file without pages has none here.
+- *Quantities* are the amounts of `hemaform check` and the sizes of `hemaform parts`. From there the CSV and the GLB are saved. It also names the pieces that could not be counted.
+
+A building whose GLB would pass 40 MB is shown with its pieces closed, as `detailed` false draws them, so that a phone can hold it, and the GLB saved from it is that one. Its quantities are the same.
+
+In 3D a material that is more than 55 % solid is shown as if it were all solid. It needs a browser of 2023 or later. An iPhone shows a file from the Files app without running it: open it from a link, or in a browser.
+
+`hemaform export FILE OUT.glb` writes only the building in 3D, in metres, for other viewers and for augmented reality. It has one object for each piece, called as in the file, with what it takes, and stands on the zero with its middle there. A see-through material stays see-through. Notes, drawings under the model and clouds go in neither of the two.
+
 Sheets (7) shows the pages in the app as they will be printed, at any zoom. They follow the model as it changes. Pointing at something says what it is, a click goes to it in the model, in a section through the same place, and a piece that is picked says which sheets show it. S saves the PDF and D the DXF, the same files as `hemaform export`: beside the building in the window, as a download in the browser. A file without pages offers a first sheet. A page of the land comes from *Make its sheet* in Land.
 
 The letters of a sheet on the screen are the outlines of Liberation Sans, under the SIL Open Font License in `app/sans.license`.
+
+### For other programs
+
+`hemaform export FILE OUT.ifc` writes the building as IFC4, the open format that Revit, ArchiCAD, BlenderBIM and the free viewers read. What goes in it is what is built, with its openings already cut and everything it is made of inside, in millimetres.
+
+- Each piece is one element, called like `wall@north`, with its colours, its materials and, under *Hemaform amounts*, what it takes to build. It carries `Existing` when it was written with `existing: true`.
+- The program knows no walls, so the last word of the name of a piece says its class: `wall` and `partition`, `slab` and `floor`, `roof`, `beam`, `girder`, `joist`, `rafter`, `purlin` and `lintel`, `column` and `post`, `door`, `window`, `stair` and `stairs`, `railing`, `pile`, `footing` and `foundation`. A `stud_wall` is a wall. Any other is an `IfcBuildingElementProxy`, which programs show just the same.
+- There is a storey for each `level`, and the ground goes in the site as a terrain. `place` gives the latitude, the longitude and the north.
+- An element keeps its identity from one export to the next while the name of the file and of the piece stay the same, so another program can tell what changed.
+
+Notes, sheets, loads, clouds and drawings to draw over do not go, and neither does a piece that draws nothing, even if it counts something with `use`. The shapes are finished surfaces: other programs measure and place them, but do not stretch them as their own walls. A wall of loose bricks takes about 0.3 MB, so a large building drawn brick by brick makes a file of more than 100 MB.
 
 ## The sun
 
@@ -441,9 +567,9 @@ The strength of the timber, the loads and the slopes of the banks are ordinary v
 
 ## From the terminal
 
-`hemaform` is one command with an action after it, and `hemaform --help` lists them. `new`, `check`, `parts`, `loads`, `sun`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
+`hemaform` is one command with an action after it, and `hemaform --help` lists them. `new`, `check`, `norms`, `parts`, `loads`, `sun`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
 
-`hemaform check FILE` reads a building and prints only what is wrong, how many pieces there are and what all of them take to build. It also draws the sheets, and warns of a view that does not fit or lies over another, as `export` does. A mistake in the text of the file is said with its line, and nothing else is.
+`hemaform check FILE` reads a building and prints only what is wrong, how many pieces there are and what all of them take to build. Without a name it also draws the sheets, and warns of a view that does not fit or lies over another, as `export` does. A mistake in the text of the file is said with its line, and nothing else is.
 
 - `hemaform check FILE wall@north` prints one piece: its size, the lowest corner of the box it fills, what its notes say, what is wrong with it and what it takes to build. `hemaform check FILE wall` prints the same for every wall.
 - `hemaform parts FILE` prints the cut list and what to buy.
@@ -713,6 +839,8 @@ In `MAP`, each take keeps its own folder with its date and a `model` in the coor
 - Nothing joins until what is already there is fast and pleasant.
 
 ## Build
+
+On Ubuntu 24.04, `./setup.sh` installs what is missing, Blood included, builds `hemaform` and `hemaform-view` in `dist` and draws `dist/ready.png` with them, without a graphics card. Run it again after a pull.
 
 Run these commands from the repository root with [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24). [Hemaform Studio](studio/CONTRIBUTING.md#development-tools) builds separately in `studio/` with Blood 0.0.20.
 

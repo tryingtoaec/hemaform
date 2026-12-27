@@ -1,0 +1,65 @@
+# Hemaform
+
+A program for building projects written as text (`.hema`), and an app to look at them and approve them. Written in Blood. `guide.md` is the manual of the language and of every action.
+
+## Start
+
+```sh
+./setup.sh
+```
+
+On Ubuntu 24.04 it installs what is missing, Blood included, builds `dist/hemaform` and `dist/hemaform-view`, and draws `dist/ready.png` without a graphics card. Look at that picture before going on. It takes about a minute the first time and seconds after that, so run it again after a pull.
+
+## See what you change
+
+```sh
+dist/hemaform check FILE.hema
+dist/hemaform view FILE.hema --picture OUT.png --keys 3
+```
+
+- `--keys` picks the view: 1 plan, 3 3D, 5 front, 6 section, 7 sheets. Open every picture you make: a command that ends with 0 does not say that it looks right.
+- `hemaform view` runs `hemaform-view` beside it. After a change in `model`, `app` or `native`, build both.
+- Leave `VK_DRIVER_FILES` unset. A path to a file that does not exist, such as `lvp_icd.x86_64.json` where Mesa calls it `lvp_icd.json`, ends in "no adapter".
+- A file starts with no pieces of its own. `slab`, `wall`, `door` and the rest are text in `model/library.blood`, which goes inside the `.hema` that uses them.
+
+## Build and test
+
+```sh
+blood check app web cli scan phone
+blood build cli.main --release -o dist/hemaform
+native/build.sh
+blood test model
+blood test model -k TEXT
+blood test cli
+native/build.sh test
+blood test scan --release --timeout 180
+blood test take
+```
+
+Run what your change touches. `native/build.sh test` tests `app`. Following a video, placing cameras and making clouds with `hemaform scan` need a real graphics card and recordings: say in the pull request that they were not tried.
+
+## Where things go
+
+| Part | Does | Leaves to others |
+|---|---|---|
+| `camera`, `take`, `phone` | film the land with Android | rebuilding it |
+| `scan` | turns a recording into land: `.ply`, `.land` | knowing about buildings |
+| `model`, `cli` | make the project from the text: drawings, quantities, checks | windows, video, graphics card |
+| `app`, `web`, `native` | show, draw and approve | working things out on their own |
+
+- What one program leaves for another goes in a file. `model` and `cli` depend on no other row; `scan`, `app`, `web` and `native` use `model` as a package.
+- There is one command, `hemaform`, with actions. `hema` is only the extension of a file.
+- `studio/` is the old program, frozen, on Blood 0.0.20. Do not touch it, nor the CI.
+- Quantities, not prices. The load check is a first look that an engineer signs.
+
+## Rules
+
+- Everything in the repository is in English. No comments in the code.
+- The simplest thing that works: no new dependencies, no aliases, no compatibility layers, no options just in case. A new name is changed everywhere.
+- `priv` names are unique in the whole package.
+- A `.hema` of today opens the same and gives the same figures. A figure that moves without meaning to is a bug.
+- Do not rename the marks inside saved files: `hema land 1`, `hema frame 1`, `hema take 3`, `hema map 1`, `hema part 1`, `hema stamps 1`, `hema ply 2`, `# hema sheet pairs`.
+- A new function brings its test, and its explanation in `guide.md` in the same pull request.
+- Commits read like the history: `fix(model): keep every piece when…`, with points that say why.
+- Start from the branch your task names and open the pull request against it; it is `main` when it names none.
+- One task, one branch, one pull request that says what changes for whoever uses it, what was checked and what was not. Never push to `main`.
