@@ -20,7 +20,7 @@ To make or change a building only these parts of the guide are needed: The langu
 2. Place pieces under them, a few at a time, and run `hemaform check house.hema`. `hemaform check house.hema wall` gives the size and place of every wall, to compare with what was asked. `hemaform set house.hema wall@south high=2.6m` changes a piece that is there.
 3. `hemaform clashes house.hema` says which pieces are in the same place, like a pipe through a beam or a wall that goes into a slab. `check` only counts them.
 4. `hemaform loads house.hema`, when something carries.
-5. Add sheets with `paper`, `plan`, `section` and `elevation`, and `hemaform export house.hema`. `hemaform check` warns of a text over another, a mark cut by the edge of its view and a view that does not fit, and says how much to move it. Look at the PDF as pictures too, which any program can make (`pdftoppm -r 80 -png house.pdf sheet`): a window that the plan does not reach or a name wider than its room give no warning.
+5. `hemaform sheets house.hema` writes a set of sheets at the end of the file. Change it, or write your own with `paper`, `plan`, `section` and `elevation`, and run `hemaform export house.hema`. `hemaform check` warns of a text over another, a mark cut by the edge of its view and a view that does not fit, and says how much to move it. Look at the PDF as pictures too, which any program can make (`pdftoppm -r 80 -png house.pdf sheet`): a window that the plan does not reach or a name wider than its room give no warning.
 
 ```
 wall@south((0, 0), (6m, 0))
@@ -543,7 +543,24 @@ A project is delivered on paper. A page and the views on it are pieces too, so a
 
 What comes after the first two values can be left out, in any order, except `on`. Without `at` the views share the page between them; `at (x, y)` puts the lower left corner of the box there, in millimetres of paper, and what is written around it stays out of the count: two views with the same `y` line up. Without `by`, or `by 0`, a view takes the scale of its page. The frame of a sheet is 10 mm inside the paper and its strip of titles is 16 mm high, and under each view goes its title: on a sheet with a strip, `at (20, 45)` is a safe lower left corner for a view with nothing written round it, and `at (75, 75)` for one with dimensions or heights. `of "pile post"` draws only those kinds of piece, of notes too, and `inside "pile"` draws those opened, with everything they are made of. What is buried in another part of its piece, like the steel in a pile, shows through it.
 
-The file that `hemaform new` writes brings the pieces to make sheets with, and any other file can have them by copying them from one. They are pieces like the rest, so change them or write yours:
+### A set of sheets by itself
+
+`hemaform sheets house.hema` makes a set of sheets for a file that has none and writes it at its end, as lines to change like any other. `hemaform export house.hema` makes the same set to print it, and leaves the file as it is. The set has:
+
+- A first sheet, "General", with the list of the sheets, how much of each material there is, and the building seen from above one of its corners.
+- A plan of each floor, with the dimensions of its walls, or of its posts when it has no walls, and where the sections go. Floors that are the same share one plan, "Floors 2 to 5". Then the plan of the roof, and the site when there is a survey.
+- Two sections, with the height of each floor. They go near the middle, where they cut the stair, walls and openings, and not along a wall.
+- The four elevations.
+
+It takes as a floor the ground, or a level surface that is not small next to the largest one, with at least 1.8 m free over it and walls or four posts standing on it. A floor under the ground is a "Basement". When a floor already has pieces called `dimension` or `chain`, its plan writes no others. A fence or a tree is on the sheets when it is less than 6 m from the building. A small thing without floors, like a table, gets one plan from above.
+
+The drawings are at 1:50, or as near as the largest paper allows, and the paper is the smallest of A3, A2 and A1 where the set takes few sheets. A thing smaller than a room is drawn larger. The date is the last day the file was changed, and the project has the name of the file.
+
+It does not know what a room is for, or what a detail has to show: write the names with `label`, and add details and sheets after it. The set in the file does not follow the building by itself. A dimension, a list of materials or a mark does, but a new floor needs its line, and `heights` its number. To make the set again, delete from the first `paper(` down and run `hemaform sheets` once more. It does nothing to a file that already has a sheet, so to draw your own set do not run it.
+
+### The pieces of a sheet
+
+The file that `hemaform new` writes brings the pieces to make sheets with, and `hemaform sheets` adds to a file the ones that it is missing. If the file already has a piece called `plan` that is something else, the new one is called `sheet_plan`. They are pieces like the rest, so change them or write yours:
 
 ```
 paper(name: "A-01", title: "Plans", project: "House", date: "2026-08-11")
@@ -556,7 +573,7 @@ elevation("right", on_sheet: "A-02")
 ```
 
 - `paper` is a sheet with its strip of titles. `size` is `"A2"` and `scale` 50 when nothing is said.
-- `plan(a, b)` looks down on the building that has `a` and `b` as opposite corners, cut 1200 above its `level`, and sees 3 m down from there. The plan of a roof goes higher and no deeper than the roof, like `cut_at: 7m, deep: 2m`, so that the names and dimensions of the floors under it stay out.
+- `plan(a, b)` looks down on the building that has `a` and `b` as opposite corners, cut 1200 above its `level`. On the ground it sees 1.8 m under that level, and on an upper floor 400 mm, so that the doors of the floor under it stay out; `deep` says how far down from the cut. The plan of a roof goes higher and no deeper than the roof, like `cut_at: 7m, deep: 2m`, so that the names and dimensions of the floors under it stay out.
 - `sizes: "wall"` writes two rows of dimensions on each side of the plan: every piece of those kinds and every opening on that side, also in a wall that stands up to 1.5 m farther in, and the whole from outside to outside. `sizes: "wall post"` counts both kinds. It counts what the cut goes through, so a window over the cut is not there: raise it with `cut_at`. An opening is a gap in one piece: through a gap between two walls it sees what stands behind, and a wall and its pilasters made as one piece are measured by the pilasters alone. Walls have to follow x and y.
 - `marks` says where each section goes, with a letter and the name of the section, and on which sheet it is.
 - `through(a, b)` is one row of dimensions along a line, with the rooms and the walls between them. It is a piece of its own, not of a view: it goes on every plan that sees that height, so give it the `level` of its floor.
@@ -564,7 +581,9 @@ elevation("right", on_sheet: "A-02")
 - `elevation(side)` shows the whole building from one side: `"front"` looks along y, `"right"` from the right of that, then `"back"` and `"left"`. It leaves out what is under `ground`. A section and an elevation draw the line of the `ground`, unless the file has the piece `land`: then they cut it.
 - `plan`, `section` and `elevation` take the scale of their sheet, or their own: `section((-500, 1m), (500, 1m), name: "Detail 1", on_sheet: "A-02", by: 10, foot: -900, head: 500)` is a detail. They also take `only: "wall roof"` to draw those kinds alone, which leaves out pieces of notes too unless they are named, and `at: (x, y)` for the place on the sheet.
 
-They use each other, and `dimension`, `chain` and `level`, so copy them all. For a view of your own, `around(a, b, of: "wall")` writes the dimensions of a plan, `cut_mark(of: "Section A", name: "A")` one mark at the ends of its section, and `rises([0, 2900])` the heights, inside `upright a to b`: after a `view`, in the same piece.
+- `overview(on_sheet: "A-01")` is the building from above its front left corner, or from where `toward` says. `sheet_list` and `quantities` are the tables of the first sheet, with `at` for their upper left corner.
+
+They use each other, and `dimension`, `chain` and `level`, so copy them all when you do it by hand. When its pieces would be too close to read, a plan writes only the size of the whole on that side, and a section only its heights. For a view of your own, `around(a, b, of: "wall")` writes the dimensions of a plan, `cut_mark(of: "Section A", name: "A")` one mark at the ends of its section, and `rises([0, 2900])` the heights, inside `upright a to b`: after a `view`, in the same piece.
 
 When the line of a section passes outside the building nothing is cut and it is an elevation. A plan has y up, and an arrow to the north when the file has a `place`.
 
@@ -597,7 +616,7 @@ Loose notes, those of other pieces, are cut where the box of the view ends, so m
 - `sort(points, (1, 0))` puts points in order along a direction and leaves one of those at the same place.
 - `page_of("Section A")` is the name of the sheet that view is on, and `frame_of("Section A")` its four corners in the building, from the lower left one and round. A mark made with them cannot point to the wrong sheet: it moves with the section, and a name that does not exist is a warning. The title of the view says on which other sheets it is marked.
 
-`table ROWS as TITLE on PAGE at PLACE size 2.5` writes a list of rows, each one a list of texts and numbers. The first row is the head, `at` is the upper left corner, and what does not fit under it goes on beside it. Columns are as wide as they need. Three lists come from the building, with the same figures as `hemaform parts`:
+`table ROWS as TITLE on PAGE at PLACE size 2.5` writes a list of rows, each one a list of texts and numbers. The first row is the head, `at` is the upper left corner, and what does not fit under it goes on beside it. Columns are as wide as they need. `sheets()` is a list of the sheets, each with its name and what its strip of titles says under "Title". Three lists come from the building, with the same figures as `hemaform parts`:
 
 - `amounts()`: material, amount. An amount is a text with its unit, like `2.052 m³`.
 - `parts()`: name, material, count, length, width, thickness, wall, round or not, metres, amount, how many are cut to shape. Metres and amount are texts with their unit; the sizes and counts are numbers.
@@ -608,6 +627,8 @@ piece quantities(on_sheet = "S-01", at: point = (400, 380)) { table [["Material"
 ```
 
 A solid cannot depend on any of these.
+
+### On paper
 
 `hemaform export FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns of what cannot be read, as `hemaform check` does.
 
@@ -630,7 +651,7 @@ A text hides the lines under it, so a name wider than its room hides the walls, 
 
 - *3D* is the building with everything it is made of. One finger turns it, two move it and bring it closer, a tap says what a piece is, how big it is and what it takes, and two taps go to that place. With a mouse, the right button moves it and the wheel brings it closer. When it stops moving, the shadows and the light of the sky are drawn little by little.
 - The slider cuts the building at any height, and each `level` has a button that cuts it 1.1 m above, like a plan. What is cut is dark. The ground is cut too, so a basement shows. *Ground* hides it.
-- *Sheets* are the pages of the file, as they are printed, at any zoom. A file without pages has none here.
+- *Sheets* are the pages of the file, as they are printed, at any zoom. A file without sheets shows the set that `hemaform sheets` would write.
 - *Quantities* are the amounts of `hemaform check` and the sizes of `hemaform parts`. From there the CSV and the GLB are saved. It also names the pieces that could not be counted.
 
 A building whose GLB would pass 40 MB is shown with its pieces closed, as `detailed` false draws them, so that a phone can hold it, and the GLB saved from it is that one. Its quantities are the same.
@@ -694,7 +715,7 @@ The strength of the timber, the loads and the slopes of the banks are ordinary v
 
 ## From the terminal
 
-`hemaform` is one command with an action after it, and `hemaform --help` lists them. `new`, `check`, `set`, `compare`, `clashes`, `norms`, `parts`, `loads`, `sun`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
+`hemaform` is one command with an action after it, and `hemaform --help` lists them. `new`, `check`, `set`, `compare`, `clashes`, `norms`, `parts`, `loads`, `sun`, `sheets`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
 
 `hemaform check FILE` reads a building and prints only what is wrong, how many pieces there are, what all of them take to build and how many clashes there are, if any. Without a name it also draws the sheets, and warns of what cannot be read on them, as `export` does. A mistake in the text of the file is said with its line, and nothing else is.
 
