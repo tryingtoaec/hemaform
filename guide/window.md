@@ -14,6 +14,15 @@ At the foot of the tree is the rest, with how many pieces each specialty has. A 
 
 In a picture, each tab goes to the next place: `hemaform view FILE --picture OUT.png --keys $'\t\t\t3'` is the structure in 3D.
 
+### Hiding pieces and leaving some alone
+
+With the pointer on a row of the tree that has pieces (a floor, a family, a kind or one piece) two marks come out at its right. The eye hides what the row has, and the frame with a dot leaves only that. A row that is hidden stays in the tree, faint and with its eye crossed out, and a click on that eye shows it again. A wall goes with its doors and windows.
+
+- **Ctrl+H** hides what is picked in the drawing and **Ctrl+Shift+H** leaves only that; again, and the rest is back. They are in Show too, as Hide this and Only this.
+- While something is hidden, the foot of the tree says how many pieces and has **Show all**. A window with no tree has it in Show, and the line under the drawing says so.
+
+What is hidden is not drawn in any view, throws no shadow and is not picked, and nothing drawn holds on to it. It still counts in the quantities, the checks and the sheets. It is hidden in every place of the bar until it is shown or the project is closed: nothing of this is written in the file, and Undo has nothing to do with it. Going to a hidden piece, from a warning, by its name or by a click on its row, shows it again. A piece just drawn, or one that comes from outside, is always seen.
+
 ### What already stands
 
 Draw what exists, in Show, writes what is drawn with `existing: true`, with the cloud under the pointer, until it is chosen again. Meanwhile what will be built is pale. The rest of the time what exists is grey, and the cloud is put away.
