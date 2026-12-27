@@ -41,6 +41,8 @@ Neither file has sheets: these are the ones that hemaform sheets would make.
 
 It ends with 0 when there is nothing to tell, 1 when something is not the same, and 2 when a file cannot be read, the PDF cannot be made or no piece has that name.
 
+`hemaform view NEW --against OLD` shows the same difference on the building, green for what is new, red for what is gone and orange for what changed: see `hemaform help window`.
+
 ## The sheets, before and after
 
 ```sh
