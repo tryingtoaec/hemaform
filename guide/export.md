@@ -13,7 +13,7 @@ A building whose GLB would pass 40 MB is shown with its pieces closed, as `detai
 
 In 3D a material that is more than 55 % solid is shown as if it were all solid. It needs a browser of 2023 or later. An iPhone shows a file from the Files app without running it: open it from a link, or in a browser.
 
-`hemaform export FILE OUT.glb` writes only the building in 3D, in metres, for other viewers and for augmented reality. It has one object for each piece, called as in the file, with what it takes, and stands on the zero with its middle there. A see-through material stays see-through. Notes, drawings under the model and clouds go in neither of the two.
+`hemaform export FILE OUT.glb` writes only the building in 3D, in metres, for other viewers and for augmented reality. It has one object for each piece, called as in the file, with what it takes, and stands on the zero with its middle there. Glass stays see-through; concrete is solid. Notes, drawings under the model and clouds go in neither of the two.
 
 Sheets (7) shows the pages in the app as they will be printed, at any zoom. They follow the model as it changes. Pointing at something says what it is, a click goes to it in the model, in a section through the same place, and a piece that is picked says which sheets show it. S saves the PDF and D the DXF, the same files as `hemaform export`: beside the building in the window, as a download in the browser. A file without pages offers a first sheet. A page of the land comes from *Make its sheet* in Land.
 
