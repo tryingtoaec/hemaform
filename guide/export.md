@@ -55,5 +55,5 @@ The ground comes as a survey, as in [The ground](ground.md): `NEW.xyz` beside `N
 
 - Ground is the shape of the site, what the file calls terrain, and a geographic element with no kind that is only a surface: `import` names those. Its top is what counts, also when it comes as solids or in layers. Contour lines and loose points are joined into a surface. What has a solid in it, like a tree or a rock, is a piece like any other, a `landscape`.
 - The survey stays within some 30 mm of the surface of the file, and `import` says so when it does not. A step comes as a slope 10 mm wide.
-- Where the ground has a gap, as under a house, or its outline has hollows, the piece is `land(edge: [...], gaps: [...], deep: ...)` and nothing is there. `onto(site, ...)` crosses the gaps. An outline of more than 400 corners is filled instead, and `import` says so.
-- Openings that cut the ground, and ground wider than 2 km, are not brought, and `import` says so.
+- Where the ground has a gap, as under a house, or its outline has hollows, the piece is `land(edge: [...], gaps: [...], deep: ...)` and nothing is there. What a terrain marks as a hole or a void is a gap too. `onto(site, ...)` crosses the gaps. An outline of more than 400 corners is filled instead, and `import` says so.
+- Openings that cut the ground, lines or points drawn beside a surface, and ground wider than 2 km are not brought, and `import` says so.
