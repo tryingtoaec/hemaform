@@ -2,6 +2,10 @@ namespace model
 
 priv const ROUND_STEP: f64 = 0.2617993877991494
 priv const MOST_FACES: u64 = 4000
+priv const MOST_POINTS: u64 = 10000
+priv const MOST_BENDS: u64 = 3000
+priv const MOST_READS: u64 = 100000
+priv const MOST_INSIDE: u64 = 200
 priv const MOST_CRUMB: f64 = 10000.0
 priv const SKIN_SLACK: f64 = 0.02
 priv const CUT_REACH: f64 = 200000.0
@@ -17,12 +21,22 @@ struct Skin { ring: Vec<V3>, keys: Vec<u64>, holes: Vec<Vec<V3>> = [] }
 
 struct Profile { ring: Vec<V2> = [], holes: Vec<Vec<V2>> = [], apart: bool = false }
 
-struct Ifc { file: StepFile, unit: f64 = 1.0, angle: f64 = 1.0, colors: Map<u64, Tint> = Map.new(), missed: Vec<(str, u64)> = [], base: V3 = NOWHERE_BY }
+struct Ifc { file: StepFile, unit: f64 = 1.0, angle: f64 = 1.0, colors: Map<u64, Tint> = Map.new(), missed: Vec<(str, u64)> = [], base: V3 = NOWHERE_BY, open: Set<u64> = Set.new(), reads: u64 = 0, sized: bool = false, odd_unit: bool = false }
 
 fn Ifc.miss(mut f: Ifc, what: str) {
     for m in mut f.missed { if m.0 == what { m.1 += 1; return } }
     f.missed.push((what.clone(), 1))
 }
+
+fn Ifc.enter(mut f: Ifc, id: u64, what: str) -> bool {
+    if f.open.is_empty() { f.reads = 0 }
+    f.reads += 1
+    if f.reads > MOST_READS || f.open.len() == MOST_INSIDE { f.miss("$what with too many others inside"); return false }
+    if !f.open.insert(id) { f.miss("$what made of itself"); return false }
+    true
+}
+
+fn Ifc.leave(mut f: Ifc, id: u64) { let _ = f.open.remove(id) }
 
 priv fn Frame.within(outer: Frame, own: Frame) -> Frame { Frame { at: outer.out(own.at), x: outer.turned(own.x), y: outer.turned(own.y), z: outer.turned(own.z) } }
 
@@ -98,9 +112,15 @@ priv fn Ifc.trim_at(f: Ifc, given: Vec<Item>, centre: Frame, wide: f64, tall: f6
     0.0
 }
 
-priv fn Ifc.curve(mut f: Ifc, id: u64, deep: u64) -> Vec<V3> {
-    let r = f.file.record(id)
-    if deep > 8 { return [] }
+priv fn Ifc.curve(mut f: Ifc, id: u64) -> Vec<V3> {
+    if !f.enter(id, "a curve") { return [] }
+    let line = f.curve_of(f.file.record(id))
+    f.leave(id)
+    if line.len() > MOST_POINTS { f.miss("a curve of more than $MOST_POINTS points"); return [] }
+    move line
+}
+
+priv fn Ifc.curve_of(mut f: Ifc, r: Record) -> Vec<V3> {
     match r.name {
         "IFCPOLYLINE" => [f.point(p) for p in r.refs(0)],
         "IFCINDEXEDPOLYCURVE" => {
@@ -121,7 +141,7 @@ priv fn Ifc.curve(mut f: Ifc, id: u64, deep: u64) -> Vec<V3> {
             let out: Vec<V3> = []
             for part in r.refs(0) {
                 let s = f.file.record(part)
-                let line = f.curve(s.ref(2), deep + 1)
+                let line = f.curve(s.ref(2))
                 if s.word(1) == "F" { line.reverse() }
                 for p in line { push_apart(mut out, p) }
             }
@@ -170,7 +190,7 @@ priv fn Ifc.spots(f: Ifc, id: u64) -> Vec<V3> {
 }
 
 priv fn Ifc.flat_curve(mut f: Ifc, id: u64) -> Vec<V2> {
-    let line = f.curve(id, 0)
+    let line = f.curve(id)
     if line.len() > 1 && line[0].along(line[line.len() - 1], -1.0).size() < 0.01 { line.truncate(line.len() - 1) }
     [p.flat() for p in line]
 }
@@ -492,7 +512,9 @@ priv fn Ifc.face_set(f: Ifc, r: Record, frame: Frame) -> Vec<Skin> {
 
 priv fn Ifc.less_half(mut f: Ifc, id: u64, frame: Frame, move cells: Vec<Cell>) -> Vec<Cell> {
     let r = f.file.record(id)
-    let plane = frame.within(f.axes(f.file.record(r.ref(0)).ref(0)))
+    let face = f.file.record(r.ref(0))
+    if face.name != "IFCPLANE" { f.miss(if face.name == "" { "a cut by a plane that is not in the file" } else { "a cut by a surface of kind ${plain_kind(face.name)}" }); return cells }
+    let plane = frame.within(f.axes(face.ref(0)))
     let normal = plane.z.unit()
     let by = Plane { normal, shift: normal.dot(plane.at) }
     if r.word(1) == "F" { by = by.flipped() }
@@ -503,11 +525,14 @@ priv fn Ifc.less_half(mut f: Ifc, id: u64, frame: Frame, move cells: Vec<Cell>) 
     without(move cells, tools)
 }
 
-fn Ifc.solids(mut f: Ifc, id: u64, frame: Frame, color: Option<Tint>, deep: u64, mut out: Vec<Shape>) {
-    let r = f.file.record(id)
+fn Ifc.solids(mut f: Ifc, id: u64, frame: Frame, color: Option<Tint>, mut out: Vec<Shape>) {
+    if !f.enter(id, "a shape") { return }
     let own = f.colors.lookup(id)
-    let color = if own is .Some(_) { own } else { color }
-    if deep > 12 { return }
+    f.solids_of(f.file.record(id), frame, if own is .Some(_) { own } else { color }, mut out)
+    f.leave(id)
+}
+
+priv fn Ifc.solids_of(mut f: Ifc, r: Record, frame: Frame, color: Option<Tint>, mut out: Vec<Shape>) {
     match r.name {
         "IFCEXTRUDEDAREASOLID" => {
             let place = frame.within(f.axes(r.ref(1)))
@@ -529,7 +554,7 @@ fn Ifc.solids(mut f: Ifc, id: u64, frame: Frame, color: Option<Tint>, deep: u64,
             let deeper = if to.name.ends_with("NONUNIFORM") && to.number(6) > 0.0 { to.number(6) } else { grow }
             let target = Frame { x: base.x.times(grow), y: base.y.times(tall), z: base.z.times(deeper), ..base }
             let within = frame.within(target).within(f.axes(source.ref(0)))
-            for item in f.file.record(source.ref(1)).refs(3) { f.solids(item, within, color, deep + 1, mut out) }
+            for item in f.file.record(source.ref(1)).refs(3) { f.solids(item, within, color, mut out) }
         },
         "IFCFACETEDBREP" | "IFCFACETEDBREPWITHVOIDS" => {
             let skins: Vec<Skin> = []
@@ -553,7 +578,7 @@ fn Ifc.solids(mut f: Ifc, id: u64, frame: Frame, color: Option<Tint>, deep: u64,
         "IFCTRIANGULATEDFACESET" | "IFCPOLYGONALFACESET" => { let skins = f.face_set(r, frame); out.push(Shape { cells: f.closed(move skins), color }) },
         "IFCBOOLEANCLIPPINGRESULT" | "IFCBOOLEANRESULT" => {
             let first: Vec<Shape> = []
-            f.solids(r.ref(1), frame, color, deep + 1, mut first)
+            f.solids(r.ref(1), frame, color, mut first)
             for s in first {
                 let cells = s.settle()
                 let tool = f.file.record(r.ref(2)).name
@@ -561,7 +586,7 @@ fn Ifc.solids(mut f: Ifc, id: u64, frame: Frame, color: Option<Tint>, deep: u64,
                     if r.word(0) == "DIFFERENCE" { cells = f.less_half(r.ref(2), frame, move cells) } else { f.miss("a solid joined with half of space") }
                 } else {
                     let second: Vec<Shape> = []
-                    f.solids(r.ref(2), frame, color, deep + 1, mut second)
+                    f.solids(r.ref(2), frame, color, mut second)
                     let tools: Vec<Cell> = []
                     for t in second { tools.append_move(t.settle()) }
                     cells = match r.word(0) { "DIFFERENCE" => without(move cells, tools), "INTERSECTION" => shared(cells, tools), _ => { let more = without(move tools, cells); cells.append_move(move more); cells } }
@@ -569,7 +594,7 @@ fn Ifc.solids(mut f: Ifc, id: u64, frame: Frame, color: Option<Tint>, deep: u64,
                 out.push(Shape { cells: move cells, color: s.color })
             }
         },
-        "IFCCSGSOLID" => f.solids(r.ref(0), frame, color, deep + 1, mut out),
+        "IFCCSGSOLID" => f.solids(r.ref(0), frame, color, mut out),
         "IFCBLOCK" => {
             let place = frame.within(f.axes(r.ref(0)))
             let (x, y) = (r.number(1) * f.unit, r.number(2) * f.unit)
@@ -580,7 +605,8 @@ fn Ifc.solids(mut f: Ifc, id: u64, frame: Frame, color: Option<Tint>, deep: u64,
             out.push(Shape { ring: [place.out(p.high(0.0)) for p in round_ring(24, r.number(2) * f.unit)], by: place.z.times(r.number(1) * f.unit), color })
         },
         "IFCSWEPTDISKSOLID" => {
-            let line = [frame.out(p) for p in f.curve(r.ref(0), 0)]
+            let line = pipe_runs([frame.out(p) for p in f.curve(r.ref(0))])
+            if r.number(2) > 0.0 && line.len() > MOST_BENDS { f.miss("a hollow pipe of more than $MOST_BENDS bends"); return }
             let cells = tubes(line, r.number(1) * f.unit)
             if r.number(2) > 0.0 { cells = without(move cells, tubes(line, r.number(2) * f.unit)) }
             out.push(Shape { cells: move cells, color })
@@ -589,11 +615,21 @@ fn Ifc.solids(mut f: Ifc, id: u64, frame: Frame, color: Option<Tint>, deep: u64,
     }
 }
 
-priv fn tubes(line: Vec<V3>, radius: f64) -> Vec<Cell> {
-    let cells: Vec<Cell> = []
+priv fn pipe_runs(line: Vec<V3>) -> Vec<(V3, V3)> {
+    let known: Set<str> = Set.new()
+    let out: Vec<(V3, V3)> = []
     for i in 1..line.len() {
-        let way = line[i].along(line[i - 1], -1.0)
-        let tube = upright_on(line[i - 1], way.unit(), V3 { x: 1.0, y: 0.0, z: 0.0 })
+        let (a, b) = (spot(line[i - 1]), spot(line[i]))
+        if known.insert(if a < b { "$a$b" } else { "$b$a" }) { out.push((line[i - 1], line[i])) }
+    }
+    move out
+}
+
+priv fn tubes(line: Vec<(V3, V3)>, radius: f64) -> Vec<Cell> {
+    let cells: Vec<Cell> = []
+    for (from, to) in line {
+        let way = to.along(from, -1.0)
+        let tube = upright_on(from, way.unit(), V3 { x: 1.0, y: 0.0, z: 0.0 })
         let ends: Vec<V3> = []
         for z in [0.0f64, way.size()] { for p in round_ring(12, radius) { ends.push(tube.out(p.high(z))) } }
         if hull_of(ends) is .Some(cell) { cells.push(move cell) }
