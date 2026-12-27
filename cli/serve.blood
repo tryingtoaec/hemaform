@@ -3,6 +3,7 @@ namespace cli
 priv const LARGEST: u64 = 67108864
 priv const WORKERS: u64 = 24
 priv const PATIENCE: u64 = 1800000000000
+priv const HEED: u64 = 200000000
 
 pub struct Desk { pub file: str, pub pages: str, pub agent: str, pub scratch: str }
 
@@ -82,17 +83,27 @@ priv fn errand(desk: Desk, asked: str, checker: str) -> str {
     """
 }
 
-pub fn ask(desk: Desk, asked: str) -> (str, bool) needs { std.sys.Process } {
+pub fn ask(desk: Desk, asked: str, halt: std.sync.Channel<bool>, alone: bool) -> (str, bool) needs { std.sys.Process } {
     let checker = std.sys.Process.self_path() catch { _ => "hemaform" }
     let cmd = std.sys.command("sh")
     for a in ["-c", "exec ${desk.agent} \"$$1\"", "sh", errand(desk, asked, checker)] { std.sys.arg(mut cmd, a) }
     std.sys.in_dir(mut cmd, std.path.parent(desk.file) ?? ".")
     cmd.timeout_ns = PATIENCE
-    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return ("", false) }
+    while halt.try_recv() is .Ok(_) {}
+    let out = heeded(cmd, halt, alone) catch { std.sys.IoError { .. } => return ("", false) }
     if out.status is .Code { code: 0 } { (out.stdout.trim(), true) } else { (out.stderr.trim(), false) }
 }
 
-priv fn reply(client: std.os.Fd, r: Request, desk: Desk) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
+priv fn heeded(cmd: std.sys.Command, halt: std.sync.Channel<bool>, alone: bool) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: alone, reset_sigpipe: true })?
+    loop {
+        let ended = child.wait_within(HEED) catch { std.sys.IoError { kind, path } => { std.sys.IoChild.abort(move child); fail std.sys.IoError { kind, path } } }
+        if ended is .Some(_) { return std.sys.IoChild.close(move child)? }
+        if halt.try_recv() is .Ok(_) { std.sys.IoChild.abort(move child); return std.sys.Output { status: .Unknown, stdout: "", stderr: "" } }
+    }
+}
+
+priv fn reply(client: std.os.Fd, r: Request, desk: Desk, halt: std.sync.Channel<bool>) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
     let file = desk.file
     if !local(r.host) || r.origin != "" && r.origin != "http://${r.host}" { answer(client, "403 Forbidden", "text/plain", []); return }
     if r.path == "/file" {
@@ -111,8 +122,13 @@ priv fn reply(client: std.os.Fd, r: Request, desk: Desk) needs { std.sys.Net, st
         return
     }
     if r.path == "/ask" && desk.agent != "" {
-        let (said, good) = if r.verb == "GET" { ("", true) } else { ask(desk, r.body) }
+        let (said, good) = if r.verb == "GET" { ("", true) } else { ask(desk, r.body, halt, true) }
         answer(client, if good { "200 OK" } else { "502 No Agent" }, "text/plain; charset=utf-8", std.bytes.of_str(said).view_of())
+        return
+    }
+    if r.verb == "POST" && r.path == "/halt" {
+        let _ = halt.try_send(true)
+        answer(client, "200 OK", "text/plain", [])
         return
     }
     if r.verb == "GET" && r.path.starts_with("/beside/") {
@@ -136,8 +152,8 @@ priv fn reply(client: std.os.Fd, r: Request, desk: Desk) needs { std.sys.Net, st
     answer(client, "200 OK", kind, page.view_of())
 }
 
-priv fn attend(move client: std.os.Fd, desk: Desk) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
-    if received(client) is .Some(r) { reply(client, r, desk) }
+priv fn attend(move client: std.os.Fd, desk: Desk, halt: std.sync.Channel<bool>) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
+    if received(client) is .Some(r) { reply(client, r, desk, halt) }
     std.sys.Net.close_quiet(move client)
 }
 
@@ -147,21 +163,23 @@ pub fn serve(desk: Desk, port: u16) needs { std.sys.Net, std.sys.Fs, std.sys.Pro
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Stdio.write_out(std.bytes.of_str("$file is open at http://127.0.0.1:$port/\n").view_of())?
-    crew(WORKERS, listener, desk)
+    let halt: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    crew(WORKERS, listener, desk, halt)
+    halt.release()
 }
 
-priv fn crew(more: u64, listener: std.os.Fd, desk: Desk) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn crew(more: u64, listener: std.os.Fd, desk: Desk, halt: std.sync.Channel<bool>) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     if more == 0 { return }
     scope {
-        let one = fork { work(listener, desk) }
-        crew(more - 1, listener, desk)
+        let one = fork { work(listener, desk, halt) }
+        crew(more - 1, listener, desk, halt)
         std.tasks.Task.join_ok(move one)
     }
 }
 
-priv fn work(listener: std.os.Fd, desk: Desk) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
+priv fn work(listener: std.os.Fd, desk: Desk, halt: std.sync.Channel<bool>) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
     loop {
         let client = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
-        attend(move client, desk)
+        attend(move client, desk, halt)
     }
 }
