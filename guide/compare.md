@@ -32,3 +32,5 @@ takes  glass 2.42 -> 1.87 m², 0.55 less
 - `--json` at the end writes `came`, `went`, `changed`, `affected`, `text`, `takes`, `warnings`, `still` and `mended` as lists, and `same` as a number. What changed has `was` and `now`, and `before` is the name a piece had when it is another. When a file cannot be read as a building it writes `mistake` instead, as `check` does, with its `file`.
 
 It ends with 0 when there is nothing to tell, 1 when something is not the same, and 2 when a file cannot be read or no piece has that name.
+
+`hemaform view NEW --against OLD` shows the same difference on the building, green for what is new, red for what is gone and orange for what changed: see `hemaform help window`.
