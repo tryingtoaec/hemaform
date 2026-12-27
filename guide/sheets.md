@@ -2,7 +2,7 @@
 
 A project is delivered on paper. A page and the views on it are pieces too, so adding a sheet is adding lines to the file. Two words make them:
 
-- `page SIZE as NAME by SCALE with ROWS` is a sheet of paper: `"A0"` to `"A4"` lying down, or its millimetres, like `(420, 594)`. `ROWS` is its strip of titles, a list of pairs of label and text.
+- `page SIZE as NAME by SCALE with ROWS` is a sheet of paper: `"A0"` to `"A4"` lying down, `"A3 upright"` standing, or its millimetres, like `(420, 594)`. `ROWS` is its strip of titles, a list of pairs of label and text.
 - `view SOLID toward DIRECTION as NAME on PAGE at PLACE by SCALE of KINDS notes "seen"` looks into a solid from outside it. The solid is not built: it is the space the view covers. The side it is looked at from is the cut, and its depth is how far one sees. A piece that starts within that depth is drawn whole.
 
 What comes after the first two values can be left out, in any order, except `on`. Without `at` the views share the page between them; `at (x, y)` puts the lower left corner of the box there, in millimetres of paper, and what is written around it stays out of the count: two views with the same `y` line up. Without `by`, or `by 0`, a view takes the scale of its page. The frame of a sheet is 10 mm inside the paper and its strip of titles is 16 mm high, and under each view goes its title: on a sheet with a strip, `at (20, 45)` is a safe lower left corner for a view with nothing written round it, and `at (75, 75)` for one with dimensions or heights. `of "pile post"` draws only those kinds of piece, of notes too, and `inside "pile"` draws those opened, with everything they are made of. What is buried in another part of its piece, like the steel in a pile, shows through it.
@@ -39,7 +39,7 @@ elevation("front", on_sheet: "A-02", heights: [0, 2900, 5700])
 elevation("right", on_sheet: "A-02")
 ```
 
-- `paper` is a sheet with its strip of titles. `size` is `"A2"` and `scale` 50 when nothing is said.
+- `paper` is a sheet with its strip of titles. `size` is `"A2"` and `scale` 50 when nothing is said, and `size: "A3 upright"` stands it up.
 - `plan(a, b)` looks down on the building that has `a` and `b` as opposite corners, cut 1200 above its `level`. On the ground it sees 1.8 m under that level, and on an upper floor 400 mm, so that the open doors of the floor under it stay out; `deep` says how far down from the cut. In a file that already had its `plan`, it sees what that piece says, 3 m in the older ones. The plan of a roof goes higher and no deeper than the roof, like `cut_at: 7m, deep: 2m`, so that the names and dimensions of the floors under it stay out.
 - `sizes: "wall"` writes two rows of dimensions on each side of the plan: every piece of those kinds and every opening on that side, also in a wall that stands up to 1.5 m farther in, and the whole from outside to outside. `sizes: "wall post"` counts both kinds. It counts what the cut goes through, so a window over the cut is not there: raise it with `cut_at`. An opening is a gap in one piece: through a gap between two walls it sees what stands behind, and a wall and its pilasters made as one piece are measured by the pilasters alone. Walls have to follow x and y.
 - `marks` says where each section goes, with a letter and the name of the section, and on which sheet it is.
@@ -80,6 +80,7 @@ Work the places out in millimetres of paper, which is the size of the building d
 
 - What can be used of the sheet goes from 10 to its width less 10, and from 26, over the strip of titles, to its height less 10. Under each view go 18 mm for its title.
 - `at` is the lower left corner of what a view sees, not of the building. `plan` sees 37 mm more than its corners on each side, or than the walls when it writes `sizes`: this one is 8.2 m / 50 + 74 = 238 mm wide and its wall begins at x = 40 + 37 = 77. A `section` begins where its line does, and its heights need 32 mm more on the left, or 17 more for each one that is close under another: this one starts 900 mm before the wall, 18 mm of paper, so with x = 59 its wall is at 77 too, right under that of the plan. It goes from `foot` to `head`, or without them from 10 mm of paper under all that is built to 10 over it, and `at` is at its lowest point.
+- `at` can be negative, when a view sees empty land on that side: what cannot leave the sheet is what is drawn.
 - For a table `at` is the upper left corner. It takes 7 mm for its name and 4.75 for each row, with that of the titles.
 - Give a place to every view of the sheet or to none.
 
@@ -179,7 +180,7 @@ A solid or a room cannot depend on any of these, except on `levels()` when they 
 
 ## On paper
 
-`hemaform export FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns of what cannot be read, as `hemaform check` does.
+`hemaform export FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns of what cannot be read, as `hemaform check` does. `hemaform export FILE OUT.pdf` writes only the PDF, with that name, and `OUT.dxf` only the DXF. A survey or a drawing that the project reads is never written over.
 
 ## What cannot be read
 
@@ -190,7 +191,7 @@ A solid or a room cannot depend on any of these, except on `levels()` when they 
 - `axis@1: the mark "1" is cut by the lower edge of Plan on S-01: make its view 340 mm larger there`. The box of the `view` has to reach that much farther on that side. It is also said of a text, and of a dimension whose number shows and whose line does not. What is all out of the box is left out and is no fault. A dimension of the whole building that crosses a detail prints its line without its number there and gives no warning: name with `of` the pieces that the detail shows.
 - `door@2: it is cut by the left edge of Section A on S-01, and its hole is not: make its view 393 mm larger there`. An open door goes past the edge of the view and leaves a line that ends nowhere. In `section` begin the line that much farther out, and in `plan` take its corner that much farther.
 - `plan@p: Plan does not fit on S-01 at 1:50: 34 mm past the right edge, with "8.00" of chain@a. It takes 440 x 180 mm with its title, and there are 400 x 261. Try 1:75`. These millimetres are of paper. When there is room for it, move its `at` by what it goes past; when there is not, use a bigger sheet or another scale, or bring the text it names closer.
-- `section@s: Section A lies over Plan on S-01, near (120, 85) of its paper`, from the lower left corner. Views without `at` keep out of each other's way, but not of a view with a place nor of a table: when there are some of those on the sheet, give a place to them all.
+- `section@s: Section A lies over Plan on S-01, near (120, 85) of its paper. With `at (262, 45)` Section A is clear of the rest`. That place, from the lower left corner, is the nearest one with room for it. Views without `at` keep out of each other's way, but not of a view with a place nor of a table: when there are some of those on the sheet, give a place to them all.
 - `paper@p: the views without `at` do not fit together on S-01: in rows they take 282 mm of height with their titles, and there are 261`. Each one would fit by itself.
 - A view that shows nothing, a page that does not exist, and two pages with one name.
 

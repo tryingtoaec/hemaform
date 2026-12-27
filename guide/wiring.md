@@ -16,25 +16,25 @@ solid_slab([(0, 0), (5320, 0), (5320, 3520), (0, 3520)], top: 2800, thick: 200)
 hinged_door(on: face(@front, 2, 1200, 0), wide: 1000, into: "entrance")
 
 energy_meter@meter((3000, 0), amps: 32)
-breaker_panel@panel((160, 1500), way: 0, circuits: ["C1", "C2", "C3"], amps: [16, 20, 20], main: 32, demand: 4300)
-earth_rod@rod((-900, 1500))
-lamp@lamp((2660, 1760, 2600), watts: 100)
+breaker_panel@panel((160, 1600), way: 0, circuits: ["C1", "C2", "C3"], amps: [16, 20, 20], main: 32, demand: 4300)
+earth_rod@rod((-900, 1600))
+lamp@lamp((2600, 1760, 2600), watts: 100)
 light_switch@switch((2000, 160), way: 90)
 outlet@one((5160, 800), circuit: "C2", way: 180)
-outlet@two((5160, 2700), circuit: "C2", way: 180)
-outlet@three((3500, 3360), circuit: "C2")
+outlet@two((5160, 2600), circuit: "C2", way: 180)
+outlet@three((3400, 3360), circuit: "C2")
 outlet@cooler((1200, 3360), circuit: "C3", high: 2100, watts: 1800, mark: "AC", what: "outlet, 20 A")
 
-conduit@feed([(3000, 60, 1300), (115, 1420, 1450)], circuit: "feeder", by: -50, wide: 25, wire: 6)
-conduit@ground([(115, 1580, 1450), (-900, 1500, -250)], circuit: "earth", by: -250, wires: 0, wire: 10)
-conduit@lights([(115, 1460, 1450), (2660, 1760, 2625)], by: 2700)
-conduit@down([(2660, 1760, 2625), (2000, 135, 1200)], by: 2700)
-conduit@outlets([(115, 1500, 1450), (3500, 3385, 400), (5185, 2700, 400), (5185, 800, 400)], circuit: "C2", by: -50, wire: 4)
-conduit@cooling([(115, 1540, 1450), (1200, 3385, 2100)], circuit: "C3", by: 2700, wire: 4)
+conduit@feed([(3000, 60, 1300), (125, 1520, 1450)], circuit: "feeder", by: -150, wide: 25, wire: 6)
+conduit@ground([(125, 1680, 1450), (-900, 1600, -250)], circuit: "earth", by: -250, wires: 0, wire: 10)
+conduit@lights([(125, 1560, 1450), (2600, 1760, 2625)], by: 2700)
+conduit@down([(2600, 1760, 2625), (2000, 135, 1200)], by: 2700)
+conduit@outlets([(125, 1600, 1450), (3400, 3385, 400), (5185, 2600, 400), (5185, 800, 400)], circuit: "C2", by: -150, wire: 4)
+conduit@cooling([(125, 1640, 1450), (1200, 3385, 2100)], circuit: "C3", by: 2700, wire: 4)
 ```
 
 - Every point is the middle of a box: 25 inside the wall for an outlet, a switch and a wall lamp, 25 over the ceiling for a lamp, 45 inside for a panel and 60 for a meter. `at` is on the face of the wall and `way` is where the piece looks. **Place the boxes first and run `hemaform flows FILE`: it lists each circuit with the point where it begins and those it has to reach**, to copy into `conduit`. Its heights are from the 0 of the project: in a conduit with `level: 2800`, write them 2800 lower. `check` says nothing of a circuit until it has its first conduit; `flows` calls it `no conduit yet`.
-- A `conduit` goes from point to point and carries one circuit. With `by` it goes at that height and comes up or down to each box: `by: 2700` in the slab of the ceiling, `by: -50` in that of the floor. A point between its ends that lies at that same height is only a turn; any other is a box it goes through. Without `by` it goes straight, as from one floor to another: `conduit([(115, 1500, 2700), (115, 1500, 5600)])`. It is joined where one of its ends is within 10 mm of a point or of another conduit; a branch in the middle has a `junction_box`, whose point is its middle.
+- A `conduit` goes from point to point and carries one circuit. With `by` it goes at that height and comes up or down to each box: `by: 2700` in the slab of the ceiling, `by: -150` under that of the floor. A point between its ends that lies at that same height is only a turn; any other is a box it goes through. Without `by` it goes straight, as from one floor to another: `conduit([(115, 1500, 2700), (115, 1500, 5600)])`. It is joined where one of its ends is within 10 mm of a point or of another conduit; a branch in the middle has a `junction_box`, whose point is its middle.
 - `wires` are the live ones, 2 unless you say it, `wire` the section of all of them in mm² and `earth` adds the green one: with a conduit of PVC, rule 060-404(1) wants it in every point and every metal box. Count those that come back from a switch: from a lamp to a switch of two lamps go 3, `wires: 3`.
 - A lamp worked from two places has two switches with `ways: 3` and the same `lights`, and a conduit of `wires: 3` from the lamp to each: two of the three go from one switch to the other, through the box of the lamp, and the third brings the current to the first or takes it back from the second.
 - `breaker_panel` says its `circuits`, the `amps` of each one's breaker and `main`. Its conduits begin side by side, 40 apart: seen from the front, the feeder on the left, then the circuits in their turn and the earth. It draws a residual-current breaker of 30 mA for each three circuits, of 4 poles where one of them has three phases. A name in `circuits` with no conduit is a spare: write the spares before the conduits, since one more name moves the points of all of them. `circuit: "feeder"` is the conduit that brings the current from the `energy_meter`, and `"earth"` the one that goes to the `earth_rod`, with `wires: 0`.
@@ -48,15 +48,18 @@ conduit@cooling([(115, 1540, 1450), (1200, 3385, 2100)], circuit: "C3", by: 2700
 
   The wires of that feeder stand that and 40 A at least. Here it is 2500 + 1800. Without `demand` the feeder carries the sum of its circuits, and when one of them does not say its watts, four fifths of the breaker where it begins if that is more. `main` is looked at with the same figure.
 - A second panel hangs from the first: `breaker_panel@upper((160, 1500), way: 0, level: 2900, circuits: ["C4", "C5"], amps: [16, 20], feeder: "F2", name: "TD-2")`, with `"F2"` among the `circuits` of the first and a conduit of `circuit: "F2"` between them. It has no conduit of the earth: its earth is the green wire of F2. No two panels share the name of a circuit, and `check` says so when they do. Its `demand` is that of its floor alone, and that of the first panel counts it too. A panel of three phases has `phases: 3`, and `three: ["C6"]` are its circuits of three phases, at `three_volts`, 380 or, where the company brings no neutral, 220. A feeder of three phases is taken as evenly loaded, so `check` tells a panel of one phase that hangs from a circuit of three.
-- `hemaform check FILE` says what is loose, `no conduit of "circuit C2" comes to it: from (5185, 800, 400) it is 60 mm to conduit@outlets, at (5185, 860, 400)`, and `hemaform clashes FILE` where a conduit goes through a beam, a column or a pipe. It also names the walls and slabs with their boxes and conduits, since they make no hole there.
+- `hemaform check FILE` says what is loose, `no conduit of "circuit C2" comes to it: from (5185, 800, 400) it is 60 mm to conduit@outlets, at (5185, 860, 400)`, and `hemaform clashes FILE` where a conduit goes through a beam, a column or a pipe. Boxes make their own hole in walls and slabs, and conduits in slabs and where they go up in a wall. Article 2 of E.070 of Peru lets into masonry only conduits of 55 mm or less, always upright and in a room left for them when the wall is built, never cut afterwards: one that lies in a wall is told too, and one over 33 outside, a third of 100, that lies in a slab or goes up a `concrete_wall`, as article 6.3.5 of E.060 says. `hemaform help pipes` says how to open another hole, with `chase`.
+- **The hole leaves the steel, the columns and the studs whole**, since article 6.3.12 of E.060 lets no bar be cut, bent or moved for a pipe or a conduit: `conduit@lights (pipe) and solid_slab@roof (bar): 4 x 18 x 9 mm from (102, 1451, 2620)`. Move that box or that conduit a few centimetres, or say `by` higher or lower where it runs along the bars: `ground_slab` and `solid_slab` have one every 200, and the room above has all of its boxes between them. In a `ribbed_slab` a lamp goes in a block, and over the blocks, under the bars of a `topping` of 50, there is room for a conduit of 15: article 8.11.7 asks for 25 more than what goes in it. It also asks to strengthen or widen a rib that a conduit weakens, and one of 33 or less that lies along a rib is not told: cross it.
+- A conduit goes up through the beam of a `confined_wall`, and the beam says `an opening cuts its beam` when it is thicker than a third of it. In a column it always clashes. Nothing looks at how close conduits go to one another, which 6.3.5 wants three diameters apart where they run in a slab, a wall or a beam: `flows` has their points.
+- Two conduits that go up or down from the same box begin side by side, 16 mm to each side of its middle, or 19 those of 25: `(3605, 6384, 1100)` and `(3605, 6416, 1100)`. The box joins them. From the very same point both would be in the same place, and `clashes` says so.
 
 ## What hemaform flows writes
 
 ```
 circuit C2                  mm       m     wires      W      A  lost %
-conduit@outlets             20   11.34     3 x 4   3520   16.0    1.31
-begins in breaker_panel@panel at (115, 1500, 1450), at 220 V with a breaker of 20 A, for 3520 W, counted by its breaker: not every point says its watts
-outlet@one at (5185, 800, 400): says no watts, 11.34 m of conduit to where it begins, 1.31 % lost
+conduit@outlets             20   11.83     3 x 4   3520   16.0    1.36
+begins in breaker_panel@panel at (115, 1600, 1450), at 220 V with a breaker of 20 A, for 3520 W, counted by its breaker: not every point says its watts
+outlet@one at (5185, 800, 400): says no watts, 11.83 m of conduit to where it begins, 1.36 % lost
 ```
 
 A line for each conduit, with its size, its metres, its wires with the earth, and the most that goes through it. What is lost counts from the meter. The load table comes at the end, with a line for each circuit. `points` leaves out the switches.
