@@ -20,18 +20,20 @@ Draw what exists, in Show, writes what is drawn with `existing: true`, with the 
 
 Around the drawing:
 
-- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting and measuring (H), and then trimming (J) and splitting (Z); after them what is drawn: room (M), wall (W), door (D), window (I), slab (S), roof (R), stair (T), railing (G), column (L), beam (B), footing (U), dimension (E) and text (A). It changes with the place:
+- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting, measuring (H) and push and pull (Shift+U), and then trimming (J) and splitting (Z); after them what is drawn: room (M), wall (W), door (D), window (I), opening (Shift+O), slab (S), roof (R), stair (T), ramp (Shift+R), railing (G), column (L), beam (B), footing (U), axis (Shift+A), dimension (E) and text (A). It changes with the place:
 
 | Place | Tools |
 |---|---|
-| Architecture | room (M), wall (W), door (D), window (I), slab (S), roof (R), stair (T), railing (G), pool (P), furniture (N) |
-| Structure | column (L), beam (B), slab (S), wall (W), stair (T), footing (U), pile (P), truss (R), brace (Y), steel bars (N) |
+| Architecture | room (M), wall (W), door (D), window (I), opening (Shift+O), slab (S), roof (R), stair (T), ramp (Shift+R), railing (G), pool (P), furniture (N), axis (Shift+A) |
+| Structure | column (L), beam (B), slab (S), wall (W), stair (T), opening (Shift+O), footing (U), pile (P), truss (R), brace (Y), steel bars (N), axis (Shift+A) |
 | Water | water pipe (P), drain (D), vent (N), valve (Y), water meter (M), tank (T), water heater (R), floor drain (U), inspection box (B), toilet (I), basin (L), shower (S), sink (W) |
 | Land | height (H), distance (D), profile (P), area (A), volume (V), platform (B), trench (N) |
 | Electricity | conduit (N), outlet (U), switch (S), lamp (L), junction box (B), breaker panel (P), energy meter (M), earth rod (G) |
 
 A sheet has what turns the pages and saves them. A tool is there when the project, or the folder `pieces`, has a piece for it.
 - **The type** is chosen over the drawing once a tool is in hand: with Wall, each kind of wall that the project has, and after them the ready ones. The tool comes back to the last one used. A kind belongs to a tool by the last word of its name, as in `sliding_door`; in Structure only the walls that carry do, like `concrete_wall`.
+- **Opening** (Shift+O) makes holes. Floor opening is a hole in the floor or the flat roof of the plan in hand: click its corners and end on the first one. Wall opening is a passage without a door, and Niche a hollow in one face: one click on the wall, on the side where the niche goes. In the plan a click inside a hole picks it. Its corners are dragged like those of a slab, and Delete gives the slab or the wall back what it had. One that finds nothing to open is in Problems.
+- **Ramp** (Shift+R) goes from its low end to its high end, with two clicks or one and its length. Beside its length is its slope, like "4.000 m  7.5 %", also while it is drawn. Type its Rise in the panel and the slope follows.
 - **The tree** beside it has the views, the sheets and what is already placed, floor by floor and in families: rooms, walls, doors and windows, structure and so on, told apart by the last word of the name of the kind, as in `sliding_door`. In a specialty it has only the pieces of that one, and in Land it starts with where the ground comes from. Notes and tables have a place of their own at the end. A piece is called by its `name`, by what follows its `@`, or by its kind and length. Keep this 3D view, the last of the views, keeps how the 3D is looked at now, with a name that its panel changes; a click on that name goes back to it, and undo or Delete take it out. It is a line of the project, so it is saved with it and an agent can write one: see below. A click opens a view or a sheet, or picks a piece and goes to it; a piece picked in the drawing is found in the tree too. Type at its top to find a view, a sheet or a piece by its name. Ctrl+B closes the tree and opens it again. The code (C) and the changes to approve take its place while they are open, and a window under 1080 wide shows only a list of the floors.
 - **The library** (/) is the other tab of the tree, with a picture of every piece that is no tool: furniture, kitchen and bathroom, trees, people and cars, pipes, and the pieces that you or an agent wrote. The ready ones of the folder `pieces` are there from the start, and the tools offer theirs as types: a brick wall, a hinged door, a concrete column. The first time one is placed, its text and the materials it takes are written in the file, which goes on needing no other; one that was only looked at leaves nothing. In a browser there are only those of the project and the plain ones that every new project starts with. Drag one to the plan or to the 3D, or click it and then click where it goes. Pressing / also starts a search by name, which finds the types of the tools too; Enter takes the first one.
 - **My pieces** is the first part of the library. Pick a piece, or several with Shift+click, press "Keep the picked piece" there, type a name and press Enter.
@@ -47,7 +49,7 @@ Show is a menu with the rest of what can be looked at, each with its key: the in
 
 The floors of the tree are the levels that the file names. Where it names none, the heights less than 2 m apart make one floor, called by the height that has more pieces, and the height being drawn on is always there.
 
-The name of the file opens a menu with the last projects. Ctrl+O shows them all, with the day each was last written by the clock of this computer, and looks for others in the folders; Ctrl+N makes a new one. Save as (Ctrl+Shift+S) writes a copy with another name or in another folder, and goes on in it: the first stays as it is. In another folder it takes along the files the project uses, like those it includes, its land and its drawings; in the same one, both share them. It never writes over a file. `hemaform view` alone starts there. In an [installed](install.md) program, New version (U) at its top looks for a newer one, checks it and installs it. In a browser a page is one file, so there is no list.
+The name of the file opens a menu with the last projects. Ctrl+O shows them all, with the day each was last written by the clock of this computer, and looks for others in the folders; Ctrl+N makes a new one. Save as (Ctrl+Shift+S) writes a copy with another name or in another folder, and goes on in it: the first stays as it is. In another folder it takes along the files the project uses, like those it includes, its land and its drawings; in the same one, both share them. It never writes over a file, and the copy cannot take the name of one the project uses. `hemaform view` alone starts there. In an [installed](install.md) program, New version (U) at its top looks for a newer one, checks it and installs it. In a browser a page is one file, so there is no list.
 
 ### Exporting and importing
 
@@ -69,11 +71,14 @@ What a tool can do besides one piece at a time is over the drawing, after its ty
 - **By its middle** is where a wall runs from the points that are clicked. Click it to draw by the **outer face** or the **inner face** instead: a lot or a room as it was measured, whatever the wall is thick. The program tells outside from inside by the way the walls go round. One wall alone does not say it, so by its outer face it goes to the left of the way it is drawn, and by its inner face to the right, and moves when a corner shows that it was the other way. Click a corner of a wall that was already there to go on along that face of it, or to end there: that wall is trimmed at the corner with the footing or the beam on the same ends, and stays on its side. A rectangle drawn like that is as large as it is typed, from face to face, and undo takes back the last wall without leaving the line.
 - **Fill the wall** is for doors, windows and whatever stands on the foot of a wall. A click puts as many as fit, each as far from the next as from the ends, with half its width or more between them. It keeps clear of the corners, the walls that meet that one, its doors and windows, and its columns, and fills each stretch between them. With the pointer on the wall, type how many you want in each stretch, like `3`, and click or press Enter; they can then be closer. They are one step for undo.
 
+- **By the walls** is for slabs and roofs. Click inside a building and the slab takes the outer face of its walls, also in an L or a U, through doors and windows; a roof starts at the top of the walls. Click a courtyard after that and it is left open, up to its walls; a pitched roof, which cannot, says so. The walls have to close and be higher than 1.80 m. What it writes is a plain outline, to change as any other.
+
 ### Sizes and materials
 
 The panel at the right says what is picked, or what the tool in hand is about to draw, in words and with units: a wall is "Length 9.00 m", "Thickness 13 cm" and "Height 2.70 m". The program knows what each number measures by what the piece does with it, so the pieces that you or an agent wrote say metres, degrees or a percentage too, in whatever language their names are.
 
 - **Click a number and type another.** The piece changes while you type, and beside it is what was understood, like "= 15 cm". Tab goes to the next size and Enter ends. One without a unit takes the one that was shown: `3` over "2.70 m" is three metres, and `15` over "13 cm" is fifteen centimetres. Where that would be far from what it was, it is read in millimetres, centimetres or metres, whichever stays nearer: `150` over "13 cm" is 15 cm, `2850` over "2.70 m" is 2.85 m, and `1.2` over "90 cm" is 1.20 m. With its unit, as in `150 mm` or `1.5 m`, there is nothing to guess.
+- A list of numbers, like the gaps of a grid of axes, is one text: `3x6, 4.5` is three of 6 m and one of 4.5 m. Commas, semicolons or spaces go between them, a unit after them all is for all of them, like `3x60, 45 cm`. Without one they are all in the unit that the list shows, so `0.9, 3x6` is in metres, and whole numbers from 200 on are millimetres. The gaps of a grid are above zero.
 - The first sizes are in sight and "more sizes" opens the rest. A click on Yes makes it No, and the materials and the floor open a list, which the wheel rolls.
 - **Locked** (Ctrl+L) is for a piece you decided. The commands and the tools that an agent uses refuse to change it and say why, and so does the window, until Ctrl+L or No unlocks it. It is `locked: true` on the line of the piece, it goes for all that is picked at once, and a copy comes without it. Undo works as always. A piece of an included file is locked in that file, and locking one that a `for` places takes that `for` apart, as any change to it does.
 - **On it** are the doors, windows and whatever else stands on the piece: click one to pick it.
@@ -136,6 +141,15 @@ What each window shows is chosen in it, whatever the others show. The two button
 
 Pieces are picked and moved in these views too, with their height. The program tries the sizes, points and outlines of a piece to find which ones lift it, and changes those: `base` and `top` in one, `sill` in another. When none does, it writes `level`. Each size that moves an end up or down has a dot on that end, and a dot dragged close to a corner of another piece takes its exact place.
 
+### Axes
+
+Axis (Shift+A) draws one axis with two clicks. Over the drawing it changes to **Axis grid**, which one click places by the point where its first two axes cross.
+
+- An axis takes its name by itself: the next letter when it goes up the plan, the next number when it goes across, and the same sort as the axes beside it that run the same way. There is no I and no O, and AA comes after Z. One drawn between A and B is A'. Over an axis that is there, on any floor, it has the name of that one. Another name is written at the right, before the clicks or after. A copy gets a name of its own too.
+- The grid has its gaps at the right, *Across* and *Up*, typed like `3x6, 4.5`, how much it turns, and the names it starts from: with `1` in *First across* and `A` in *First up*, the numbers go across. *Both ends* writes them at the two ends.
+- What is drawn or moved holds on to the crossing of two axes first, then to the line of one, up to where the line ends. Walls go on from one crossing to the next, with or without a column there, and a wall that is dragged lies on an axis that runs its way. A corner of what is built counts too when it is nearer. An axis shows on the plan of its own floor and holds on all of them; Copy this floor up takes it to the next.
+- **Columns at crossings**, over the drawing when a grid or some axes that cross are picked, puts a column where there is none, also counting those inside another piece, like the ones of a frame: the last one used, or the one the project has more of, with the sizes it would be drawn with. They are one step for undo.
+
 ### Walking through it
 
 Shift+V, or Walk through it over the drawing, stands you in the 3D with your eyes 1.60 m above the floor. The same key, or Esc, brings back the view that was there. With the pointer over a plan you start at that place, on the floor of that plan. With the pointer on the land, or on a floor of a 3D that is cut, you start there. Otherwise you start outside, in front of the side that the 3D was looking at.
@@ -187,6 +201,23 @@ With a sheet in sight, over the drawing are New sheet, Copy it, Delete it and Nu
 A click where the paper is bare picks the sheet, and its name, title, project, date, size and scale are at the right. When its name changes, its drawings follow it, and two sheets cannot have the same one. Delete takes it away, and Esc lets it go. A sheet of an included file is changed in that file, but a new one can be made like it in the file that is open. A sheet whose piece also builds something, or makes other sheets, is taken away in the code, and a name written inside a piece is changed there.
 
 Measure (H) says how far apart two points are, and how much of that is across and how much is up. On the plan it holds on to what is drawn; in the 3D, a front or a section, to the corners and edges of the piece under the pointer. It writes nothing in the file: a dimension does.
+
+### Push and pull a face
+
+Push and pull (Shift+U) moves one face of a piece in the 3D. The face under the pointer lights up, and the line under the drawing says what it would change, in the words of the panel: "Height 2.70 m: drag it, or click and type how far".
+
+- **Drag** the face, or click it and click again where it goes, or click it, type how far and press Enter. `250` is 25 cm out and `-250` is 25 cm in; `1.2`, `1.2m` and `20cm` work too, and under 50 without a unit it is metres, as when drawing.
+- It goes in round steps, and holds on to a face of another piece that is level with it and to the corner under the pointer, so two walls end at the same height.
+- **The side of a wall** takes the wall along, with what meets it, and with Ctrl it changes the thickness. Its end changes the length, and its top the height of that wall alone. The doors stay where they are.
+- **The side of a slab, a roof or a room** moves between the two beside it. The sides, the top and the sill of a hole are those of its door or its window.
+- It stops while the piece is still 1 cm thick there, and before a door is left out of its wall, and the line says so. A face that would change a locked piece says it at once and is not taken.
+- A change of the file from outside, or a size typed in the panel, lets go of the face and leaves the tool on.
+- A second click in the same place repeats the last distance, for one face after another.
+- The right button turns the view meanwhile. Esc puts the face back, and once more leaves. Each face is one step for undo.
+
+The program moves each size, point and outline of the piece by a millimetre to find which one moves that face and leaves the most of the others still, so it works with the pieces that you or an agent wrote, whatever their names are. When nothing does, as in a piece without sizes or in the branches of a tree, it says so and changes nothing. A piece of an included file is changed in that file, and the line says which.
+
+In a picture a capital letter is that key with Shift: `--keys '3U@700,400--250'` clicks a face and types 250, where the two dashes only keep the number apart from the place.
 
 ## What it writes in the file
 
