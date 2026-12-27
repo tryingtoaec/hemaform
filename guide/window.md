@@ -196,6 +196,7 @@ Shift and a click adds a piece to what is picked, or takes it out. Shift and a d
   - Or click where to turn from, like the end of a wall, and then where that goes. It holds on to the ends and the middles of the other pieces, so a wall can be left looking exactly at a corner. Away from them it goes by whole degrees, and stops easily at every 15.
   - What is picked is seen turned before the last click. It works on a plan and in 3D, and the doors and windows of a wall go with it.
 - **Ctrl+C** and **Ctrl+V** place a copy where the next click goes, on the floor of the plan that is clicked. A door or a window alone needs a wall there. **Delete** removes them all.
+- **Ctrl+X** cuts: with Ctrl+V and a click the pieces themselves go there, to another floor too. Until then they stay in the file and are drawn faint where they were; Esc leaves them there. They keep their name and their line, the doors and windows of a wall go with it, and so does a dimension that measures only them. One that also measures something that stays does not move. A door alone goes to the wall that is clicked. Ctrl+V again places a copy.
 - When they are all of one kind, the sizes at the right are for all of them: one that says "varies" is not the same in each, and writing there makes it the same.
 
 Each of these is one step for undo. A piece that cannot be drawn exactly the way it was turned or mirrored is named under the drawing, to look at it. What an included file has is changed in that file. Tables on a sheet stay where they are.
