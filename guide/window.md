@@ -47,7 +47,7 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
 
 Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Roofs (Shift+K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C), Fit (F) and Walk through it (Shift+V). Quantities count what exists too. In a small window the wheel rolls the menu.
 
-Roofs takes the roof off every view and leaves the walls whole, to look inside from above; again puts it back, and the file does not change. A roof is a piece with roof, roofing, rooflight, skylight, rafter, purlin, truss, ridge, gutter or vault in the name of its kind, what stands in one, and a slab, ceiling or finish that is more than 1.5 m above the lowest door and has no other over it: the top of the building, also when it is a terrace.
+Roofs takes the roof off every view and leaves the walls whole, to look inside from above; again puts it back, and the file does not change. A roof is a piece with roof, roofing, rooflight, skylight, rafter, purlin, truss, ridge, gutter or vault in the name of its kind, what stands in one, and a slab, ceiling or finish with a door more than 1.5 m below it and nothing of these over it: the top of the building, also when it is a terrace.
 
 ### Finding a command, and the shortcuts
 
