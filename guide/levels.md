@@ -30,8 +30,9 @@ hemaform repeat building.hema second third a_2_=a_3_ F-2=F-3
 
 It writes the floor of the level `second` again over it, on a new level `third` as high as that floor, in the files where its pieces are, and raises the levels over it. Take a floor that has another like it below and the roof over it, when there is one.
 
-- **What is copied**: every piece with `second` in its line, what stands on those, and what is on that floor by its heights with no level in its line, which gets `level: third - second`. A stair that comes up to `second` is copied one floor up, unless another goes up from there in the same place. A `let` made with `second` is copied when a copy uses it.
+- **What is copied**: every piece with `second` in its line, what stands on those, and what is on that floor by its heights with no level in its line, which gets `level: third - second`. A stair from the floor below whose line says `second` is copied one floor up, unless another goes up from there in the same place. A `let` of a height on that floor is copied when a copy uses it.
 - **What is not**: a wall, a column or a pipe that starts on a floor below, also when it says `second`. It is named, and so is what goes through the floor.
+- **What was there** keeps its size: in a line that measures `roof - second`, `roof` becomes `third`, and `roof - third` is the copy.
 - **What goes up**: all that is written with the levels over it. What is over the roof with plain heights gets `level: third - second` too.
 - **Names**: `a_2_=a_3_` changes that wherever it is in the names and the texts of the copies, and several can be given. A name that stays the same gets `_third` at its end. `second` becomes `third` in names, texts and comments, also inside `"Second floor"`. Give each circuit its new name too, `21=31 22=32`, since two panels cannot begin the same one: `"2100"` stays as it is.
 - **Lists**: `[first, second]` becomes `[first, second, third]`, so a `for` over it goes through the new floor, and so does `heights: [first, second, roof]` of a section. In a list of lists each one that speaks of `second` and of no level under it is written again for `third`.
@@ -40,7 +41,7 @@ It writes the floor of the level `second` again over it, on a new level `third` 
 Then it says what is left, and that is by hand:
 
 - What goes through the floor and ends where it ended, like stacks, risers, feeders, rain pipes and ladders: make them longer. `check` says which pipe goes nowhere.
-- What was there and changed its size or its place, because its line measures from the level over `second`: a column from the ground to the roof should, a wall of the floor below should not.
+- What was there and changed its size or its place, because its line measures from the level over `second` and does not say `second`: a column from the ground to the roof should, a wall of the floor below should not. Every piece is compared with what it was, so what changes is named.
 - What the floor under a roof has and one under another floor does not, on the old floor and on the new one: the tops of walls, vents, a beam in place of a parapet. `hemaform clashes FILE` finds them, and the floor below is the one to copy from.
 - What a beam carries when its `dead` and `live` are numbers in its line, and the footings: `hemaform loads FILE` says which do not hold. It does not look at earthquakes.
 - The water: a tank one floor higher may need a pump. `check` says so.
