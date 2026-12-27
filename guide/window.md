@@ -45,7 +45,7 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
 - **Under it** is what a click does now, and the length of what is picked or being drawn.
 - **The panel** at the right has the sizes, the materials and the sheets. The next part tells it.
 
-Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C), Fit (F) and Walk through it (Shift+V). Quantities count what exists too.
+Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C), Fit (F) and Walk through it (Shift+V). Quantities count what exists too. In a small window the wheel rolls the menu.
 
 The floors of the tree are the levels that the file names. Where it names none, the heights less than 2 m apart make one floor, called by the height that has more pieces, and the height being drawn on is always there.
 
@@ -98,6 +98,22 @@ The small square with an arrow, at the top of the tree, at the top of the sizes 
 - For the rules of a desktop that tiles its windows, like niri, sway or Hyprland, they are called `Hemaform Project`, `Hemaform Sizes` and, for a drawing, what it shows, like `Hemaform 3D`. On Wayland their app ids are `hemaform-project`, `hemaform-sizes` and `hemaform-view`.
 
 The next time the program starts, everything is in one window again. In a browser there is one page, so all of it stays there.
+
+### Larger or smaller
+
+Ctrl and + makes the interface larger, Ctrl and - smaller, and Ctrl and 0 leaves it at 100 %. They are in Show too, and work while something is being written. It goes from 80 % to 175 % in steps, and text, icons, panels and drawings change together, also in the windows taken out. It adds to the scale that the screen already has.
+
+- The interface needs 720 x 480 to have room for its panels, so in a small window it does not grow past what fits. If the window is made smaller later, the interface shrinks until there is room again.
+- The size is kept for the next time, in `~/.local/share/hemaform/taste` on this computer and in the browser itself for a page. What cannot be read there is left out.
+- A picture made with `--picture` is always at 100 %.
+
+### Dark or light
+
+Dark, in Show, or `*`, makes the panels, the plan, the elevations and the section dark with light lines, and again light. It is kept as the size is, and the windows taken out change too.
+
+- The 3D stays as it is, because its light is that of the day, and so do the sheets, which are the white paper that is printed.
+- Land keeps its paper, and so does a plan while it shows hours of sun: their colours are read against a legend.
+- A picture is light whatever this computer keeps. `hemaform view FILE --picture OUT.png --keys '*1'` is the plan in dark.
 
 ### In Spanish or in English
 
