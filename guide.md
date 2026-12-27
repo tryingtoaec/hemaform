@@ -16,9 +16,9 @@ A piece written this way appears on the shelf with an icon drawn from its own co
 
 To make or change a building only these parts of the guide are needed: The language, Dimensions, axes and labels, Materials and quantities, Pieces in the same place, What carries, Drawings and From the terminal, and The ground when there is a survey. The rest is about the app, the sun, clouds, phones and cameras.
 
-1. `hemaform new house.hema` writes a file with the usual pieces: `wall`, `slab`, `roof`, `stair`, `door`, `window`, `dimension`, `chain`, `axis`, `label`, `tag`, `level` and others. Read them, change them, delete what is not used, and write the materials and pieces that are missing: none exists unless the file has it.
+1. `hemaform new house.hema` writes a file with the usual pieces: `wall`, `slab`, `roof`, `stair`, `door`, `window`, `dimension`, `chain`, `axis`, `label`, `tag`, `level`, `room` and others. Read them, change them, delete what is not used, and write the materials and pieces that are missing: none exists unless the file has it.
 2. Place pieces under them, a few at a time, and run `hemaform check house.hema`. `hemaform check house.hema wall` gives the size and place of every wall, to compare with what was asked. `hemaform set house.hema wall@south high=2.6m` changes a piece that is there.
-3. `hemaform clashes house.hema` says which pieces are in the same place, a pipe through a beam or a wall across a stair. `check` does not look for it.
+3. `hemaform clashes house.hema` says which pieces are in the same place, a pipe through a beam or a wall across a stair. `check` does not look for it. `hemaform rooms house.hema` lists the floors and the rooms with their areas.
 4. `hemaform loads house.hema`, when something carries.
 5. Add sheets with `page` and `view`, and `hemaform export house.hema`. `hemaform check` warns of a text over another, a mark cut by the edge of its view and a view that does not fit, and says how much to move it. Look at the PDF as pictures too, which any program can make (`pdftoppm -r 80 -png house.pdf sheet`): a window that the plan does not reach or a name wider than its room give no warning.
 
@@ -113,6 +113,47 @@ window(on: face(@north, 0, 1500, 0))
 - `hema 1` and the `include` lines are kept as they are when Studio saves, and what is included is never copied in.
 - When you undo a deletion in Studio and an included file has taken that name since, the piece comes back under a new short name.
 
+### Levels and rooms
+
+```
+level ground_floor = 0 as "Ground floor"
+level upper = 2900 as "First floor"
+
+for l in levels() {
+    slab([(0, 0), (8m, 0), (8m, 5m), (0, 5m)], level: l[1])
+    wall((100, 100), (7900, 100), level: l[1])
+}
+wall@middle((5m, 200), (5m, 4900), level: upper)
+room@bed([(200, 200), (4900, 200), (4900, 4800), (200, 4800)], name: "Bedroom", level: upper, floor: "boards")
+```
+
+`level WORD = HEIGHT as "NAME"` outside the pieces names a floor of the building, by the height of its finished floor. The name in quotes is what drawings write, and without it the name is the word.
+
+- The word is a number wherever a number goes, also inside the pieces: `level: upper`, `base: upper - 200`, `upper + 900`. Change the height in that one line and everything written with the word goes with it. In Studio, where a piece keeps only numbers, what stands at exactly that height goes with it, and is saved with the word.
+- With levels, the building has those and no others: they are the storeys of the IFC and what `levels()` lists. A slab at `level: 2850` belongs to the level at 2900, since a piece goes in the highest one that starts no more than 500 mm above it. Without any, each height that some piece has as its `level:` counts as one, called `Level 2900`.
+- Two levels cannot have the same height or name, and a level cannot be called like a material or a survey.
+- `level(at, high: 620)`, the piece that writes a height, is another thing and stays as it was.
+
+`room` of the usual pieces is a room: its outline, its name and its height from floor to ceiling. It takes no material. It writes its name and its area lying on its floor, so a plan shows the rooms of its own level. `floor`, `walls` and `ceiling` are its finishes, as text for a table.
+
+- Draw it along the inner faces of its walls: the area is that of the outline. When all the walls round it have one thickness and their middles are known, `inset(edge, thick / 2)` is that outline.
+- Under a ceiling that slopes give the mean height, or the one the norm asks for.
+- `hemaform rooms FILE` lists the levels and the rooms of each, with area and height. `--json` adds the outline, the perimeter and the finishes.
+- `hemaform check` warns when a room goes under its walls, with the area it takes from them, when it is higher than the ceiling over it, and when two rooms are in the same place. Columns in a corner, furniture and walls that end inside a room are no mistake, and their area is not taken off.
+
+In a piece of your own, `room OUTLINE to HIGH as NAME from LOW with ROWS` makes one. `from` is where its floor is above the `level` of the piece, and `ROWS` a list of pairs like `[["Floor", "tile"], ["Walls", "paint"]]`; both can be left out. So a flat can bring its rooms with it:
+
+```
+piece flat(at: point) {
+    along at to at + (1m, 0) {
+        room rect(0, 0, 4m, 3m) to 2400 as "Bedroom"
+        room rect(4100, 0, 2m, 3m) to 2400 as "Bathroom" with [["Floor", "tile"]]
+    }
+}
+```
+
+`area_of(outline)` is its area in m² and `middle(outline)` a point well inside it, also in an L, to write something there. `levels()` and `rooms()` are lists to draw and to make tables with: see [What goes with a view](#what-goes-with-a-view).
+
 ## Looking at it
 
 The bar has four places, and Tab goes to the next one. Each shows only what it needs.
@@ -138,7 +179,7 @@ ground = -620
 
 A line like this outside the pieces says how high the ground is when it was not measured; without it, it is at 0. A piece can read it as `ground`.
 
-With more than sixteen kinds of piece the shelf keeps twelve at hand, the last ones used and the ones there are most of. All (/) opens the rest in groups, and typing part of a name finds one.
+With more than seventeen kinds of piece the shelf keeps twelve at hand, the last ones used and the ones there are most of. All (/) opens the rest in groups, and typing part of a name finds one.
 
 ## Dimensions, axes and labels
 
@@ -419,6 +460,7 @@ Change their sizes where they are placed. To change one inside, copy it into the
 | `roofs.hema` | `slope_roof` `gable_roof` `hip_roof` `vault_roof` `flat_roof` `truss` |
 | `openings.hema` | `hinged_door` `double_door` `sliding_door` `garage_door` `fixed_window` `sliding_window` `casement_window` `lintel` `framed_opening` `curtain_wall` `glass_screen` |
 | `fixtures.hema` | `toilet` `basin` `shower` `bathtub` `cabinet` `worktop` `fridge` `cooker` |
+| `rooms.hema` | `room` |
 | `furniture.hema` | `bed` `table` `chair` `sofa` `tree` `person` `car` |
 | `all.hema` | includes the others |
 
@@ -571,6 +613,8 @@ A view cuts what is written outside its box, so make the box of a plan larger th
 
 - `all("pile post")` is a list of the pieces of those kinds. `p.wide` reads a value of one, and `low(p)` and `high(p)` are the corners of the box it fills, measured in the building.
 - `sort(points, (1, 0))` puts points in order along a direction and leaves one of those at the same place.
+- `levels()` is the list of levels from the lowest up, each one `[name, height, height to the next]`, with 0 to the next in the last. `for l in levels() { view box(-1m, -1m, l[1] - 500, 11m, 8m, 1700) toward (0, 0, -1) as l[0] on name }` is a plan of each, cut 1.2 m over its floor. When the levels have names it can also build, as in [Levels and rooms](#levels-and-rooms), also outside the pieces.
+- `rooms()` is the list of rooms, those of the lowest level first, each one `[name, level, area in m², height, perimeter, outline, finishes]`. The finishes are pairs like `["Floor", "tile"]`.
 - `page_of("Section A")` is the name of the sheet that view is on, and `frame_of("Section A")` its four corners in the building, from the lower left one and round. A mark made with them cannot point to the wrong sheet: it moves with the section, and a name that does not exist is a warning. The title of the view says on which other sheets it is marked.
 
 ```
@@ -598,7 +642,15 @@ piece cut_mark(of = "Section A", name = "A", size = 3.5) {
 piece quantities(on_sheet = "S-01", at: point = (400, 380)) { table [["Material", "Amount"]] + amounts() as "Quantities" on on_sheet at at }
 ```
 
-A solid cannot depend on any of these.
+```
+piece room_table(on_sheet = "S-01", at: point = (400, 380)) {
+    let rows = [["Room", "Level", "m²", "Height"]]
+    for r in rooms() { rows = rows + [[r[0], r[1], fixed(r[2], 2), fixed(r[3] / 1000, 2)]] }
+    table rows as "Rooms" on on_sheet at at
+}
+```
+
+A solid cannot depend on any of these, except on `levels()` when they have names.
 
 `hemaform export FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns of what cannot be read, as `hemaform check` does.
 
@@ -640,7 +692,7 @@ The letters of a sheet on the screen are the outlines of Liberation Sans, under 
 
 - Each piece is one element, called like `wall@north`, with its colours, its materials and, under *Hemaform amounts*, what it takes to build. It carries `Existing` when it was written with `existing: true`.
 - The program knows no walls, so the last word of the name of a piece says its class: `wall` and `partition`, `slab` and `floor`, `roof`, `beam`, `girder`, `joist`, `rafter`, `purlin` and `lintel`, `column` and `post`, `door`, `window`, `stair` and `stairs`, `railing`, `pile`, `footing` and `foundation`. A `stud_wall` is a wall. Any other is an `IfcBuildingElementProxy`, which programs show just the same.
-- There is a storey for each `level`, and the ground goes in the site as a terrain. `place` gives the latitude, the longitude and the north.
+- There is a storey for each level, with its name, as [Levels and rooms](#levels-and-rooms) says, and the ground goes in the site as a terrain. `place` gives the latitude, the longitude and the north.
 - An element keeps its identity from one export to the next while the name of the file and of the piece stay the same, so another program can tell what changed.
 
 Notes, sheets, loads, clouds and drawings to draw over do not go, and neither does a piece that draws nothing, even if it counts something with `use`. The shapes are finished surfaces: other programs measure and place them, but do not stretch them as their own walls. A wall of loose bricks takes about 0.3 MB, so a large building drawn brick by brick makes a file of more than 100 MB.
