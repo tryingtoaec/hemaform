@@ -21,7 +21,8 @@ Change their sizes where they are placed. To change one inside, copy it into the
 | `stairs.hema` | `straight_stair` `corner_stair` `return_stair` `open_stair` `spiral_stair` `concrete_ramp` `railing` `timber_railing` `glass_railing` `flight` |
 | `roofs.hema` | `slope_roof` `gable_roof` `hip_roof` `vault_roof` `flat_roof` `skylight` `scupper` `truss` |
 | `openings.hema` | `hinged_door` `double_door` `sliding_door` `garage_door` `fixed_window` `sliding_window` `casement_window` `lintel` `framed_opening` `curtain_wall` `glass_screen` |
-| `fixtures.hema` | `toilet` `basin` `shower` `bathtub` `cabinet` `worktop` `fridge` `cooker` |
+| `fixtures.hema` | `toilet` `basin` `shower` `bathtub` `laundry_sink` `cabinet` `worktop` `fridge` `cooker` |
+| `pipes.hema` | `drain` `vent` `water_pipe` `floor_drain` `cleanout` `inspection_box` `water_meter` `water_tank` `water_heater` `valve`, told in `hemaform help pipes` |
 | `rooms.hema` | `room` |
 | `furniture.hema` | `bed` `table` `chair` `desk` `sofa` `tree` `person` `car` |
 | `all.hema` | includes the others |

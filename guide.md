@@ -96,6 +96,7 @@ bench@porch((1m, -2m), long: 1700)
 | [sheets](guide/sheets.md) | draw plans, sections, elevations, dimensions, hatching, tables and door schedules, and print them |
 | [norms](guide/norms.md) | check against the building code of a country |
 | [clashes](guide/clashes.md) | find what is in the same place, and leave out what is meant to be |
+| [pipes](guide/pipes.md) | draw drains, vents and water, and follow what flows: slopes, sizes, pressure and metres |
 | [loads](guide/loads.md) | see whether it stands, and what reaches the ground |
 | [ground](guide/ground.md) | use a survey, dig, fill, draw contours |
 | [compare](guide/compare.md) | see what changed between two versions |
