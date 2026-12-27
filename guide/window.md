@@ -20,7 +20,7 @@ Draw what exists, in Show, writes what is drawn with `existing: true`, with the 
 
 Around the drawing:
 
-- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting, measuring (H) and push and pull (Shift+U), and then trimming (J) and splitting (Z); after them what is drawn: room (M), wall (W), door (D), window (I), opening (Shift+O), slab (S), roof (R), stair (T), ramp (Shift+R), railing (G), column (L), beam (B), footing (U), axis (Shift+A), dimension (E) and text (A). It changes with the place:
+- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting, measuring (H) and push and pull (Shift+U), and then trimming (J), splitting (Z) and making alike (Shift+E); after them what is drawn: room (M), wall (W), door (D), window (I), opening (Shift+O), slab (S), roof (R), stair (T), ramp (Shift+R), railing (G), column (L), beam (B), footing (U), axis (Shift+A), dimension (E) and text (A). It changes with the place:
 
 | Place | Tools |
 |---|---|
@@ -146,6 +146,8 @@ What each window shows is chosen in it, whatever the others show. The two button
 - 1 leaves the plan alone and 3 the 3D; 2 brings all the windows back.
 - Front (5) is the elevation, and again the right, the back and the left.
 - Section (6) asks for a line on the plan and shows the building cut there, looking to the left of the line, as a `section` on paper does: what is cut is heavy and has the colour of its material. Drag the line to move the cut, its ends to turn it, and click its middle to look the other way. Two windows with a section have a line each.
+- The second button of a 3D says too how it is seen. **Perspective** is how an eye sees. **Walls upright** is perspective in which a wall does not lean, as photographs of buildings are taken: from high up, more than 40° down, they lean a little again. **Parallel** (Shift+P) draws what is the same size as large far away as near, without a vanishing point. **Axonometric** is parallel too, from a corner and with the three directions equally short: again, it goes to the next corner. All three can be drawn on, measured and cut at the plan. Walking keeps the walls upright, if they were, and is never parallel.
+- **Windows move together** (Shift+L), in Show, takes the others along when one is moved, brought closer or turned: a plan and the 3D over the same place, or two floors one beside the other. When it is turned on, the windows that show the same kind of drawing as the one in hand go to its place. Closer and farther stop where one of them can go no more. Fit (F) still fits each one. Sheets stay where they are.
 - Sheets (7) puts a sheet alone, and Esc goes back. From the tree, or from the button of a window, the sheet stays beside the model. One window at a time shows sheets. A click on a drawing of the sheet opens that section or that floor.
 - With a sheet in hand, "Project data" in the bar writes once, for every sheet, the project, the client, the place, who drew and checked it and the date, and keeps the revisions: its mark, its date, what changes and in which sheets. Save writes the [lines](sheets.md#the-data-of-the-project-and-its-revisions) in the file, as one step for undo. A box left empty adds nothing, and what follows a line, like a note after `//`, stays. "Revisions here" puts their table on that sheet, in a clear place when there is one.
 
@@ -234,6 +236,12 @@ These two are icons of the strip, under Measure, and work on walls, beams and wh
 
 Doors, windows and the rest stay where they were, except what is on the very end that moves. When one would be cut in two or left without its wall nothing changes, and the line below names it. What the wall was joined to, like a slab or another wall, stays too, and so do rooms and notes: only a dimension from one end of the wall to the other goes with it. What the piece counts from its start, like the `columns` of `confined_wall` or the `sink` of `worktop`, is counted again from the new one, so it stays too. A list with none left, `columns: []`, is as if it were not written: the wall places its own. A piece that would not come out as the same one cut there, like a stair, a ramp or a worktop with its sink in two, is left as it is, and the line below says so.
 
+### Making pieces alike
+
+**Make alike** (Shift+E), the icon after Split, copies the sizes and the finish of one piece to others, in the plan and in 3D. With a piece picked, click each one that has to be like it; with none, click first the one to copy from. With several picked, click the one that they all have to be like. The drawing shows how each comes out before the click, each click is one step for undo, and Esc stops.
+
+A piece of the same kind takes every size, color and material and every yes or no. What says where it is stays its own: its points, its wall and its level, and the sizes called `way`, `turn`, `base`, `top`, `bottom`, `low`, `climb`, `rise`, `left`, `hand`, `right`, `up`, `x`, `y` and `z`. So do its names, its other words and its lists, and the `people` of a room. A piece of another kind takes only the finish that both have by the same name, like the `finish` of a wall and of a slab. A piece from another file does not change, and the line below says so. Neither does a locked one, and when it is one of several picked, none of them changes until it is unlocked or left out.
+
 ### Sheets
 
 With a sheet in sight, over the drawing are Add a drawing, New sheet, Copy it, Delete it and Number them all. A new sheet goes after the last one, with the next number, and takes the paper, the scale and the strip of titles of the one in sight, without its title. A copy takes its drawings and its tables too. What is deleted takes its drawings with it, and the marks that other sheets had of its sections. Number them all counts each series from 1 in the order of the file: `A-01`, `A-02`, then `S-01`. The last two digits are the number, so `A-101` and `A-201` are two series, and a name without a number stays.
@@ -307,7 +315,7 @@ hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --cl
 
 - `--real` or `--night` at the end follows the light as it goes, for a realistic picture: see [real](real.md).
 - A big building without a graphics card takes its time: one of 1500 pieces, about 20 seconds for a plan or a section and 50 for 3D, with 4 cores. Give the command two minutes, and ask for several pictures one after another, not at once.
-- The name of a view kept in the project goes to it: `--view "The street"`. It is a piece that builds nothing, `viewpoint(eye: (4m, -8m, 1.6m), at: (4m, 0, 1.5m), name: "The street")`: `eye` is who looks `at` what they look at, and `angle`, which can be left out, how tall they see in degrees. One kept while walking has the eye and the angle of who walks. It is in `drawings.hema` of the [ready pieces](pieces.md), and the window brings it when it keeps the first one.
+- The name of a view kept in the project goes to it: `--view "The street"`. It is a piece that builds nothing, `viewpoint(eye: (4m, -8m, 1.6m), at: (4m, 0, 1.5m), name: "The street")`: `eye` is who looks `at` what they look at, and `angle`, which can be left out, how tall they see in degrees, with 0 for a parallel view. One kept while walking has the eye and the angle of who walks. Walls upright is of the window and not of the view. It is in `drawings.hema` of the [ready pieces](pieces.md), and the window brings it when it keeps the first one.
 - `from TURN TILT` turns the 3D view and keeps the whole building in it: `270 30` is the back seen from above, and `235 30` one of its corners. On Land the view is closer, and leaves out the edges of the land unless the line ends with `--clean`.
 - `from X Y Z DISTANCE TURN TILT` places the camera of the 3D view. X, Y and Z are the point it looks at, in metres. DISTANCE is how far from that point it stands. TURN is where it looks: 0 along x, 90 along y, 180 against x, 270 against y. TILT is how many degrees it looks down, from 2 to 88: it cannot look up.
 - The camera stands at X - DISTANCE cos TURN, Y - DISTANCE sin TURN, and at the height Z + DISTANCE sin TILT: about 1.6 above the floor is the eye of a person. From there a tall building leaves the bottom of the picture empty, and with Z at half its height it fills it, seen from higher up.
@@ -316,6 +324,7 @@ hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --cl
 - `--keys 6` cuts through the middle of everything along x, the land included, so a building in a corner of its land needs a cut of its own. `6@X,Y@X,Y` clicks both ends of another cut on the plan at the left of the window, and it looks to the left of that line. Look first at the same command without `--clean`: the clicks are the pixels of that picture, of the same size.
 - `--keys '1@X,Y'` is the plan of another floor: click its height in the list at the left, in the same way.
 - `from` places only the 3D view. The others always show the whole building.
+- `parallel` or `upright` in `--view` draws the 3D without a vanishing point, or in perspective with its walls upright, alone or with a `from`: `--view "parallel, from 225 35.26"` is the axonometric of one corner, and `--view "upright, from 6 3 1 18 60 2"` the street with no wall leaning.
 - A file that opens on Land, like `examples/platform`, gives the 3D of the land with `--keys 3`, its sheets with `7` and the survey map with `1`.
 
 ## Problems and rooms
