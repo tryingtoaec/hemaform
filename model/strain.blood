@@ -7,6 +7,7 @@ priv const SHEAR_SHARE: f64 = 0.6
 priv const PI2: f64 = 9.869604401089358
 priv const STEEPEST: f64 = 0.8
 priv const LEAST_LATE: f64 = 10.0
+priv const WEIGHTS: str = "dead + live"
 priv const SAMPLES: u64 = 8
 priv const TURNS: u64 = 40
 priv const NO_BONE: u64 = 18446744073709551615
@@ -15,7 +16,10 @@ priv const ADRIFT: f64 = 1.0
 priv const LOST: f64 = 10.0
 
 @derive(Copy, Eq)
-pub enum Why { Stress, Buckling, Shear, Slender, Sag, Adrift }
+pub enum Why { Stress, Buckling, Shear, Slender, Sag, Steel, Adrift }
+
+@derive(Copy)
+struct Bow { at: f64, dead: V2, all: V2 }
 
 pub struct Member {
     pub id: u64,
@@ -31,6 +35,9 @@ pub struct Member {
     pub sag: f64 = 0.0,
     pub folds_at: f64 = 1.0e18,
     pub shape: Vec<(V3, V3)> = [],
+    pub concrete: bool = false,
+    bows: Vec<Bow> = [],
+    priv told: u64 = 0,
 }
 
 @derive(Copy)
@@ -51,6 +58,7 @@ pub struct Strain {
     pub passes: Vec<Pass> = [],
     pub bearings: Vec<Bearing> = [],
     pub piers: Vec<Pier> = [],
+    pub girders: Vec<Girder> = [],
     priv first: Vec<u64> = [],
 }
 
@@ -221,7 +229,7 @@ priv fn rolling(d: Doc, w: Bones, mut hinges: Vec<Hinge>) {
     for _ in 0..w.joints.len() { ways.push(.None) }
     for b in w.bones {
         for stop in b.stops {
-            let own = Hinge { joint: stop.joint, spin: stop.joint, way: b.axes.x, stiff: b.hinge(d.code.materials[b.material]) }
+            let own = Hinge { joint: stop.joint, spin: stop.joint, way: b.axes.x, stiff: b.hinge(w.kinds[b.material]) }
             if ways[stop.joint] is .Some(known) {
                 if known.way.dot(own.way).abs() < 0.99 { ways[stop.joint] = .Some(Hinge { stiff: 0.0, ..known }) }
             } else { ways[stop.joint] = .Some(own) }
@@ -244,19 +252,20 @@ priv fn strutted(d: Doc, move w: Bones) -> Rig {
             if b.pinned && holder[stop.joint] != i + 1 {
                 spin = spins
                 spins += 1
-                hinges.push(Hinge { joint: stop.joint, spin, way: b.axes.x, stiff: b.hinge(d.code.materials[b.material]) })
+                hinges.push(Hinge { joint: stop.joint, spin, way: b.axes.x, stiff: b.hinge(w.kinds[b.material]) })
             }
             ends.push(End { joint: stop.joint, spin, arm: b.at(stop.at).along(w.joints[stop.joint].at, -1.0) })
         }
         for k in 1..b.stops.len() {
             let long = b.stops[k].at - b.stops[k - 1].at
             struts.push(Strut { bone: i, from: b.stops[k - 1].at, long, a: ends[k - 1], b: ends[k], presses: b.between(b.stops[k - 1].at, b.stops[k].at) })
-            stiffs.push(if ends[k - 1].joint == ends[k].joint { Stiff { ea: 0.0, gj: 0.0, y: [0.0; 4], z: [0.0; 4] } } else { stiff_of(b, d.code.materials[b.material], long) })
+            stiffs.push(if ends[k - 1].joint == ends[k].joint { Stiff { ea: 0.0, gj: 0.0, y: [0.0; 4], z: [0.0; 4] } } else { stiff_of(b, w.kinds[b.material], long) })
         }
     }
     rolling(d, w, mut hinges)
     let bases = [w.grounds[i].base(i, d.code.grip) for i in 0..w.grounds.len()]
-    Rig { bases, bones: move w, struts: move struts, hinges: move hinges, stiffs: move stiffs, kinds: d.code.materials.clone(), spins }
+    let kinds = w.kinds.clone()
+    Rig { bases, kinds: move kinds, bones: move w, struts: move struts, hinges: move hinges, stiffs: move stiffs, spins }
 }
 
 priv fn pair(mut near: Vec<Vec<u64>>, a: u64, b: u64) {
@@ -510,10 +519,19 @@ priv fn sagged(line: Vec<(f64, V3)>, holds: Vec<Prop>, way: V3, bears: Vec<V2>) 
 
 priv fn Member.worse(mut p: Member, use: f64, why: Why, under: u64) { if use > p.use { p.use = use; p.why = why; p.under = under } }
 
+priv fn Member.bow(mut p: Member, b: Bone, at: f64, inner: Inner, under: u64) {
+    let up = V2 { x: b.axes.y.z, y: b.axes.z.z }
+    let now = V2 { x: inner.shear.dot(up), y: inner.moment.dot(up) }
+    if under == 0 { p.bows.push(Bow { at, dead: now, all: now }); return }
+    p.bows[p.told].all = now
+    p.told += 1
+}
+
 priv fn Member.check(mut p: Member, b: Bone, m: Material, long: f64, at: Inner, under: u64) {
     if at.axial.abs() > p.axial.abs() { p.axial = at.axial }
     p.shear = std.f64.max(p.shear, at.shear.size())
     p.moment = std.f64.max(p.moment, at.moment.size())
+    if p.concrete { return }
     let lean = long / (std.f64.min(b.iy, b.iz) / b.area).sqrt()
     let fold = PI2 * m.stiff / (lean * lean)
     let share = m.strong / fold
@@ -584,7 +602,7 @@ pub fn Doc.strain(mut d: Doc) -> Option<Strain> {
     on = [[mix[p.case] for p in parts] for mix in on]
     for b in bones.bones {
         while out.first.len() <= b.id { out.first.push(out.members.len()) }
-        out.members.push(Member { id: b.id, nth: b.nth, a: b.at(0.0), b: b.at(b.long) })
+        out.members.push(Member { id: b.id, nth: b.nth, a: b.at(0.0), b: b.at(b.long), concrete: b.concrete > 0.0 })
     }
     out.first.push(out.members.len())
     let w = strutted(d, move bones)
@@ -610,6 +628,12 @@ pub fn Doc.strain(mut d: Doc) -> Option<Strain> {
         let worst: Option<Pier> = .None
         for under in 0..on.len() { if t.pier(w.kinds[t.material], on[under], under) is .Some(p) && !(worst is .Some(known) && known.presses >= p.presses) { worst = .Some(p) } }
         if worst is .Some(p) { out.piers.push(p) }
+    }
+    for i in 0..w.bones.bones.len() {
+        if w.bones.bones[i].concrete <= 0.0 || out.members[i].why == .Adrift { continue }
+        out.members[i].why = .Steel
+        out.members[i].under = out.under.find_index({ name => name == WEIGHTS }) ?? 0
+        if d.girder(w.bones.bones[i], out.members[i]) is .Some(g) { out.members[i].use = g.use(); out.girders.push(g) }
     }
     for (id, down) in w.bones.late { if down.abs() > LEAST_LATE { out.warnings.push((id, "${decimals(down / 1000.0, 2)} kN more come down on it through a wall or a floor, under dead + live, and neither its use nor what holds it up counts them: judge both by hand")) } }
     out.judge(d)
@@ -656,7 +680,7 @@ priv fn Rig.weigh(w: Rig, mut out: Strain, on: Vec<bool>, under: u64, x: Vec<f64
         if i + 1 < w.struts.len() && w.struts[i + 1].bone == t.bone { continue }
         let (use, sag) = sagged(line, held, b.axes.x, bears)
         out.members[t.bone].sag = std.f64.max(out.members[t.bone].sag, sag)
-        out.members[t.bone].worse(use, .Sag, under)
+        if b.concrete == 0.0 { out.members[t.bone].worse(use, .Sag, under) }
         line.clear()
         held.clear()
     }
@@ -742,6 +766,7 @@ priv fn Rig.measure(w: Rig, mut out: Strain, i: u64, on: Vec<bool>, under: u64, 
     for spot in spots {
         let at = t.inner(b, m.stiff, on, force, moves, spot)
         out.members[t.bone].check(b, m, t.long, at, under)
+        if b.concrete > 0.0 && (under == 0 || out.under[under] == WEIGHTS) { out.members[t.bone].bow(b, t.from + spot, at, under) }
         line.push((t.from + spot, at.moved))
         let size = at.moved.size()
         if size > out.moved { out.moved = size; out.moved_id = b.id; out.moved_under = under }
@@ -767,7 +792,7 @@ priv fn Rig.draw(w: Rig, mut out: Strain, on: Vec<bool>, x: Vec<f64>) {
 }
 
 pub fn Why.said(w: Why) -> str {
-    match w { .Stress => "stress", .Buckling => "buckling", .Shear => "shear", .Slender => "slenderness", .Sag => "sag", .Adrift => "moves" }
+    match w { .Stress => "stress", .Buckling => "buckling", .Shear => "shear", .Slender => "slenderness", .Sag => "sag", .Steel => "its steel", .Adrift => "moves" }
 }
 
 pub fn Strain.reason(s: Strain, p: Member) -> str {
@@ -778,6 +803,7 @@ pub fn Strain.reason(s: Strain, p: Member) -> str {
         .Shear => "it is sheared to ${decimals(p.use, 2)} of what is safe $under",
         .Slender => "it is ${decimals(p.use * SLENDEREST, 0)} times longer between joints than its section is stiff, and ${decimals(SLENDEREST, 0)} is the most for something pressed",
         .Sag => "it sags ${decimals(p.sag, 1)} mm, ${decimals(p.use, 2)} of the most it should $under",
+        .Steel => "its steel works at ${decimals(p.use, 2)} of what E.060 allows it",
         .Adrift => "nothing stops it from moving: it needs a support, or a joint that does not turn",
     }
 }
@@ -786,9 +812,10 @@ priv fn Strain.judge(mut s: Strain, d: Doc) {
     let worst: Vec<u64> = Vec.filled(d.last() + 1, 0u64)
     for i in 0..s.members.len() {
         let id = s.members[i].id
-        if s.members[i].use > 1.0 && s.members[i].why != .Adrift && (worst[id] == 0 || s.members[worst[id] - 1].use < s.members[i].use) { worst[id] = i + 1 }
+        if s.members[i].use > 1.0 && s.members[i].why != .Adrift && s.members[i].why != .Steel && (worst[id] == 0 || s.members[worst[id] - 1].use < s.members[i].use) { worst[id] = i + 1 }
     }
     for p in s.piers { for fault in p.faults(s.under[p.under]) { s.warnings.push((p.id, fault.clone())) } }
+    for g in s.girders { for fault in g.faults { s.warnings.push((g.id, fault.clone())) } }
     if d.code.soil is .Some(soil) { for f in s.bearings { for fault in f.faults(soil, s.under) { s.warnings.push((f.id, fault.clone())) } } }
     for id in 1..worst.len() { if worst[id] > 0 { s.warnings.push((id, s.reason(s.members[worst[id] - 1]))) } }
     if s.folds < MARGIN { s.warnings.push((s.folds_id, "the whole gives way sideways at ${decimals(s.folds, 2)} times these loads and should hold ${decimals(MARGIN, 2)}, ${s.under[s.folds_under]}: it moves most here")) }
