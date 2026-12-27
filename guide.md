@@ -68,6 +68,29 @@ A line like this outside the pieces says which version of the language a file is
 - A file with a higher number than `hemaform` knows is not opened, and the mistake says to update it. Studio does not write over such a file.
 - A lower number opens the same while `hemaform` still reads that version. When it no longer does, the mistake says so, and this section will say what to change in the file.
 
+### Several files
+
+```
+hema 1
+
+include "base.hema"
+include "walls.hema"
+
+window(on: face(@north, 0, 1500, 0))
+```
+
+`include` outside the pieces reads another `.hema` as if it were written there: its materials, its pieces, what it places and its survey. That is how a big project is split, and how several projects share the same pieces.
+
+- The file has to be in the same folder. An included file can include others, and each one is read once however many ask for it.
+- To split a project, put the materials and pieces in one file, `base.hema`, and begin each of the others with `include "base.hema"`. Each part then opens and is checked by itself, and a file that includes them all is the whole project: `hemaform check`, `parts`, `loads` and `export` on that one count everything. A part alone can warn that nothing holds it, or that a window has lost what it was placed on, when that is in another file: check the whole before mending it.
+- To share pieces between projects of one folder, include the same file in each. A change in it reaches all of them.
+- A material goes above what starts with it, so its `include` does too.
+- An included file does not see a `let` written outside the pieces of the file that includes it.
+- Names are shared. `@north` can be in another file, and one name in two files is a mistake that says both places. Two pieces or two materials called the same are a mistake too: to have your own version of a shared piece, give it another name.
+- A mistake in an included file says which one: `walls.hema, line 12: ...`. `hemaform check FILE NAME` says which file a piece is in, `wall@north in walls.hema`.
+- What a file includes is changed in that file. Studio shows it, measures it and lets you stand things on it, but does not move it; when the included file changes, it does too. Name a piece, like `wall@north`, before something in another file stands on it.
+- `hema 1` and the `include` lines are kept as they are when Studio saves, and what is included is never copied in.
+
 ## Looking at it
 
 The bar has four places, and Tab goes to the next one. Each shows only what it needs.
@@ -333,7 +356,8 @@ With a line like this outside the pieces, `hemaform check` and the app also warn
 Peru is the only country so far, with rules of A.010, A.020 and A.120 of its building code, the RNE. The use is `"house"` for one family, `"apartments"` for two or more, `"hotel"`, `"office"`, `"shop"`, `"school"`, `"health"`, `"community"`, `"industry"`, `"recreation"` or `"transport"`. A file has one use.
 
 - `hemaform norms` lists every rule with its article, the uses it is for, the words of the norm in Spanish and the link to its official text.
-- `hemaform norms FILE` says which rules of its use are met, which are broken, which do not apply and which found nothing to measure. The last line of `check` counts them, the last two together as not applied.
+- `hemaform norms FILE` says which rules of its use are met, which are broken, which are out of range, like the one for a drop of 11 m in a house of 3 m, and which found nothing to measure. `check` ends with the count, and names the measures that no rule asks for or that miss the one they need.
+- A thing that is missing gives no warning: without a railing, the rules of guards are only not measured. Read what `hemaform norms FILE` could not measure before you call a project done.
 
 A rule only sees what a piece says it measures. In the library `stair`, `door` and `window` do. A file keeps its own copy of those pieces: one made before has to get the `measure` lines, by copying the pieces from a new file. In a piece of yours, name the measure as `hemaform norms` writes it:
 
@@ -347,12 +371,29 @@ piece ramp(a: point, b: point, wide = 1200, rise = 300) {
 }
 ```
 
-- Lengths are in millimetres and slopes in percent. A name no rule asks for is not a mistake; `hemaform norms FILE` lists it at the end.
-- Some rules hold only with another measure, like the height of a guard with its `guard drop`, how far one would fall. Write that one before, in the same piece. Without it the rule is not applied, and `hemaform norms FILE` says so.
-- `door` takes `into`, what it is for: `"entrance"` is the door of a dwelling, `"building"` the main door of any other building, also of one with apartments. `"room"` is for bedrooms, living rooms and kitchens, `"bath"` and `"accessible bath"` for those, and `"shared inner"` for the inner doors apartments share. Without it only its height is looked at. A.010 lets a certified fire door be lower: take the `measure "door height"` line out of a piece for it.
+A railing is a piece of yours too. `guard drop` goes first, because the others need it:
+
+```
+piece railing(a: point, b: point, high = 1020, gap = 100, drop = 3m) {
+    let long = length(b - a)
+    let n = ceil(long / (gap + 20))
+    measure "guard drop" = drop
+    measure "guard height" = high - 20
+    measure "guard gap" = (long - 20) / n - 20
+    along a to b {
+        add box(0, -20, high - 40, long, 40, 40) in steel
+        for i in 0..n + 1 { add box(i * (long - 20) / n, -10, 0, 20, 20, high - 40) in steel }
+    }
+}
+```
+
+- `guard height` goes from the finished floor to the axis of the handrail, half its thickness below the top, as A.120 measures it; A.010 only says from the floor. `drop = 3m` is only where it starts: write how far one falls in each place, since the height asked for depends on it. `guard gap` is the clear space between bars. On the flight of a stair measure `"stair guard height"`, upright from the edge of a step. On a roof measure `"roof guard height"`.
+- Lengths are in millimetres and slopes in percent. A name no rule asks for is not a mistake, but look at it: it may be misspelt, or belong to another use.
+- Some rules hold only with another measure, like the height of a guard with its `guard drop`, how far one would fall. Write that one before, in the same piece. Without it the rule judges nothing, and `check` names the one that is missing. With `--json` that text is in `norms`.
+- The width of a `door` is that of its opening, frame included. It takes `into`, what it is for: `"entrance"` is the door of a dwelling, `"building"` the main door of any other building, also of one with apartments. `"room"` is for bedrooms, living rooms and kitchens, `"bath"` and `"accessible bath"` for those, and `"shared inner"` for the inner doors apartments share. Without it only its height is looked at. A.010 lets a certified fire door be lower: take the `measure "door height"` line out of a piece for it.
 - `window` takes `guarded: true` when its glass below one metre is fixed or has a rail. Its sill counts from the foot of the wall: `on.up` is how high on its face a piece was placed.
 - A stair in a dwelling is taken as open on one side, or as two flights with no wall between. A flight between two walls, also one of two with a wall between them, should also measure `"stair width between walls"`.
-- In `"apartments"` what the neighbours share has names of its own, like `"shared stair width between walls"`, `"shared guard height"` and `"shared ramp slope"`. The ramp ones are for the entrance hall, and for the rest where the building must have a lift; any other ramp uses the plain names. `"outside stair width between walls"` is for the one that only serves two dwellings.
+- In `"apartments"` what the neighbours share has names of its own, like `"shared stair width between walls"`, `"shared guard height"` and `"shared ramp slope"`. Take them for the whole railing: `"shared guard drop"`, `"shared stair guard height"` and `"shared guard gap"`. The ramp ones are for the entrance hall, and for the rest where the building must have a lift; any other ramp uses the plain names. `"outside stair width between walls"` is for the one that only serves two dwellings.
 - A ramp rises and runs from one landing to the next. The table of A.120 ends at 720 mm of rise, so split one that rises more in a building it covers; past that only the 12 % of A.010 is looked at.
 - Do not measure a `guard` where the norm asks for none, as in a loading dock or a curtain wall.
 - What has `existing: true` is not looked at, also inside another piece.
