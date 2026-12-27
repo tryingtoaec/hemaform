@@ -196,6 +196,21 @@ Shift and a click adds a piece to what is picked, or takes it out. Shift and a d
 
 Each of these is one step for undo. A piece that cannot be drawn exactly the way it was turned or mirrored is named under the drawing, to look at it. What an included file has is changed in that file. Tables on a sheet stay where they are.
 
+### Giving sizes and materials to others
+
+Both are over the drawing, beside Move and Copy, and in Ctrl+K. They go on until Esc, each click is one step for undo, and what is under the pointer is seen changed before the click.
+
+- **Match** (Shift+E) copies the sizes, the choices and the materials of one piece to others. With one picked it is the one to copy; with none, the first click takes it. Then click each piece that has to be like it, or Shift and drag a box around many.
+  - Two of the same kind end up the same, except where they are, their name, their texts and their lists, like the `columns` of a `confined_wall`. A size that only moves or turns the whole piece, like `base`, `top` or `way`, stays too.
+  - Between two kinds goes what both have by the same name and of the same sort: from a `wall` to a `brick_wall` the thickness, the height and the finish, from a door to a window the width, the height and the finish. It does not change one kind into another.
+  - The line under the drawing says what the next click gives, like "Click to give it Thickness 15 cm, Finish oak", or that the piece has nothing to take.
+- **Paint** (Shift+B) opens the materials of the project over the drawing, the most used first, and the rest in the list at the end of the row. Pick one and click each face that has to be of it, of any kind of piece.
+  - In a piece with several materials, like a wall with one inside and another outside, only the one of that face changes. Where the face does not tell, and in a box, it is the one that covers the most.
+  - With pieces already picked, choosing the material paints them all at once, in one step.
+  - It writes a size of the piece that is a material, like `finish: oak`. A piece without one has its material fixed in its text, and the line says so.
+
+A value that the piece has by itself is not written. Locked pieces, and those of an included file, stay as they are, and the line says how many.
+
 ### Cutting, lengthening and splitting
 
 These two are icons of the strip, under Measure, and work on walls, beams and whatever else goes from one point to another, in the plan and in 3D. Before each click the drawing shows how it comes out. They go on until Esc, and each click is one step for undo.
