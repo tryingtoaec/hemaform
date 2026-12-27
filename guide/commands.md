@@ -1,6 +1,6 @@
 # The commands: check, set, add and what they answer
 
-`hemaform` is one command with an action after it, and `hemaform help` lists them, with the topics of this guide. `new`, `check`, `set`, `add`, `remove`, `rename`, `compare`, `rooms`, `clashes`, `norms`, `parts`, `loads`, `size`, `flows`, `sun`, `sheets`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
+`hemaform` is one command with an action after it, and `hemaform help` lists them, with the topics of this guide. `new`, `check`, `set`, `add`, `remove`, `rename`, `repeat`, `compare`, `rooms`, `clashes`, `norms`, `parts`, `loads`, `size`, `flows`, `sun`, `sheets`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
 
 `hemaform check FILE` reads a building and prints only what is wrong, how many pieces there are, what all of them take to build and how many clashes there are, if any. Without a name it also draws the sheets, and warns of what cannot be read on them, as `export` does. A mistake in the text of the file is said with its line, and nothing else is.
 
@@ -20,6 +20,7 @@ A line like `add`, `page` or `note` outside a piece draws nothing, and gives a w
 - `hemaform remove FILE door@study window@bath` takes pieces out, with their lines and what is written after them on the same line. What stood on them stays in the file and gives a warning, so name those too; when another `.hema` of the folder shares that file and names the piece, it says which one. It takes names and not a kind, and what is placed inside a `for`, an `if` or a `let` is taken out by hand.
 - `set`, `add` and `remove` write nothing when another `.hema` of the folder that includes what they change would not open any more, and say which one and why.
 - `hemaform rename FILE door@study office` gives a piece another name, in its line and wherever the file and what it includes say `@study`. A name inside a comment or a text stays. A piece without a name gets its first one, and one that others call by its short name gets that name written when the change would give it another. When a file beside `FILE` that includes any of the files to change says either name, or includes one that does, nothing is changed: it says from which file to do it, or that it goes by hand when no file includes them all. It ends with 0 when the name is changed.
+- `hemaform repeat FILE second third` writes the floor of the level `second` again over it, on a new level `third`, and raises what is over both: [Levels and rooms](levels.md#one-floor-more).
 - `hemaform pieces FILE NAME...` writes ready pieces at the end of the file, with what they use: [Pieces](pieces.md).
 - `hemaform clashes FILE` prints which pieces are in the same place. `check` only says how many clashes there are.
 - `hemaform rooms FILE` prints the levels and the rooms of each, with area and height: [Levels and rooms](levels.md).

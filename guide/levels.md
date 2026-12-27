@@ -22,6 +22,29 @@ room@bed([(200, 200), (4900, 200), (4900, 4800), (200, 4800)], name: "Bedroom", 
 - Two levels cannot have the same height or name, and a level cannot be called like a material, a survey or a `let` outside the pieces.
 - `level(at, high: 620)`, the piece that writes a height, is another thing and stays as it was.
 
+## One floor more
+
+```sh
+hemaform repeat building.hema second third a_2_=a_3_ F-2=F-3
+```
+
+It writes the floor of the level `second` again over it, on a new level `third` as high as that floor, in the files where its pieces are, and raises the levels over it. Take a floor that has another like it below and the roof over it, when there is one.
+
+- **What is copied**: every piece with `second` in its line, what stands on those, and what is on that floor by its heights with no level in its line, which gets `level: third - second`. A stair, a column or a slab that comes up to `second` from the floor below is copied one floor up, unless there is one there already. A `let` made with `second` is copied when a copy uses it.
+- **What goes up**: all that is written with the levels over it. What is over the roof with plain heights gets `level: third - second` too.
+- **Names**: `a_2_=a_3_` changes that wherever it is in the names and the texts of the copies, and several can be given. A name that stays the same gets `_third` at its end. `second` becomes `third` in names, texts and comments, also inside `"Second floor"`. Give each circuit its new name too, `21=31 22=32`, since two panels cannot begin the same one.
+- **Lists**: `[first, second]` becomes `[first, second, third]`, so a `for` over it goes through the new floor, and so does `heights: [first, second, roof]` of a section.
+- **Sheets**: a sheet whose views are all of that floor is copied with the next free number. A plan on a sheet with others is only named: write the new one where it fits.
+
+Then it says what is left, and that is by hand:
+
+- What goes through the floor and ends where it ended, like stacks, risers, feeders, rain pipes and ladders: make them longer. `check` says which pipe goes nowhere.
+- What a beam carries when its `dead` and `live` are numbers in its line, and the footings: `hemaform loads FILE` says which do not hold. It does not look at earthquakes.
+- Sections and elevations whose height is a number, texts like `"+5.70"`, and pieces that say `second` inside.
+- What the floor under a roof has and another floor does not, like a beam in place of a parapet: `hemaform clashes FILE` finds them.
+
+## Rooms
+
 `room` of the usual pieces is a room: its outline, its name and its height from floor to ceiling. It takes no material. It writes its name and its area lying on its floor, so a plan shows the rooms of its own level; `right` and `up` move that text, off a table or a toilet. `floor`, `walls` and `ceiling` are its finishes, as text for a table.
 
 - Draw it along the inner faces of its walls: the area is that of the outline. When all the walls round it have one thickness and their middles are known, `inset(edge, thick / 2)` is that outline, with their plaster counted in `thick`.
