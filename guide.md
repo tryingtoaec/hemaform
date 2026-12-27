@@ -297,7 +297,7 @@ material concrete = #b9b5aa90
 material steel = #4a5058 by weight 7850
 ```
 
-A material is measured by `volume` unless it says `piece`, `area` or `weight` with its kilograms in a cubic metre. A colour has six digits; eight make it see-through. Quantities come from the solids, after openings are taken out; each `add` or `prism` is one piece, even when it is cut. `use 0.02 of mortar` counts what is not drawn, with the last solid added. `use SOLID of excavation` measures a solid without drawing it.
+A material is measured by `volume` unless it says `piece`, `area`, `length`, for pipes and rails bought by the metre, or `weight` with its kilograms in a cubic metre. A colour has six digits; eight make it see-through. Quantities come from the solids, after openings are taken out; each `add` or `prism` is one piece, even when it is cut. `use 0.02 of mortar` counts what is not drawn, with the last solid added. `use SOLID of excavation` measures a solid without drawing it.
 
 A material can also say what a cubic metre of it weighs in kilograms, how stiff it is and at what stress it gives, both in N/mm²: `material timber = #c08a4e weighs 550 stiff 9000 strong 18`. `by weight 7850` already says the first.
 
@@ -395,6 +395,88 @@ What comes down on a footing is what its supports take and its own weight. A pus
 
 It is a first check, not a signed design. It takes 1.67 off the strength, off buckling between joints and off the whole giving way sideways, 1 in 240 for sag and 200 for slenderness, with steel in mind. The sag is measured from the straight line between the joints that hold a member, and 1 in 240 of that length is what Table 1604.3 of the International Building Code gives floors under dead and live load, with a cantilever counted as twice its length. Here it is the same for every member and every combination: a roof with no ceiling may be allowed more, and a floor under a brittle finish less, so the engineer has the last word. It is linear, loads every floor at once, and does not look at joints, earthquakes, reinforced concrete, or the twist of open sections like angles. For timber write the strength for loads that stay, not the one of the laboratory.
 
+## What flows
+
+A piece can say that something flows through it, and the program follows it from where it is taken to where it ends: which pipe joins which, how much each one carries, whether a drain falls and with how much height the water comes. `drain`, `vent`, `water_pipe` and the fixtures of [Shared pieces](#shared-pieces) already say it. A bath with its drains, its vents and its water is this:
+
+```
+hema 1
+include "all.hema"
+norms = "peru" for "house"
+
+ground_slab([(0, 0), (3400, 0), (3400, 3200), (0, 3200)])
+brick_wall((3400, 3100), (0, 3100), high: 2700)
+shower@shower((600, 3000))
+toilet@toilet((1300, 3000))
+basin@basin((2200, 3000))
+
+inspection_box@box((3800, 3135), way: 0, low: -380)
+drain@main([(1300, 2695, 0), (1300, 2970), (1465, 3135), (3400, 3135, -372)])
+drain@shower_drain([(600, 2550, 0), (1300, 2845, -349)], wide: 50, slope: 1.5, into: 100)
+drain@basin_drain([(2200, 3000, 500), (2200, 3135, -360)], wide: 40, slope: 1.5, into: 100, drop: 1)
+vent@main_vent([(1465, 3135, -353), (1465, 3135, 3m)])
+vent@basin_vent([(2200, 3135, 498), (2200, 3135, 3m)])
+
+water_meter@meter((3400, 3052, 300), way: 180, wide: 20, head: 12m)
+water_heater@heater((2900, 3000, 1500))
+water_pipe@cold([(3400, 3052, 300), (675, 3052, 300), (675, 3052, 1000), (675, 3000, 1000)], wide: 20)
+water_pipe@cold_toilet([(1150, 3052, 300), (1150, 3052, 200), (1150, 3000, 200)])
+water_pipe@cold_basin([(2300, 3052, 300), (2300, 3052, 550), (2300, 3000, 550)])
+water_pipe@cold_heater([(2980, 3052, 300), (2980, 3052, 1400), (2980, 2755, 1400), (2980, 2755, 1500)], label: false)
+water_pipe@hot([(2820, 2755, 1500), (2820, 2755, 1400), (2820, 3080, 1400), (2820, 3080, 400), (525, 3080, 400), (525, 3080, 1000), (525, 3000, 1000)], what: "hot water")
+water_pipe@hot_basin([(2100, 3080, 400), (2100, 3080, 550), (2100, 3000, 550)], what: "hot water")
+```
+
+- A pipe goes from point to point, with the height of its middle. In a `drain` only the first and the last points have one: it falls `slope`, in percent, all along to the last, and the height that is left goes down at the first. `drop: 1` makes it go down at the second, inside the wall, as in the one of the basin. One point over another is a stack. A drain with no height for its slope says how much it lacks.
+- A pipe is joined where one of its **ends** touches another, within 10 mm of its side: end each one on the line of the pipe it goes to. Two that only cross are not joined. The height of a drain at a point is the one of its end and its slope for what is left: the main one ends at -372, so 1200 before it is at -360.
+- Start with the fixtures and the box or the tank, and let `hemaform check` say the rest: `toilet@toilet: no pipe of "cold water" comes to it: from (1150, 3000, 200) it is 113 mm to water_pipe@cold, at (1150, 3052, 300)` gives the point where a pipe begins and the nearest one, and `this pipe of "drain" goes nowhere that ends, with 1 fixture on it: from (2200, 3135, -500) it is 140 mm to drain@main, at (2200, 3135, -360)` the point to write as its end. While nothing of one kind has a pipe, nothing is said of it.
+- `hemaform flows FILE` writes a line for each pipe: its size, its metres, how much it falls, the units it takes, the litres a second and the metres a second of its water, and the most it may take. Then what comes to each end, and how much height of water is left at each fixture. `hemaform flows FILE drain@main` writes each stretch of that one, with the height of both ends.
+- What a fixture drains and takes is in units, those of annexes 6, 1 and 2 of IS.010 of Peru, and going along the pipes they add up. A water heater asks the cold water for what its hot one gives, and hands on its height of water without what the pipes took.
+- `hemaform clashes FILE` says where a pipe goes through a beam or a column. It also names the walls and slabs that pipes go through, since they make no hole there: leave those on site.
+
+To write a piece of yours that takes, carries or ends something:
+
+```
+flow "drain" at (300, 0, 0) units 4 size 100
+flow "drain" through [(0, 0, -300), (3m, 0, -330)] size 100 bore 99.8
+flow "drain" ends at (3m, 0, -330)
+flow "cold water" at (80, 0, 0) for "hot water"
+flow "cold water" ends at (0, 0, 100) head 12m
+```
+
+The points are inside the piece, turned with `along` like its solids. `units` is what is taken there, and `size` the pipe that leaves it, so that none after it is narrower. `size` is the name of the pipe, 50 or 100, and `bore` what it measures inside, for the speed of the water. `for` takes what another flow of the same piece gives out. `head` is the height of water at that end over the point, in millimetres: 0 in a tank that empties, and what the company that serves it assures in a meter. Without it no height is worked out. The name is yours. `"drain"` and `"rain"` have to fall, `"vent"` has to touch a drain, and what ends in `water` runs under pressure.
+
+With `norms = "peru" for "house"`, or any other use, what it warns of is in IS.010, `hemaform norms` has the words of each article, and:
+
+| It looks at | As in |
+|---|---|
+| how much a drain falls: 1 %, or 1.5 % up to 75 mm | art. 6.2.c |
+| the units in a branch, a stack and a collector, which is what comes after a stack | annexes 8 and 9 |
+| how far a trap is from its vent, and the size of the vent | art. 6.5.c and 6.5.k |
+| the size of an inspection box for its depth | art. 6.2.k |
+| the flow of the water, by Hunter for fixtures with a tank, and its speed | annex 3 and art. 2.3.f |
+| at least 2 m of water at each fixture, and at most 50 m standing still | art. 2.3.d and 2.3.c |
+| water over a buried drain that it crosses | art. 2.3.e |
+
+The height that water loses in a pipe is worked out with Hazen and Williams, with the C of 150 that OS.050 gives to PVC, taken for CPVC too, along each pipe and not in its elbows, tees, valves, meter and heater: leave some to spare.
+
+A sheet of pipes is a `view` that names them with `of`. In plan each one has its line, its size, its fall and an arrow; hot water has two dots between dashes, cold water one, and a vent none. From a corner, `toward (-1, 1, -0.8)`, it is the drawing with all the pipes in the air. `flows("drain")` gives a `table` the same rows as `hemaform flows`: name, size and metres, then the fall in a drain, the units, the flow and the speed in a pipe with water, and the most.
+
+```
+piece pipe_sheet(name = "IS-01") {
+    let shown = "ground_slab brick_wall toilet basin shower "
+    page "A3" as name by 25
+    view box(-300, 1900, -700, 5m, 1800, 1900) toward (0, 0, -1) as "Drains" on name at (15, 190) of shown + "drain vent inspection_box"
+    view box(-300, 1900, -50, 5m, 1500, 1700) toward (0, 0, -1) as "Water" on name at (15, 100) of shown + "water_pipe water_heater water_meter valve"
+    view box(-300, 1900, -700, 5m, 1500, 4m) toward (-1, 1, -0.8) as "Pipes" on name at (225, 15) by 33 of "drain vent water_pipe water_heater water_meter valve"
+    table [["Drain", "mm", "Long", "Falls", "Units", "Most"]] + flows("drain") as "Drains" on name at (15, 80)
+    table [["Cold water", "mm", "Long", "Units", "Flow", "Speed", "Most"]] + flows("cold water") as "Cold water" on name at (120, 80)
+}
+pipe_sheet()
+```
+
+It is a first check, not a signed design: the engineer who signs goes over it. It does not look at how much a tank has to hold, pumps, rain and its gutters, fixtures with a flush valve, the least speed of 0.60 m/s, cleanouts, how far the boxes are from one another, how far water runs beside a drain, or how high and how near a window a vent ends. Cold and hot water of one fixture add up in a pipe that serves both, a little over what the norm counts.
+
 ## Shared pieces
 
 `pieces/` has pieces ready to use, each built of what a builder buys: bricks, bars, studs, boards. Copy the files of that folder beside the project, since `include` reads from the same folder, and include them all or only what is needed:
@@ -418,7 +500,8 @@ Change their sizes where they are placed. To change one inside, copy it into the
 | `stairs.hema` | `straight_stair` `corner_stair` `return_stair` `open_stair` `spiral_stair` `concrete_ramp` `railing` `glass_railing` `flight` |
 | `roofs.hema` | `slope_roof` `gable_roof` `hip_roof` `vault_roof` `flat_roof` `truss` |
 | `openings.hema` | `hinged_door` `double_door` `sliding_door` `garage_door` `fixed_window` `sliding_window` `casement_window` `lintel` `framed_opening` `curtain_wall` `glass_screen` |
-| `fixtures.hema` | `toilet` `basin` `shower` `bathtub` `cabinet` `worktop` `fridge` `cooker` |
+| `fixtures.hema` | `toilet` `basin` `shower` `bathtub` `laundry_sink` `cabinet` `worktop` `fridge` `cooker` |
+| `pipes.hema` | `drain` `vent` `water_pipe` `floor_drain` `cleanout` `inspection_box` `water_meter` `water_tank` `water_heater` `valve` |
 | `furniture.hema` | `bed` `table` `chair` `sofa` `tree` `person` `car` |
 | `all.hema` | includes the others |
 
@@ -450,6 +533,20 @@ framed_opening(on: face(@side, 0, 2m, 0), wide: 900, sill: 0, high: 2100, wall: 
 - `flat_roof` closes its low side with the parapet and leaves no outlet: open one there.
 - `base` of `truss` is the underside of its lower chord.
 - Fixtures and furniture have `at` in the middle of their back, on the floor, and `way` is where their front looks: 270, down in the plan, unless it says. `level` lifts them to another floor. `worktop` runs from `a` to `b` with the wall on its left, 900 high over cabinets of 870, and `sink` and `hob` are how far from `a` their middles are, 300 or more from both ends. In a kitchen that turns, start the second one 600 away from the corner. What is higher than the cut of a plan, like a hanging cabinet, is not seen in it. `cabinet` is also a wardrobe, `high: 2300, doors: 4, shelves: 3`, a shelf, `doors: 0`, or one that hangs, `bottom: 1450, plinth: 0, high: 700, deep: 330`.
+- Pipes begin at the points where a fixture says that it is connected, with `at` against the wall and seen from the front. `hemaform flows FILE` lists them all.
+
+| Fixture | Drain | Cold water | Hot water |
+|---|---|---|---|
+| `toilet` | 305 out of the wall, on the floor, 100 | 150 to the left, 200 high | |
+| `basin` | on the wall, 500 high, 40 | 100 to the right, 550 high | 100 to the left |
+| `shower` | under its middle, on the floor, 50 | 75 to the right, 1000 high | 75 to the left |
+| `bathtub` | under its middle, on the floor, 50 | 75 to the right, 150 over its edge | 75 to the left |
+| `worktop` with `sink` | on the wall, 500 high, 50 | 100 to the right, 550 high | 100 to the left |
+| `laundry_sink` | on the wall, 400 high, 40 | 75 to the right, 1100 high | 75 to the left, with `hot: true` |
+
+- `hot: false` is for a fixture with cold water alone, and `public: true` for one that anyone uses, which counts for more. A `floor_drain` begins `drop` under the floor, 200.
+- `wide` of a pipe is the size it is called by: 40, 50, 75, 100 or 150 for drains, 15, 20, 25, 32, 40 or 50 for water, and up to 25 for hot water. What it measures outside is that of PVC of NTP 399.003 and 399.002, and of CPVC. `into: 100` in a drain counts the wye where it joins one of 100, and elbows are counted alone. `label: false` leaves the size out of the plan where it does not fit.
+- `inspection_box` has the pipe that leaves at `low`, to `way`, and lets others in at the back and the sides, 20 mm higher for each metre. The drains of the building end in it: say `last: false` in all but the last one, and go on with a `drain` from its front. `water_tank` gives water at `way` and is filled from the other side with a pipe of `what: "mains water"`, which begins in a `water_meter` with `feeds: "mains water"`.
 - `tree`, `person`, `car`, `sofa`, `fridge` and `cooker` are only colours: they are seen and take no material.
 - A roof does not say what it weighs to those who carry it: `hemaform loads` sees `truss`, `steel_beam`, `steel_column`, `timber_beam` and `timber_post`.
 - Bars, stirrups and boards are drawn and counted inside: X shows them, `hemaform parts` lists them.
@@ -463,7 +560,7 @@ norms = "peru" for "house"
 
 With a line like this outside the pieces, `hemaform check` and the app also warn about what breaks the norms of that country. Each warning says the norm, the article, what it asks and what there is: `A.010 art. 23.2.c: stair riser at most 180 mm, and here it is 200 mm`. A file without the line hears of no norm.
 
-Peru is the only country so far, with rules of A.010, A.020 and A.120 of its building code, the RNE. The use is `"house"` for one family, `"apartments"` for two or more, `"hotel"`, `"office"`, `"shop"`, `"school"`, `"health"`, `"community"`, `"industry"`, `"recreation"` or `"transport"`. A file has one use.
+Peru is the only country so far, with rules of A.010, A.020, A.120 and IS.010 of its building code, the RNE, and what [What flows](#what-flows) asks of pipes. The use is `"house"` for one family, `"apartments"` for two or more, `"hotel"`, `"office"`, `"shop"`, `"school"`, `"health"`, `"community"`, `"industry"`, `"recreation"` or `"transport"`. A file has one use.
 
 - `hemaform norms` lists every rule with its article, the uses it is for, the words of the norm in Spanish and the link to its official text.
 - `hemaform norms FILE` says which rules of its use are met, which are broken, which are out of range, like the one for a drop of 11 m in a house of 3 m, and which found nothing to measure. `check` ends with the count, and names the measures that no rule asks for or that miss the one they need.
@@ -588,11 +685,12 @@ piece cut_mark(of = "Section A", name = "A", size = 3.5) {
 }
 ```
 
-`table ROWS as TITLE on PAGE at PLACE size 2.5` writes a list of rows, each one a list of texts and numbers. The first row is the head, `at` is the upper left corner, and what does not fit under it goes on beside it. Columns are as wide as they need. Three lists come from the building, with the same figures as `hemaform parts`:
+`table ROWS as TITLE on PAGE at PLACE size 2.5` writes a list of rows, each one a list of texts and numbers. The first row is the head, `at` is the upper left corner, and what does not fit under it goes on beside it. Columns are as wide as they need. Four lists come from the building, the first three with the same figures as `hemaform parts`:
 
 - `amounts()`: material, amount. An amount is a text with its unit, like `2.052 m³`.
 - `parts()`: name, material, count, length, width, thickness, wall, round or not, metres, amount, how many are cut to shape. Metres and amount are texts with their unit; the sizes and counts are numbers.
 - `stock()`: `"length"`, `"sheet"` or `"unit"`, material, count, length, width, thickness, wall, round or not, metres, amount, how many are whole.
+- `flows("drain")`: what each pipe of drain carries, as [What flows](#what-flows) says.
 
 ```
 piece quantities(on_sheet = "S-01", at: point = (400, 380)) { table [["Material", "Amount"]] + amounts() as "Quantities" on on_sheet at at }
@@ -639,7 +737,7 @@ The letters of a sheet on the screen are the outlines of Liberation Sans, under 
 `hemaform export FILE OUT.ifc` writes the building as IFC4, the open format that Revit, ArchiCAD, BlenderBIM and the free viewers read. What goes in it is what is built, with its openings already cut and everything it is made of inside, in millimetres.
 
 - Each piece is one element, called like `wall@north`, with its colours, its materials and, under *Hemaform amounts*, what it takes to build. It carries `Existing` when it was written with `existing: true`.
-- The program knows no walls, so the last word of the name of a piece says its class: `wall` and `partition`, `slab` and `floor`, `roof`, `beam`, `girder`, `joist`, `rafter`, `purlin` and `lintel`, `column` and `post`, `door`, `window`, `stair` and `stairs`, `railing`, `pile`, `footing` and `foundation`. A `stud_wall` is a wall. Any other is an `IfcBuildingElementProxy`, which programs show just the same.
+- The program knows no walls, so the last word of the name of a piece says its class: `wall` and `partition`, `slab` and `floor`, `roof`, `beam`, `girder`, `joist`, `rafter`, `purlin` and `lintel`, `column` and `post`, `door`, `window`, `stair` and `stairs`, `railing`, `pile`, `footing` and `foundation`, `pipe`, `drain`, `vent`, `valve`, `tank` and `floor_drain`. A `stud_wall` is a wall. Any other is an `IfcBuildingElementProxy`, which programs show just the same.
 - There is a storey for each `level`, and the ground goes in the site as a terrain. `place` gives the latitude, the longitude and the north.
 - An element keeps its identity from one export to the next while the name of the file and of the piece stay the same, so another program can tell what changed.
 
@@ -685,7 +783,7 @@ The strength of the timber, the loads and the slopes of the banks are ordinary v
 
 ## From the terminal
 
-`hemaform` is one command with an action after it, and `hemaform --help` lists them. `new`, `check`, `set`, `compare`, `clashes`, `norms`, `parts`, `loads`, `sun`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
+`hemaform` is one command with an action after it, and `hemaform --help` lists them. `new`, `check`, `set`, `compare`, `clashes`, `norms`, `parts`, `loads`, `flows`, `sun`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
 
 `hemaform check FILE` reads a building and prints only what is wrong, how many pieces there are and what all of them take to build. Without a name it also draws the sheets, and warns of what cannot be read on them, as `export` does. A mistake in the text of the file is said with its line, and nothing else is.
 
@@ -697,6 +795,7 @@ The strength of the timber, the loads and the slopes of the banks are ordinary v
   - When a value does not fit, nothing is written. It ends with 0 when the change is written, even if it brings warnings.
 - `hemaform clashes FILE` prints which pieces are in the same place. `check` does not say it.
 - `hemaform parts FILE` prints the cut list and what to buy.
+- `hemaform flows FILE` follows the pipes, as [What flows](#what-flows) says, and ends with 1 when something is wrong in them.
 - `--json` at the end of any `check` writes the answer for a program: `count`, `warnings` and `takes` for the whole building, `pieces` when a name is asked for, and `mistake` with its `line` and `text` when the file cannot be read as a building. Sizes are in millimetres.
 
 It ends with 0 when nothing is wrong in what it prints, 1 when something is, and 2 when there is no such file or piece. Volumes and weights under ten have three decimals, to compare with a calculation by hand. `hemaform serve FILE` opens it in the browser and follows it: what an agent writes in the file appears in the drawing, and what a person draws is written to the file.
