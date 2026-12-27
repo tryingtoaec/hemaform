@@ -36,7 +36,23 @@ Notes, sheets, loads, clouds and drawings to draw over do not go, and neither do
 
 ## From other programs
 
-`hemaform import FILE.ifc` says what is built in an IFC of Revit, ArchiCAD or any other program: how many walls, slabs, doors, and what will not be brought, like a piece whose shape is not in the file. It also counts the records that the file names and does not have. When the file does not say in what unit it measures, it is read in metres and `import` says so: check a length before going on. A file that was cut short, by a copy or an export that did not finish, is refused. `hemaform import FILE.ifc NEW.hema` starts a project with it, in millimetres whatever the unit of the file, with its levels, materials, colours, place on Earth and north. It never writes over a file that is there.
+`hemaform import FILE.ifc` says what is built in an IFC of Revit, ArchiCAD or any other program: how many walls, slabs, doors, and what will not be brought. When the file does not say in what unit it measures, it is read in metres and `import` says so: check a length before going on. A file that was cut short, by a copy or an export that did not finish, is refused, and so are an `.ifczip`, until the `.ifc` in it is taken out, and an `.ifcxml`. `hemaform import FILE.ifc NEW.hema` starts a project with it, in millimetres whatever the unit of the file, with its levels, materials, colours, place on Earth and north. It never writes over a file that is there.
+
+When something is missing it says how much came and names it:
+
+```
+IFC4: 246 furniture, 25 slab, 119 wall, 203 window
+587 of 597 pieces came whole, 3 without a part, 3 with a surface as a sheet, 4 not at all
+not brought, for a shape that is only a line: beam "B-04", beam "B-05", beam 2Og5$70yb1DxR1TY1w8bzN and 1 more
+brought without an opening, for a surface that does not close a solid: wall "W-011", wall "W-012", wall "W-020"
+brought with a surface that does not close a solid, as a sheet of 1 mm whose volume is not real: furniture "Sink" 2WXefP$$nEQOIoMSsU5Ddi, furniture "Sink" 3dPSMcyiP038aVO12rVuep, slab "Paint"
+left out, as they are not built: 1 grid, 113 note
+```
+
+- `not brought` is not in the building at all. `brought without` is there, but for that part: a cut, an opening or a solid of it is missing, so its shape and volume are not those of the IFC. Look there first.
+- A piece goes by its name in the IFC, and by its `GlobalId` when it has none. When others have the same name, both. Search for either in the program the file came from.
+- `NEW.hema` begins with the same lines as comments, so that whoever opens it later knows what is missing. Take each one away when you have drawn it.
+- What is drawn and is not built, like notes, grids, alignments and structural analysis, is only counted. An element with no shape of its own and no parts, as some files leave them, is not told. `import` also counts the records that the file names and does not have.
 
 Each element is one line of text, to read, move or change like any other:
 
@@ -49,7 +65,7 @@ Each element is one line of text, to read, move or change like any other:
 
 What was called `wall@north` when Hemaform wrote the IFC comes back as `shaped_wall@north`, since Hemaform writes the faces of what is built: the name is kept and the sizes are not. A building drawn thousands of kilometres from its zero is brought near, and `import` says how far it was: a survey of your own needs the same shift.
 
-It brings what is built, not how: a wall of layers comes whole, in the material of its thickest layer. A window of several materials takes each from the colour or the style of its parts, and stays in a plain colour when the file does not say which is which: `import` counts those. Materials are measured in m³ until you say `by weight` or `by piece`. The slope of the flanges of a rolled section is left out. What is round or follows an arc comes in straight steps of 15°, so a column holds 1 % less than there and a ball 3 % less, and between two steps it can stand off the true curve by 1 % of its radius. A surface that does not close a solid, like a line painted on a road, comes as a sheet 1 mm thick: `import` counts them, and their volume is not real. Grids, notes and reinforcement given only as data stay out. Compare a volume or two with the program it came from before relying on it.
+It brings what is built, not how: a wall of layers comes whole, in the material of its thickest layer. A window of several materials takes each from the colour or the style of its parts, and stays in a plain colour when the file does not say which is which: `import` names those. Materials are measured in m³ until you say `by weight` or `by piece`. The slope of the flanges of a rolled section is left out. What is round or follows an arc comes in straight steps of 15°, so a column holds 1 % less than there and a ball 3 % less, and between two steps it can stand off the true curve by 1 % of its radius. A surface that does not close a solid, like a line painted on a road, comes as a sheet 1 mm thick: `import` names them, and their volume is not real. Grids, notes and reinforcement given only as data stay out. Compare a volume or two with the program it came from before relying on it.
 
 The ground comes as a survey, as in [The ground](ground.md): `NEW.xyz` beside `NEW.hema`, in metres and with the coordinates of the IFC, and a `land` piece that stands on it, so contours, `onto`, `under` and earthworks work. `import FILE.ifc` alone says its size and heights.
 
