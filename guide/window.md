@@ -236,7 +236,9 @@ The arrows go from one line to the next, and Esc lets go of it. For a picture, `
 
 ## Approving what someone else did
 
-While a project is open, Studio follows its file, and what an agent or another program writes there shows at once. It is also kept apart until you say yes: "5 to approve" appears in the bar, and that or `=` opens the list. What you draw yourself in the window is yours and does not wait.
+While a project is open, Studio follows its file, and what an agent or another program writes there shows at once. It is also kept apart until you say yes: "5 to approve" appears in the bar, and that or `=` opens the list. What you draw yourself in the window is yours and does not wait. What you have in hand goes on when the file changes: a piece you drag, a wall half drawn, a size half typed. Only when what you hold is taken out of the file is it let go.
+
+Undo takes back what was done to the project's own file, by you or by an agent, and reads it with what the included files say now. What an included file changed is no step of its own and stays, because that file is still as it was written: reject it to put it back. Sizes come back as plain numbers only when that moment was never written in the file, when it needs something that the included files no longer have, or when an agent has since changed a note or something else that moves no piece; that change of the agent stays. While an included file cannot be read, what you draw is saved all the same, with the last sizes that could be read. The bar says "What you draw is not saved until that is mended" when the project itself cannot be read either, and once it is mended what you drew is still there and is saved.
 
 An agent can still write in the file by itself. When what it changed had a lock, the bar says so, like "5 to approve, 1 locked", also the next time you open the project; the list names those pieces before anything else, and each one has "locked" on its line. The first time that a project is opened on a computer there is nothing to compare it with, so that starts then.
 
@@ -251,7 +253,7 @@ Click a line of the list, or a piece in any view, to go to it and read what it w
 
 - **Approve all** takes the project as it is now: what comes later is compared with this.
 - **Reject this** puts one piece back as it was and leaves the rest. A door brings back the wall it stood on, and a new wall leaves with its doors. A piece of an included file, or one that came out of it, goes back with that whole file, and the button says which. One that changed because its `piece` is written another way goes back only with everything, and so does what something else needs as it is now.
-- **Reject all** puts back everything that came from outside, and keeps what you drew.
+- **Reject all** puts back everything that came from outside, and keeps what you drew. If you raised a wall whose length an included file had changed, the length goes back and the height stays.
 
 What you draw or change while something waits is yours: it counts as approved, also when it is a piece that the agent had changed. The one exception is what cannot be there without what waits, like a door in a new wall, a piece of a new kind, or a wall that came out of an included file: it waits with it, and is in the list. So is the code, when you write in it while other lines of it wait.
 
