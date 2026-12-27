@@ -345,6 +345,7 @@ It is a first check, not a signed design. It takes 1.67 off the strength, off bu
 - An opening takes the bricks, studs and bars in its way and puts nothing round itself: lintels, trimmers and extra bars are other pieces.
 - Bars, stirrups and boards are drawn and counted inside: X shows them, `hemaform parts` lists them.
 - The steel in concrete is what is usual in small buildings, not a design. Its sizes are for an engineer to say.
+
 ## Norms
 
 ```
