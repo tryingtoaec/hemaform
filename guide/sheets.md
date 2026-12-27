@@ -44,7 +44,7 @@ elevation("right", on_sheet: "A-02")
 - `sizes: "wall"` writes two rows of dimensions on each side of the plan: every piece of those kinds and every opening on that side, also in a wall that stands up to 1.5 m farther in, and the whole from outside to outside. `sizes: "wall post"` counts both kinds. It counts what the cut goes through, so a window over the cut is not there: raise it with `cut_at`. An opening is a gap in one piece: through a gap between two walls it sees what stands behind, and a wall and its pilasters made as one piece are measured by the pilasters alone. Walls have to follow x and y.
 - `marks` says where each section goes, with a letter and the name of the section, and on which sheet it is.
 - `tags: ["D", "W"]` writes the mark of each door in its gap and that of each window beside it, the ones of `opening_table`. Give both the same letters: `["P", "V"]` in the plan and `doors: "P", windows: "V"` in the table. A window over the cut has its mark too. For a view of your own, `opening_tags(doors: "D", windows: "W")`.
-- `through(a, b)` is one row of dimensions along a line, with the rooms and the walls between them. It is a piece of its own, not of a view: it goes on every plan that sees that height, so give it the `level` of its floor.
+- `through(a, b)` is one row of dimensions along a line, with the rooms and the walls between them. It goes from the first wall that the line meets to the last, so begin and end it outside the building: what is before the first or after the last is not written. It is a piece of its own, not of a view: it goes on every plan that sees that height, so give it the `level` of its floor.
 - `section(a, b)` looks to the left of the line from `a` to `b`, with `a` on the left of the paper, and sees 12 m that way, or `deep`. It takes in all the height that is built, or goes from `foot` to `head`. `heights` writes those levels on its left and what is between them.
 - `elevation(side)` shows the whole building from one side: `"front"` looks along y, `"right"` from the right of that, then `"back"` and `"left"`. It leaves out what is under `ground`. A section and an elevation draw the line of the `ground`, unless the file has the piece `land`: then they cut it.
 - `plan`, `section` and `elevation` take the scale of their sheet, or their own: `section((-500, 1m), (500, 1m), name: "Detail 1", on_sheet: "A-02", by: 10, foot: -900, head: 500)` is a detail. They also take `only: "wall roof"` to draw those kinds alone, which leaves out pieces of notes too unless they are named, and `at: (x, y)` for the place on the sheet.
@@ -83,6 +83,16 @@ Work the places out in millimetres of paper, which is the size of the building d
 - For a table `at` is the upper left corner. It takes 7 mm for its name and 4.75 for each row, with that of the titles.
 - Give a place to every view of the sheet or to none.
 
+Without any `at`, the views of a sheet share it by themselves, in the order they are written, and that is enough for a plan and its section on an A3:
+
+```
+paper(name: "A-07", title: "Plan and section", project: "House", date: "2026-08-11", size: "A3", scale: 75)
+plan((0, 0), (8m, 6m), name: "Plan", on_sheet: "A-07", sizes: "wall", marks: [["B", "Section B"]])
+section((-1m, 3m), (9m, 3m), name: "Section B", on_sheet: "A-07", heights: [0, 2900])
+```
+
+Tables are not in that share, so with one of them give a place to the views too.
+
 `hemaform export` says what does not fit or lies over something else, and by how much. Then open the PDF and look at it.
 
 ## Dimensions, axes and labels
@@ -98,7 +108,7 @@ The program knows none of these either: they are pieces of the library made with
 
 `size` is the height of the letters in millimetres of paper, 2.5 unless you say it and 5 in `axis`, so a dimension reads the same at 1:50 and at 1:10. `off`, `right` and `up` are in the building; multiply by `scale` to give them in paper. `reach` is the longest the side lines of a dimension go, also in paper.
 
-A dimension follows the pieces that have a point where it has one: move or stretch the wall and it says the new length. Dragging its own end only measures something else, and typing its length moves what it measures. In plan each floor shows its own notes, those with its `level`. A file without these pieces can have them by copying them from the one `hemaform new` writes.
+A dimension follows the pieces that have a point where it has one: move or stretch the wall and it says the new length. Dragging its own end only measures something else, and typing its length moves what it measures. Its ends are points, not a `face`: a wall of 200 drawn from `(0, 0)` to `(8m, 0)` has its faces 100 to each side of that line, so the clear width to the one in front, at 6m, is `dimension((2m, 100), (2m, 5900))`. To measure from the walls themselves, wherever they are, use `through`. In plan each floor shows its own notes, those with its `level`. A file without these pieces can have them by copying them from the one `hemaform new` writes.
 
 ## What goes with a view
 
@@ -176,6 +186,7 @@ A solid or a room cannot depend on any of these, except on `levels()` when they 
 - `dimension@b: "2.40" is written over "0.10" of chain@a in Plan on S-01: move it 375 mm up or 653 mm right`. The millimetres are of the building and the directions of the paper. Change `off`, `right`, `up` or the place of the text by that much, or move the other one the opposite way. Two rows of dimensions read well with 7 mm of paper between them, `7 * scale`.
 - `chain@a: "1.00" is written over its own "0.10" in Plan on S-01: part them 253 mm up or 375 mm left`. Both are of the same piece: use smaller letters, a bigger drawing, or a piece that moves the text away when there is no room, as `chain` of `hemaform new` does.
 - `axis@1: the mark "1" is cut by the lower edge of Plan on S-01: make its view 340 mm larger there`. The box of the `view` has to reach that much farther on that side. It is also said of a text, and of a dimension whose number shows and whose line does not. What is all out of the box is left out and is no fault. A dimension of the whole building that crosses a detail prints its line without its number there and gives no warning: name with `of` the pieces that the detail shows.
+- `door@2: it is cut by the left edge of Section A on S-01, and its hole is not: make its view 393 mm larger there`. An open door goes past the edge of the view and leaves a line that ends nowhere. In `section`, begin the line that much farther out.
 - `plan@p: Plan does not fit on S-01 at 1:50: 34 mm past the right edge, with "8.00" of chain@a. It takes 440 x 180 mm with its title, and there are 400 x 261. Try 1:75`. These millimetres are of paper. When there is room for it, move its `at` by what it goes past; when there is not, use a bigger sheet or another scale, or bring the text it names closer.
 - `section@s: Section A lies over Plan on S-01, near (120, 85) of its paper`, from the lower left corner. Views without `at` keep out of each other's way, but not of a view with a place nor of a table: when there are some of those on the sheet, give a place to them all.
 - `paper@p: the views without `at` do not fit together on S-01: in rows they take 282 mm of height with their titles, and there are 261`. Each one would fit by itself.
