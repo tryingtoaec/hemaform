@@ -96,7 +96,6 @@ In a piece that makes its rooms, `room OUTLINE to HIGH as NAME for USE`.
 ## The area of a home, light wells and ways out
 
 ```
-include "homes.hema"
 include "rooms.hema"
 norms = "peru" for "apartments"
 
@@ -105,7 +104,7 @@ light_well@well((0, 6m), (4m, 6m), deep: 3200, high: 9m, sides: 4)
 room@out(rect(0, 12m, 12m, 1200), name: "Way out", use: "shared passage", people: 60)
 ```
 
-`home` and `light_well` are in `pieces/homes.hema`.
+`home` and `light_well` are in `pieces/rooms.hema`.
 
 - `home` takes the roofed area of one home, along the outer faces of its walls and the middle of those it shares with the next one, and `others`, a list with the outlines of its other floors. In a `"house"` it is 25 m² or more, what A.020 asks of one that starts small and will grow. In `"apartments"` it is 40, or 16 with `single: true`, for a home of one person in a building of collective use. Homes of a program of the State follow rules of their own. Leave out eaves, open balconies and pergolas.
 - `light_well` is the patio of a building of `"apartments"`. `a` and `b` are the ends of the wall with the windows and the patio is to its left. `deep` is how far the wall in front is, or the edge of the land. `high` goes from the sill of its lowest window to the top of the parapet of the lower of these two walls. `sides` is how many of its four sides are walls of this building, `homes: 2` is for a building of two, and `kitchens: true` for a patio that only serves kitchens and laundries.
