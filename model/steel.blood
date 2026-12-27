@@ -6,6 +6,12 @@ priv const STEEP_BEAM: f64 = 0.26
 priv const FAINT: f64 = 0.02
 priv const FAINT_AT_TIPS: f64 = 0.25
 priv const TIP: f64 = 100.0
+priv const HOLDS_IT: f64 = 0.25
+priv const LANDS: f64 = 0.02
+priv const EVEN: f64 = 0.7
+priv const PULLED: f64 = 0.005
+priv const PRESSED: f64 = 0.1
+priv const MORE_BY_OTHERS: f64 = 1.1
 
 pub struct Girder {
     pub id: u64,
@@ -16,7 +22,6 @@ pub struct Girder {
     pub bent: Hogged = Hogged {},
     pub hogged: Hogged = Hogged {},
     pub sheared: Sheared = Sheared {},
-    pub short: bool = true,
     pub faults: Vec<str> = [],
 }
 
@@ -31,6 +36,8 @@ pub fn Hogged.use(h: Hogged) -> f64 { if h.moment <= 0.0 { 0.0 } else if h.holds
 pub fn Sheared.use(s: Sheared) -> f64 { if s.force <= 0.0 { 0.0 } else if s.holds <= 0.0 { std.f64.INFINITY } else { s.force / s.holds } }
 
 pub fn Girder.use(g: Girder) -> f64 { std.f64.max(g.bent.use(), std.f64.max(g.hogged.use(), g.sheared.use())) }
+
+priv fn Hogged.worse_than(h: Hogged, known: Hogged) -> bool { let (a, z) = (h.use(), known.use()); if a == z { h.moment > known.moment } else { a > z } }
 
 priv struct Rebar { cells: Vec<Cell>, from: f64, to: f64, wide: f64 }
 
@@ -58,9 +65,10 @@ priv fn Doc.caged(mut d: Doc, b: Bone) -> Caged {
         let (low, high) = (V3 { x: 1.0e12, y: 1.0e12, z: 1.0e12 }, V3 { x: -1.0e12, y: -1.0e12, z: -1.0e12 })
         for c in cells { for p in c.corners { let q = b.axes.seen(p); low = low.lowest(q); high = high.highest(q) } }
         if body.material == NO_MATERIAL || d.code.materials[body.material].weight < HEAVY_AS_STEEL { out.from = std.f64.min(out.from, low.x); out.to = std.f64.max(out.to, high.x); continue }
-        if low.y < b.low.x - 1.0 || low.z < b.low.y - 1.0 || high.y > b.high.x + 1.0 || high.z > b.high.y + 1.0 || high.x < 0.0 || low.x > b.long { continue }
+        if high.x < 0.0 || low.x > b.long { continue }
+        let inside = low.y >= b.low.x - 1.0 && low.z >= b.low.y - 1.0 && high.y <= b.high.x + 1.0 && high.z <= b.high.y + 1.0
         let bar = Rebar { cells: move cells, from: low.x, to: high.x, wide: body.bar }
-        if high.x - low.x > tall { out.bars.push(move bar) } else { out.ties.push(move bar) }
+        if high.x - low.x > tall { out.bars.push(move bar) } else if inside { out.ties.push(move bar) }
     }
     out.ties.sort_by({ (p: Rebar, q: Rebar) -> Ordering => p.from.cmp(q.from) })
     move out
@@ -74,8 +82,10 @@ priv fn Caged.pulled(c: Caged, b: Bone, at: f64, below: bool) -> (f64, f64) {
         if bar.from > at || bar.to < at { continue }
         for ring in cut_across(bar.cells, Frame { at: b.at(at), ..b.axes }) {
             if ring.len() < 3 { continue }
-            let middle: f64 = 0.0
-            for p in ring { middle += p.dot(up) / ring.len().to_f64() }
+            let core = V2 { x: 0.0, y: 0.0 }
+            for p in ring { core = core.along(p, 1.0 / ring.len().to_f64()) }
+            if core.x < b.low.x || core.y < b.low.y || core.x > b.high.x || core.y > b.high.y { continue }
+            let middle = core.dot(up)
             if (middle < half) != below { continue }
             let much = steel_area(ring, bar.wide)
             area += much
@@ -105,39 +115,113 @@ priv fn Caged.tied(c: Caged, b: Bone, at: f64) -> (f64, f64) {
         for ring in cut_across(tie.cells, Frame { at: level, x: UP, y: b.axes.x, z: UP.cross(b.axes.x) }) { if ring.len() >= 3 { cut += steel_area(ring, tie.wide) } }
         legs = std.f64.min(legs, cut)
     }
+    let many = c.ties.len()
+    let spots = [(t.from + t.to) * 0.5 for t in c.ties]
+    if many > 1 && at < spots[0] { return (legs, std.f64.max(spots[1] - spots[0], 2.0 * (spots[0] - at))) }
+    if many > 1 && at >= spots[many - 1] { return (legs, std.f64.max(spots[many - 1] - spots[many - 2], 2.0 * (at - spots[many - 1]))) }
     (legs, after - before)
 }
 
-fn Doc.girder(mut d: Doc, b: Bone, p: Member) -> Option<Girder> {
+fn Bone.narrowest(b: Bone, cells: Vec<Cell>) -> f64 {
+    let up = V2 { x: b.axes.y.z, y: b.axes.z.z }
+    if up.size() < 0.5 { return 0.0 }
+    let (low, high) = (-b.reach(UP.times(-1.0)), b.reach(UP))
+    let rings = cut_across(cells, Frame { at: b.at(b.long * 0.5), ..b.axes })
+    let least: f64 = 1.0e12
+    for k in 0..WEB_LEVELS {
+        let level = low + (high - low) * (0.15 + 0.7 * k.to_f64() / (WEB_LEVELS - 1).to_f64())
+        let wide: f64 = 0.0
+        for ring in rings {
+            let (from, to) = (1.0e12f64, -1.0e12f64)
+            for i in 0..ring.len() {
+                let (p, q) = (ring[i], ring[(i + 1) % ring.len()])
+                let (a, z) = (p.dot(up), q.dot(up))
+                if (a < level) == (z < level) { continue }
+                let side = up.cross(p.along(q.less(p), (level - a) / (z - a)))
+                from = std.f64.min(from, side)
+                to = std.f64.max(to, side)
+            }
+            if to > from { wide += to - from }
+        }
+        if wide > 0.0 { least = std.f64.min(least, wide) }
+    }
+    if least < 1.0e12 { least / up.size() } else { 0.0 }
+}
+
+priv const WEB_LEVELS: u64 = 15
+
+priv struct Station { at: f64, shear: f64, moment: f64 }
+
+priv fn grown_bows(p: Member, dead: f64, live: f64) -> Vec<Station> {
+    let out = [Station { at: bow.at, shear: bow.dead.x * dead + (bow.all.x - bow.dead.x) * live, moment: bow.dead.y * dead + (bow.all.y - bow.dead.y) * live } for bow in p.bows]
+    let same: f64 = 0.0
+    for i in 1..out.len() { same += (out[i].moment - out[i - 1].moment) * (out[i].shear + out[i - 1].shear) }
+    if same < 0.0 { for i in 0..out.len() { out[i].shear = -out[i].shear } }
+    move out
+}
+
+priv fn pushed_up(line: Vec<Station>, long: f64, at: f64) -> f64 {
+    let before: Option<f64> = .None
+    let after: f64 = 0.0
+    for s in line { if (s.at - at).abs() < 0.01 { if before is .None { before = .Some(s.shear) }; after = s.shear } }
+    if at < 0.01 { after } else if at > long - 0.01 { -(before ?? 0.0) } else { after - (before ?? 0.0) }
+}
+
+priv fn spared(line: Vec<Station>, holds: Vec<f64>, lands: Vec<f64>, at: f64, depth: f64) -> bool {
+    for h in holds {
+        if (at - h).abs() > depth - CLOSE_LOOK { continue }
+        for side in [-1.0f64, 1.0] {
+            if (at - h) * side < -0.01 || lands.any({ l => (l - h) * side > 0.0 && (l - h) * side < depth }) { continue }
+            let (near, far) = (1.0e12f64, 1.0e12f64)
+            let (first, then) = (0.0f64, 0.0f64)
+            for s in line {
+                let off = (s.at - h) * side
+                if off > 0.01 && off < near { near = off; first = s.shear.abs() }
+                if off >= depth - 0.5 && off < far { far = off; then = s.shear.abs() }
+            }
+            if first > 0.0 && then >= first * EVEN { return true }
+        }
+    }
+    false
+}
+
+fn Doc.girder(mut d: Doc, b: Bone, p: Member, under: Vec<str>) -> Option<Girder> {
     if b.axes.x.z.abs() > STEEP_BEAM || p.bows.is_empty() { return .None }
     let f = Figures { country: peru() }
     let cage = d.caged(b)
     let high = b.reach(UP) + b.reach(UP.times(-1.0))
-    let g = Girder { id: b.id, nth: b.nth, wide: b.area / high, high, concrete: b.concrete }
+    let g = Girder { id: b.id, nth: b.nth, wide: b.web, high, concrete: b.concrete }
     let (dead, live) = (f.of(.DeadGrows), f.of(.LiveGrows))
-    let grown = [(bow.at, bow.dead.times(dead).plus(bow.all.less(bow.dead).times(live))) for bow in p.bows]
-    let most: f64 = 0.0
-    for (_, now) in grown { most = std.f64.max(most, now.y.abs()) }
+    let line = grown_bows(p, dead, live)
+    let (most, torn, counted) = (0.0f64, 0.0f64, 0.0f64)
+    for s in line { most = std.f64.max(most, s.moment.abs()); torn = std.f64.max(torn, s.shear.abs()) }
+    for bow in p.bows { counted = std.f64.max(counted, std.f64.max(bow.dead.y.abs(), bow.all.y.abs())) }
+    if p.other > counted * MORE_BY_OTHERS + 1000.0 { g.faults.push("${under[p.other_under]} bends it with ${decimals(p.other * 1.0e-6, 1)} kN·m, more than dead + live, and its steel is not judged for that: a weight that people or things bring is \"live\"") }
+    let (pull, press) = (0.0f64, 0.0f64)
+    for bow in p.bows { let along = bow.pulled.x * dead + (bow.pulled.y - bow.pulled.x) * live; pull = std.f64.max(pull, along); press = std.f64.max(press, -along) }
+    if pull > PULLED * b.concrete * b.area { g.faults.push("it is pulled along its line with ${decimals(pull * 0.001, 1)} kN, and that takes steel and shear that are not counted here: judge it by hand") }
+    if press > PRESSED * b.concrete * b.area { g.faults.push("it is pressed along its line with ${decimals(press * 0.001, 1)} kN, over 0.1 f'c of its section, and is judged here only as a beam: judge it by hand as a column") }
     let root = b.concrete.sqrt()
     let block = if f.country.ladder(.Block) is .Some(l) { l.between(b.concrete) } else { 0.0 }
     let full = f.of(.MostSteel) * 0.85 * block * b.concrete / YIELDS * 600.0 / (600.0 + YIELDS)
-    for (at, now) in grown {
+    for s in line {
+        let at = s.at
         if at < cage.from - 1.0 || at > cage.to + 1.0 { continue }
         let tip = at < cage.from + TIP || at > cage.to - TIP
-        if now.y.abs() < most * if tip { FAINT_AT_TIPS } else { FAINT } { continue }
-        let below = now.y > 0.0
+        if s.moment.abs() < most * if tip { FAINT_AT_TIPS } else { FAINT } { continue }
+        let below = s.moment > 0.0
         let (has, depth) = cage.pulled(b, at, below)
         let press = 0.85 * b.concrete * g.wide
         let most_steel = full * g.wide * depth
         let works = std.f64.min(has, most_steel)
         let holds = f.of(.BendsAt) * works * YIELDS * (depth - works * YIELDS / (2.0 * press))
         let d = if has > 0.0 { depth } else { g.high - 60.0 }
-        let under = d * d - 2.0 * now.y.abs() / (f.of(.BendsAt) * press)
+        let under = d * d - 2.0 * s.moment.abs() / (f.of(.BendsAt) * press)
         let needs = if under > 0.0 { press / YIELDS * (d - under.sqrt()) } else { std.f64.INFINITY }
         if needs > full * g.wide * d { needs = std.f64.INFINITY }
-        let found = Hogged { at, moment: now.y.abs(), depth: d, needs, has, holds }
-        if below && found.use() > g.bent.use() { g.bent = found }
-        if !below && found.use() > g.hogged.use() { g.hogged = found }
+        let found = Hogged { at, moment: s.moment.abs(), depth: d, needs, has, holds }
+        if below && found.worse_than(g.bent) { g.bent = found }
+        if !below && found.worse_than(g.hogged) { g.hogged = found }
     }
     for (h, side) in [(g.bent, "at the bottom"), (g.hogged, "at the top")] {
         if h.moment <= 0.0 { continue }
@@ -150,12 +234,20 @@ fn Doc.girder(mut d: Doc, b: Bone, p: Member) -> Option<Girder> {
         if h.has < spare && h.has < least { g.faults.push("$where, it has ${decimals(h.has, 0)} mm² of steel, and ${f.cited(.LeastBent)} asks for ${decimals(least, 0)} or ${f.cited(.SpareBent)} for ${decimals(spare, 0)}") } else if h.has < spare && h.holds < cracks { g.faults.push("$where, it holds ${decimals(h.holds * 1.0e-6, 1)} kN·m, and ${f.cited(.PastCracks)} asks for ${decimals(cracks * 1.0e-6, 1)}, or ${f.cited(.SpareBent)} for ${decimals(spare, 0)} mm² of steel") }
         if h.has > full * g.wide * h.depth { g.faults.push("$where, it has ${decimals(h.has, 0)} mm² of steel, over the ${decimals(full * g.wide * h.depth, 0)} that ${f.cited(.MostSteel)} allows without counting the bars it presses: make it bigger") }
     }
-    let deep = std.f64.max(g.bent.depth, g.hogged.depth)
+    let ups = [(s.at, pushed_up(line, b.long, s.at)) for s in b.stops]
+    let holds = [up.0 for up in ups if up.1 >= torn * HOLDS_IT]
+    let lands = [up.0 for up in ups if up.1 <= -torn * LANDS]
     let far: Option<str> = .None
-    for (at, now) in grown {
-        if !b.stops.all({ s => (s.at - at).abs() >= deep - 0.5 }) { continue }
-        g.short = false
-        let force = now.x.abs()
+    for s in line {
+        let at = s.at
+        if at < cage.from - 1.0 || at > cage.to + 1.0 { continue }
+        let (low, high) = (cage.pulled(b, at, true), cage.pulled(b, at, false))
+        let faint = s.moment.abs() < most * FAINT
+        let deep = g.high - 60.0
+        if low.0 > 0.0 && (faint || s.moment > 0.0) { deep = low.1 }
+        if high.0 > 0.0 && (faint && (low.0 == 0.0 || high.1 < deep) || !faint && s.moment < 0.0) { deep = high.1 }
+        if spared(line, holds, lands, at, deep) { continue }
+        let force = s.shear.abs()
         let bare = root * g.wide * deep
         let plain = f.of(.ShearsAt) * f.of(.ShearHolds) * bare
         let (ties, gap) = cage.tied(b, at)
