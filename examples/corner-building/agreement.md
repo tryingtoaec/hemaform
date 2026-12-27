@@ -20,7 +20,7 @@ From each level down: finish 50 (`fin`), slab 150, beam 250 more. So slab top is
 
 ## Concrete walls for the earthquake
 
-160 thick, from the footing to the roof slab, in place of the brick, on every floor: SW1 x 0..160, y 5500..8400; SW2 y 15 840..16 000, x 300..2760. Structure draws them (`s_wall_1_*`, `s_wall_2_*`) and their footings. The faces of the rooms do not move: architecture counts a skim of plaster of 2 and does not draw it. Their footings are x 0..3600 by y 4200..9200 (top -700, and -850 from y 7900 back) and x 0..4400 by y 11 875..16 000 (top -700): no drain or box in there, but the kitchen drain at (1540, 8750), over -845. Nothing is sunk in them; a hole only as named to structure in notes/structure.md.
+160 thick, from the footing to the roof slab, in place of the brick, on every floor: SW1 x 0..160, y 5500..8400; SW2 y 15 840..16 000, x 300..2760. Structure draws them (`s_wall_1_*`, `s_wall_2_*`) and their footings. The faces of the rooms do not move: architecture counts a skim of plaster of 2 and does not draw it. Their footings are x 0..3600 by y 4200..9200 (top -700, and -850 from y 7900 back) and x 0..4400 by y 11 875..16 000 (top -700): no drain or box in there, but the kitchen drain at (1540, 8750), over -845. Nothing is sunk in them; a hole only where structure draws it.
 
 ## Stair (0..2920 by 0..5430)
 
@@ -117,7 +117,7 @@ Names start with who writes them: `s_`, `a_`, `p_` (services), `d_` (sheets), si
 
 ## Settled in the second round
 
-Decided by FIX.md: concrete walls, deeper straps, rain to the street, the real falls of the roof, shop panel on a dry wall, a water meter for the shop and for each flat, overflow and washout of the tanks, codes for all the steel. The canopy hangs from 14 steel brackets whose plates are cast in the edge beams of `first` (`a_arms` in architecture.hema has their places).
+After the first review: concrete walls, deeper straps, rain to the street, the real falls of the roof, shop panel on a dry wall, a water meter for the shop and for each flat, overflow and washout of the tanks, codes for all the steel. The canopy hangs from 14 steel brackets whose plates are cast in the edge beams of `first` (`a_arms` in architecture.hema has their places).
 
 ## Settled
 

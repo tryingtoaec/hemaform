@@ -10,9 +10,9 @@ A project enters the gallery when `hemaform check` gives no warning and an archi
 
 A shop and two flats on a corner lot of 10 x 16 m with two neighbours. Each agent wrote one file, for the structure, the walls and rooms, the pipes and wires, or the sheets, and never touched the file of another. They wrote the first design one after another, and then corrected it twice with the four working at once, 6 to 14 minutes each time. Together it is 1,535 pieces, with no clash and no warning.
 
-| A living room | Cut from the street to the back |
+| From the back, with the roof and the patio | Cut from the neighbour to the side street |
 |---|---|
-| ![Living and dining room of a flat](corner-building/living.jpg) | ![Section with the shop, the two flats and the footings](corner-building/section.jpg) |
+| ![The flat roof, the patio and the water tanks, seen from the back](corner-building/back.jpg) | ![Section with the shop, the two flats and the footings](corner-building/section.jpg) |
 
 - What it takes: 25,709 bricks and 22,272 kg of steel in bars, and the rest by name with `hemaform check`.
 - To read here: [its 18 sheets in PDF](corner-building/corner-building.pdf), [what the client asked](corner-building/ask.md), [how the four worked, what clashed and what is not worked out](corner-building/notes.md), [their agreement](corner-building/agreement.md), and the files of [structure](corner-building/frame.hema), [architecture](corner-building/architecture.hema), [services](corner-building/services.hema) and [sheets](corner-building/sheets.hema).
@@ -46,7 +46,7 @@ dist/hemaform export examples/house/house.hema house.html
 
 ## Four projects from a paragraph
 
-Each one began with what a client would write, its `ask.md`, and an agent that had only the guide and `hemaform`. Its `notes.md` says what it chose, what it assumed and what an engineer still has to work out: soil, wind and earthquake are assumed in the four, and in the chapel and the hall the strength of bolts, and in the hall that of welds and plates too, was not calculated.
+Each one began with what a client would write, its `ask.md`, and an agent that had only the guide and `hemaform`. Its `notes.md` says what it chose, what it assumed and what an engineer still has to work out: the soil and the loads of wind and earthquake are assumed, and in the chapel and the hall the strength of bolts, and in the hall that of welds and plates too, was not calculated.
 
 | [Weekend module on piles](pile-module/project.hema) | [Narrow house between neighbours](narrow-house/project.hema) |
 |---|---|
