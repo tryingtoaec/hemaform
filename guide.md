@@ -275,6 +275,8 @@ piece stud_wall(a: point, b: point, high = 2440, every = 610) {
 
 A size is length, width and thickness along the part itself, whichever way it lies; a fourth number is the wall of a tube, and a bent `rod` is as long as its line. Sizes a millimetre apart are one line. `cut to shape` means it is not a straight length: a slanted end, a notch, a hole. A solid with a colour and no material is not listed.
 
+`hemaform export FILE OUT.csv` writes the same list for a spreadsheet, with one row for each size of part: part, material, count, length, width, thickness and wall in millimetres, round or not, how many are cut to shape, metres, amount and its unit. What `use` counts goes in rows called `not drawn`, so the amounts of a material add up to what `hemaform check` says. It is separated by commas, with a point for decimals.
+
 `detailed` is true when someone looks inside a piece and when quantities are counted. A piece draws one block while it is false and everything it is made of when it is true. While a piece is open, pointing at a part lights it up and says its name and size.
 
 ## What carries
