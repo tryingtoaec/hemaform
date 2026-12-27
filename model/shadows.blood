@@ -1,0 +1,112 @@
+namespace model
+
+priv const SHADOW: u32 = 0xD3D7DCFF
+priv const SWATH_WIDE: f64 = 0.25
+priv const FAINTEST: f64 = 0.1
+priv const SAME_RUN: f64 = 0.2
+priv const TURNED_AWAY: f64 = 0.02
+priv const TOWARD_LIGHT: V3 = V3 { x: -1.0, y: 1.0, z: 1.0 }
+
+@derive(Copy)
+priv struct Swath { column: i64, from: f64, to: f64 }
+
+priv struct Shining { frame: Frame, blocks: Vec<Block>, rooms: Rooms, swaths: Vec<Swath> }
+
+fn Draft.casts(t: Draft) -> bool { t.view.shaded == "shadows" && !t.blocks.is_empty() }
+
+fn Draft.start_shadows(mut t: Draft) {
+    if !t.casts() { return }
+    let z = TOWARD_LIGHT.unit()
+    let x = V3 { x: 0.0, y: 1.0, z: 0.0 }.cross(z).unit()
+    let highest = z.dot(V3 { x: 0.0, y: t.view.tall, z: 0.0 }) + t.view.wide + t.view.tall
+    for b in t.blocks { for p in b.cell.corners { highest = std.f64.max(highest, z.dot(p)) } }
+    let frame = Frame { at: z.times(highest + 1.0), x, y: z.cross(x), z }
+    let blocks: Vec<Block> = []
+    for b in t.blocks { for c in move carried([b.cell.clone()], frame, Frame.world()) { blocks.push(block(move c, b.body, NO_LAYER, false)) } }
+    let rooms = rooms_of(blocks)
+    t.shining = .Some(Shining { frame, blocks: move blocks, rooms: move rooms, swaths: [] })
+}
+
+fn Draft.shadow_block(mut t: Draft, i: u64) -> u64 {
+    let l = std.mem.take(mut t.shining) ?? return 1
+    let c = t.blocks[i].cell
+    let pitch = SWATH_WIDE * t.scale
+    let toward = TOWARD_LIGHT.unit()
+    let first = (std.f64.max(c.low.x, 0.0) / pitch - 0.5).ceil().to_i64()
+    let last = (std.f64.min(c.high.x, t.view.wide) / pitch - 0.5).floor().to_i64()
+    let much: u64 = 1
+    let seen: Vec<(f64, f64)> = []
+    for f in c.faces {
+        if f.plane.normal.z < TURNED_AWAY { continue }
+        let away = f.plane.normal.dot(toward) < TURNED_AWAY
+        for column in first..=last {
+            let .Some((a, b)) = c.crossed_at(f, (column.to_f64() + 0.5) * pitch) else { continue }
+            much += 1
+            uncovered(t.blocks, t.rooms, [], t.frame, a, b, mut t.scan)
+            if t.scan.free.is_empty() { continue }
+            seen.clear()
+            for part in t.scan.free { seen.push(part) }
+            let span = b.along(a, -1.0)
+            if !away {
+                much += 1
+                uncovered(l.blocks, l.rooms, [], [], l.frame.seen(a), l.frame.seen(b), mut t.scan)
+                for (from, to) in t.scan.free { take_out(mut seen, from, to, 0.0) }
+            }
+            for (from, to) in seen { if (to - from) * span.y > FAINTEST * t.scale { l.swaths.push(Swath { column, from: a.y + span.y * from, to: a.y + span.y * to }) } }
+        }
+    }
+    t.shining = .Some(move l)
+    much
+}
+
+fn Draft.lay_shadows(mut t: Draft, mut layers: Vec<Layer>) {
+    let l = std.mem.take(mut t.shining) ?? return
+    let rings = bands(move l.swaths, SWATH_WIDE * t.scale)
+    if !rings.is_empty() { t.ink.fills.push(Fill { rings: move rings, layer: layer_named(mut layers, "shadows", 0.0, SHADOW) }) }
+}
+
+priv fn Cell.crossed_at(c: Cell, f: Face, x: f64) -> Option<(V3, V3)> {
+    let low: Option<V3> = .None
+    let high: Option<V3> = .None
+    for i in 0..f.sides() {
+        let p = c.corner(f, i)
+        let q = c.corner(f, (i + 1) % f.sides())
+        if (p.x < x) == (q.x < x) { continue }
+        let at = p.along(q.along(p, -1.0), (x - p.x) / (q.x - p.x))
+        if low is .None || low is .Some(known) && at.y < known.y { low = .Some(at) }
+        if high is .None || high is .Some(known) && at.y > known.y { high = .Some(at) }
+    }
+    if low is .Some(a) && high is .Some(b) && b.y - a.y > SLIVER { .Some((a, b)) } else { .None }
+}
+
+priv fn bands(move swaths: Vec<Swath>, pitch: f64) -> Vec<Vec<V2>> {
+    swaths.sort_by({ (a: Swath, b: Swath) -> Ordering => if a.column != b.column { a.column.cmp(b.column) } else if a.from < b.from { Ordering.Less } else if a.from > b.from { Ordering.Greater } else { Ordering.Equal } })
+    let joined: Vec<Swath> = []
+    for s in swaths {
+        let end = joined.len()
+        if end > 0 && joined[end - 1].column == s.column && s.from <= joined[end - 1].to + SLIVER { joined[end - 1].to = std.f64.max(joined[end - 1].to, s.to) } else { joined.push(s) }
+    }
+    let out: Vec<Vec<V2>> = []
+    let open: Vec<(Swath, i64)> = []
+    let next: Vec<(Swath, i64)> = []
+    let i: u64 = 0
+    while i < joined.len() || !open.is_empty() {
+        let column = if open.is_empty() { joined[i].column } else { open[0].1 + 1 }
+        next.clear()
+        while i < joined.len() && joined[i].column == column {
+            let s = joined[i]
+            let run = s
+            for (o, _) in open { if (o.from - s.from).abs() < pitch * SAME_RUN && (o.to - s.to).abs() < pitch * SAME_RUN { run = o } }
+            next.push((run, column))
+            i += 1
+        }
+        for (o, last) in open {
+            if next.any({ n => n.0.column == o.column && n.0.from == o.from && n.0.to == o.to }) { continue }
+            let (left, right) = (o.column.to_f64() * pitch, (last + 1).to_f64() * pitch)
+            out.push([V2 { x: left, y: o.from }, V2 { x: right, y: o.from }, V2 { x: right, y: o.to }, V2 { x: left, y: o.to }])
+        }
+        open.clear()
+        for n in next { open.push(n) }
+    }
+    move out
+}
