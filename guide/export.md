@@ -26,9 +26,10 @@ The letters of a sheet on the screen are the outlines of Liberation Sans, under 
 - Each piece is one element, called like `wall@north`, with its colours, its materials and, under *Hemaform amounts*, what it takes to build. It carries `Existing` when it was written with `existing: true`.
 - The program knows no walls, so the last word of the name of a piece says its class: `wall` and `partition`, `slab` and `floor`, `roof`, `beam`, `girder`, `joist`, `rafter`, `purlin` and `lintel`, `column` and `post`, `door`, `window`, `stair` and `stairs`, `railing`, `pile`, `footing` and `foundation`, `pipe`, `drain`, `vent`, `valve`, `tank` and `floor_drain`. A `stud_wall` is a wall. Any other is an `IfcBuildingElementProxy`, which programs show just the same.
 - There is a storey for each level, with its name, as [Levels and rooms](levels.md) says. A named one keeps its identity when its height changes. The ground goes in the site as a terrain. `place` gives the latitude, the longitude and the north.
+- Each room is an `IfcSpace` in the storey its floor is at, with its name, its outline up to its ceiling, `GrossFloorArea`, `GrossPerimeter` and `Height`, and its finishes under *Hemaform*. One with no ceiling, like a patio, is only its outline, and external.
 - An element keeps its identity from one export to the next while the name of the file and of the piece stay the same, so another program can tell what changed.
 
-Rooms, notes, sheets, loads, clouds and drawings to draw over do not go, and neither does a piece that draws nothing, even if it counts something with `use`. The shapes are finished surfaces: other programs measure and place them, but do not stretch them as their own walls. A wall of loose bricks takes about 0.3 MB, so a large building drawn brick by brick makes a file of more than 100 MB.
+Notes, sheets, loads, clouds and drawings to draw over do not go, and neither does a piece that draws nothing, even if it counts something with `use`. The shapes are finished surfaces: other programs measure and place them, but do not stretch them as their own walls. A wall of loose bricks takes about 0.3 MB, so a large building drawn brick by brick makes a file of more than 100 MB.
 
 ## From other programs
 
@@ -36,7 +37,8 @@ Rooms, notes, sheets, loads, clouds and drawings to draw over do not go, and nei
 
 Each element is one line of text, to read, move or change like any other:
 
-- `wall(edge: [...], high: 2800, base: 0, finish: brick, name: "W-01", level: 3000)` is what stands straight up from an outline: most walls, slabs and columns. Give it another height or another edge and it follows. An opening keeps the depth of the wall it came with, so a thicker wall needs a deeper one.
+- `wall(edge: [...], high: 2800, base: 0, finish: brick, name: "W-01", level: upper)` is what stands straight up from an outline: most walls, slabs and columns. Give it another height or another edge and it follows. An opening keeps the depth of the wall it came with, so a thicker wall needs a deeper one.
+- `level upper = 2900 as "First floor"` is a storey, with a word made from its name. What stands in it says `level: upper`, so it goes up and down with that line. Two storeys at the same height come as one.
 - `tilted_beam(corners: [...], thick: 3000, ...)` is an outline pushed in any other direction, thick being how far.
 - `shaped_window(at: ..., parts: [...])` is everything else, as the solids it is made of, one `hull` each. It moves with `at`, but to change its shape write a piece of your own and take this one away.
 - `opening_in_wall(...)` cuts what a door or a window opens in its wall. Move it together with the door.
