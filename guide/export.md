@@ -41,6 +41,6 @@ Each element is one line of text, to read, move or change like any other:
 - `shaped_window(at: ..., parts: [...])` is everything else, as the solids it is made of, one `hull` each. It moves with `at`, but to change its shape write a piece of your own and take this one away.
 - `opening_in_wall(...)` cuts what a door or a window opens in its wall. Move it together with the door.
 
-What was called `wall@north` when Hemaform wrote the IFC keeps `@north`, and is a `wall` or a `shaped_wall` as above. A building drawn thousands of kilometres from its zero is brought near, and `import` says how far it was: its survey needs the same shift.
+What was called `wall@north` when Hemaform wrote the IFC comes back as `shaped_wall@north`, since Hemaform writes the faces of what is built: the name is kept and the sizes are not. A building drawn thousands of kilometres from its zero is brought near, and `import` says how far it was: its survey needs the same shift.
 
 It brings what is built, not how: a wall of layers comes whole, in the material of its thickest layer. A window of several materials takes each from the colour or the style of its parts, and stays in a plain colour when the file does not say which is which: `import` counts those. Materials are measured in m³ until you say `by weight` or `by piece`. The slope of the flanges of a rolled section is left out. Rooms, grids, notes, terrain, reinforcement given only as data, and surfaces that do not close a solid stay out. Compare a volume or two with the program it came from before relying on it.
