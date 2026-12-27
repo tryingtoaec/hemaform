@@ -8,17 +8,18 @@ What comes from a `check` or from a norm also says which size of the piece ends 
 
 A line like `add`, `page` or `note` outside a piece draws nothing, and gives a warning too: it goes inside a `piece`, and that piece is placed by its name.
 
-- `hemaform check FILE wall@north` prints one piece: its size, the lowest corner of the box it fills, what its notes say, what is wrong with it and what it takes to build. `hemaform check FILE wall` prints the same for every wall. The name alone is enough: `north` or `@north`.
-- `hemaform set FILE wall@north high=2.6m thick=150` changes a piece by its name and leaves the rest of the text as it is. It does not change a `level` line: that one is written by hand. It writes in the file where the piece is, also when `FILE` only includes it. Then it says where the piece is now, what each size was and is, and which warnings are new, which are `still` there with other figures and which were `mended`.
+- `hemaform check FILE wall@north` prints one piece: its size, the lowest corner of the box it fills, what its notes say, what is wrong with it and what it takes to build. `hemaform check FILE wall` prints the same for every wall, and several names print one after another. The name alone is enough: `north` or `@north`.
+- `hemaform set FILE wall@north high=2.6m thick=150` changes a piece by its name and leaves the rest of the text as it is. It does not change a `level` line: that one is written by hand. It writes in the file where the piece is, also when `FILE` only includes it. Then it says where the piece is now, what each size was and is, and which warnings are new, which are `still` there with other figures and which were `mended`. What stood beside the piece stays where it was, so it also says which pieces it no longer touches, like the end of a wall after moving another, and whether there are other clashes. When the size was written with a `let`, it says which one it no longer follows.
   - Several names, or a kind, change together: `hemaform set FILE wall@north wall@south high=2.6m`, `hemaform set FILE window sill=1m`. A word that is a kind and a name too is the kind: `@wall` is the piece.
+  - `hemaform set FILE west=3400`, with no piece, changes `let west = 3500` where it is written, outside the pieces, and everything that is measured from it follows. It answers like `compare`, piece by piece. That is the way to move a wall that others end at.
   - A value is written as in the file, between quotes when it has brackets: `'a=(4m, 0)'`, `'on=face(@north, 0, 2300, 0)'`. A size that is a text gets its quotes alone, `into=entrance`. `level` and `existing` are given in the same way.
   - A piece without a name gets one in the file, the one `check` calls it by. What is placed inside a `for`, an `if` or a `let` is changed by hand, and it says on which line.
   - When a value does not fit, nothing is written. It ends with 0 when the change is written, even if it brings warnings.
 - `hemaform clashes FILE` prints which pieces are in the same place. `check` only says how many clashes there are.
 - `hemaform rooms FILE` prints the levels and the rooms of each, with area and height: [Levels and rooms](levels.md).
-- `hemaform parts FILE` prints the cut list and what to buy.
+- `hemaform parts FILE` prints the cut list, what to buy and, at the end, all that the building takes, counting what is not drawn, like the mortar of a wall.
 - `hemaform sheets FILE` writes a set of sheets in a file that has none: [Sheets](sheets.md).
-- `hemaform flows FILE` follows the pipes, as `hemaform help pipes` says, and ends with 1 when something is wrong in them.
+- `hemaform flows FILE` follows the pipes and the circuits, as `hemaform help pipes` and `hemaform help wiring` say, and ends with 1 when something is wrong in them.
 - `--json` at the end of any `check` writes the answer for a program: `count` of pieces, `warnings`, `takes`, how many `clashes` and what the `norms` say, when the file asks for one, for the whole building, `pieces` when a name is asked for, and `mistake` with its `line` and `text` when the file cannot be read as a building. Sizes are in millimetres.
 
 It ends with 0 when nothing is wrong in what it prints, 1 when something is, and 2 when there is no such file or piece. Volumes and weights under ten have three decimals, to compare with a calculation by hand. `hemaform serve FILE` opens it in the browser and follows it: what an agent writes in the file appears in the drawing, and what a person draws is written to the file.
