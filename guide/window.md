@@ -66,6 +66,7 @@ Copy this floor up repeats a floor on top of itself. On a land, Floor from the g
 What a tool can do besides one piece at a time is over the drawing, after its types, and stays as it was left until it is clicked again.
 
 - **Rectangle** is for walls, beams, footings and railings, which come four at a time, and for whatever is drawn by its corners, like a slab, a roof or a room. Click a corner and then the opposite one, or type the size and press Enter: `10000x8000`, `60x40` and `10,5x8` are across and then up the plan, to the side where the pointer is. A number under 200, or with a point, is in metres. One alone, like `10000`, is only how wide it is, and `x8000` only how deep. The four walls are one step for undo.
+- **Fill the wall** is for doors, windows and whatever stands on the foot of a wall. A click puts as many as fit, each as far from the next as from the ends, with half its width or more between them. It keeps clear of the corners, the walls that meet that one, its doors and windows, and its columns, and fills each stretch between them. With the pointer on the wall, type how many you want in each stretch, like `3`, and click or press Enter; they can then be closer. They are one step for undo.
 
 ### Sizes and materials
 
@@ -73,6 +74,7 @@ The panel at the right says what is picked, or what the tool in hand is about to
 
 - **Click a number and type another.** The piece changes while you type, and beside it is what was understood, like "= 15 cm". Tab goes to the next size and Enter ends. One without a unit takes the one that was shown: `3` over "2.70 m" is three metres, and `15` over "13 cm" is fifteen centimetres. Where that would be far from what it was, it is read in millimetres, centimetres or metres, whichever stays nearer: `150` over "13 cm" is 15 cm, `2850` over "2.70 m" is 2.85 m, and `1.2` over "90 cm" is 1.20 m. With its unit, as in `150 mm` or `1.5 m`, there is nothing to guess.
 - The first sizes are in sight and "more sizes" opens the rest. A click on Yes makes it No, and the materials and the floor open a list, which the wheel rolls.
+- **Locked** (Ctrl+L) is for a piece you decided. The commands and the tools that an agent uses refuse to change it and say why, and so does the window, until Ctrl+L or No unlocks it. It is `locked: true` on the line of the piece, it goes for all that is picked at once, and a copy comes without it. Undo works as always. A piece of an included file is locked in that file, and locking one that a `for` places takes that `for` apart, as any change to it does.
 - **On it** are the doors, windows and whatever else stands on the piece: click one to pick it.
 - **Materials** (Q) is what the pieces picked take, or the whole project when nothing is. Copy leaves it ready to paste in a spreadsheet, and Parts opens the list of cuts, of that piece or of the whole project.
 - Under them are the sheets where the piece is drawn. With nothing picked, the panel says how large the project is.
@@ -135,7 +137,13 @@ These two are icons of the strip, under Measure, and work on walls, beams and wh
 - **Trim or extend** (J): click the piece to reach, and then each wall or beam that has to get there, on the part that stays. The other end gets longer or shorter up to it, always along its own line. A wall or a beam is reached at its axis, so the corner closes as a drawn one does; the line of its axis counts beyond its ends too. A slab or a roof is reached at its edge, and a column at its centre.
 - **Split** (Z): click where to cut. It holds on to the middle and to where other walls meet it. A number and Enter cut that far from the nearest end. The first part keeps the name, and what stands on the wall goes on standing on the part that is under it.
 
-Doors, windows and the rest stay where they were. When one would be cut in two or left without its wall nothing changes, and the line below names it. What the wall was joined to, like a slab or another wall, stays too.
+Doors, windows and the rest stay where they were. When one would be cut in two or left without its wall nothing changes, and the line below names it. What the wall was joined to, like a slab or another wall, stays too, and so do rooms and notes: only a dimension from one end of the wall to the other goes with it. A piece that would not come out as the same one cut there, like a stair, a ramp or a worktop with its sink beyond the cut, is left as it is, and the line below says so.
+
+### Sheets
+
+With a sheet in sight, over the drawing are New sheet, Copy it, Delete it and Number them all. A new sheet goes after the last one, with the next number, and takes the paper, the scale and the strip of titles of the one in sight, without its title. A copy takes its drawings and its tables too. What is deleted takes its drawings with it, and the marks that other sheets had of its sections. Number them all counts each series from 1 in the order of the file: `A-01`, `A-02`, then `S-01`. The last two digits are the number, so `A-101` and `A-201` are two series, and a name without a number stays.
+
+A click where the paper is bare picks the sheet, and its name, title, project, date, size and scale are at the right. When its name changes, its drawings follow it, and two sheets cannot have the same one. Delete takes it away, and Esc lets it go. A sheet of an included file is changed in that file, but a new one can be made like it in the file that is open. A sheet whose piece also builds something, or makes other sheets, is taken away in the code, and a name written inside a piece is changed there.
 
 Measure (H) says how far apart two points are, and how much of that is across and how much is up. On the plan it holds on to what is drawn; in the 3D, a front or a section, to the corners and edges of the piece under the pointer. It writes nothing in the file: a dimension does.
 
@@ -205,6 +213,8 @@ The arrows go from one line to the next, and Esc lets go of it. For a picture, `
 ## Approving what someone else did
 
 While a project is open, Studio follows its file, and what an agent or another program writes there shows at once. It is also kept apart until you say yes: "5 to approve" appears in the bar, and that or `=` opens the list. What you draw yourself in the window is yours and does not wait.
+
+An agent can still write in the file by itself. When what it changed had a lock, the bar says so, like "5 to approve, 1 locked", also the next time you open the project; the list names those pieces before anything else, and each one has "locked" on its line. The first time that a project is opened on a computer there is nothing to compare it with, so that starts then.
 
 With the list open the building turns to a pale veil and only the difference has colour:
 
