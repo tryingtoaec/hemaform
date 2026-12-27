@@ -26,6 +26,23 @@ The drawings are at 1:50, or as near as the largest paper allows, and the paper 
 
 It does not know which details your building needs besides those: add them with `detail`, and more sheets, after it, and the names of the rooms with `room` or `label`. The set in the file does not follow the building by itself. A dimension, a list of materials or a mark does, but a new floor needs its line, and a height typed as a number its change. To make the set again, delete from the line `paper(name: "A-01"` to the end, and run `hemaform sheets` once more. It does nothing to a file that already has a sheet, so to draw your own set do not run it.
 
+## The data of the project and its revisions
+
+These lines, outside the pieces, go on every sheet that has a strip of titles, so nothing has to be repeated in each `paper`:
+
+```
+title "Project" as "Rojas house"
+title "Client" as "The Rojas family"
+title "Drawn by" as "G. A."
+revision "A" on "2026-08-11" as "For the client"
+revision "B" on "2026-08-20" as "The kitchen grows to the garden" of "A-01, A-03"
+```
+
+- `title LABEL as TEXT` adds a box to the strip, or takes the place of the one with that label, whatever the `paper` says. The label is any but `Title`, `Sheet` and `Scale`, which are of each sheet. Six or seven boxes read well on an A3.
+- `revision MARK on DATE as TEXT of SHEETS` is one delivery of the drawings. Each sheet shows the mark and the date of its last one, the line written last. Without `of` it is of all the sheets, and with it only of those named, with commas between them. `check` warns when one is not there.
+- `revision_table(on_sheet: "A-01", at: (20, 280))` lists them all, with what changes in each and in which sheets, and the set that `hemaform sheets` makes brings it when there are revisions. Inside a piece, `revisions()` is that list: `[mark, date, text, sheets]` for each one.
+- Only the lines of the file itself count, not those of a file it includes.
+
 ## Sheets in Spanish
 
 `language = "spanish"`, a line outside the pieces, writes the sheets in Spanish: the names of the drawings and their sheets, the strip of titles, the marks, the tables, and the names of materials, kinds and parts wherever they are written. Without it, or with `language = "english"`, they are in English. Only the line of the file itself counts, not that of a file it includes. [The window](window.md) is shown in that language too.
