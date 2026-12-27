@@ -20,7 +20,7 @@ Draw what exists, in Show, writes what is drawn with `existing: true`, with the 
 
 Around the drawing:
 
-- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting, measuring (H) and push and pull (Shift+U), and then trimming (J) and splitting (Z); after them what is drawn: room (M), wall (W), door (D), window (I), opening (Shift+O), slab (S), roof (R), stair (T), ramp (Shift+R), railing (G), column (L), beam (B), footing (U), axis (Shift+A), dimension (E) and text (A). It changes with the place:
+- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting, measuring (H) and push and pull (Shift+U), and then trimming (J), splitting (Z) and stretching a side (Shift+M); after them what is drawn: room (M), wall (W), door (D), window (I), opening (Shift+O), slab (S), roof (R), stair (T), ramp (Shift+R), railing (G), column (L), beam (B), footing (U), axis (Shift+A), dimension (E) and text (A). It changes with the place:
 
 | Place | Tools |
 |---|---|
@@ -198,12 +198,20 @@ Each of these is one step for undo. A piece that cannot be drawn exactly the way
 
 ### Cutting, lengthening and splitting
 
-These two are icons of the strip, under Measure, and work on walls, beams and whatever else goes from one point to another, in the plan and in 3D. Before each click the drawing shows how it comes out. They go on until Esc, and each click is one step for undo.
+Trim and Split are icons of the strip, under Measure, and work on walls, beams and whatever else goes from one point to another, in the plan and in 3D. Before each click the drawing shows how it comes out. They go on until Esc, and each click is one step for undo.
 
 - **Trim or extend** (J): click the piece to reach, and then each wall or beam that has to get there, on the part that stays. The other end gets longer or shorter up to it, always along its own line. A wall or a beam is reached at its axis, so the corner closes as a drawn one does; the line of its axis counts beyond its ends too. A slab or a roof is reached at its edge, and a column at its centre.
 - **Split** (Z): click where to cut. It holds on to the middle and to where other walls meet it. A number and Enter cut that far from the nearest end. The first part keeps the name, and what stands on the wall goes on standing on the part that is under it.
 
 Doors, windows and the rest stay where they were, except what is on the very end that moves. When one would be cut in two or left without its wall nothing changes, and the line below names it. What the wall was joined to, like a slab or another wall, stays too, and so do rooms and notes: only a dimension from one end of the wall to the other goes with it. What the piece counts from its start, like the `columns` of `confined_wall` or the `sink` of `worktop`, is counted again from the new one, so it stays too. A list with none left, `columns: []`, is as if it were not written: the wall places its own. A piece that would not come out as the same one cut there, like a stair, a ramp or a worktop with its sink in two, is left as it is, and the line below says so.
+
+### Stretching a side of the building
+
+**Stretch a side** (Shift+M) is under Split, and makes a whole building wider or narrower at once, on a plan. Box the side that has to move, with a click on each corner or a drag, reaching well past the building. Then click a point to hold by, like a corner of that side, and click where it goes, or point that way, type how far and press Enter. The drawing shows how it comes out before that last click, Esc leaves all as it was, and it is one step for undo. It goes only across or only up the plan, whichever is more.
+
+What is in the box moves, and what crosses its edge gets longer or shorter: walls, beams, slabs, roofs, rooms, pipes, dimensions, the gaps of an `axis_grid`, and what the drawings of the sheets take in. Doors, windows, columns, furniture and stairs keep their size, and move when their middle is in the box. A box that ends inside a wall takes the whole wall when its middle is in. It goes through all the floors; This floor, over the drawing, does only the one in sight. The land and tables stay.
+
+What a piece counts from its start is counted again, as in cutting. A piece that says where it is with a number and not with a point, like `x: 500`, stays or keeps its size, and what an included file has stays too: the line below says how many, so look at them. Nothing changes, and the line says why, when the box takes only part of the length of a wall that has to move, when a piece would be shorter than 5 cm, or when a door would not fit in its wall. Loads and slopes are other ones in a wider building, so look at the check again.
 
 ### Sheets
 
