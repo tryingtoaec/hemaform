@@ -1,7 +1,7 @@
 namespace model
 
 @derive(Copy, Eq)
-pub enum Hold { Free, Line, Body, Middle, End }
+pub enum Hold { Free, Line, Body, Axis, Middle, End, Crossing }
 
 @derive(Copy)
 pub struct Aim { pub at: V2, pub hold: Hold, pub guide: Option<V2> = .None, pub traced: Option<f64> = .None }
@@ -20,16 +20,21 @@ pub fn Doc.aim(d: Doc, cursor: V2, seek: Seek) -> Aim { d.aim_among(cursor, seek
 
 pub fn Doc.aim_among(d: Doc, cursor: V2, seek: Seek, wanted: |u64| -> bool) -> Aim {
     let near = [id for id in d.around(cursor, seek.reach + 1000.0) if wanted(id)]
-    let best = seek.reach
+    let axes = d.axes_near(near, cursor, seek.reach)
+    let crossing = nearest_crossing(axes, cursor, seek)
+    let best = if crossing is .Some(at) { at.less(cursor).size() + 0.5 } else { seek.reach }
     let found: Option<V2> = .None
     for id in near {
+        if crossing is .Some(_) && d.is_note(id) { continue }
         for p in d.handles(id) {
+            if crossing is .Some(at) && at.near(p) && d.span(id) is .None { continue }
             let gap = p.less(cursor).size()
             if gap < best && !(seek.from is .Some(from) && from.near(p)) { best = gap; found = .Some(p) }
         }
     }
     if found is .Some(at) { return Aim { at, hold: .End } }
-    if seek.from is .Some(from) { if lined(d, near, cursor, from, seek) is .Some(aim) { return aim } }
+    if crossing is .Some(at) { return Aim { at, hold: .Crossing } }
+    if seek.from is .Some(from) { if lined(d, near, axes, cursor, from, seek) is .Some(aim) { return aim } }
     best = seek.reach * 0.7
     for id in near {
         let .Some(s) = d.seen_span(id) else { continue }
@@ -37,6 +42,7 @@ pub fn Doc.aim_among(d: Doc, cursor: V2, seek: Seek, wanted: |u64| -> bool) -> A
         if p.less(cursor).size() < best { best = p.less(cursor).size(); found = .Some(p.round()) }
     }
     if found is .Some(at) { return Aim { at, hold: .Middle } }
+    if nearest_axis(axes, cursor) is .Some(i) { return Aim { at: axes[i].spot(cursor, seek.step), hold: .Axis } }
     best = seek.reach
     for id in near {
         let .Some(s) = d.seen_span(id) else { continue }
@@ -50,11 +56,12 @@ pub fn Doc.aim_among(d: Doc, cursor: V2, seek: Seek, wanted: |u64| -> bool) -> A
     Aim { at: V2 { x: stepped(cursor.x, seek.step), y: stepped(cursor.y, seek.step) }, hold: .Free }
 }
 
-priv fn lined(d: Doc, near: Vec<u64>, cursor: V2, from: V2, seek: Seek) -> Option<Aim> {
+priv fn lined(d: Doc, near: Vec<u64>, axes: Vec<Axis>, cursor: V2, from: V2, seek: Seek) -> Option<Aim> {
     let span = cursor.less(from)
     if span.size() < 1.0 { return .None }
     let turn = (span.y.atan2(span.x) / 0.7853981633974483).round() * 0.7853981633974483
     let dir = V2 { x: turn.cos(), y: turn.sin() }
+    if axes.find({ x => x.gap(from) < 1.0 }) is .Some(x) { dir = if span.dot(x.dir()) < 0.0 { x.dir().times(-1.0) } else { x.dir() } }
     if span.cross(dir).abs() > seek.reach { return .None }
     let along = span.dot(dir)
     let best = seek.reach
@@ -66,6 +73,12 @@ priv fn lined(d: Doc, near: Vec<u64>, cursor: V2, from: V2, seek: Seek) -> Optio
         if gap >= best || s.gap(from.along(dir, t)) + s.half >= 1.0 || t <= SHORTEST { continue }
         best = gap
         found = .Some(Aim { at: from.along(dir, t).round(), hold: .Body, guide: .Some(from) })
+    }
+    for x in axes {
+        let .Some(t) = meet(from, dir, x.a, x.dir()) else { continue }
+        if (t - along).abs() >= best || x.gap(from.along(dir, t)) >= 1.0 || t <= SHORTEST { continue }
+        best = (t - along).abs()
+        found = .Some(Aim { at: from.along(dir, t).round(), hold: .Axis, guide: .Some(from) })
     }
     if found is .Some(_) { return found }
     if seek.start is .Some(start) {
@@ -144,6 +157,33 @@ pub fn Doc.seat_at(d: Doc, hit: Strike, p: V3) -> Option<Seat> {
         found = .Some(Seat { host: hit.id, side: i, u, v: p.z - side.at.z })
     }
     found
+}
+
+pub fn Doc.seat_along(d: Doc, held: Seat, eye: V3, ray: V3) -> Option<(f64, Seat)> {
+    let .Some(made) = d.made_of(held.host) else { return .None }
+    let .Some(span) = d.span(held.host) else { return .None }
+    let .Some(own) = d.side_of(held) else { return .None }
+    for side in made.solid.sides {
+        let speed = side.out.dot(ray)
+        if speed > -0.001 || side.run.dot(own.run).abs() < 0.99 { continue }
+        let far = side.at.along(eye, -1.0).dot(side.out) / speed
+        let p = eye.along(ray, far)
+        let from = p.along(own.at, -1.0)
+        let u = from.dot(own.run)
+        if far >= 0.0 && u >= 0.0 && u <= span.length() && p.z >= made.low.z && p.z <= made.high.z { return .Some((far, Seat { u, v: from.z, ..held })) }
+    }
+    .None
+}
+
+pub fn Doc.opening_at(d: Doc, p: V3, wanted: |u64| -> bool) -> Option<u64> {
+    let down = UP.times(-1.0)
+    let solid = if d.strike_among(p, down, wanted) is .Some(hit) { hit.far } else { 1.0e12 }
+    for id in d.around(p.flat(), 1.0) {
+        if !wanted(id) || d.element(id).host() is .None { continue }
+        let .Some(made) = d.made_of(id) else { continue }
+        for c in made.open { if c.struck(p, down) is .Some((enter, leave)) && enter <= 0.0 && leave > 0.0 && solid >= leave - 1.0 { return .Some(id) } }
+    }
+    .None
 }
 
 pub fn Doc.seat_near(d: Doc, p: V2, reach: f64, level: f64, wanted: |u64| -> bool) -> Option<Seat> {
