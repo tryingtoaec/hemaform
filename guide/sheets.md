@@ -26,6 +26,21 @@ The drawings are at 1:50, or as near as the largest paper allows, and the paper 
 
 It does not know which details your building needs besides those: add them with `detail`, and more sheets, after it, and the names of the rooms with `room` or `label`. The set in the file does not follow the building by itself. A dimension, a list of materials or a mark does, but a new floor needs its line, and a height typed as a number its change. To make the set again, delete from the line `paper(name: "A-01"` to the end, and run `hemaform sheets` once more. It does nothing to a file that already has a sheet, so to draw your own set do not run it.
 
+## Sheets in Spanish
+
+`language = "spanish"`, a line outside the pieces, writes the sheets in Spanish: the names of the drawings and their sheets, the strip of titles, the marks, the tables, and the names of materials, kinds and parts wherever they are written. Without it, or with `language = "english"`, they are in English. Only the line of the file itself counts, not that of a file it includes.
+
+```
+hema 1
+language = "spanish"
+include "all.hema"
+```
+
+- What the program and the ready pieces write has its Spanish, and so do the usual names of floors, rooms and finishes: `room(…, name: "Kitchen", floor: "tile to 2.10 m")` prints "Cocina" and "cerámico a 2.10 m". Floors are counted as in Peru: "Ground floor" is "Primer piso", and in a file that has one "First floor" is "Segundo piso". A text with a word it does not know stays as it is, so write the rest in Spanish yourself: `level workshop = 0 as "Taller"`, `note "Muro de quincha" at (2m, 3m)`.
+- The names in the file stay in English and are the ones to use in it: `of: "brick_wall"`, `marks: [["A", "Section A"]]`, `said: [["concrete", "Curado con agua por 7 días"]]`. So the line can come or go at any time and the same sheets follow it. The tables of a set are as wide as their words, so with the line written before `hemaform sheets` makes the set, it leaves them the room they need.
+- Doors are marked P1, P2 and windows V1, V2, unless `tags`, `opening_tags` and `opening_table` say other letters than D and W.
+- The page that `hemaform export house.hema house.html` writes is in Spanish too, with its materials and parts. What `check`, `parts`, `compare` and the other commands say, and the CSV, IFC and GLB files and the layers of the DXF, keep the names of the file.
+
 ## The pieces of a sheet
 
 The file that `hemaform new` writes brings the pieces to make sheets with, and `hemaform sheets` adds to a file the ones that it is missing. `include "drawings.hema"`, of the folder `pieces`, brings them to a file made with `all.hema`, and `hemaform pieces house.hema paper plan section` writes only those in any other; `sizes` and `of` then say the wall you use, like `"brick_wall"`. If the file already has a piece called `plan` that is something else, or an older one that lacks a value of these, the new one is called `sheet_plan`. They are pieces like the rest, so change them or write yours:
