@@ -1,6 +1,7 @@
 namespace native
 
 priv const PATIENCE: u64 = 1800000000000
+priv const HEED: u64 = 200000000
 
 pub struct Errand { file: str, text: str = "", cloud: str = "", land: str = "" }
 
@@ -10,20 +11,29 @@ fn beside_this(program: str) -> str needs { std.sys.Process } {
     std.path.join(std.path.parent(std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }) ?? ".", program)
 }
 
-priv fn done(e: Errand) -> Told needs { std.sys.Process } {
+priv fn done(e: Errand, halt: std.sync.Channel<bool>) -> Told needs { std.sys.Process } {
     let (program, args) = if e.land != "" { ("hemaform-scan", ["land", e.cloud.clone(), e.land.clone()]) } else { ("hemaform", ["ask", e.file.clone(), e.text.clone()]) }
     let cmd = std.sys.command(beside_this(program))
     for a in args { std.sys.arg(mut cmd, a) }
     cmd.timeout_ns = PATIENCE
-    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return Told { text: "this needs the program $program beside this one", good: false, land: e.land.clone() } }
+    let out = heeded(cmd, halt) catch { std.sys.IoError { .. } => return Told { text: "this needs the program $program beside this one", good: false, land: e.land.clone() } }
     let good = out.status is .Code { code: 0 }
     Told { text: if good { out.stdout } else { out.stderr }, good, land: e.land.clone() }
 }
 
-priv fn serve(asked: std.sync.Channel<Errand>, told: std.sync.Channel<Told>) needs { std.sys.Process, std.tasks.Tasks } {
+priv fn heeded(cmd: std.sys.Command, halt: std.sync.Channel<bool>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    loop {
+        let ended = child.wait_within(HEED) catch { std.sys.IoError { kind, path } => { std.sys.IoChild.abort(move child); fail std.sys.IoError { kind, path } } }
+        if ended is .Some(_) { return std.sys.IoChild.close(move child)? }
+        if halt.try_recv() is .Ok(_) { std.sys.IoChild.abort(move child); return std.sys.Output { status: .Unknown, stdout: "", stderr: "" } }
+    }
+}
+
+priv fn serve(asked: std.sync.Channel<Errand>, told: std.sync.Channel<Told>, halt: std.sync.Channel<bool>) needs { std.sys.Process, std.tasks.Tasks } {
     loop {
         let e = asked.recv() catch { std.sync.ChannelClosed { .. } => return }
-        let _ = told.send(done(e))
+        let _ = told.send(done(e, halt))
     }
 }
 
@@ -36,14 +46,21 @@ priv fn Desk.ground_errand(mut d: Desk) -> Option<Errand> {
 
 fn Desk.seek_now(mut d: Desk) needs { std.sys.Process } {
     let e = d.ground_errand() ?? return
-    let told = done(e)
+    let halt: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    let told = done(e, halt)
+    halt.release()
     d.seat.s.ground_found(name_of(told.land), told.good, told.text)
 }
 
-priv fn Desk.talk(mut d: Desk, asked: std.sync.Channel<Errand>, told: std.sync.Channel<Told>) {
+priv fn Desk.talk(mut d: Desk, asked: std.sync.Channel<Errand>, told: std.sync.Channel<Told>, halt: std.sync.Channel<bool>) {
     if d.seat.s.sent {
         d.seat.s.sent = false
+        while halt.try_recv() is .Ok(_) {}
         let _ = asked.try_send(Errand { file: d.path.clone(), text: d.seat.s.errand() })
+    }
+    if d.seat.s.halt {
+        d.seat.s.halt = false
+        let _ = halt.try_send(true)
     }
     if d.seek_ground {
         if d.ground_errand() is .Some(e) { let _ = asked.try_send(e) }
@@ -59,12 +76,13 @@ fn Desk.work(mut d: Desk) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.
     d.seat.s.helped = d.helped
     let asked: std.sync.Channel<Errand> = std.sync.Channel.new(1)
     let told: std.sync.Channel<Told> = std.sync.Channel.new(1)
+    let halt: std.sync.Channel<bool> = std.sync.Channel.new(1)
     let sent: std.sync.Channel<Cargo> = std.sync.Channel.unbounded()
     let landed: std.sync.Channel<Landing> = std.sync.Channel.unbounded()
     scope {
-        let one = fork { serve(asked, told) }
+        let one = fork { serve(asked, told, halt) }
         let two = fork { serve_trades(sent, landed) }
-        while d.turn() { d.talk(asked, told); d.trade(sent, landed) }
+        while d.turn() { d.talk(asked, told, halt); d.trade(sent, landed) }
         d.seat.shell.close()
         asked.close()
         sent.close()
@@ -73,6 +91,7 @@ fn Desk.work(mut d: Desk) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.
     }
     asked.release()
     told.release()
+    halt.release()
     sent.release()
     landed.release()
 }
