@@ -8,6 +8,8 @@ A piece can say that its solids carry load. Each of these gives back the same so
 - `push(solid, at, (100, 0, 0))` is a force of 100 kg on the member it touches, or on itself when it is one.
 
 ```
+material timber = #c08a4e weighs 550 stiff 9000 strong 18
+
 piece beam(a: point, b: point, wide = 90, deep = 200, finish = timber) {
     let long = length(b - a)
     along a to b { add member(box(0, -wide / 2, -deep / 2, long, wide, deep), (0, 0, 0), (long, 0, 0)) in finish }
@@ -30,6 +32,8 @@ piece panel_wall(a: point, b: point, base = 200, top = 2700, inset = 100, thick 
 `load(panel, 0)` is its weight, with a brick that says `weighs`. `(0, wind, 0)` is kg/m² across it, to the left going from `a` to `b`, and `"wind back"` is the same from the other side: two names, because they never blow together. When members lie against its face, like rails or posts, they take all of it. When none does, its weight goes to the member under it and its wind to the nearest of those that touch its edges. So `base` is the top of the beam, `top` the underside of the next, and `inset` half the width of the posts. With a gap of more than 5 mm it touches nothing, and if it goes into a post, the posts take its weight and the beam none: `hemaform loads FILE NAME` of the wall says who got it. A wall on the ground needs no `load`, unless a frame has to hold its wind.
 
 Members join where their solids touch, within 5 mm, and nowhere else: a tube drawn 30 mm short of the next is not joined to it, and warns when nothing else holds it. A piece that says none of this is not counted, and `hemaform loads` tells how many there are and what they weigh.
+
+A piece weighs what it is made of. When it draws one block while `detailed` is false and its joists, boards or bars when it is true, the block is what touches, carries and takes the kg/m², so `load` and `member` go on it, and the parts are only what it weighs: a floor of joists weighs its joists. Each part weighs where it is, on the solid of the closed piece it lies in or nearest to, and between two members each takes the more the nearer it is; what `use` counts, also outside `if detailed`, is shared among the members and the loads. It never adds to a footing, which it could seem to hold down. If one of them has a material that does not say what it weighs, or `use` counts one by area or by piece, the block counts instead while it weighs more than the rest together. `hemaform loads` then names those materials: write `weighs` on them.
 
 `hemaform loads FILE` prints each member with the share it uses of what is safe, its axial force, shear, bending and sag, and what each support takes. Above 1 it is a warning on its piece, also in `hemaform check FILE` and, in the app, while Loads is on. There O colours each member by its use, red above 1, draws how it moves many times larger and says the numbers under the pointer.
 

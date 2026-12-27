@@ -2,6 +2,7 @@
 
 ```
 survey site = "plot.xyz" from (512300m, 8664100m, 3250m) every 500
+material soil = #8a7a5c
 
 piece land(finish = soil) { add under(site) in finish }
 ```
@@ -57,7 +58,7 @@ Land draws the ground as it will be printed, with its metres along the frame, a 
 
 Heights are measured from the zero of the drawing, not above sea level, and the sheet says so.
 
-The tools at the left are pieces too. Each measure is a line of the file, so it can be moved, undone and printed, and an agent can read it:
+The tools at the left are pieces too. Each measure is a line of the file, so it can be moved, undone and printed, and an agent can read it. The window writes these pieces in the file the first time they are used, and a file that was never measured there does not have them:
 
 | Tool | Piece | Says |
 |---|---|---|
