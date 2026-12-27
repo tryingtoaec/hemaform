@@ -40,4 +40,4 @@ The norm is the E.060 of Peru, with weights of the E.020. Each answer lists the 
 
 Sizes go up to the next 10 mm in a slab and 50 mm in the rest, bars are taken as 12.7 mm in slabs and footings, and the middle of those of a beam as 50 mm over its cover. The height of a beam is the whole of it, with the slab poured on it: where the slab is drawn over it, take its thickness off `high`, or stop the slab at its sides. Those are choices of Hemaform and not of the norm. A very short span gives a slab or a beam thinner than anybody would build, since no article read here says how thin it can be.
 
-The steel, the earthquake, holes and loads at one point are not looked at. It is a size to begin with: an engineer works it out and signs it. `hemaform loads` then judges the steel drawn in the beams: `hemaform help steel`.
+The steel, the earthquake, holes and loads at one point are not looked at. It is a size to begin with: an engineer works it out and signs it. `hemaform loads` then judges the steel drawn in beams and ribbed slabs: `hemaform help steel`.
