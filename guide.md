@@ -512,14 +512,14 @@ Notes, sheets, loads, clouds and drawings to draw over do not go, and neither do
 
 Each element is one line of text, to read, move or change like any other:
 
-- `wall(edge: [...], high: 2800, base: 0, finish: brick, name: "W-01", level: 3000)` is what stands straight up from an outline: most walls, slabs and columns. Give it another height or another edge and it follows.
+- `wall(edge: [...], high: 2800, base: 0, finish: brick, name: "W-01", level: 3000)` is what stands straight up from an outline: most walls, slabs and columns. Give it another height or another edge and it follows. An opening keeps the depth of the wall it came with, so a thicker wall needs a deeper one.
 - `tilted_beam(corners: [...], thick: 3000, ...)` is an outline pushed in any other direction, thick being how far.
 - `shaped_window(at: ..., parts: [...])` is everything else, as the solids it is made of, one `hull` each. It moves with `at`, but to change its shape write a piece of your own and take this one away.
 - `opening_in_wall(...)` cuts what a door or a window opens in its wall. Move it together with the door.
 
 What was called `wall@north` when Hemaform wrote the IFC keeps that name. A building drawn thousands of kilometres from its zero is brought near, and `import` says how far it was: its survey needs the same shift.
 
-It brings what is built, not how: a wall of layers comes whole, in the material of its thickest layer, and materials are measured in m³ until you say `by weight` or `by piece`. Rooms, grids, notes, terrain, reinforcement given only as data, and surfaces that do not close a solid stay out. Compare a volume or two with the program it came from before relying on it.
+It brings what is built, not how: a wall of layers comes whole, in the material of its thickest layer. A window of several materials takes each from the colour or the style of its parts, and stays with a plain colour when the file does not say which is which. Materials are measured in m³ until you say `by weight` or `by piece`. The slope of the flanges of a rolled section is left out. Rooms, grids, notes, terrain, reinforcement given only as data, and surfaces that do not close a solid stay out. Compare a volume or two with the program it came from before relying on it.
 
 ## The sun
 
