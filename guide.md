@@ -17,7 +17,7 @@ A piece written this way appears on the shelf with an icon drawn from its own co
 To make or change a building only these parts of the guide are needed: The language, Dimensions, axes and labels, Materials and quantities, What carries, Drawings and From the terminal, and The ground when there is a survey. The rest is about the app, the sun, clouds, phones and cameras.
 
 1. `hemaform new house.hema` writes a file with the usual pieces: `wall`, `slab`, `roof`, `stair`, `door`, `window`, `dimension`, `chain`, `axis`, `label`, `tag`, `level` and others. Read them, change them, delete what is not used, and write the materials and pieces that are missing: none exists unless the file has it.
-2. Place pieces under them, a few at a time, and run `hemaform check house.hema`. `hemaform check house.hema wall` gives the size and place of every wall, to compare with what was asked.
+2. Place pieces under them, a few at a time, and run `hemaform check house.hema`. `hemaform check house.hema wall` gives the size and place of every wall, to compare with what was asked. `hemaform set house.hema wall@south high=2.6m` changes a piece that is there.
 3. `hemaform loads house.hema`, when something carries.
 4. Add sheets with `page` and `view`, and `hemaform export house.hema`. `hemaform check` warns of a text over another, a mark cut by the edge of its view and a view that does not fit, and says how much to move it. Look at the PDF as pictures too, which any program can make (`pdftoppm -r 80 -png house.pdf sheet`): a window that the plan does not reach or a name wider than its room give no warning.
 
@@ -641,11 +641,16 @@ The strength of the timber, the loads and the slopes of the banks are ordinary v
 
 ## From the terminal
 
-`hemaform` is one command with an action after it, and `hemaform --help` lists them. `new`, `check`, `norms`, `parts`, `loads`, `sun`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
+`hemaform` is one command with an action after it, and `hemaform --help` lists them. `new`, `check`, `set`, `norms`, `parts`, `loads`, `sun`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
 
 `hemaform check FILE` reads a building and prints only what is wrong, how many pieces there are and what all of them take to build. Without a name it also draws the sheets, and warns of what cannot be read on them, as `export` does. A mistake in the text of the file is said with its line, and nothing else is.
 
-- `hemaform check FILE wall@north` prints one piece: its size, the lowest corner of the box it fills, what its notes say, what is wrong with it and what it takes to build. `hemaform check FILE wall` prints the same for every wall.
+- `hemaform check FILE wall@north` prints one piece: its size, the lowest corner of the box it fills, what its notes say, what is wrong with it and what it takes to build. `hemaform check FILE wall` prints the same for every wall. The name alone is enough: `north` or `@north`.
+- `hemaform set FILE wall@north high=2.6m thick=150` changes a piece by its name and leaves the rest of the text as it is. It writes in the file where the piece is, also when `FILE` only includes it. Then it says where the piece is now, what each size was and is, and the warnings that were not there before.
+  - Several names, or a kind, change together: `hemaform set FILE wall@north wall@south high=2.6m`, `hemaform set FILE window sill=1m`. A word that is a kind and a name too is the kind: `@wall` is the piece.
+  - A value is written as in the file, between quotes when it has brackets: `'a=(4m, 0)'`, `'on=face(@north, 0, 2300, 0)'`. A size that is a text gets its quotes alone, `into=entrance`. `level` and `existing` are given in the same way.
+  - A piece without a name gets one in the file, the one `check` calls it by. What is placed inside a `for`, an `if` or a `let` is changed by hand, and it says on which line.
+  - When a value does not fit, nothing is written. It ends with 0 when the change is written, even if it brings warnings.
 - `hemaform parts FILE` prints the cut list and what to buy.
 - `--json` at the end of any `check` writes the answer for a program: `count`, `warnings` and `takes` for the whole building, `pieces` when a name is asked for, and `mistake` with its `line` and `text` when the file cannot be read as a building. Sizes are in millimetres.
 
