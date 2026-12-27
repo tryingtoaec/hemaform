@@ -16,11 +16,11 @@ This page is enough to begin a building or to change one. Each topic has a page 
 
 ## A project from the terminal
 
-1. `hemaform new house.hema` writes a file with the usual pieces and nothing built: `wall`, `slab`, `roof`, `stair`, `door`, `window`, `dimension`, `paper`, `plan`, `section` and others. `grep '^piece' house.hema` shows what each one takes. Change them, delete what is not used, and write the materials and pieces that are missing: none exists unless the file has it. More of them, ready to use, are in the folder `pieces` beside this guide: `hemaform help pieces`.
+1. `hemaform new house.hema` writes a file with the usual pieces and nothing built: `wall`, `slab`, `roof`, `stair`, `door`, `window`, `dimension`, `paper`, `plan`, `section` and others. `grep '^piece' house.hema` shows what each one takes. Change them, delete what is not used, and write the materials and pieces that are missing: none exists unless the file has it. `hemaform pieces .` brings more of them, ready to use: `hemaform help pieces`.
 2. Place pieces under them, a few at a time, and run `hemaform check house.hema`: it says what is wrong, which size to change, and what the building takes. `hemaform check house.hema wall` gives the size and place of every wall, to compare with what was asked.
 3. `hemaform clashes house.hema` says which pieces are in the same place, like a pipe through a beam or a wall across a stair. `check` only counts them. `hemaform rooms house.hema` lists the floors and the rooms, with their areas.
 4. `hemaform loads house.hema`, when something carries.
-5. Add sheets with `paper`, `plan`, `section` and `elevation`, and `hemaform export house.hema`. `check` warns of a text over another, a mark cut by the edge of its view and a view that does not fit, and says how much to move it.
+5. `hemaform sheets house.hema` writes a set of sheets at the end of the file: change it, or write your own with `paper`, `plan`, `section` and `elevation`. `hemaform export house.hema` prints them. `check` warns of a text over another, a mark cut by the edge of its view and a view that does not fit, and says how much to move it.
 6. Look at it: `hemaform view house.hema --picture house.png --keys 3` draws it in 3D, `1` in plan, `6` in section and `7` its sheets. Look at the PDF as pictures too, which any program can make (`pdftoppm -r 80 -png house.pdf sheet`): a window that the plan does not reach or a name wider than its room give no warning.
 
 ```
@@ -103,6 +103,7 @@ bench@porch((1m, -2m), long: 1700)
 | [export](guide/export.md) | hand it over as a page for the phone, IFC, GLB or CSV, or bring an IFC in |
 | [underlay](guide/underlay.md) | draw over a DXF, a DWG, a scan or a photo |
 | [sun](guide/sun.md) | count the hours of sun, draw shadows |
+| [mcp](guide/mcp.md) | let an agent without a terminal build |
 | [examples](guide/examples.md) | read whole projects |
 | [window](guide/window.md) | use the program with a pointer |
 | [clouds](guide/clouds.md) | put a point cloud beside the building |

@@ -26,11 +26,12 @@ room@bed([(200, 200), (4900, 200), (4900, 4800), (200, 4800)], name: "Bedroom", 
 
 - Draw it along the inner faces of its walls: the area is that of the outline. When all the walls round it have one thickness and their middles are known, `inset(edge, thick / 2)` is that outline, with their plaster counted in `thick`.
 - Under a ceiling that slopes give the mean height, or the one the norm asks for. `high: 0` is for what has none, like a patio or a terrace: `hemaform rooms` adds those apart.
+- `use` is what the room is for, like `"room"`, `"bath"` or `"passage"`: with a line of `norms`, its height, its width and its windows are looked at. See [Norms](norms.md).
 - A room is on the level its floor is at, by the same 500 mm.
 - `hemaform rooms FILE` lists the levels and the rooms of each, with area, height and finishes, and says where a floor is not at the height of its level. `--json` adds the outline and the perimeter.
-- `hemaform check` warns when a wall stands on the outline along most of one side, when three quarters of the room are lower than its height or have a slab over their floor, and when two rooms are in the same place. Columns, furniture, wardrobes and walls that end inside a room are no mistake, and their area is not taken off. An outline that falls short of its walls gives no warning.
+- `hemaform check` warns when a wall stands on the outline along most of one side, when three quarters of the room are lower than its height or have a slab over their floor, and when two rooms are in the same place. Columns, furniture, wardrobes and walls that end inside a room are no mistake, and their area is not taken off. An outline that falls short of its walls gives no warning, and neither does a side of less than 500 mm.
 
-In a piece of your own, `room OUTLINE to HIGH as NAME from LOW with ROWS` makes one. `HIGH` and `from`, where its floor is, are measured from the `level` of the piece, and `ROWS` is a list of pairs like `[["Floor", "tile"], ["Walls", "paint"]]`; both can be left out. So a flat can bring its rooms with it:
+In a piece of your own, `room OUTLINE to HIGH as NAME from LOW with ROWS` makes one. `HIGH` and `from`, where its floor is, are measured from the `level` of the piece, and `ROWS` is a list of pairs like `[["Floor", "tile"], ["Walls", "paint"]]`; both can be left out, and `for USE` says what it is for, as `use` does. So a flat can bring its rooms with it:
 
 ```
 piece flat(at: point) {

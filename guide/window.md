@@ -36,6 +36,28 @@ A line like this outside the pieces says how high the ground is when it was not 
 
 Measure (H) says how far apart two points are, and how much of that is across and how much is up. On the plan it holds on to what is drawn; in the 3D, a front or a section, to the corners and edges of the piece under the pointer. It writes nothing in the file: a dimension does.
 
+## A picture without the window
+
+`--clean` at the end leaves the building alone in the picture, without bars, buttons, hints or the grid of the ground, and as large as it fits. These are the views of `examples/shed/shed.hema`; the numbers after `from` are places in that shed, so each building needs its own:
+
+```sh
+hemaform view examples/shed/shed.hema --picture outside.png 1600 1000 --keys 3 --clean
+hemaform view examples/shed/shed.hema --picture street.png 1600 1000 --keys 3 --view "from 6 3 1 18 60 2" --clean
+hemaform view examples/shed/shed.hema --picture inside.png 1600 1000 --keys 3 --view "from 9 3 1.4 5 20 5" --clean
+hemaform view examples/shed/shed.hema --picture front.png 1600 1000 --keys 5 --clean
+hemaform view examples/shed/shed.hema --picture section.png 1600 1000 --keys 6 --clean
+hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --clean
+```
+
+- `from X Y Z DISTANCE TURN TILT` places the camera of the 3D view. X, Y and Z are the point it looks at, in metres. DISTANCE is how far from that point it stands. TURN is where it looks: 0 along x, 90 along y, 180 against x, 270 against y. TILT is how many degrees it looks down, from 2 to 88: it cannot look up.
+- The camera stands at X - DISTANCE cos TURN, Y - DISTANCE sin TURN, and at the height Z + DISTANCE sin TILT: about 1.6 above the floor is the eye of a person. From there a tall building leaves the bottom of the picture empty, and with Z at half its height it fills it, seen from higher up.
+- Inside a room keep the camera between the walls. What is between it and the point hides the room, and a picture of one plain colour is a camera inside a wall, or outside and looking away.
+- `--keys 5` is the front, `55` the right, `555` the back and `5555` the left.
+- `--keys 6` cuts through the middle of everything along x, the land included, so a building in a corner of its land needs a cut of its own. `6@X,Y@X,Y` clicks both ends of another cut on the plan at the left of the window, and it looks to the left of that line. Look first at the same command without `--clean`: the clicks are the pixels of that picture, of the same size.
+- `--keys '1@X,Y'` is the plan of another floor: click its height in the list at the left, in the same way.
+- `from` places only the 3D view. The others always show the whole building.
+- A file that opens on Land, like `examples/platform`, gives the 3D of the land with `--keys 3`, its sheets with `7` and the survey map with `1`, `5` or `6`.
+
 ## Approving what someone else did
 
 While a project is open, Studio follows its file, and what an agent or another program writes there shows at once. It is also kept apart until you say yes: "5 to approve" appears in the bar, and that or `=` opens the list. What you draw yourself in the window is yours and does not wait.
@@ -57,7 +79,7 @@ What you draw or change while something waits is yours: it counts as approved, a
 
 When an included file is missing or cannot be read, the list says why, and Reject all writes it back as it was approved. A mistake in the main file is only shown in the bar: the project stays as it was until the file is mended.
 
-Nothing is lost either way. Undo takes a rejection back, and the changes wait again. A version is also kept in `~/.local/share/hemaform/versions`, twenty for each project: what there was before each approval, and all that an agent had brought before the first rejection. The menu with the name of the file has them as "Open earlier" and "Open rejected", and opening one shows it as changes to approve. What is approved is remembered there too, so what an agent did while the window was closed is waiting when it opens. The first time a project is opened, what it holds counts as approved.
+Nothing is lost either way. Undo takes a rejection back, and the changes wait again. A version is also kept in `~/.local/share/hemaform/versions`, twenty for each project: what there was before each approval, and all that an agent had brought before the first rejection. The menu with the name of the file has the last four as "Open earlier" and "Open rejected", and opening one shows it as changes to approve. Older ones stay in that folder, with the text of every file. An included file that was not even text is kept there as it came. What is approved is remembered there too, so what an agent did while the window was closed is waiting when it opens. The first time a project is opened, what it holds counts as approved.
 
 In a browser the answers last while the page is open, there are no earlier versions, and included files cannot be put back, since a page cannot write them.
 
@@ -66,3 +88,5 @@ In a browser the answers last while the page is open, there are no earlier versi
 ```sh
 hemaform view house.hema --picture changes.png 1280 800 --keys 3 --against before.hema
 ```
+
+With `--clean` after it the list is left out, and only the coloured building stays.
