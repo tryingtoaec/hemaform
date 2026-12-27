@@ -26,7 +26,7 @@ A line like `add`, `page` or `note` outside a piece draws nothing, and gives a w
 - `hemaform parts FILE` prints the cut list, what to buy and, at the end, all that the building takes, counting what is not drawn, like the mortar of a wall.
 - `hemaform sheets FILE` writes a set of sheets in a file that has none: [Sheets](sheets.md).
 - `hemaform flows FILE` follows the pipes and the circuits, as `hemaform help pipes` and `hemaform help wiring` say, and ends with 1 when something is wrong in them.
-- `--json` at the end of any `check` writes the answer for a program: `count` of pieces, `warnings`, `takes`, how many `clashes` and what the `norms` say, when the file asks for one, for the whole building, `pieces` when a name is asked for, and `mistake` with its `line` and `text` when the file cannot be read as a building. Sizes are in millimetres.
+- `--json` at the end of any `check` writes the answer for a program: `count` of pieces, `warnings`, `takes`, how many `clashes` and what the `norms` say, when the file asks for one, for the whole building, `unseen` when no room is drawn and so falls and ways in were not looked at, `pieces` when a name is asked for, and `mistake` with its `line` and `text` when the file cannot be read as a building. Sizes are in millimetres.
 
 It ends with 0 when nothing is wrong in what it prints, 1 when something is, and 2 when there is no such file or piece. Volumes and weights under ten have three decimals, to compare with a calculation by hand. `hemaform serve FILE` opens it in the browser and follows it: what an agent writes in the file appears in the drawing, and what a person draws is written to the file.
 
