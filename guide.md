@@ -61,9 +61,9 @@ Side 0 of a wall is the one on your right going from `a` to `b`, side 2 the one 
 hema 1
 ```
 
-A line like this outside the pieces says which version of the language a file is written in. New files begin with it. There is only version 1 so far.
+A line like this outside the pieces says which version of the language a file is written in. New files carry it. There is only version 1 so far.
 
-- A file without the line is read as always, and nothing writes it there. Add it by hand to have its version checked.
+- A file without the line is read as always, and Hemaform does not add it. Write it by hand to have its version checked. Said twice, as when two copies are joined, it is still fine.
 - The number goes up when the language gains or changes something that an earlier `hemaform` cannot read.
 - A file with a higher number than `hemaform` knows is not opened, and the mistake says to update it. Studio does not write over such a file.
 - A lower number opens the same while `hemaform` still reads that version. When it no longer does, the mistake says so, and this section will say what to change in the file.
