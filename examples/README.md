@@ -1,6 +1,6 @@
 # Gallery
 
-Projects written only as text, in `.hema` files. The plans, the 3D, the quantities and every picture here come out of that text with one command each.
+Projects written only as text, in `.hema` files. The plans, the 3D, the quantities and every picture here come out of that text.
 
 A project enters the gallery when `hemaform check` gives no warning and an architect, an engineer and a site foreman, each played by an agent that did not design it, have looked at its sheets and pictures and approved it. It is a first design all the same: a professional signs what is built.
 
