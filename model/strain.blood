@@ -6,6 +6,7 @@ pub const SLENDEREST: f64 = 200.0
 priv const SHEAR_SHARE: f64 = 0.6
 priv const PI2: f64 = 9.869604401089358
 priv const STEEPEST: f64 = 0.8
+priv const LEAST_LATE: f64 = 10.0
 priv const SAMPLES: u64 = 8
 priv const TURNS: u64 = 40
 priv const NO_BONE: u64 = 18446744073709551615
@@ -49,6 +50,7 @@ pub struct Strain {
     pub folds_under: u64 = 0,
     pub passes: Vec<Pass> = [],
     pub bearings: Vec<Bearing> = [],
+    pub piers: Vec<Pier> = [],
     priv first: Vec<u64> = [],
 }
 
@@ -526,6 +528,7 @@ priv fn Member.check(mut p: Member, b: Bone, m: Material, long: f64, at: Inner, 
 priv fn Bones.used(w: Bones) -> Vec<bool> {
     let used: Vec<bool> = Vec.filled(w.cases.len(), false)
     used[0] = true
+    for t in w.walls { for s in t.slices { for c in s.parts { for i in 0..c.down.len() { if c.down[i] != 0.0 { used[i] = true } } } } }
     for b in w.bones {
         for e in b.evens { used[e.case] = true }
         for p in b.presses { used[p.case] = true }
@@ -540,6 +543,7 @@ priv fn V3.falls(f: V3) -> bool { f.z <= 0.0 && f.flat().size() <= -f.z * 0.0000
 priv fn Bones.part(mut w: Bones) -> Vec<Pull> {
     let parts = [Pull { case, falls: true } for case in 0..w.cases.len()]
     let (falls, pushes): (Vec<bool>, Vec<bool>) = (Vec.filled(parts.len(), false), Vec.filled(parts.len(), false))
+    for l in w.landings { falls[l.case] = true }
     for b in w.bones {
         for e in b.evens { if e.force.falls() { falls[e.case] = true } else { pushes[e.case] = true } }
         for p in b.presses { if p.weighs() { falls[p.case] = true } else { pushes[p.case] = true } }
@@ -571,9 +575,9 @@ priv fn together(used: Vec<bool>) -> Vec<Vec<bool>> {
 pub fn Doc.strain(mut d: Doc) -> Option<Strain> {
     d.settle()
     let bones = d.bones()
-    if bones.bones.is_empty() && bones.notes.is_empty() { return .None }
+    if bones.bones.is_empty() && bones.walls.is_empty() && bones.notes.is_empty() { return .None }
     let out = Strain { warnings: bones.notes.clone(), unsaid: [d.code.materials[m].name.clone() for m in bones.unsaid] }
-    if bones.bones.is_empty() { return .Some(move out) }
+    if bones.bones.is_empty() && bones.walls.is_empty() { return .Some(move out) }
     let on = together(bones.used())
     for mix in on { out.under.push(std.text.join([bones.cases[i].clone() for i in 0..mix.len() if mix[i]], " + ")) }
     let parts = bones.part()
@@ -591,6 +595,7 @@ pub fn Doc.strain(mut d: Doc) -> Option<Strain> {
             let only = [j == i for j in 0..parts.len()]
             parts[i].reactions = w.reactions(only, s.solve(w.loaded(only)))
         }
+        w.ashore(mut parts)
     }
     let widest: Vec<f64> = []
     for under in 0..on.len() {
@@ -600,9 +605,26 @@ pub fn Doc.strain(mut d: Doc) -> Option<Strain> {
         if folds < out.folds { out.folds = folds; out.folds_id = id; out.folds_under = under }
         if out.moved_under == under { widest = move x }
     }
-    w.draw(mut out, on[out.moved_under], widest)
+    if !widest.is_empty() { w.draw(mut out, on[out.moved_under], widest) }
+    for t in w.bones.walls {
+        let worst: Option<Pier> = .None
+        for under in 0..on.len() { if t.pier(w.kinds[t.material], on[under], under) is .Some(p) && !(worst is .Some(known) && known.presses >= p.presses) { worst = .Some(p) } }
+        if worst is .Some(p) { out.piers.push(p) }
+    }
+    for (id, down) in w.bones.late { if down.abs() > LEAST_LATE { out.warnings.push((id, "${decimals(down / 1000.0, 2)} kN more come down on it through a wall or a floor that it holds, under dead + live, and are not carried on from there: judge it and what is under it by hand")) } }
     out.judge(d)
     .Some(move out)
+}
+
+priv fn Rig.ashore(mut w: Rig, mut parts: Vec<Pull>) {
+    let all = w.bones.all_that_bears()
+    let more: Vec<Landing> = []
+    for part in parts {
+        for r in part.reactions { if !(r.under is .Nothing) { w.bones.hand_down(all, r.id, r.under, part.case, r.at, r.force.z, mut more) } }
+    }
+    more.append_move(w.bones.descend())
+    w.bones.landings.append_move(move more)
+    for l in w.bones.landings { parts[l.case].reactions.push(Reaction { id: w.bones.grounds[l.ground].id, joint: 0, base: l.ground, at: l.at, force: UP.times(l.down), moment: STILL }) }
 }
 
 priv fn Rig.weigh(w: Rig, mut out: Strain, on: Vec<bool>, under: u64, x: Vec<f64>, adrift: Vec<bool>, parts: Vec<Pull>) -> Vec<f64> {
@@ -614,10 +636,7 @@ priv fn Rig.weigh(w: Rig, mut out: Strain, on: Vec<bool>, under: u64, x: Vec<f64
     let bears: Vec<V2> = Vec.filled(w.bones.joints.len(), V2 { x: 0.0, y: 0.0 })
     for i in 0..w.struts.len() {
         let t = w.struts[i]
-        let b = w.bones.bones[t.bone]
-        let force = answer(b.axes, w.stiffs[i], moves_of(t.a, t.b, x))
-        let still = t.held(b, on)
-        for k in 0u64..4 { force[k] = force[k].along(still[k], -1.0) }
+        let force = w.force(i, on, x)
         let before = if i > 0 && w.struts[i - 1].bone == t.bone { forces[i - 1][2].z } else { 0.0 }
         bears[t.a.joint] = bears[t.a.joint].less(borne(before)).plus(borne(before + force[0].z))
         bears[t.b.joint] = bears[t.b.joint].plus(borne(force[2].z))
@@ -643,13 +662,17 @@ priv fn Rig.weigh(w: Rig, mut out: Strain, on: Vec<bool>, under: u64, x: Vec<f64
     }
     let reactions = w.reactions(on, x)
     for r in reactions {
+        if !(r.under is .Nothing) { continue }
         out.stands.push(Stand { id: r.id, under, force: r.force, moment: r.moment })
         hands.push(Hand { joint: r.joint, id: w.bases[r.base].id, up: -r.force.z })
     }
     out.passes.append_move(w.bones.passed(move hands, on, under))
     let steps = [parts[i].clone() for i in 0..parts.len() if on[i]]
     for base in w.bases {
-        let own = [r for r in reactions if r.base == base.index]
+        let own = [r for r in reactions if r.base == base.index && r.under is .Nothing]
+        let landed: f64 = 0.0
+        for l in w.bones.landings { if l.ground == base.index && on[l.case] { own.push(Reaction { id: base.id, joint: 0, base: base.index, at: l.at, force: UP.times(l.down), moment: STILL }); landed += l.down } }
+        if landed != 0.0 { out.stands.push(Stand { id: base.id, under, force: UP.times(landed), moment: STILL }) }
         if own.is_empty() { continue }
         let found = base.rests(under, own, steps)
         out.passes.push(Pass { from: base.id, to: 0, under, force: found.down })
@@ -659,20 +682,26 @@ priv fn Rig.weigh(w: Rig, mut out: Strain, on: Vec<bool>, under: u64, x: Vec<f64
     move axials
 }
 
+priv fn Rig.force(w: Rig, i: u64, on: Vec<bool>, x: Vec<f64>) -> [V3; 4] {
+    let t = w.struts[i]
+    let b = w.bones.bones[t.bone]
+    let force = answer(b.axes, w.stiffs[i], moves_of(t.a, t.b, x))
+    let still = t.held(b, on)
+    for k in 0u64..4 { force[k] = force[k].along(still[k], -1.0) }
+    force
+}
+
 priv fn Rig.reactions(w: Rig, on: Vec<bool>, x: Vec<f64>) -> Vec<Reaction> {
     let forces: Vec<V3> = Vec.filled(w.bones.joints.len(), STILL)
     let moments: Vec<V3> = Vec.filled(w.bones.joints.len(), STILL)
     for i in 0..w.struts.len() {
         let t = w.struts[i]
         if !w.bones.joints[t.a.joint].held && !w.bones.joints[t.b.joint].held { continue }
-        let b = w.bones.bones[t.bone]
-        let force = answer(b.axes, w.stiffs[i], moves_of(t.a, t.b, x))
-        let still = t.held(b, on)
+        let force = w.force(i, on, x)
         for (end, k) in [(t.a, 0u64), (t.b, 2u64)] {
             if !w.bones.joints[end.joint].held { continue }
-            let (push, turn) = (force[k].along(still[k], -1.0), force[k + 1].along(still[k + 1], -1.0))
-            forces[end.joint] = forces[end.joint].along(push, 1.0)
-            moments[end.joint] = moments[end.joint].along(turn, 1.0).along(end.arm.cross(push), 1.0)
+            forces[end.joint] = forces[end.joint].along(force[k], 1.0)
+            moments[end.joint] = moments[end.joint].along(force[k + 1], 1.0).along(end.arm.cross(force[k]), 1.0)
         }
     }
     let done: Vec<u64> = []
@@ -680,7 +709,7 @@ priv fn Rig.reactions(w: Rig, on: Vec<bool>, x: Vec<f64>) -> Vec<Reaction> {
     for f in w.bones.feet {
         if w.bones.joints[f.joint].bones == 0 || done.contains(f.joint) { continue }
         done.push(f.joint)
-        out.push(Reaction { id: f.id, joint: f.joint, base: w.standing_on(f.joint), at: w.bones.joints[f.joint].at, force: forces[f.joint], moment: if f.pinned { STILL } else { moments[f.joint] } })
+        out.push(Reaction { id: f.id, joint: f.joint, base: w.standing_on(f.joint), at: w.bones.joints[f.joint].at, force: forces[f.joint], moment: if f.pinned { STILL } else { moments[f.joint] }, under: f.under })
     }
     move out
 }
@@ -759,6 +788,7 @@ priv fn Strain.judge(mut s: Strain, d: Doc) {
         let id = s.members[i].id
         if s.members[i].use > 1.0 && s.members[i].why != .Adrift && (worst[id] == 0 || s.members[worst[id] - 1].use < s.members[i].use) { worst[id] = i + 1 }
     }
+    for p in s.piers { for fault in p.faults(s.under[p.under]) { s.warnings.push((p.id, fault.clone())) } }
     if d.code.soil is .Some(soil) { for f in s.bearings { for fault in f.faults(soil, s.under) { s.warnings.push((f.id, fault.clone())) } } }
     for id in 1..worst.len() { if worst[id] > 0 { s.warnings.push((id, s.reason(s.members[worst[id] - 1]))) } }
     if s.folds < MARGIN { s.warnings.push((s.folds_id, "the whole gives way sideways at ${decimals(s.folds, 2)} times these loads and should hold ${decimals(MARGIN, 2)}, ${s.under[s.folds_under]}: it moves most here")) }

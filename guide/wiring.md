@@ -75,7 +75,7 @@ With `norms = "peru" for "house"`, or any other use, it is looked at by the elec
 | the voltage lost: 2.5 % in a circuit and 4 % from the meter to the last point | 050-102 |
 | how much of a conduit its wires fill: 40 % with three or more | 070-1014, tables 6, 8, 9 and 10 |
 | the handle of a breaker in a dwelling, 1700 high at most | 150-402(2) |
-| the rod of the earth, 16 thick, 2 m long and 2.5 m deep or more | 060-702(3) |
+| the rod of the earth, 16 thick when it is steel clad in copper and 13 with `copper: true`, all of copper, 2 m long and 2.5 m deep or more | 060-702(3) |
 
 The voltage lost is worked out with the resistance of copper of IEC 60228, taken from 20 to 70 °C with the 0.393 % for each degree of Circular 31 of the National Bureau of Standards, and without reactance, which counts little up to 25 mm². A wire that is not in the tables is told, and nothing is worked out for it. `hemaform norms` has the words of each article. Without the line of the norm the watts are added up, and no loss or limit is worked out.
 
