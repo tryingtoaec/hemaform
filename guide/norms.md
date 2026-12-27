@@ -12,7 +12,7 @@ Peru is the only country so far, with rules of A.010, A.020, A.120 and IS.010 of
 - `hemaform norms FILE` says which rules of its use are met, which are broken, which are out of range, like the one for a drop of 11 m in a house of 3 m, and which found nothing to measure. `check` ends with the count, and names the measures that no rule asks for or that miss the one they need.
 - A thing that is missing gives no warning: without a railing, the rules of guards are only not measured. Read what `hemaform norms FILE` could not measure before you call a project done.
 
-A rule only sees what a piece says it measures. In the library `stair`, `door` and `window` do. A file keeps its own copy of those pieces: one made before has to get the `measure` lines, by copying the pieces from a new file. In a piece of yours, name the measure as `hemaform norms` writes it:
+A rule only sees what a piece says it measures. In the library `stair`, `door`, `window` and `room` do. A file keeps its own copy of those pieces: one made before has to get the `measure` lines, by copying the pieces from a new file. In a piece of yours, name the measure as `hemaform norms` writes it:
 
 ```
 piece ramp(a: point, b: point, wide = 1200, rise = 300) {
@@ -40,7 +40,7 @@ piece railing(a: point, b: point, high = 1020, gap = 100, drop = 3m) {
 }
 ```
 
-- `guard height` goes from the finished floor to the axis of the handrail, half its thickness below the top, as A.120 measures it; A.010 only says from the floor. `drop = 3m` is only where it starts: write how far one falls in each place, since the height asked for depends on it. `guard gap` is the clear space between bars. On the flight of a stair measure `"stair guard height"`, upright from the edge of a step. On a roof measure `"roof guard height"`.
+- `guard height` goes from the finished floor to the axis of the handrail, half its thickness below the top, as A.120 measures it; A.010 only says from the floor. `drop = 3m` is only where it starts: write how far one falls in each place, since the height asked for depends on it. `guard gap` is the clear space between bars. On the flight of a stair measure `"stair guard height"`, upright from the edge of a step, and `"stair guard gap"`: in a dwelling its handrail goes at 1000 and its gaps under 150 whatever the drop, by A.020. On a roof measure `"roof guard height"`.
 - Lengths are in millimetres and slopes in percent. A name no rule asks for is not a mistake, but look at it: it may be misspelt, or belong to another use.
 - Some rules hold only with another measure, like the height of a guard with its `guard drop`, how far one would fall. Write that one before, in the same piece. Without it the rule judges nothing, and `check` names the one that is missing. With `--json` that text is in `norms`.
 - The width of a `door` is that of its opening, frame included. It takes `into`, what it is for: `"entrance"` is the door of a dwelling, `"building"` the main door of any other building, also of one with apartments. `"room"` is for bedrooms, living rooms and kitchens, `"bath"` and `"accessible bath"` for those, and `"shared inner"` for the inner doors apartments share. Without it only its height is looked at. A.010 lets a certified fire door be lower: take the `measure "door height"` line out of a piece for it.
@@ -51,6 +51,45 @@ piece railing(a: point, b: point, high = 1020, gap = 100, drop = 3m) {
 - Do not measure a `guard` where the norm asks for none, as in a loading dock or a curtain wall.
 - What has `existing: true` is not looked at, also inside another piece.
 
-These are some rules and not the whole norm: `0 broken` does not mean that a project complies, and who signs it answers for the rest. The plan of the town, fire, exits and the sizes of rooms are not looked at.
+## Rooms, passages and windows
+
+```
+norms = "peru" for "house"
+
+brick_wall@front((0, 0), (4m, 0), thick: 150)
+sliding_window(on: face(@front, 0, 2m, 0), wide: 2000)
+room@bed([(75, 75), (3925, 75), (3925, 3m), (75, 3m)], name: "Bedroom", use: "room")
+```
+
+A `room` is judged by its `use`, what it is for. Without one no rule looks at it, and `check` names those that do not say it.
+
+| `use` | What it is | What is looked at |
+|---|---|---|
+| `"room"` | where one sleeps, sits, cooks, eats, studies or works | height, daylight and fresh air |
+| `"bath"` | a bathroom | height |
+| `"utility"` | what may go without a window of its own: laundry, hall, basement, or a room with mechanical air | height |
+| `"store"` | a store, or a room for machines | height |
+| `"passage"` | a passage inside a home, or any in another building | height and width |
+| `"service passage"` | outside dwellings, one that leads to stores, machines or toilets | height and width |
+| `"aisle"` | the way between the shelves of a shop | height and width |
+| `"waiting"` | a waiting room | height, and fresh air outside dwellings |
+| `"passage to 2 homes"`, `"passage to 4 homes"`, `"shared passage"` | in `"apartments"`, what up to two or four homes share, and any other common way | height and width |
+| `"light well"`, `"kitchen light well"` | in a `"house"`, the patio with `high: 0` that lights bedrooms and living rooms, or only kitchens and laundries | width |
+
+- The height is the `high` of the room, so write the real one; under a slope, the mean one. A.010 lets a store have 2.00 m in every use, and A.020 does not repeat it for dwellings.
+- In a shop or a place of recreation only `"room"`, `"aisle"` and `"waiting"` have to be 3.00 m high, and in transport only `"waiting"`: the article can be read in more than one way for the rest, so nothing is said of it.
+- The width is the narrowest place between two walls that face each other, as the outline has them: draw it along their inner faces, with what sticks out of them. A recess that is less deep than wide is not counted.
+- Daylight is the holes of the windows to the outside, in percent of the floor, and fresh air the part of them that opens: half of a sliding window of two leaves, all of a casement, nothing of a fixed one or a skylight. A window counts for the room on one side of its wall, up to 600 mm from the hole, when there is no other room with a ceiling on the other side. So a patio or a terrace is a room with `high: 0`, or none at all.
+- Kitchen, dining and living in one open space are one room, with one outline: the norm lets one window serve them all.
+- `check` hears of windows from their pieces. With none in the file that measures its light, these rules are not measured. In a window of your own write the hole, and the part of it that opens:
+
+```
+measure "daylight" = box(-wide / 2, sill, -deep, wide, high, deep)
+measure "fresh air" = box(-wide / 2, sill, -deep, wide / 2, high, deep)
+```
+
+In a piece that makes its rooms, `room OUTLINE to HIGH as NAME for USE`.
+
+These are some rules and not the whole norm: `0 broken` does not mean that a project complies, and who signs it answers for the rest. The plan of the town, fire, exits, the least area of a home, the light wells of apartments and how wide a passage must be for the people who leave by it are not looked at.
 
 A country is a file of data like `model/peru.blood`. A rule goes in only with its article and its words, read in the official text.
