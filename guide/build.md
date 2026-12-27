@@ -42,7 +42,7 @@ To publish a version:
 
 1. Raise `VERSION` in `cli/install.blood`. It is three numbers, and a computer takes only a higher one than its own.
 2. Run `./pack.sh` on Ubuntu 24.04. A package made on a newer system may not start on an older one.
-3. Make a release of the repository, marked as the latest, with those two files and with no other `SHA256SUMS`. Call its tag `VERSION`, without a `v`: a tag that begins with `v` builds the old Studio.
+3. Make a release of the repository, marked as the latest, with those two files and with no other `SHA256SUMS`. Call its tag `VERSION`.
 
 Serve `web/page/index.html`, `web/page/boot.js` and the module as raw deflate, named `hemaform.wasm.deflate`.
 
