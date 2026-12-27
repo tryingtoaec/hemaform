@@ -1,0 +1,752 @@
+namespace model
+
+const WHOLE_TURN: f64 = 6.283185307179586
+priv const SHEET_THICK: f64 = 1.0
+priv const FINE_STEPS: u64 = 48
+priv const FLAT_ENOUGH: f64 = 0.001
+priv const MOST_KNOTS: u64 = 2000
+priv const MOST_RIM: u64 = 1000
+priv const NEAR_RIM: f64 = 1.0
+priv const STRAIGHT_SHARE: f64 = 0.01
+priv const MOST_DEGREE: u64 = 12
+
+priv struct Spline { degree: u64, spots: Vec<V3>, weights: Vec<f64>, knots: Vec<f64> }
+
+priv struct Bent {
+    kind: str, place: Frame, far: f64 = 0.0, near: f64 = 0.0, line: Vec<V3> = [], way: V3 = NOWHERE_BY,
+    rows: Vec<Vec<V3>> = [], weights: Vec<Vec<f64>> = [], degree: u64 = 0, knots: Vec<f64> = [], up_degree: u64 = 0, up_knots: Vec<f64> = [],
+    low: V2 = V2 { x: 0.0, y: 0.0 }, high: V2 = V2 { x: 0.0, y: 0.0 }, turn: V2 = V2 { x: 0.0, y: 0.0 }, seeds: Vec<(V2, V3)> = [],
+}
+
+@derive(Copy)
+priv struct Pinned { on: V2, at: V3 }
+
+priv fn between_spots(a: V3, b: V3) -> f64 { a.along(b, -1.0).size() }
+
+priv fn spread_knots(knots: Vec<f64>, times: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..knots.len() { for _ in 0..std.num.min((times.get_cloned(i) ?? 1.0).to_u64(), MOST_DEGREE + 1) { if out.len() < MOST_KNOTS { out.push(knots[i]) } } }
+    move out
+}
+
+priv fn sound_knots(knots: Vec<f64>, degree: u64, count: u64) -> bool {
+    degree > 0 && degree <= MOST_DEGREE && count > degree && knots.len() == count + degree + 1 && ![i for i in 1..knots.len()].any({ i => !(knots[i] >= knots[i - 1]) }) && knots[count] > knots[degree]
+}
+
+priv fn blends(knots: Vec<f64>, degree: u64, count: u64, t: f64) -> (u64, Vec<f64>) {
+    let at = degree
+    for i in degree..count { if knots[i] < knots[i + 1] && (knots[i] <= t || i == degree) { at = i } }
+    let out: Vec<f64> = [1.0]
+    for j in 1..=degree {
+        let held: f64 = 0.0
+        for k in 0..j {
+            let (left, right) = (t - knots[at + 1 + k - j], knots[at + k + 1] - t)
+            let part = if left + right > 0.0 { out[k] / (left + right) } else { 0.0 }
+            out[k] = held + right * part
+            held = left * part
+        }
+        out.push(held)
+    }
+    (at - degree, move out)
+}
+
+priv fn degree_of(n: f64) -> u64 { std.f64.clamp(n, 0.0, (MOST_DEGREE + 1).to_f64()).to_u64() }
+
+priv fn Ifc.spline(mut f: Ifc, r: Record) -> Option<Spline> {
+    let spots = [f.point(p) for p in r.refs(1)]
+    let degree = degree_of(r.number(0))
+    let n = std.num.min(spots.len(), MOST_KNOTS)
+    let (knots, own): (Vec<f64>, u64) = match r.name {
+        "IFCBSPLINECURVEWITHKNOTS" | "IFCRATIONALBSPLINECURVEWITHKNOTS" => (spread_knots(numbers_in(r.list(6)), numbers_in(r.list(5))), 8u64),
+        _ => ([((i + std.num.max(degree, 1) - 1) / std.num.max(degree, 1)).to_f64() for i in 0..n + degree + 1], 5),
+    }
+    if (r.name == "IFCBEZIERCURVE" || r.name == "IFCRATIONALBEZIERCURVE") && n > 0 { knots[n + degree] = knots[n + degree - 1] }
+    let weights = numbers_in(r.list(own))
+    if weights.len() != n || weights.any({ w => !(w > 0.0) }) { weights = Vec.filled(n, 1.0) }
+    if !sound_knots(knots, degree, n) { f.miss("a curve whose knots do not fit its points"); return .None }
+    .Some(Spline { degree, spots: move spots, weights: move weights, knots: move knots })
+}
+
+priv fn Spline.ends(s: Spline) -> (f64, f64) { (s.knots[s.degree], s.knots[s.spots.len()]) }
+
+priv fn Spline.at(s: Spline, t: f64) -> V3 {
+    let (from, by) = blends(s.knots, s.degree, s.spots.len(), t)
+    let sum = NOWHERE_BY
+    let whole: f64 = 0.0
+    for k in 0..by.len() { let w = by[k] * s.weights[from + k]; sum = sum.along(s.spots[from + k], w); whole += w }
+    sum.times(1.0 / whole)
+}
+
+priv fn turn_between(a: V3, b: V3) -> f64 { a.cross(b).size().atan2(a.dot(b)) }
+
+priv fn Spline.line(s: Spline, from: f64, to: f64) -> Vec<V3> {
+    let marks: Vec<f64> = [from]
+    for k in s.knots { if k > marks[marks.len() - 1] && k < to { marks.push(k) } }
+    marks.push(to)
+    let out: Vec<V3> = [s.at(from)]
+    for i in 1..marks.len() {
+        let (a, wide) = (marks[i - 1], marks[i] - marks[i - 1])
+        let turned: f64 = 0.0
+        if s.degree > 1 {
+            let fine = [s.at(a + wide * k.to_f64() / 16.0) for k in 0..=16]
+            for k in 2..=16 { turned += turn_between(fine[k - 1].along(fine[k - 2], -1.0), fine[k].along(fine[k - 1], -1.0)) }
+        }
+        let steps = std.f64.clamp((turned / ROUND_STEP - 0.001).ceil(), 1.0, FINE_STEPS.to_f64())
+        for k in 1..=steps.to_u64() { push_apart(mut out, s.at(a + wide * k.to_f64() / steps)) }
+    }
+    move out
+}
+
+priv fn Spline.nearest(s: Spline, p: V3) -> f64 {
+    let (low, high) = s.ends()
+    let best = low
+    let least = between_spots(s.at(low), p)
+    let steps = std.num.min(s.spots.len() * 8, MOST_KNOTS)
+    for i in 1..=steps { let t = low + (high - low) * i.to_f64() / steps.to_f64(); let off = between_spots(s.at(t), p); if off < least - 0.000001 { least = off; best = t } }
+    let step = (high - low) / steps.to_f64()
+    for _ in 0u64..40 {
+        for t in [best - step, best + step] { if t >= low && t <= high { let off = between_spots(s.at(t), p); if off < least - 0.000000001 { least = off; best = t } } }
+        step *= 0.5
+    }
+    best
+}
+
+priv fn Spline.param(s: Spline, given: Vec<Item>, f: Ifc) -> f64 {
+    let (low, high) = s.ends()
+    for item in given { if item is .Number(n) { return std.f64.clamp(n, low, high) } }
+    for item in given { if item is .Ref(id) { return s.nearest(f.point(id)) } }
+    low
+}
+
+fn Ifc.spline_between(mut f: Ifc, r: Record, from: Vec<Item>, to: Vec<Item>, ahead: bool) -> Vec<V3> {
+    let s = f.spline(r) ?? return []
+    let (low, high) = s.ends()
+    if from.is_empty() { return s.line(low, high) }
+    let (a, b) = (s.param(from, f), s.param(to, f))
+    if !ahead { let held = a; a = b; b = held }
+    let around = between_spots(s.at(low), s.at(high)) < 0.01
+    if a > b && !around { let held = a; a = b; b = held }
+    let line = if a < b - (high - low) * 0.000001 { s.line(a, b) } else {
+        let rest = s.line(a, high)
+        for p in s.line(low, b) { push_apart(mut rest, p) }
+        rest
+    }
+    if !ahead { line.reverse() }
+    move line
+}
+
+priv fn nearest_on(line: Vec<V3>, p: V3) -> f64 {
+    let best: f64 = 0.0
+    let least = std.f64.INFINITY
+    for i in 1..line.len() {
+        let way = line[i].along(line[i - 1], -1.0)
+        let share = std.f64.clamp(p.along(line[i - 1], -1.0).dot(way) / std.f64.max(way.dot(way), 0.000000001), 0.0, 1.0)
+        let off = between_spots(line[i - 1].along(way, share), p)
+        if off < least - 0.000001 { least = off; best = (i - 1).to_f64() + share }
+    }
+    best
+}
+
+priv fn spot_on(line: Vec<V3>, t: f64) -> V3 {
+    let i = std.num.min(std.f64.max(t, 0.0).to_u64(), line.len() - 2)
+    line[i].along(line[i + 1].along(line[i], -1.0), t - i.to_f64())
+}
+
+priv fn Ifc.cut_at(f: Ifc, line: Vec<V3>, given: Vec<Item>) -> f64 {
+    for item in given { if item is .Ref(id) { return nearest_on(line, f.point(id)) } }
+    for item in given { if item is .Number(n) { return std.f64.clamp(n, 0.0, (line.len() - 1).to_f64()) } }
+    0.0
+}
+
+fn Ifc.cut_between(f: Ifc, line: Vec<V3>, from: Vec<Item>, to: Vec<Item>, ahead: bool) -> Vec<V3> {
+    if line.len() < 2 { return [] }
+    let last = (line.len() - 1).to_f64()
+    let (start, end) = (f.cut_at(line, from), f.cut_at(line, to))
+    let (a, b) = if ahead { (start, end) } else { (end, start) }
+    let around = between_spots(line[0], line[line.len() - 1]) < 0.01
+    if a > b && !around { let held = a; a = b; b = held }
+    let runs: Vec<(f64, f64)> = if a < b - 0.000001 { [(a, b)] } else { [(a, last), (0.0, b)] }
+    let out: Vec<V3> = []
+    for (first, stop) in runs {
+        push_apart(mut out, spot_on(line, first))
+        for i in 0..line.len() { if i.to_f64() > first && i.to_f64() < stop { push_apart(mut out, line[i]) } }
+        push_apart(mut out, spot_on(line, stop))
+    }
+    if !ahead { out.reverse() }
+    move out
+}
+
+priv fn Ifc.edge_line(mut f: Ifc, id: u64, mut known: Map<u64, Vec<V3>>) -> Vec<V3> {
+    if known.lookup(id) is .Some(line) { return line.clone() }
+    let r = f.file.record(id)
+    let ends = [f.file.record(r.ref(at)).ref(0) for at in [0u64, 1]]
+    let shape = r.ref(2)
+    for _ in 0u64..4 { let own = f.file.record(shape); if ["IFCSURFACECURVE", "IFCSEAMCURVE", "IFCINTERSECTIONCURVE"].any({ t => t == own.name }) { shape = own.ref(0) } }
+    let line: Vec<V3> = if r.name == "IFCEDGECURVE" { f.between(shape, [.Ref(ends[0])], [.Ref(ends[1])], r.word(3) != "F") } else { [f.point(ends[0]), f.point(ends[1])] }
+    if line.len() > 1 { line[0] = f.point(ends[0]); let last = line.len() - 1; line[last] = f.point(ends[1]) }
+    known.insert(id, line.clone())
+    move line
+}
+
+priv fn Ifc.bound_line(mut f: Ifc, id: u64, mut known: Map<u64, Vec<V3>>) -> Vec<V3> {
+    let bound = f.file.record(id)
+    let loop_at = f.file.record(bound.ref(0))
+    let out: Vec<V3> = []
+    if loop_at.name == "IFCPOLYLOOP" { for p in loop_at.refs(0) { push_apart(mut out, f.point(p)) } }
+    if loop_at.name == "IFCEDGELOOP" {
+        for part in loop_at.refs(0) {
+            let own = f.file.record(part)
+            let line = if own.name == "IFCORIENTEDEDGE" { f.edge_line(own.ref(2), mut known) } else { f.edge_line(part, mut known) }
+            if line.is_empty() { return [] }
+            if own.name == "IFCORIENTEDEDGE" && own.word(3) == "F" { line.reverse() }
+            if !out.is_empty() { let last = out[out.len() - 1]; if between_spots(line[line.len() - 1], last) + 0.01 < between_spots(line[0], last) { line.reverse() } }
+            for p in line { push_apart(mut out, p) }
+        }
+    }
+    if out.len() > 1 && between_spots(out[0], out[out.len() - 1]) < 0.01 { out.truncate(out.len() - 1) }
+    if bound.word(1) == "F" { out.reverse() }
+    let i: u64 = 0
+    while out.len() > 2 && i < out.len() {
+        let n = out.len()
+        if between_spots(out[i], out[(i + 2) % n]) > 0.01 { i += 1; continue }
+        let gone = ((i + 1) % n, (i + 2) % n)
+        out = [out[k] for k in 0..n if k != gone.0 && k != gone.1]
+        i = 0
+    }
+    move out
+}
+
+priv fn Ifc.bent_of(mut f: Ifc, r: Record) -> Option<Bent> {
+    let place = f.axes(r.ref(0))
+    let quarter = WHOLE_TURN * 0.25
+    let round = V2 { x: WHOLE_TURN, y: 0.0 }
+    match r.name {
+        "IFCCYLINDRICALSURFACE" => .Some(Bent { kind: r.name.clone(), place, far: r.number(1) * f.unit, high: round, turn: round }),
+        "IFCSPHERICALSURFACE" => .Some(Bent { kind: r.name.clone(), place, far: r.number(1) * f.unit, low: V2 { x: 0.0, y: -quarter }, high: V2 { x: WHOLE_TURN, y: quarter }, turn: round }),
+        "IFCTOROIDALSURFACE" => { let both = V2 { x: WHOLE_TURN, y: WHOLE_TURN }; .Some(Bent { kind: r.name.clone(), place, far: r.number(1) * f.unit, near: r.number(2) * f.unit, high: both, turn: both }) },
+        "IFCSURFACEOFLINEAREXTRUSION" | "IFCSURFACEOFREVOLUTION" => {
+            let line = f.curve(f.file.record(r.ref(0)).ref(2))
+            if line.len() < 2 { f.miss("a face on a surface of kind ${plain_kind(r.name)} whose profile is not a line"); return .None }
+            let long = (line.len() - 1).to_f64()
+            let own = f.axes(r.ref(1))
+            if r.name == "IFCSURFACEOFLINEAREXTRUSION" {
+                let way = f.direction(r.ref(2), Frame.world().z)
+                let around = if between_spots(line[0], line[line.len() - 1]) < 0.01 { long } else { 0.0 }
+                return .Some(Bent { kind: r.name.clone(), place: own, line: move line, way, high: V2 { x: long, y: 0.0 }, turn: V2 { x: around, y: 0.0 } })
+            }
+            let axis = f.file.record(r.ref(2))
+            let about = own.within(upright_on(f.point(axis.ref(0)), f.direction(axis.ref(1), Frame.world().z), Frame.world().x))
+            .Some(Bent { kind: r.name.clone(), place: about, line: [about.seen(own.out(p)) for p in line], high: V2 { x: WHOLE_TURN, y: long }, turn: round })
+        },
+        "IFCBSPLINESURFACEWITHKNOTS" | "IFCRATIONALBSPLINESURFACEWITHKNOTS" => {
+            let rows: Vec<Vec<V3>> = []
+            for item in r.list(2) { if item is .List(own) { rows.push([f.point(id) for id in refs_in(own)]) } }
+            let weights: Vec<Vec<f64>> = []
+            for item in r.list(12) { if item is .List(own) { weights.push(numbers_in(own)) } }
+            let (degree, up_degree) = (degree_of(r.number(0)), degree_of(r.number(1)))
+            let (across, up) = (spread_knots(numbers_in(r.list(9)), numbers_in(r.list(7))), spread_knots(numbers_in(r.list(10)), numbers_in(r.list(8))))
+            let wide = if rows.is_empty() { 0 } else { rows[0].len() }
+            if !rows.all({ row => row.len() == wide }) || !sound_knots(across, degree, rows.len()) || !sound_knots(up, up_degree, wide) { f.miss("a surface whose knots do not fit its points"); return .None }
+            if weights.len() != rows.len() || !weights.all({ row => row.len() == wide && row.all({ w => w > 0.0 }) }) { weights = [Vec.filled(wide, 1.0) for _ in rows] }
+            let (low, high) = (V2 { x: across[degree], y: up[up_degree] }, V2 { x: across[rows.len()], y: up[wide] })
+            let steps = (std.num.min(rows.len() * 3, 60), std.num.min(wide * 3, 60))
+            let b = Bent { kind: r.name.clone(), place: Frame.world(), rows: move rows, weights: move weights, degree, knots: move across, up_degree, up_knots: move up, low, high }
+            let size = high.less(low)
+            if [0.0f64, 0.31, 0.64, 1.0].all({ t => between_spots(b.at(V2 { x: low.x, y: low.y + size.y * t }), b.at(V2 { x: high.x, y: low.y + size.y * t })) < 0.01 }) { b.turn.x = size.x }
+            if [0.0f64, 0.31, 0.64, 1.0].all({ t => between_spots(b.at(V2 { x: low.x + size.x * t, y: low.y }), b.at(V2 { x: low.x + size.x * t, y: high.y })) < 0.01 }) { b.turn.y = size.y }
+            for i in 0..=steps.0 { for k in 0..=steps.1 { let on = V2 { x: low.x + size.x * i.to_f64() / steps.0.to_f64(), y: low.y + size.y * k.to_f64() / steps.1.to_f64() }; b.seeds.push((on, b.at(on))) } }
+            .Some(move b)
+        },
+        _ => { f.miss("a face on a surface of kind ${plain_kind(r.name)}"); .None },
+    }
+}
+
+priv fn brought_in(t: f64, low: f64, high: f64, turn: f64) -> f64 { if turn > 0.0 { t - ((t - low) / turn).floor() * turn } else { std.f64.clamp(t, low, high) } }
+
+priv fn Bent.at(b: Bent, on: V2) -> V3 {
+    match b.kind {
+        "IFCCYLINDRICALSURFACE" => b.place.out(V3 { x: b.far * on.x.cos(), y: b.far * on.x.sin(), z: on.y }),
+        "IFCSPHERICALSURFACE" => b.place.out(V3 { x: b.far * on.x.cos() * on.y.cos(), y: b.far * on.x.sin() * on.y.cos(), z: b.far * on.y.sin() }),
+        "IFCTOROIDALSURFACE" => { let far = b.far + b.near * on.y.cos(); b.place.out(V3 { x: far * on.x.cos(), y: far * on.x.sin(), z: b.near * on.y.sin() }) },
+        "IFCSURFACEOFLINEAREXTRUSION" => b.place.out(spot_on(b.line, brought_in(on.x, b.low.x, b.high.x, b.turn.x)).along(b.way, on.y)),
+        "IFCSURFACEOFREVOLUTION" => { let p = spot_on(b.line, on.y); b.place.out(V3 { x: p.x * on.x.cos() - p.y * on.x.sin(), y: p.x * on.x.sin() + p.y * on.x.cos(), z: p.z }) },
+        _ => {
+            let (from, by) = blends(b.knots, b.degree, b.rows.len(), brought_in(on.x, b.low.x, b.high.x, b.turn.x))
+            let (start, up) = blends(b.up_knots, b.up_degree, b.rows[0].len(), brought_in(on.y, b.low.y, b.high.y, b.turn.y))
+            let sum = NOWHERE_BY
+            let whole: f64 = 0.0
+            for i in 0..by.len() { for k in 0..up.len() { let w = by[i] * up[k] * b.weights[from + i][start + k]; sum = sum.along(b.rows[from + i][start + k], w); whole += w } }
+            sum.times(1.0 / whole)
+        },
+    }
+}
+
+priv fn Bent.found(b: Bent, p: V3) -> V2 {
+    let q = b.place.seen(p)
+    match b.kind {
+        "IFCCYLINDRICALSURFACE" => V2 { x: angle_of(q), y: q.z },
+        "IFCSPHERICALSURFACE" => V2 { x: angle_of(q), y: q.z.atan2(q.flat().size()) },
+        "IFCTOROIDALSURFACE" => V2 { x: angle_of(q), y: q.z.atan2(q.flat().size() - b.far) },
+        "IFCSURFACEOFLINEAREXTRUSION" => { let up = q.z / b.way.z; V2 { x: nearest_on(b.line, q.along(b.way, -up)), y: up } },
+        "IFCSURFACEOFREVOLUTION" => {
+            let up = nearest_on([V3 { x: c.flat().size(), y: 0.0, z: c.z } for c in b.line], V3 { x: q.flat().size(), y: 0.0, z: q.z })
+            V2 { x: angle_of(q) - angle_of(spot_on(b.line, up)), y: up }
+        },
+        _ => {
+            let best = b.low
+            let least = std.f64.INFINITY
+            for s in b.seeds { let off = between_spots(s.1, p); if off < least { least = off; best = s.0 } }
+            let size = b.high.less(b.low)
+            for _ in 0u64..12 {
+                if least < 0.0001 { break }
+                let here = b.at(best)
+                let (dx, dy) = b.slopes(best)
+                let miss = p.along(here, -1.0)
+                let (xx, xy, yy) = (dx.dot(dx), dx.dot(dy), dy.dot(dy))
+                let whole = xx * yy - xy * xy
+                if !(whole > 0.000000001) { break }
+                let step = V2 { x: (miss.dot(dx) * yy - miss.dot(dy) * xy) / whole, y: (miss.dot(dy) * xx - miss.dot(dx) * xy) / whole }
+                let next = V2 { x: brought_in(best.x + std.f64.clamp(step.x, -size.x * 0.1, size.x * 0.1), b.low.x, b.high.x, b.turn.x), y: brought_in(best.y + std.f64.clamp(step.y, -size.y * 0.1, size.y * 0.1), b.low.y, b.high.y, b.turn.y) }
+                let off = between_spots(b.at(next), p)
+                if off >= least { break }
+                least = off
+                best = next
+            }
+            best
+        },
+    }
+}
+
+priv fn Bent.slopes(b: Bent, on: V2) -> (V3, V3) {
+    let size = b.high.less(b.low)
+    let (hx, hy) = (if size.x > 0.0 { size.x * 0.00001 } else { 0.01 }, if size.y > 0.0 { size.y * 0.00001 } else { 0.01 })
+    let (a, c) = (if b.turn.x == 0.0 && on.x + hx > b.high.x && size.x > 0.0 { on.x - hx } else { on.x }, if b.turn.y == 0.0 && on.y + hy > b.high.y && size.y > 0.0 { on.y - hy } else { on.y })
+    let from = b.at(V2 { x: a, y: c })
+    (b.at(V2 { x: a + hx, y: c }).along(from, -1.0).times(1.0 / hx), b.at(V2 { x: a, y: c + hy }).along(from, -1.0).times(1.0 / hy))
+}
+
+priv fn Bent.marks(b: Bent, low: V2, high: V2, across: bool) -> Vec<f64> {
+    let best: Vec<f64> = []
+    let size = high.less(low)
+    for share in [0.1f64, 0.5, 0.9] {
+        let sums: Vec<f64> = [0.0]
+        let before: Option<V3> = .None
+        for i in 0..=FINE_STEPS {
+            let t = i.to_f64() / FINE_STEPS.to_f64()
+            let (dx, dy) = b.slopes(if across { V2 { x: low.x + size.x * t, y: low.y + size.y * share } } else { V2 { x: low.x + size.x * share, y: low.y + size.y * t } })
+            let normal = dx.cross(dy)
+            let sum = sums[sums.len() - 1]
+            if normal.size() > 0.000001 { if before is .Some(last) { sum += turn_between(last, normal) }; before = .Some(normal) }
+            if i > 0 { sums.push(sum) }
+        }
+        let steps = std.f64.min((sums[FINE_STEPS] / ROUND_STEP - 0.01).ceil(), FINE_STEPS.to_f64()).to_u64()
+        let own: Vec<f64> = []
+        for k in 1..steps {
+            let wanted = sums[FINE_STEPS] * k.to_f64() / steps.to_f64()
+            let i = [i for i in 1..=FINE_STEPS].find({ i => sums[i] >= wanted }) ?? FINE_STEPS
+            let t = ((i - 1).to_f64() + (wanted - sums[i - 1]) / std.f64.max(sums[i] - sums[i - 1], 0.000000001)) / FINE_STEPS.to_f64()
+            own.push(if across { low.x + size.x * t } else { low.y + size.y * t })
+        }
+        if own.len() > best.len() { best = move own }
+    }
+    move best
+}
+
+priv fn nearer(t: f64, to: f64, turn: f64) -> f64 { if turn > 0.0 { t - ((t - to) / turn).round() * turn } else { t } }
+
+priv fn Bent.pinned(b: Bent, ring: Vec<V3>) -> (Vec<Pinned>, V2) {
+    let out: Vec<Pinned> = []
+    let start = [i for i in 0..ring.len()].find({ i => !b.pole_at(ring[i]) }) ?? 0
+    let waiting = false
+    for k in 0..=ring.len() {
+        let p = ring[(start + k) % ring.len()]
+        let on = b.found(p)
+        if out.is_empty() { out.push(Pinned { on, at: p }); continue }
+        let last = out[out.len() - 1]
+        on = V2 { x: nearer(on.x, last.on.x, b.turn.x), y: nearer(on.y, last.on.y, b.turn.y) }
+        if b.pole_at(p) { on.x = last.on.x; waiting = true } else if waiting { out.push(Pinned { on: V2 { x: on.x, y: last.on.y }, at: last.at }); waiting = false }
+        if k == ring.len() { return (move out, on.less(out[0].on)) }
+        out.push(Pinned { on, at: p })
+    }
+    (move out, V2 { x: 0.0, y: 0.0 })
+}
+
+priv fn Bent.pole_at(b: Bent, p: V3) -> bool { (b.kind == "IFCSPHERICALSURFACE" || b.kind == "IFCSURFACEOFREVOLUTION") && b.place.seen(p).flat().size() < 0.01 }
+
+priv fn moved_by(ring: Vec<Pinned>, by: V2) -> Vec<Pinned> { [Pinned { on: p.on.plus(by), at: p.at } for p in ring] }
+
+priv fn on_area(ring: Vec<Pinned>) -> f64 { area([p.on for p in ring]) }
+
+priv fn Bent.outline_of(b: Bent, loops: Vec<Vec<V3>>, ahead: bool) -> Vec<Vec<Pinned>> {
+    let plain: Vec<Vec<Pinned>> = []
+    let winding: Vec<(Vec<Pinned>, V2)> = []
+    for line in loops {
+        if line.len() < 3 { continue }
+        let (ring, by) = b.pinned(line)
+        if by.x.abs() > b.turn.x * 0.5 && b.turn.x > 0.0 || by.y.abs() > b.turn.y * 0.5 && b.turn.y > 0.0 { winding.push((move ring, by)) } else { plain.push(move ring) }
+    }
+    if winding.len() > 2 || winding.is_empty() && plain.is_empty() && !(b.closes_at(false) && b.closes_at(true)) { return [] }
+    if winding.is_empty() && !plain.is_empty() {
+        plain.sort_by({ (p: Vec<Pinned>, q: Vec<Pinned>) -> Ordering => if on_area(p).abs() > on_area(q).abs() { Ordering.Less } else { Ordering.Greater } })
+    } else {
+        let outer: Vec<Pinned> = []
+        if winding.is_empty() {
+            for k in 0..=12 { let on = V2 { x: b.high.x, y: b.low.y + (b.high.y - b.low.y) * k.to_f64() / 12.0 }; outer.push(Pinned { on, at: b.at(on) }) }
+            for k in 0..=12 { let last = outer[12 - k]; outer.push(Pinned { on: V2 { x: b.low.x, y: last.on.y }, at: last.at }) }
+        } else {
+            let by = winding[0].1
+            let round = by.x.abs() > by.y.abs()
+            outer = from_clear(winding[0].0, plain, by, if round { b.turn.x } else { b.turn.y })
+            let first = outer[0]
+            outer.push(Pinned { on: first.on.plus(by), at: first.at })
+            if winding.len() == 2 {
+                let (other, back) = (winding[1].0.clone(), winding[1].1)
+                if by.dot(back) > 0.0 { other.reverse(); back = back.times(-1.0) }
+                let n = other.len()
+                let to = outer[outer.len() - 1].on
+                let near = [other[i] for i in 0..n]
+                for p in mut near { p.on = V2 { x: nearer(p.on.x, to.x, b.turn.x), y: nearer(p.on.y, to.y, b.turn.y) } }
+                let best: u64 = 0
+                for i in 1..n { if near[i].on.less(to).size() < near[best].on.less(to).size() { best = i } }
+                let last = near[best].on
+                let seam = b.seam(to, last)
+                for p in seam { outer.push(p) }
+                for k in 0..=n { let p = other[(best + k) % n]; let on = if k == n { near[best].on.plus(back) } else { V2 { x: nearer(p.on.x, last.x, b.turn.x), y: nearer(p.on.y, last.y, b.turn.y) } }; outer.push(Pinned { on, at: p.at }); last = on }
+                for k in 0..seam.len() { let p = seam[seam.len() - 1 - k]; outer.push(Pinned { on: p.on.less(by), at: p.at }) }
+            } else {
+                if !round { return [] }
+                let top = (by.x > 0.0) == ahead
+                if !b.closes_at(top) { return [] }
+                let up = if top { b.high.y } else { b.low.y }
+                let pole = b.at(V2 { x: 0.0, y: up })
+                let corner = V2 { x: first.on.x + by.x, y: up }
+                let seam = b.seam(first.on.plus(by), corner)
+                for p in seam { outer.push(p) }
+                outer.push(Pinned { on: corner, at: pole })
+                outer.push(Pinned { on: V2 { x: first.on.x, y: up }, at: pole })
+                for k in 0..seam.len() { let p = seam[seam.len() - 1 - k]; outer.push(Pinned { on: p.on.less(by), at: p.at }) }
+            }
+        }
+        let all: Vec<Vec<Pinned>> = [move outer]
+        all.append_move(move plain)
+        plain = move all
+    }
+    let (low, high) = pinned_reach(plain[0])
+    let middle = low.plus(high).times(0.5)
+    for i in 1..plain.len() {
+        let (a, c) = pinned_reach(plain[i])
+        let own = a.plus(c).times(0.5)
+        plain[i] = moved_by(plain[i], V2 { x: nearer(own.x, middle.x, b.turn.x), y: nearer(own.y, middle.y, b.turn.y) }.less(own))
+    }
+    move plain
+}
+
+priv fn from_clear(ring: Vec<Pinned>, holes: Vec<Vec<Pinned>>, by: V2, turn: f64) -> Vec<Pinned> {
+    let round = by.x.abs() > by.y.abs()
+    let room: Vec<f64> = []
+    for p in ring {
+        let least = turn
+        for hole in holes {
+            let (low, high) = pinned_reach(hole)
+            let (at, from, to) = if round { (p.on.x, low.x, high.x) } else { (p.on.y, low.y, high.y) }
+            let middle = (from + to) * 0.5
+            least = std.f64.min(least, (nearer(at, middle, turn) - middle).abs() - (to - from) * 0.5)
+        }
+        room.push(least)
+    }
+    let start: u64 = 0
+    if room[0] < turn / 24.0 { for i in 1..ring.len() { if room[i] > room[start] { start = i } } }
+    let out = [ring[i] for i in start..ring.len()]
+    for i in 0..start { out.push(Pinned { on: ring[i].on.plus(by), at: ring[i].at }) }
+    move out
+}
+
+priv fn Bent.seam(b: Bent, from: V2, to: V2) -> Vec<Pinned> {
+    let way = to.less(from)
+    let across = way.x.abs() > way.y.abs()
+    let out: Vec<Pinned> = []
+    for t in b.marks(from, to, across) { let on = from.along(way, if across { (t - from.x) / way.x } else { (t - from.y) / way.y }); out.push(Pinned { on, at: b.at(on) }) }
+    move out
+}
+
+priv fn Bent.closes_at(b: Bent, top: bool) -> bool {
+    let up = if top { b.high.y } else { b.low.y }
+    b.turn.x > 0.0 && b.high.y > b.low.y && between_spots(b.at(V2 { x: b.low.x, y: up }), b.at(V2 { x: b.low.x + b.turn.x * 0.37, y: up })) < 0.01
+}
+
+priv fn pinned_reach(ring: Vec<Pinned>) -> (V2, V2) {
+    let low = ring[0].on
+    let high = low
+    for p in ring { low = low.lowest(p.on); high = high.highest(p.on) }
+    (low, high)
+}
+
+priv struct Stitched { pins: Vec<Pinned>, tris: Vec<[u64; 3]> = [] }
+
+priv fn Stitched.over(m: Stitched, a: u64, b: u64, c: u64) -> f64 { m.pins[b].on.less(m.pins[a].on).cross(m.pins[c].on.less(m.pins[a].on)) }
+
+priv fn Stitched.bridged(mut m: Stitched, move ring: Vec<u64>, holes: Vec<Vec<u64>>) -> Vec<u64> {
+    let left = [hole.clone() for hole in holes]
+    while !left.is_empty() {
+        let best: (u64, u64, u64, f64) = (0, 0, 0, std.f64.INFINITY)
+        for h in 0..left.len() { for i in 0..left[h].len() { for k in 0..ring.len() {
+            let off = m.pins[left[h][i]].on.less(m.pins[ring[k]].on).size()
+            if off < best.3 { best = (h, i, k, off) }
+        } } }
+        let hole = left.swap_remove(best.0) ?? return ring
+        let joined: Vec<u64> = [ring[k] for k in 0..=best.2]
+        for i in 0..=hole.len() { joined.push(hole[(best.1 + i) % hole.len()]) }
+        for k in best.2..ring.len() { joined.push(ring[k]) }
+        ring = move joined
+    }
+    move ring
+}
+
+priv fn Stitched.fill(mut m: Stitched, move ring: Vec<u64>) {
+    while ring.len() > 2 {
+        let n = ring.len()
+        let best: Option<(u64, f64)> = .None
+        for i in 0..n {
+            let (a, b, c) = (ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n])
+            let size = m.over(a, b, c)
+            if size < FLAT_ENOUGH { continue }
+            let long = m.pins[c].on.less(m.pins[a].on).size()
+            if best is .Some(found) && long >= found.1 { continue }
+            let clear = ring.all({ k => k == a || k == b || k == c || m.over(a, b, k) < -FLAT_ENOUGH || m.over(b, c, k) < -FLAT_ENOUGH || m.over(c, a, k) < -FLAT_ENOUGH || [a, b, c].any({ own => m.pins[own].on.less(m.pins[k].on).size() < 0.000001 }) })
+            if clear { best = .Some((i, long)) }
+        }
+        let at = if best is .Some(found) { found.0 } else {
+            let flat: u64 = 0
+            for i in 1..n { if m.over(ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]).abs() < m.over(ring[(flat + n - 1) % n], ring[flat], ring[(flat + 1) % n]).abs() { flat = i } }
+            flat
+        }
+        m.tris.push([ring[(at + n - 1) % n], ring[at], ring[(at + 1) % n]])
+        ring = [ring[k] for k in 0..n if k != at]
+    }
+}
+
+priv fn Stitched.in_circle(m: Stitched, t: [u64; 3], d: u64) -> bool {
+    let p = m.pins[d].on
+    let (a, b, c) = (m.pins[t[0]].on.less(p), m.pins[t[1]].on.less(p), m.pins[t[2]].on.less(p))
+    let found = a.dot(a) * b.cross(c) + b.dot(b) * c.cross(a) + c.dot(c) * a.cross(b)
+    let size = std.f64.max(a.dot(a), std.f64.max(b.dot(b), c.dot(c)))
+    found > size * size * 0.0000001
+}
+
+priv fn Stitched.relax(mut m: Stitched) {
+    for _ in 0u64..60 {
+        let known: Map<(u64, u64), u64> = Map.new()
+        for i in 0..m.tris.len() { for k in 0u64..3 { known.insert((m.tris[i][k], m.tris[i][(k + 1) % 3]), i) } }
+        let moved: Set<u64> = Set.new()
+        for i in 0..m.tris.len() {
+            for k in 0u64..3 {
+                let t = m.tris[i]
+                let (a, b, c) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3])
+                if moved.contains(i) { break }
+                let .Some(other) = known.lookup((b, a)) else { continue }
+                if other == i || moved.contains(other) { continue }
+                let far = m.tris[other]
+                let d = if far[0] != a && far[0] != b { far[0] } else if far[1] != a && far[1] != b { far[1] } else { far[2] }
+                let (one, two) = (m.over(a, d, c), m.over(d, b, c))
+                if one <= FLAT_ENOUGH || two <= FLAT_ENOUGH || !(m.over(a, b, c) <= FLAT_ENOUGH || m.in_circle(t, d)) { continue }
+                m.tris[i] = [a, d, c]
+                m.tris[other] = [d, b, c]
+                let _ = moved.insert(i)
+                let _ = moved.insert(other)
+            }
+        }
+        if moved.is_empty() { return }
+    }
+}
+
+priv fn Stitched.pierce(mut m: Stitched, p: Pinned, edges: Vec<(u64, u64)>, gap: f64) {
+    if edges.any({ e => p.on.gap(m.pins[e.0].on, m.pins[e.1].on) < gap }) { return }
+    let at = m.pins.len()
+    m.pins.push(p)
+    for i in 0..m.tris.len() {
+        let (a, b, c) = (m.tris[i][0], m.tris[i][1], m.tris[i][2])
+        let parts: Vec<[u64; 3]> = []
+        let sizes = [m.over(a, b, at), m.over(b, c, at), m.over(c, a, at)]
+        if sizes.any({ size => size < -FLAT_ENOUGH }) { continue }
+        if sizes[0] > FLAT_ENOUGH { parts.push([a, b, at]) }
+        if sizes[1] > FLAT_ENOUGH { parts.push([b, c, at]) }
+        if sizes[2] > FLAT_ENOUGH { parts.push([c, a, at]) }
+        for k in 0..parts.len() { if k == 0 { m.tris[i] = parts[k] } else { m.tris.push(parts[k]) } }
+    }
+}
+
+priv fn Bent.skins(b: Bent, rings: Vec<Vec<Pinned>>, frame: Frame, mut out: Vec<Skin>) {
+    let (low, high) = pinned_reach(rings[0])
+    let (dx, dy) = b.slopes(low.plus(high).times(0.5))
+    let (across, up) = (b.marks(low, high, true), b.marks(low, high, false))
+    let scale = V2 { x: std.f64.max(dx.size(), 0.000001), y: std.f64.max(dy.size(), 0.000001) }
+    if up.is_empty() && !across.is_empty() { scale.y *= STRAIGHT_SHARE } else if across.is_empty() && !up.is_empty() { scale.x *= STRAIGHT_SHARE }
+    let m = Stitched { pins: [] }
+    let ids: Vec<Vec<u64>> = []
+    let edges: Vec<(u64, u64)> = []
+    for i in 0..rings.len() {
+        let ring = rings[i].clone()
+        if (on_area(ring) < 0.0) == (i == 0) { ring.reverse() }
+        let from = m.pins.len()
+        for p in ring { m.pins.push(Pinned { on: V2 { x: p.on.x * scale.x, y: p.on.y * scale.y }, at: p.at }) }
+        ids.push([k for k in from..m.pins.len()])
+        for k in 0..ring.len() { edges.push((from + k, from + (k + 1) % ring.len())) }
+    }
+    let outer = ids[0].clone()
+    let whole = m.bridged(move outer, [ids[i].clone() for i in 1..ids.len()])
+    m.fill(move whole)
+    if !across.is_empty() && !up.is_empty() {
+        let gap = std.f64.min((high.x - low.x) * scale.x / (across.len() + 1).to_f64(), (high.y - low.y) * scale.y / (up.len() + 1).to_f64()) * 0.3
+        for x in across { for y in up { let on = V2 { x, y }; m.pierce(Pinned { on: V2 { x: x * scale.x, y: y * scale.y }, at: b.at(on) }, edges, gap) } }
+    }
+    m.relax()
+    for t in m.tris { out.push(Skin { ring: [frame.out(m.pins[k].at) for k in t], keys: [] }) }
+}
+
+priv fn flat_skin(loops: Vec<Vec<V3>>, frame: Frame) -> Option<Skin> {
+    let all = [[frame.out(p) for p in line] for line in loops if line.len() > 2]
+    if all.is_empty() { return .None }
+    let most: u64 = 0
+    for i in 1..all.len() { if around_of(all[i]).size() > around_of(all[most]).size() { most = i } }
+    let ring = all.swap_remove(most) ?? return .None
+    let way = around_of(ring)
+    for hole in mut all { if around_of(hole).dot(way) > 0.0 { hole.reverse() } }
+    .Some(Skin { ring: move ring, keys: [], holes: move all })
+}
+
+fn Ifc.has_bent(f: Ifc, shell: u64) -> bool {
+    f.file.record(shell).refs(0).any({ id => {
+        let face = f.file.record(id)
+        face.name != "IFCFACE" || face.refs(0).any({ bound => f.file.record(f.file.record(bound).ref(0)).name == "IFCEDGELOOP" })
+    } })
+}
+
+fn Ifc.bent_shell(mut f: Ifc, shell: u64, frame: Frame, mut out: Vec<Skin>) {
+    let known: Map<u64, Vec<V3>> = Map.new()
+    let skins: Vec<Skin> = []
+    for id in f.file.record(shell).refs(0) {
+        let face = f.file.record(id)
+        let loops: Vec<Vec<V3>> = []
+        for bound in face.refs(0) { loops.push(f.bound_line(bound, mut known)) }
+        if loops.fold(0u64, { sum, line => sum + line.len() }) > MOST_RIM { f.miss("a face with more than $MOST_RIM points round it"); return }
+        let on = f.file.record(face.ref(1))
+        if on.name == "" || on.name == "IFCPLANE" || on.name == "IFCSURFACEOFLINEAREXTRUSION" && f.direction(on.ref(2), Frame.world().z).z.abs() < 0.0001 {
+            if flat_skin(loops, frame) is .Some(skin) { skins.push(move skin) } else { f.miss("a flat face without an outline") }
+            continue
+        }
+        let b = f.bent_of(on) ?? return
+        let rings = b.outline_of(loops, face.word(2) != "F")
+        if rings.is_empty() { f.miss("a face that goes round a surface of kind ${plain_kind(on.name)}"); return }
+        b.skins(rings, frame, mut skins)
+    }
+    out.append_move(agreed(move skins))
+}
+
+priv fn agreed(move skins: Vec<Skin>) -> Vec<Skin> {
+    let known: Map<str, u64> = Map.new()
+    let beside: Map<(u64, u64), Vec<(u64, bool)>> = Map.new()
+    let edges: Vec<Vec<(u64, u64)>> = []
+    for i in 0..skins.len() {
+        let own: Vec<(u64, u64)> = []
+        let all: Vec<u64> = []
+        let rings: Vec<Vec<V3>> = [skins[i].ring.clone()]
+        for hole in skins[i].holes { rings.push(hole.clone()) }
+        for ring in rings {
+            let keys: Vec<u64> = []
+            for p in ring { let word = spot(p); let key = known.lookup(word) ?? known.len(); if key == known.len() { known.insert(move word, key) }; keys.push(key) }
+            for k in 0..keys.len() { let to = keys[(k + 1) % keys.len()]; if keys[k] != to { own.push((keys[k], to)) } }
+            all.append_move(move keys)
+        }
+        skins[i].keys = move all
+        for (a, b) in own {
+            let (key, ahead) = if a < b { ((a, b), true) } else { ((b, a), false) }
+            let sides = beside.lookup(key) ?? []
+            sides.push((i, ahead))
+            beside.insert(key, move sides)
+        }
+        edges.push(move own)
+    }
+    let turned: Vec<Option<bool>> = Vec.filled(skins.len(), .None)
+    for start in 0..skins.len() {
+        if turned[start] is .Some(_) { continue }
+        turned[start] = .Some(false)
+        let todo: Vec<u64> = [start]
+        while todo.try_pop() is .Some(i) {
+            let own = turned[i] ?? false
+            for (a, b) in edges[i] {
+                let sides = beside.lookup(if a < b { (a, b) } else { (b, a) }) ?? continue
+                if sides.len() != 2 || sides[0].0 == sides[1].0 { continue }
+                let (here, there) = if sides[0].0 == i { (sides[0], sides[1]) } else { (sides[1], sides[0]) }
+                if turned[there.0] is .Some(_) { continue }
+                turned[there.0] = .Some(if here.1 == there.1 { !own } else { own })
+                todo.push(there.0)
+            }
+        }
+    }
+    for i in 0..skins.len() { if turned[i] == .Some(true) { skins[i].ring.reverse(); for hole in mut skins[i].holes { hole.reverse() } } }
+    move skins
+}
+
+priv fn joined_cells(all: Vec<Loose>, ajar: bool) -> Option<Vec<Cell>> {
+    let skins: Vec<Skin> = []
+    let hollow: Vec<Cell> = []
+    for l in all { if ajar || !l.ajar { for s in l.skins { skins.push(s.clone()) }; for c in l.hollow { hollow.push(c.clone()) } } }
+    skins = agreed(move skins)
+    if !sealed(skins) { return .None }
+    let (cells, apart) = closed_cells(skins)
+    if cells.is_empty() || !apart.is_empty() { .None } else { .Some(without(move cells, hollow)) }
+}
+
+fn sealed(skins: Vec<Skin>) -> bool {
+    let open: Map<str, (V3, V3)> = Map.new()
+    for s in skins {
+        let rings: Vec<Vec<V3>> = [s.ring.clone()]
+        for hole in s.holes { rings.push(hole.clone()) }
+        for ring in rings { for i in 0..ring.len() {
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()])
+            let (one, two) = (spot(a), spot(b))
+            if one == two { continue }
+            let key = if one < two { "$one$two" } else { "$two$one" }
+            if open.remove(key) is .None { open.insert(key, (a, b)) }
+        } }
+    }
+    let rims = [rim.clone() for rim in open.values_view()]
+    if rims.len() > MOST_RIM { return false }
+    [i for i in 0..rims.len()].all({ i => [0.1f64, 0.5, 0.9].all({ share => {
+        let p = rims[i].0.along(rims[i].1.along(rims[i].0, -1.0), share)
+        [k for k in 0..rims.len()].any({ k => k != i && between_spots(spot_on([rims[k].0, rims[k].1], nearest_on([rims[k].0, rims[k].1], p)), p) < NEAR_RIM })
+    } }) })
+}
+
+fn Ifc.join_loose(mut f: Ifc, mut out: Vec<Shape>) {
+    let all = std.mem.take(mut f.loose)
+    if all.all({ l => l.ajar }) { return }
+    let color = all[[i for i in 0..all.len()].find({ i => !all[i].ajar }) ?? 0].color
+    if joined_cells(all, false) is .Some(cells) { out.push(Shape { cells, color }); return }
+    if all.any({ l => l.ajar }) && all.all({ l => !l.ajar || l.shape is .Some(_) }) && joined_cells(all, true) is .Some(cells) {
+        for l in all { if l.ajar && l.shape is .Some(at) { out[at].cells.clear(); color = l.color } }
+        out.push(Shape { cells, color })
+        return
+    }
+    let sheets: Vec<Shape> = []
+    for l in all {
+        if l.ajar { continue }
+        let skins = agreed(l.skins.clone())
+        let (cells, apart) = closed_cells(skins)
+        cells = without(move cells, l.hollow)
+        if !cells.is_empty() { out.push(Shape { cells: move cells, color: l.color }) }
+        if apart.is_empty() { continue }
+        let thin: Vec<Cell> = []
+        for i in apart { for part in skins[i].pieces() { if thin_plate(part) is .Some(cell) { thin.push(move cell) } } }
+        f.sheets += 1
+        sheets.push(Shape { cells: move thin, color: l.color })
+    }
+    out.append_move(sheets)
+}
+
+priv fn thin_plate(ring: Vec<V3>) -> Option<Cell> {
+    let half = around_of(ring).unit().times(SHEET_THICK * 0.5)
+    let corners = [p.along(half, 1.0) for p in ring]
+    for p in ring { corners.push(p.along(half, -1.0)) }
+    hull_of(corners)
+}
