@@ -3,6 +3,8 @@ namespace model
 priv const CONTACT: f64 = 5.0
 const GRAVITY: f64 = 9.80665
 priv const RIM: f64 = 0.9
+priv const FACING: f64 = 0.5
+priv const SKEWED: f64 = 0.43
 priv const BINS: f64 = 12.0
 priv const LONGEST_STEP: f64 = 150.0
 priv const PATCH: f64 = 300.0
@@ -23,7 +25,7 @@ pub enum Work {
 struct Even { case: u64, force: V3 }
 
 @derive(Copy)
-struct Press { case: u64, at: f64, force: V3 }
+struct Press { case: u64, at: f64, force: V3, lifts: bool = false }
 
 @derive(Copy)
 struct Stop { at: f64, joint: u64 }
@@ -93,6 +95,8 @@ fn Work.carried(w: Work, from: Frame, to: Frame) -> Work {
 fn Bone.at(b: Bone, along: f64) -> V3 { b.axes.at.along(b.axes.x, along) }
 
 fn Bone.nearest(b: Bone, p: V3) -> f64 { std.num.clamp(p.along(b.axes.at, -1.0).dot(b.axes.x), 0.0, b.long) }
+
+priv fn Bone.along_plane(b: Bone, normal: V3) -> bool { b.axes.x.dot(normal).abs() < SKEWED }
 
 priv fn Bone.reach(b: Bone, way: V3) -> f64 {
     let y = way.dot(b.axes.y)
@@ -247,15 +251,15 @@ priv fn Bones.link(mut w: Bones) -> u64 {
     w.links.len() - 1
 }
 
-priv fn Bones.root(mut w: Bones, at: u64) -> u64 {
-    let i = at
-    while w.links[i] != i { w.links[i] = w.links[w.links[i]]; i = w.links[i] }
+fn root_in(mut groups: Vec<u64>, from: u64) -> u64 {
+    let i = from
+    while groups[i] != i { groups[i] = groups[groups[i]]; i = groups[i] }
     i
 }
 
 priv fn Bones.tie(mut w: Bones, a: u64, b: u64) {
-    let from = w.root(a)
-    let to = w.root(b)
+    let from = root_in(mut w.links, a)
+    let to = root_in(mut w.links, b)
     w.links[from] = to
 }
 
@@ -348,24 +352,79 @@ priv fn Bones.between_two(w: Bones, some: Vec<u64>, p: V3, normal: V3) -> Vec<(u
             if far.size() < best && far.dot(near) < -0.9 * far.size() * near.size() { best = far.size(); found = .Some((i, at)) }
         }
     }
-    let .Some((second, at)) = found else { return [(first, along, 1.0)] }
+    let .Some((second, at)) = found else { return w.beyond(some, p, normal, w.levered(some, normal, first, along, near)) }
     let share = best / (best + near.size())
-    [(first, along, share), (second, at, 1.0 - share)]
+    w.beyond(some, p, normal, [(first, along, share), (second, at, 1.0 - share)])
+}
+
+priv fn Bones.levered(w: Bones, some: Vec<u64>, normal: V3, first: u64, along: f64, near: V3) -> Vec<(u64, f64, f64)> {
+    let b = w.bones[first]
+    let alone: Vec<(u64, f64, f64)> = [(first, along, 1.0)]
+    if !b.along_plane(normal) { return alone }
+    let way = b.axes.x.along(normal, -b.axes.x.dot(normal)).unit()
+    let across = near.along(way, -near.dot(way))
+    let hangs = across.size()
+    if hangs < 1.0 { return alone }
+    let out = across.times(1.0 / hangs)
+    let side = normal.cross(out)
+    let best: f64 = 1.0e12
+    let found: Option<(u64, f64, f64)> = .None
+    for i in some {
+        if i == first { continue }
+        let o = w.bones[i]
+        let turn = side.dot(o.axes.x)
+        let runs = o.along_plane(normal)
+        if runs && turn.abs() < RIM { continue }
+        let at = if runs { std.num.clamp(side.dot(b.at(along).along(o.axes.at, -1.0)) / turn, 0.0, o.long) } else { o.nearest(b.at(along)) }
+        let gap = w.aside(i, at, b.at(along), normal)
+        let back = gap.dot(out)
+        if back < 1.0 || back < RIM * gap.size() { continue }
+        let rank = (if back < hangs { 1.0e9 - back } else { back }) + gap.size() * 0.01
+        if rank < best { best = rank; found = .Some((i, at, hangs / back)) }
+    }
+    let .Some((other, at, lever)) = found else { return alone }
+    [(first, along, 1.0 + lever), (other, at, -lever)]
+}
+
+priv fn Bones.beyond(w: Bones, some: Vec<u64>, p: V3, normal: V3, move shares: Vec<(u64, f64, f64)>) -> Vec<(u64, f64, f64)> {
+    let left = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    for (bone, along, share) in shares { left = left.along(w.aside(bone, along, p, normal), share) }
+    let tips: Vec<(u64, f64, f64, f64)> = []
+    let sum: f64 = 0.0
+    for (bone, along, share) in shares {
+        let b = w.bones[bone]
+        let past = if along <= 0.0 { left.dot(b.axes.x) } else if along >= b.long { -left.dot(b.axes.x) } else { 0.0 }
+        if share <= 0.0 || past < 1.0 || !b.along_plane(normal) { continue }
+        let out = b.axes.x.times(if along > 0.0 { 1.0 } else { -1.0 })
+        if !some.any({ i => let gap = w.aside(i, w.bones[i].nearest(p), p, normal); gap.dot(out) > gap.size() * FACING }) { tips.push((bone, along, share, past)); sum += share }
+    }
+    for (bone, along, share, past) in tips {
+        let long = w.bones[bone].long
+        let back = std.f64.min(past, long)
+        let turns = share / sum * past / back
+        shares.push((bone, along, turns))
+        shares.push((bone, if along > 0.0 { long - back } else { back }, -turns))
+    }
+    move shares
+}
+
+priv fn Bones.rest(mut w: Bones, from: u64, bone: u64, case: u64, down: f64) {
+    let i = w.rests.len()
+    while i > 0 && w.rests[i - 1].from == from {
+        i -= 1
+        if w.rests[i].bone == bone && w.rests[i].case == case { w.rests[i].down += down; return }
+    }
+    w.rests.push(Rest { from, bone, case, down })
 }
 
 priv fn Bones.lay(mut w: Bones) {
     let decks = std.mem.take(mut w.decks)
     for deck in decks {
         for (at, load) in deck.pushes {
-            let best: f64 = 1.0e12
-            let found: Option<u64> = .None
-            for i in deck.near {
-                let gap = w.bones[i].at(w.bones[i].nearest(at)).along(at, -1.0).size()
-                if gap < best { best = gap; found = .Some(i) }
-            }
-            let .Some(i) = found else { w.notes.push((deck.id, "what pushes it goes nowhere: no member touches ${deck.where()}")); continue }
-            w.bones[i].presses.push(Press { case: load.case, at: w.bones[i].nearest(at), force: load.force })
-            w.rests.push(Rest { from: deck.id, bone: i, case: load.case, down: -load.force.z })
+            if deck.near.is_empty() { w.notes.push((deck.id, "what pushes it goes nowhere: no member touches ${deck.where()}")); continue }
+            let (i, along) = w.nearest_of(deck.near, at)
+            w.bones[i].presses.push(Press { case: load.case, at: along, force: load.force })
+            w.rest(deck.id, i, load.case, -load.force.z)
         }
         if deck.loads.is_empty() { continue }
         let ways: Vec<V3> = [deck.plane.normal, deck.plane.normal.times(-1.0)]
@@ -383,8 +442,8 @@ priv fn Bones.lay(mut w: Bones) {
         let size = std.f64.max(std.f64.min(w.finest(under, deck.plane.normal), w.finest(bears, flat)), (deck.area * 4.0 / MOST_PATCHES).sqrt())
         for l in deck.lots { for (at, much) in l.chunks(size) {
             for (bone, along, share) in w.between_two(bears, at, flat) {
-                w.bones[bone].presses.push(Press { case: 0, at: along, force: UP.times(-much * share) })
-                w.rests.push(Rest { from: deck.id, bone, case: 0, down: much * share })
+                w.bones[bone].presses.push(Press { case: 0, at: along, force: UP.times(-much * share), lifts: share < 0.0 })
+                w.rest(deck.id, bone, 0, much * share)
             }
         } }
         for p in laid_on(deck.sheet, deck.plane, size) {
@@ -392,8 +451,8 @@ priv fn Bones.lay(mut w: Bones) {
             let beneath = if below.is_empty() { beside.clone() } else { w.between_two(below, p.at, UP) }
             for load in deck.loads {
                 for (bone, at, share) in (if load.force.z < -0.7071 * load.force.size() { beneath } else { beside }) {
-                    w.bones[bone].presses.push(Press { case: load.case, at, force: load.force.times(p.area * share) })
-                    w.rests.push(Rest { from: deck.id, bone, case: load.case, down: -load.force.z * p.area * share })
+                    w.bones[bone].presses.push(Press { case: load.case, at, force: load.force.times(p.area * share), lifts: share < 0.0 })
+                    w.rest(deck.id, bone, load.case, -load.force.z * p.area * share)
                 }
             }
         }
@@ -436,7 +495,7 @@ priv fn Bones.settle(mut w: Bones) {
 }
 
 priv fn Bones.name(mut w: Bones, mut names: Vec<u64>, link: u64) -> u64 {
-    let root = w.root(link)
+    let root = root_in(mut w.links, link)
     if names[root] == 0 {
         w.joints.push(Joint { at: V3 { x: 0.0, y: 0.0, z: 0.0 } })
         names[root] = w.joints.len()
@@ -445,14 +504,14 @@ priv fn Bones.name(mut w: Bones, mut names: Vec<u64>, link: u64) -> u64 {
 }
 
 priv fn bunched(move presses: Vec<Press>, long: f64) -> Vec<Press> {
-    presses.sort_by({ (a: Press, b: Press) -> Ordering => if a.case < b.case || a.case == b.case && a.at < b.at { Ordering.Less } else if a.case == b.case && a.at == b.at { Ordering.Equal } else { Ordering.Greater } })
+    presses.sort_by({ (a: Press, b: Press) -> Ordering => if a.case != b.case { a.case.cmp(b.case) } else if a.lifts != b.lifts { if b.lifts { Ordering.Less } else { Ordering.Greater } } else { a.at.cmp(b.at) } })
     let out: Vec<Press> = []
     for p in presses {
         let last = out.len()
-        if last > 0 && out[last - 1].case == p.case && (out[last - 1].at / long * BINS).floor() == (p.at / long * BINS).floor() {
+        if last > 0 && out[last - 1].case == p.case && out[last - 1].lifts == p.lifts && (out[last - 1].at / long * BINS).floor() == (p.at / long * BINS).floor() {
             let q = out[last - 1]
             let (old, new) = (q.force.size(), p.force.size())
-            if old + new > 0.0 { out[last - 1] = Press { case: p.case, at: (q.at * old + p.at * new) / (old + new), force: q.force.along(p.force, 1.0) } }
+            if old + new > 0.0 { out[last - 1] = Press { case: p.case, lifts: p.lifts, at: (q.at * old + p.at * new) / (old + new), force: q.force.along(p.force, 1.0) } }
         } else { out.push(p) }
     }
     move out
