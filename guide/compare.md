@@ -25,6 +25,8 @@ sheet  A-05 Schedules  changed Doors and windows
 takes  plaster 53.28 -> 52.43 m², 0.86 less
 takes  wood 0 -> 0.068 m³, 0.068 more
 takes  glass 2.42 -> 1.87 m², 0.55 less
+
+Neither file has sheets: these are the ones that hemaform sheets would make.
 ```
 
 - `came` and `went` are the pieces that only one version has. `changed` ones have another value, written in their line or given by their piece when the line leaves it out. `affected` ones have the same values and still come out another way: a window went into that wall, its neighbour moved, the ground is another, or its piece is written another way. `moved` is how far the lowest corner of its box went.
@@ -37,7 +39,7 @@ takes  glass 2.42 -> 1.87 m², 0.55 less
 - A label or a dimension that is written the same shows in its sheet and not as a piece, though what it says is another. Drawings to draw over and clouds are not opened: only their lines are compared.
 - `--json` at the end writes `came`, `went`, `changed`, `affected`, `sheets`, `text`, `takes`, `warnings`, `still` and `mended` as lists, and `same` as a number. What changed has `was` and `now`, and `before` is the name a piece had when it is another. When a file cannot be read as a building it writes `mistake` instead, as `check` does, with its `file`.
 
-It ends with 0 when there is nothing to tell, 1 when something is not the same, and 2 when a file cannot be read, the PDF cannot be written or no piece has that name.
+It ends with 0 when there is nothing to tell, 1 when something is not the same, and 2 when a file cannot be read, the PDF cannot be made or no piece has that name.
 
 ## The sheets, before and after
 
@@ -51,5 +53,6 @@ A name that ends in `.pdf` after the two files says the same and writes there ea
 - In a table, the whole row is marked when one of its values is another. The `strip of titles` is what goes at the bottom, like the date.
 - What cannot be marked line by line has a frame round the whole of it: a drawing or a table that came or went or has another place on the paper, a drawing with another scale, seen from another side, with another north or named by other sheets, and a table with its rows in another order. The line says the scales, `Overview 1:25 -> 1:50`, and the `paper` when its size is another.
 - A sheet is the same one when it has the same name, or when it has another number and the same title, or the same drawings and tables: then the line says `was A-02`. Any other `came` or `went`.
-- When neither file has sheets, both are drawn on the ones that `hemaform sheets` would make for NEW, and nothing is written in the files. That takes about 3 seconds for 5000 pieces, and a minute for 50,000; asking for a piece by its name does not wait for it. When only NEW has them, all `came`.
+- When neither file has sheets, both are drawn on the ones that `hemaform sheets` would make for the one that takes more room, so a floor that came or went is seen in the same views; the last line says so, and nothing is written in the files. When each one goes over a metre outside the other, each is drawn on its own, and more is marked. When such sheets cannot be made it says why, as `hemaform sheets` does, and compares the rest. When only NEW has sheets, all `came`.
+- It takes as long as `check` on both files, 13 seconds for the house of two floors in the examples. Without sheets it is about 3 seconds for 5000 pieces, and a minute for 50,000. Asking for a piece by its name does not draw any.
 - In `--json`, each one of `sheets` has its `name`, its `title`, `is`, which is `came`, `went` or `changed`, and the lists `changed`, `came` and `went` with its drawings and tables. `before` is the number it had, and `was` and `now` the scales.
