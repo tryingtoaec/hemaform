@@ -16,7 +16,7 @@ In 3D a material that is more than 55 % solid is shown as if it were all solid. 
 
 `hemaform export FILE OUT.glb` writes only the building in 3D, in metres, for other viewers and for augmented reality. It has one object for each piece, called as in the file, with what it takes, and stands on the zero with its middle there. Glass stays see-through; concrete is solid. Notes, drawings under the model and clouds go in neither of the two.
 
-Sheets (7) shows the pages in the app as they will be printed, at any zoom. They follow the model as it changes. Pointing at something says what it is, a click goes to it in the model, in a section through the same place, and a piece that is picked says which sheets show it. S saves the PDF and D the DXF, the same files as `hemaform export`: beside the building in the window, as a download in the browser. A file without pages offers a first sheet. A page of the land comes from *Make its sheet* in Land.
+Sheets (7) shows the pages in the app as they will be printed, at any zoom. They follow the model as it changes. Pointing at something says what it is, a click goes to it in the model, in a section through the same place, and a piece that is picked says which sheets show it. S saves the PDF and D the DXF, the same files as `hemaform export`: beside the building in the window, as a download in the browser. The menu of the file writes these and the others of this page, as [The window](window.md) tells. A file without pages offers a first sheet. A page of the land comes from *Make its sheet* in Land.
 
 The letters of a sheet on the screen are the outlines of Liberation Sans, under the SIL Open Font License in `app/sans.license`.
 
