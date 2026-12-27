@@ -30,7 +30,7 @@ room@bed([(200, 200), (4900, 200), (4900, 4800), (200, 4800)], name: "Bedroom", 
 - A room is on the level its floor is at, by the same 500 mm.
 - `hemaform rooms FILE` lists the levels and the rooms of each, with area, height and finishes, and says where a floor is not at the height of its level. `--json` adds the outline and the perimeter.
 - `hemaform check` warns when a wall stands on the outline along most of one side, when three quarters of the room are lower than its height or have a slab over their floor, and when two rooms are in the same place. Columns, furniture, wardrobes and walls that end inside a room are no mistake, and their area is not taken off. A side of less than 500 mm gives no warning.
-- It warns too when the walls round a room that you drew close another outline, because one was moved by 60 mm or more, and says the area they close. Then draw it again or change it for a `room_at`. A part of an open space is no mistake when the rest of it is a room too, or is bigger than half of it, and neither is an outline that leaves out a niche or the hole of a stair.
+- It warns too when the walls round a room that you drew close another outline, because one was moved by 60 mm or more, and says the area they close. Then draw it again or change it for a `room_at`. A part of an open space is no mistake when the rest of it is a room too, or is bigger than half of it, and neither is an outline that leaves out a niche or the hole of a stair. A wardrobe from wall to wall and up to the ceiling counts as a wall. A wall that was moved almost to the other end of the room may go untold, so look at the areas after a big change.
 
 `room_at` is the same room from a point of its floor. It finds the inner faces of the walls round that point, and when you move a wall its outline, its area and everything that reads them follow:
 
@@ -39,14 +39,16 @@ wall@south((0, 0), (8m, 0))
 wall@east((8m, 0), (8m, 5m))
 wall@north((8m, 5m), (0, 5m))
 wall@west((0, 5m), (0, 0))
-wall@between((5m, 0), (5m, 5m))
+wall@between((5m, 100), (5m, 4900))
 room_at@living((2m, 2m), name: "Living", high: 2700)
 room_at@kitchen((6500, 2m), name: "Kitchen", high: 2700)
 ```
 
 - A wall is what stands from the floor to the ceiling, `high` over the point, up to 60 m from it: `high` greater than the walls leaves the room without any. So low walls, railings and furniture are not seen, and a column against a wall or a wardrobe up to the ceiling take their place off the room. What stands free inside, like a column, is not taken off.
-- Doors, windows and any other opening do not open the outline. A doorway left as a gap between two walls does: make it one wall with a door in it.
-- When the walls do not close, there is no room and `check` says why: how wide the gap is, where and between which walls, or which wall does not reach the ceiling. A gap of 10 mm or less counts as closed.
+- Doors, windows and what another piece opens in a wall do not open the outline. A doorway left as a gap between two walls, or cut inside the piece of the wall, does: make it one whole wall with a door in it.
+- When the walls do not close, there is no room and `check` says why: how wide the gap is, where and between which walls, or which wall does not reach the ceiling. A gap of 10 mm or less counts as closed, and so does a wall that misses the ceiling by a twentieth of the height or less.
+- When a gap or a low wall joins two rooms, both take the whole space and `check` says which wall or gap it was. With a point in only one of them, it says when the room goes on behind a wall that misses the ceiling by up to a tenth of the height.
+- In Studio, a room follows the wall when you let go of it, not while you drag it.
 - For a part of an open space, or a terrace without walls, draw the outline with `room`.
 
 In a piece of your own, `room OUTLINE to HIGH as NAME from LOW with ROWS` makes one. `HIGH` and `from`, where its floor is, are measured from the `level` of the piece, and `ROWS` is a list of pairs like `[["Floor", "tile"], ["Walls", "paint"]]`; both can be left out, and `for USE` says what it is for, as `use` does. So a flat can bring its rooms with it:

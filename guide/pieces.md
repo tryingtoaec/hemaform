@@ -11,7 +11,7 @@ brick_wall@front((0, 80), (6m, 80))
 gable_roof([(0, 0), (6m, 0), (6m, 4m), (0, 4m)], base: 2600)
 ```
 
-Change their sizes where they are placed. To change one inside, copy it into the project under another name. A file that already has a material or a piece of the same name, has to drop its own: from one that `hemaform new` started, take away its `material` lines.
+Change their sizes where they are placed. To change one inside, copy it into the project under another name. A file that already has a material or a piece of the same name, has to drop its own: from one that `hemaform new` started, take away its `material` lines and the pieces `room` and `room_at`.
 
 | File | Pieces |
 |---|---|
