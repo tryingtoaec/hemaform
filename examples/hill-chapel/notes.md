@@ -38,7 +38,7 @@ The list is on sheet A-01, the wood of the frames and the order of work on A-08,
 2. The bolts: sheet A-10 gives number, size and distances for every joint. Their strength was not calculated.
 3. The splice of the tie, if no wood of 7.40 m is found.
 4. Lift: with the 45 kg/m² assumed the roof almost weighs nothing. A windier place asks for more: shoes, bars and angles are drawn for it, not calculated.
-5. Pads (at most 44 kN/m² in the first check, without the stone wall that also stands on them), strips, and the steel in all the concrete.
+5. Pads (at most 46 kN/m² in the first check, without the stone wall that also stands on them), strips, and the steel in all the concrete.
 6. The bank uphill, 1 up for 1.25 out and about 1 m high.
 7. The glass and its posts, and the roof of the sacristy (rafters 50 x 150 every 600 mm).
 8. The size of the gutters, pipes and pits, once the rain and the soil are known.
