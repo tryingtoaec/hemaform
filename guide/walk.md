@@ -41,6 +41,6 @@ When it is not sure it says nothing:
 - A hole in the floor counts as a way up and down between two rooms, also without a ladder.
 - In a house turned on the plan, a door narrower than some 800 can hide the edge right behind it, or the drop it opens on.
 - Ground floor with no room drawn over it counts as outside.
-- A project whose rooms add up to more than 12 000 m² is not walked, since it would take long: `check` says so in its last lines, and only looks for walls that stop short. Check each building or each part in a file of its own.
+- A project whose rooms add up to more than 12 000 m², without counting those with `high: 0`, gets none of these warnings, since the walk would take long. `check FILE` says so in its last lines. `set` and `compare` leave them out on both sides when one of the two passes that size. Check each building in a file of its own.
 
 Studio does not show these warnings.
