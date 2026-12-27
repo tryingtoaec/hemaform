@@ -55,6 +55,19 @@ The short names are made so that two copies of a file do not give the same one t
 
 Side 0 of a wall is the one on your right going from `a` to `b`, side 2 the one on your left, and both are measured from `a`; side 0 of an outline goes from its first point to the second, side 1 from there to the third. A lying `rod` of `rect` has side 0 on the right and side 1 on the left; an upright one counts them like its outline.
 
+### Versions
+
+```
+hema 1
+```
+
+A line like this outside the pieces says which version of the language a file is written in. New files carry it. There is only version 1 so far.
+
+- A file without the line is read as always, and Hemaform does not add it. Write it by hand to have its version checked. Said twice, as when two copies are joined, it is still fine.
+- The number goes up when the language gains or changes something that an earlier `hemaform` cannot read.
+- A file with a higher number than `hemaform` knows is not opened, and the mistake says to update it. Studio does not write over such a file.
+- A lower number opens the same while `hemaform` still reads that version. When it no longer does, the mistake says so, and this section will say what to change in the file.
+
 ## Looking at it
 
 The bar has four places, and Tab goes to the next one. Each shows only what it needs.
