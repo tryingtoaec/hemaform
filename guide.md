@@ -56,6 +56,7 @@ Sizes are millimetres; `2.7m` and `15cm` also work. Inside a piece placed on ano
 - `rod(a, b, rect(50, 100), wall: 2.5, roll: 25)` is a hollow tube turned 25 degrees about its own line. The third value is any outline, seen from `b` looking back to `a` with the line at (0, 0); on an upright rod it is the plan. `wall` and `roll` can be left out, and `roll` lifts the side on the left. A number instead of an outline is a round bar with few faces: use `circle(radius)` for a smooth one.
 - `plate(corners, thick)` is a flat sheet in any position: `plate([(0, 0, 0), (0, 2440, 0), (0, 2440, 1220), (0, 0, 1220)], 12)` stands up, 12 thick. It grows towards whoever sees the corners run counterclockwise, and away from them when `thick` is negative.
 - `across(outline, from, to)` is a prism lying down: draw the outline as seen from the side, x along and z up, and it runs from one y to another. `across([(0, 0), (4m, 0), (4m, 500)], 0, 1200)` is a ramp, `across([(0, 0), (4m, 0), (2m, 1500)], 0, 200)` a gable. `solid * across(...)` gives any solid that profile.
+- `hull([a, b, c, d])` is the smallest solid without hollows that holds all the points of a list, up to 1000: a wedge from its six corners, a cut stone, the pyramid of a roof. Points inside it change nothing.
 - `+`, `-` and `*` join, subtract and intersect solids. `move(solid, (x, y, z))`, `turn(solid, degrees, (x, y))`, `trim(solid, point, direction)` keeps what is behind a plane, `paint(solid, material)`.
 - `along a to b { }` works from `a`: inside it x runs towards `b`, y to its left and z up. When `b` is higher everything inside tilts: `along (0, 0) to (4m, 0, 1m) { }` is how to lay bars or boards on a slope.
 - `let`, `name = value`, `for i in 0..5 step 2 { }`, which stops before 5 (`0..3` is 0, 1 and 2), `if`, `else`, `and`, `or`, `not`, and any other piece by its name. An `if` can give a value: `let far = if tail > 0 { tail } else { high }`.
@@ -370,13 +371,27 @@ It is a first check, not a signed design. It takes 1.67 off the strength, off bu
 
 ## Shared pieces
 
-`pieces/` has pieces ready to use, each built of what a builder buys: bricks, bars, studs, boards. Change their sizes where they are placed, or copy one under another name and change its text.
+`pieces/` has pieces ready to use, each built of what a builder buys: bricks, bars, studs, boards. Copy the files of that folder beside the project, since `include` reads from the same folder, and include them all or only what is needed:
+
+```
+hema 1
+include "all.hema"
+
+ground_slab([(0, 0), (6m, 0), (6m, 4m), (0, 4m)])
+brick_wall@front((0, 80), (6m, 80))
+gable_roof([(0, 0), (6m, 0), (6m, 4m), (0, 4m)], base: 2600)
+```
+
+Change their sizes where they are placed. To change one inside, copy it into the project under another name. A file that already has a material or a piece of the same name, like those a new file starts with, has to drop its own.
 
 | File | Pieces |
 |---|---|
 | `materials.hema` | the materials all the others use |
 | `structure.hema` | `concrete_column` `round_column` `concrete_beam` `rebar_cage` `pad_footing` `strip_footing` `pile` `solid_slab` `ribbed_slab` `ground_slab` `retaining_wall` `steel_beam` `steel_column` `timber_post` `timber_beam` `joist_floor` |
-| `walls.hema` | `brick_wall` `confined_wall` `block_wall` `stud_wall` `partition` `concrete_wall` `sandwich_wall` |
+| `walls.hema` | `brick_wall` `confined_wall` `block_wall` `stud_wall` `partition` `concrete_wall` `sandwich_wall` `gable_wall` `brick_panel` |
+| `stairs.hema` | `straight_stair` `corner_stair` `return_stair` `open_stair` `spiral_stair` `concrete_ramp` `railing` `glass_railing` `flight` |
+| `roofs.hema` | `slope_roof` `gable_roof` `hip_roof` `vault_roof` `flat_roof` `truss` |
+| `all.hema` | includes the others |
 
 - Walls go from `a` to `b` along their middle, stand from `base` up `high`, and meet in corners. Where one ends against the side of another, end it at that face and not at its middle.
 - `top` is the upper face of a slab or a beam, `bottom` the underside of a footing. Both are heights, so what is under the ground is negative.
@@ -385,6 +400,13 @@ It is a first check, not a signed design. It takes 1.67 off the strength, off bu
 - `confined_wall` has a column at each end and one every `spacing` or less. Where another wall meets it halfway, choose the ends or the `spacing` so that a column falls there.
 - `concrete_column` and `confined_wall` send their bars down by `root` into what is under them, and do not know how thick it is: for a column on a `pad_footing` 500 thick `root: 400`, and for a `confined_wall` over a `strip_footing` the height of its stem and 300 more. On an upper floor use `root: 0`, and `lap` in the column below.
 - An opening takes the bricks, studs and bars in its way and puts nothing round itself: lintels, trimmers and extra bars are other pieces.
+- A stair goes up from `a` towards `b` as long as it needs: `climb` is from floor to floor, `floor` the thickness of the slab it reaches, and it opens that slab where a head would touch it. `straight_stair` starts at the first step, `return_stair` ends beside where it began, and `corner_stair` and `return_stair` turn to the left unless `left: false`. One leaves `spiral_stair` outwards from its last step, whose tread the norms do not hear of. A stair puts no railing round the hole it opens: draw those with `railing`. `waist`, 150, is for short flights: a long one asks for more, and an engineer says how much.
+- Stairs, ramps and railings say their sizes to the norms: the width of a stair is what its railings leave free. `high` of a railing is up to the middle of its handrail. For a railing say `drop`, how far one would fall; without it the norm is not looked at.
+- The `edge` of a roof is the outside of the walls and `over` its eaves. `base` is the height of the underside of the rafters, or of the arches, over that edge, and the arches are as thick as `deep` outwards from it: to rest them on a wall use `over`, or bring `edge` in. `slope_roof` is one side alone, over any outline, for roofs of other shapes.
+- `way`, in degrees, is the direction of the ridge in `gable_roof` and the straight one in `vault_roof`. In `slope_roof` and `flat_roof` it is where the water goes. `hip_roof` has its ridge along the longer side, and `way` only says how the rectangle is turned.
+- `flat_roof` closes its low side with the parapet and leaves no outlet: open one there.
+- `base` of `truss` is the underside of its lower chord.
+- A roof does not say what it weighs to those who carry it: `hemaform loads` sees `truss`, `steel_beam`, `steel_column`, `timber_beam` and `timber_post`.
 - Bars, stirrups and boards are drawn and counted inside: X shows them, `hemaform parts` lists them.
 - The steel in concrete is what is usual in small buildings, not a design. Its sizes are for an engineer to say.
 
@@ -577,6 +599,21 @@ The letters of a sheet on the screen are the outlines of Liberation Sans, under 
 - An element keeps its identity from one export to the next while the name of the file and of the piece stay the same, so another program can tell what changed.
 
 Notes, sheets, loads, clouds and drawings to draw over do not go, and neither does a piece that draws nothing, even if it counts something with `use`. The shapes are finished surfaces: other programs measure and place them, but do not stretch them as their own walls. A wall of loose bricks takes about 0.3 MB, so a large building drawn brick by brick makes a file of more than 100 MB.
+
+### From other programs
+
+`hemaform import FILE.ifc` says what is built in an IFC of Revit, ArchiCAD or any other program: how many walls, slabs, doors, and what will not be brought. `hemaform import FILE.ifc NEW.hema` starts a project with it, in millimetres whatever the unit of the file, with its levels, materials, colours, place on Earth and north. It never writes over a file that is there.
+
+Each element is one line of text, to read, move or change like any other:
+
+- `wall(edge: [...], high: 2800, base: 0, finish: brick, name: "W-01", level: 3000)` is what stands straight up from an outline: most walls, slabs and columns. Give it another height or another edge and it follows. An opening keeps the depth of the wall it came with, so a thicker wall needs a deeper one.
+- `tilted_beam(corners: [...], thick: 3000, ...)` is an outline pushed in any other direction, thick being how far.
+- `shaped_window(at: ..., parts: [...])` is everything else, as the solids it is made of, one `hull` each. It moves with `at`, but to change its shape write a piece of your own and take this one away.
+- `opening_in_wall(...)` cuts what a door or a window opens in its wall. Move it together with the door.
+
+What was called `wall@north` when Hemaform wrote the IFC keeps that name. A building drawn thousands of kilometres from its zero is brought near, and `import` says how far it was: its survey needs the same shift.
+
+It brings what is built, not how: a wall of layers comes whole, in the material of its thickest layer. A window of several materials takes each from the colour or the style of its parts, and stays in a plain colour when the file does not say which is which: `import` counts those. Materials are measured in m³ until you say `by weight` or `by piece`. The slope of the flanges of a rolled section is left out. Rooms, grids, notes, terrain, reinforcement given only as data, and surfaces that do not close a solid stay out. Compare a volume or two with the program it came from before relying on it.
 
 ## The sun
 
