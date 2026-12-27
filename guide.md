@@ -395,6 +395,17 @@ Sheets (7) shows the pages in the app as they will be printed, at any zoom. They
 
 The letters of a sheet on the screen are the outlines of Liberation Sans, under the SIL Open Font License in `app/sans.license`.
 
+### For other programs
+
+`hemaform export FILE OUT.ifc` writes the building as IFC4, the open format that Revit, ArchiCAD, BlenderBIM and the free viewers read. What goes in it is what is built, with its openings already cut and everything it is made of inside, in millimetres.
+
+- Each piece is one element, called like `wall@north`, with its colours, its materials and, under *Hemaform amounts*, what it takes to build. It carries `Existing` when it was written with `existing: true`.
+- The program knows no walls, so the last word of the name of a piece says its class: `wall` and `partition`, `slab` and `floor`, `roof`, `beam`, `girder`, `joist`, `rafter`, `purlin` and `lintel`, `column` and `post`, `door`, `window`, `stair` and `stairs`, `railing`, `pile`, `footing` and `foundation`. A `stud_wall` is a wall. Any other is an `IfcBuildingElementProxy`, which programs show just the same.
+- There is a storey for each `level`, and the ground goes in the site as a terrain. `place` gives the latitude, the longitude and the north.
+- An element keeps its identity from one export to the next while the name of the file and of the piece stay the same, so another program can tell what changed.
+
+Notes, sheets, loads, clouds and drawings to draw over do not go, and neither does a piece that draws nothing, even if it counts something with `use`. The shapes are finished surfaces: other programs measure and place them, but do not stretch them as their own walls. A wall of loose bricks takes about 0.3 MB, so a large building drawn brick by brick makes a file of more than 100 MB.
+
 ## The sun
 
 ```
@@ -408,6 +419,15 @@ With a place the shadows follow a day and an hour, and the plan has a north arro
 `hemaform sun FILE 2026-06-21 door=1200,-500 table=3000,2000,750 @14` prints when the sun rises and sets, the hours of sun at each point and between which hours, the same over the top of piece 14, and the average through the year. A point is x, y and z in millimetres, and lies on the ground without z. The day from sunrise to sunset is looked at 64 times, so in Peru a time is right to about six minutes. Without a day it takes both solstices.
 
 `--sun 2026-06-21T08:00` at the end of `hemaform view FILE --picture OUT.png` draws the shadows of that hour, and `--sun 2026-06-21` the hours of sun of that day.
+
+## Examples
+
+`examples` has whole projects to read, copy and change, each in a folder of its own. Each one passes `hemaform check` without a warning, and `blood test model` keeps its figures from changing unseen.
+
+- `shed/shed.hema` is a timber shed of 6 x 12 m: footings, posts, trusses, braces, purlins, sheets, boards and a gate, all as separate parts for `hemaform parts`. `hemaform loads` works it out under its weight, the load of the roof and wind from two sides. It prints two sheets.
+- `platform/platform.hema` is a level platform on the slope of `slope.xyz`, beside it, with banks instead of walls, gravel, a slab and a ditch above it. Its `terrace` counts what is dug and what is filled, banks included: change `high` and say `hemaform check platform/platform.hema terrace` until they balance. It prints a plan with contours, a section and the corners to stake in the coordinates of the survey.
+
+The strength of the timber, the loads and the slopes of the banks are ordinary values to begin with, not those of a place: put yours.
 
 ## From the terminal
 
