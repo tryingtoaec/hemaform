@@ -579,6 +579,25 @@ It ends with 0 when nothing is wrong in what it prints, 1 when something is, and
 
 `hemaform view FILE` opens it in its own window instead, with no server or browser. `hemaform view FILE --picture OUT.png [WIDE TALL]` draws the same view to a picture without opening anything, so an agent can look at what it built. `--keys 3o` at the end presses those keys first: 3 for 3D, 5 for the front, 7 for the sheets, O for loads. `@420,300` among them clicks there, so `--keys 'p@300,400@700,380'` draws a profile. `hemaform view` alone, or `--home` before `--picture`, is the list of projects.
 
+`--clean` at the end leaves the building alone in the picture, without bars, buttons, hints or the grid of the ground, and as large as it fits. These are the views of a project:
+
+```sh
+hemaform view FILE --picture outside.png 1600 1000 --keys 3 --clean
+hemaform view FILE --picture street.png 1600 1000 --keys 3 --view "from 4 3 1 18 60 2" --clean
+hemaform view FILE --picture inside.png 1600 1000 --keys 3 --view "from 4.7 15.4 1.4 3 140 5" --clean
+hemaform view FILE --picture front.png 1600 1000 --keys 5 --clean
+hemaform view FILE --picture section.png 1600 1000 --keys 6 --clean
+hemaform view FILE --picture plan.png 1600 1000 --keys 1 --clean
+```
+
+- `from X Y Z DISTANCE TURN TILT` places the camera of the 3D view. X, Y and Z are the point it looks at, in metres. DISTANCE is how far from that point it stands. TURN is where it looks: 0 along x, 90 along y, 180 against x, 270 against y. TILT is how many degrees it looks down, from 2 to 88: it cannot look up.
+- The camera stands at X - DISTANCE cos TURN, Y - DISTANCE sin TURN, and at the height Z + DISTANCE sin TILT: about 1.6 above the floor is the eye of a person. From there a tall building leaves the bottom of the picture empty, and with Z at half its height it fills it, seen from higher up.
+- Inside a room keep the camera between the walls. What is between it and the point hides the room, and a picture of one plain colour is a camera inside a wall.
+- `--keys 5` is the front, `55` the right, `555` the back and `5555` the left.
+- `--keys 6` cuts through the middle along x. `6@X,Y@X,Y` clicks both ends of another cut on the plan at the left of the window, and it looks to the left of that line. Look first at the same command without `--clean`: the clicks are the pixels of that picture, of the same size.
+- `--keys '1@X,Y'` is the plan of another floor: click its height in the list at the left, in the same way.
+- `from` places only the 3D view. The others always show the whole building.
+
 With `HEMAFORM_AGENT` set to the command of an agent, both show a row to ask it for changes. `hemaform ask FILE TEXT` does the same from a script. `HEMAFORM_PAGES` is the folder with `guide.md`, a copy of this file for the agent to read.
 
 ### From phone to project
