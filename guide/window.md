@@ -126,6 +126,7 @@ hemaform view examples/shed/shed.hema --picture section.png 1600 1000 --keys 6 -
 hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --clean
 ```
 
+- A big building without a graphics card takes its time: one of 1500 pieces, about 20 seconds for a plan or a section and 50 for 3D, with 4 cores. Give the command two minutes, and ask for several pictures one after another, not at once.
 - `from TURN TILT` turns the 3D view and keeps the whole building in it: `270 30` is the back seen from above, and `235 30` one of its corners. On Land the view is closer, and leaves out the edges of the land unless the line ends with `--clean`.
 - `from X Y Z DISTANCE TURN TILT` places the camera of the 3D view. X, Y and Z are the point it looks at, in metres. DISTANCE is how far from that point it stands. TURN is where it looks: 0 along x, 90 along y, 180 against x, 270 against y. TILT is how many degrees it looks down, from 2 to 88: it cannot look up.
 - The camera stands at X - DISTANCE cos TURN, Y - DISTANCE sin TURN, and at the height Z + DISTANCE sin TILT: about 1.6 above the floor is the eye of a person. From there a tall building leaves the bottom of the picture empty, and with Z at half its height it fills it, seen from higher up.
