@@ -32,10 +32,11 @@ The 3D is lit like a day outside: the sun with its shadows, the light that comes
 
 ## A picture without the window
 
-`--clean` at the end leaves the building alone in the picture, without bars, buttons, hints or the grid of the ground, and as large as it fits. These are the views of `examples/shed/shed.hema`; the numbers after `from` are places in that shed, so each building needs its own:
+`--clean` at the end leaves the building alone in the picture, without bars, buttons, hints or the grid of the ground, and as large as it fits. These are the views of `examples/shed/shed.hema`; where six numbers follow `from`, they are places in that shed, so each building needs its own:
 
 ```sh
 hemaform view examples/shed/shed.hema --picture outside.png 1600 1000 --keys 3 --clean
+hemaform view examples/shed/shed.hema --picture back.png 1600 1000 --keys 3 --view "from 235 30" --clean
 hemaform view examples/shed/shed.hema --picture street.png 1600 1000 --keys 3 --view "from 6 3 1 18 60 2" --clean
 hemaform view examples/shed/shed.hema --picture inside.png 1600 1000 --keys 3 --view "from 9 3 1.4 5 20 5" --clean
 hemaform view examples/shed/shed.hema --picture front.png 1600 1000 --keys 5 --clean
@@ -43,6 +44,7 @@ hemaform view examples/shed/shed.hema --picture section.png 1600 1000 --keys 6 -
 hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --clean
 ```
 
+- `from TURN TILT` turns the 3D view and keeps the whole building in it: `270 30` is the back seen from above, and `235 30` one of its corners.
 - `from X Y Z DISTANCE TURN TILT` places the camera of the 3D view. X, Y and Z are the point it looks at, in metres. DISTANCE is how far from that point it stands. TURN is where it looks: 0 along x, 90 along y, 180 against x, 270 against y. TILT is how many degrees it looks down, from 2 to 88: it cannot look up.
 - The camera stands at X - DISTANCE cos TURN, Y - DISTANCE sin TURN, and at the height Z + DISTANCE sin TILT: about 1.6 above the floor is the eye of a person. From there a tall building leaves the bottom of the picture empty, and with Z at half its height it fills it, seen from higher up.
 - Inside a room keep the camera between the walls. What is between it and the point hides the room, and a picture of one plain colour is a camera inside a wall, or outside and looking away.
