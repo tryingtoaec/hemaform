@@ -414,7 +414,7 @@ Change their sizes where they are placed. To change one inside, copy it into the
 |---|---|
 | `materials.hema` | the materials all the others use |
 | `structure.hema` | `concrete_column` `round_column` `concrete_beam` `rebar_cage` `pad_footing` `strip_footing` `pile` `solid_slab` `ribbed_slab` `ground_slab` `retaining_wall` `steel_beam` `steel_column` `timber_post` `timber_beam` `joist_floor` |
-| `walls.hema` | `brick_wall` `confined_wall` `block_wall` `stud_wall` `partition` `concrete_wall` `sandwich_wall` `gable_wall` `brick_panel` |
+| `walls.hema` | `brick_wall` `confined_wall` `block_wall` `stud_wall` `partition` `concrete_wall` `sandwich_wall` `gable_wall` `stud_gable` `brick_panel` |
 | `stairs.hema` | `straight_stair` `corner_stair` `return_stair` `open_stair` `spiral_stair` `concrete_ramp` `railing` `glass_railing` `flight` |
 | `roofs.hema` | `slope_roof` `gable_roof` `hip_roof` `vault_roof` `flat_roof` `truss` |
 | `openings.hema` | `hinged_door` `double_door` `sliding_door` `garage_door` `fixed_window` `sliding_window` `casement_window` `lintel` `framed_opening` `curtain_wall` `glass_screen` |
@@ -426,9 +426,9 @@ Change their sizes where they are placed. To change one inside, copy it into the
 - `top` is the upper face of a slab or a beam, `bottom` the underside of a footing. Both are heights, so what is under the ground is negative.
 - `concrete_beam` goes between the middles of two columns; `start` and `end` are how much of it is inside them, and only its bars go in there. The concrete of a beam and a slab is counted twice where they are drawn in the same place: give the beam the `top` of the underside of the slab.
 - `brick_wall(a, b, thick: 400, long: 400, tall: 100, joint: 20, finish: adobe)` is a wall of adobe. `coat: 0` leaves bricks bare.
-- `confined_wall` has a column at each end and one every `spacing` or less. Where another wall meets it halfway, choose the ends or the `spacing` so that a column falls there.
+- `confined_wall` has a column at each end and one every `spacing` or less. `columns: [2m, 4500]` says instead where the ones between its ends have their middle, from `a`: put one where another wall meets it. That other wall stops at its face and leaves its own out with `post_a: false`, or `post_b` when it is its `b` that touches.
 - `concrete_column` and `confined_wall` send their bars down by `root` into what is under them, and do not know how thick it is: for a column on a `pad_footing` 500 thick `root: 400`, and for a `confined_wall` over a `strip_footing` the height of its stem and 300 more. On an upper floor use `root: 0`, and `lap` in the column below.
-- An opening takes the bricks, studs and bars in its way and puts nothing round itself. Place another piece on the same point: `lintel` in a wall of bricks or blocks, `framed_opening` in one of studs, both with the `wide` of the door or window. `high` of a `lintel` is its underside, so for a window it is `sill` and `high` together, and `coat` the plaster it leaves on each face: 0 in `block_wall`, `confined_wall` and bare bricks. `framed_opening` takes the `sill` and `high` of the window, `sill: 0` and `high: 2100` for a door, the height of the wall as `wall`, and as `out` what covers the studs: 26 on side 0 of a `stud_wall` and 12 on side 2.
+- An opening takes the bricks, studs and bars in its way and puts nothing round itself. `beam: 200` in a door or a window brings its `lintel`, that high, with the `coat` below. Or place another piece on the same point: `lintel` in a wall of bricks or blocks, `framed_opening` in one of studs, both with the `wide` of the door or window. `high` of a `lintel` is its underside, so for a window it is `sill` and `high` together, and `coat` the plaster it leaves on each face: 0 in `block_wall`, `confined_wall` and bare bricks. `framed_opening` takes the `sill` and `high` of the window, `sill: 0` and `high: 2100` for a door, the height of the wall as `wall`, and as `out` what covers the studs: 26 on side 0 of a `stud_wall` and 12 on side 2.
 - Doors take `into` as in [Norms](#norms). `swing` is how far open a leaf is drawn, and `left: false` puts the hinges of `hinged_door` on the other side. The norms hear `wide`, the hole: a `sliding_door` of two leaves frees a little less than half of it. Stand a door on the face its leaf opens towards.
 - Windows have their `sill` at 1000, as the norm of Peru asks in dwellings. `fixed_window` does not measure it, since what does not open may go lower: its glass then has to be safety glass.
 
@@ -447,11 +447,21 @@ framed_opening(on: face(@side, 0, 2m, 0), wide: 900, sill: 0, high: 2100, wall: 
 - Stairs, ramps and railings say their sizes to the norms: the width of a stair is what its railings leave free. `high` of a railing is up to the middle of its handrail. For a railing say `drop`, how far one would fall; without it the norm is not looked at.
 - The `edge` of a roof is the outside of the walls and `over` its eaves. `base` is the height of the underside of the rafters, or of the arches, over that edge, and the arches are as thick as `deep` outwards from it: to rest them on a wall use `over`, or bring `edge` in. `slope_roof` is one side alone, over any outline, for roofs of other shapes.
 - `way`, in degrees, is the direction of the ridge in `gable_roof` and the straight one in `vault_roof`. In `slope_roof` and `flat_roof` it is where the water goes. `hip_roof` has its ridge along the longer side, and `way` only says how the rectangle is turned.
-- `parapet` of `flat_roof` counts from the highest of the finished roof, so 1100 is what the norm hears. It closes its low side with the parapet and leaves no outlet: open one there.
+- `parapet` of `flat_roof` counts from the highest of the finished roof, so 1100 is what the norm hears. It closes its low side with the parapet and leaves no outlet: open one there. `beside: [1, 3]` says which sides touch a neighbour, counted from 0 for the one that goes from the first point of `edge` to the second: their parapet is `beside_high`, 2100, and the norm hears it as such.
+- `gable_wall` and `stud_gable` close the triangle between a wall and a `gable_roof`: the same `a` and `b` as the wall, its `high` as `base`, and the `pitch` of the roof. Of blocks: `gable_wall(a, b, thick: 190, wide: 390, tall: 190, joint: 10, finish: block)`.
 - `base` of `truss` is the underside of its lower chord.
 - Fixtures and furniture have `at` in the middle of their back, on the floor, and `way` is where their front looks: 270, down in the plan, unless it says. `level` lifts them to another floor. `worktop` runs from `a` to `b` with the wall on its left, 900 high over cabinets of 870, and `sink` and `hob` are how far from `a` their middles are, 300 or more from both ends. In a kitchen that turns, start the second one 600 away from the corner. What is higher than the cut of a plan, like a hanging cabinet, is not seen in it. `cabinet` is also a wardrobe, `high: 2300, doors: 4, shelves: 3`, a shelf, `doors: 0`, or one that hangs, `bottom: 1450, plinth: 0, high: 700, deep: 330`.
 - `tree`, `person`, `car`, `sofa`, `fridge` and `cooker` are only colours: they are seen and take no material.
-- A roof does not say what it weighs to those who carry it: `hemaform loads` sees `truss`, `steel_beam`, `steel_column`, `timber_beam` and `timber_post`.
+- `hemaform loads` sees `truss`, `steel_beam`, `steel_column`, `timber_beam` and `timber_post`. A floor, a roof or a wall says nothing to those who carry it, nor a footing that it holds them: wrap each in a piece of your own, `add` and all. `load` weighs its closed shape, as solid as it is drawn: plywood, tiles and sheets say no weight, so what a `joist_floor` or a roof weighs goes in its kilograms per square metre, and a floor with `deck: timber` weighs as a block of timber. `concrete`, `lean`, `mortar`, `plaster`, `brick` and `adobe` weigh what annex 1 of E.020 of Peru says.
+
+```
+piece footing(at: point, top = -688) { add support(pad_footing(at), (at.x, at.y, top), "pinned") }
+footing((0, 20m))
+steel_column((0, 20m), base: -700, high: 3400, held: false)
+```
+
+- `held: false` leaves the hold to the footing: a `steel_column` or a `timber_post` with its own is judged as if it stood on the ground by itself. `top` is where the post itself begins, over its plate or its shoe: 12 over `base` in `steel_column` and 100 in `timber_post`.
+
 - Bars, stirrups and boards are drawn and counted inside: X shows them, `hemaform parts` lists them.
 - The steel in concrete is what is usual in small buildings, not a design. Its sizes are for an engineer to say.
 
