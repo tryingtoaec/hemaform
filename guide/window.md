@@ -25,7 +25,7 @@ The 3D is lit like a day outside: the sun with its shadows, the light that comes
 
 - With a `place` in the file the light follows the hour of Sun (4), and evening light is low and warm.
 - The look comes from the name of the material: see `guide/materials.md`.
-- It is for Project, where land shows its own colour under this light. Land and Existing keep the drawn lines, and so does Project while it shows Loads or hours of sun.
+- It is for Project, where land shows its own colour under this light. Land and Existing keep the drawn lines, and so does Project while it shows Loads, hours of sun or changes to approve.
 - The plan, the front, the section and the sheets are always drawn with lines.
 - After a change the light of the sky is counted again over a few frames, so it settles just after the piece does. Pictures wait for it.
 - `hemaform view FILE --pace 1600 1000` turns once around the building and says how long a frame takes on this computer. Under 16 ms it moves without a jump.
@@ -51,3 +51,36 @@ hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --cl
 - `--keys '1@X,Y'` is the plan of another floor: click its height in the list at the left, in the same way.
 - `from` places only the 3D view. The others always show the whole building.
 - A file that opens on Land, like `examples/platform`, gives the 3D of the land with `--keys 3`, its sheets with `7` and the survey map with `1`, `5` or `6`.
+
+## Approving what someone else did
+
+While a project is open, Studio follows its file, and what an agent or another program writes there shows at once. It is also kept apart until you say yes: "5 to approve" appears in the bar, and that or `=` opens the list. What you draw yourself in the window is yours and does not wait.
+
+With the list open the building turns to a pale veil and only the difference has colour:
+
+- **Green** is new.
+- **Red** is gone. It is drawn where it was.
+- **Orange** is changed, with its old place in pale red.
+- **Pale orange** did not change in the text and came out different all the same, like a wall that lost its corner. It is listed as "Affected by them".
+
+Click a line of the list, or a piece in any view, to go to it and read what it was and what it is, its warnings and what it takes; the arrows go from one to the next. "In the text" are the pieces, materials and settings that are written another way, and "What the project takes" the quantities that move. A plan shows only what is under its cut, and ground that was measured has no colour of its own: the list has them all.
+
+- **Approve all** takes the project as it is now: what comes later is compared with this.
+- **Reject this** puts one piece back as it was and leaves the rest. A door brings back the wall it stood on, and a new wall leaves with its doors. A piece of an included file, or one that came out of it, goes back with that whole file, and the button says which. One that changed because its `piece` is written another way goes back only with everything, and so does what something else needs as it is now.
+- **Reject all** puts back everything that came from outside, and keeps what you drew.
+
+What you draw or change while something waits is yours: it counts as approved, also when it is a piece that the agent had changed. The one exception is what cannot be there without what waits, like a door in a new wall, a piece of a new kind, or a wall that came out of an included file: it waits with it, and is in the list. So is the code, when you write in it while other lines of it wait.
+
+When an included file is deleted or broken while the project is open, the list says why, and Reject all writes it back as it was approved. A mistake in the main file is only shown in the bar: the project stays as it was until the file is mended. A project that is already broken when it is opened shows only why in the bar: once the file is mended, what changed since you approved is waiting.
+
+Nothing is lost either way. Undo takes a rejection back, and the changes wait again; a file that was missing or was not even text stays as it was put back. After you approve a piece that went from one file to another, undoing further back than that asks before the piece goes away. A version is also kept in `~/.local/share/hemaform/versions`, twenty for each project: what there was before each approval, and all that an agent had brought before the first rejection. The menu with the name of the file has the last four as "Open earlier" and "Open rejected", and opening one shows it as changes to approve. Older ones stay in that folder, with the text of every file. An included file that was not even text is kept there as it came. What is approved is remembered there too, so what an agent did while the window was closed is waiting when it opens. The first time a project is opened, what it holds counts as approved.
+
+In a browser the answers last while the page is open, there are no earlier versions, and included files cannot be put back, since a page cannot write them.
+
+`--against OLD.hema` at the end of `hemaform view FILE` opens the same list for any two files, and with `--picture` an agent can look at what it changed:
+
+```sh
+hemaform view house.hema --picture changes.png 1280 800 --keys 3 --against before.hema
+```
+
+With `--clean` after it the list is left out, and only the coloured building stays.
