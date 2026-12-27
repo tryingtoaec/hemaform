@@ -20,7 +20,7 @@ Draw what exists, in Show, writes what is drawn with `existing: true`, with the 
 
 Around the drawing:
 
-- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting and measuring (H); then what is drawn: room (M), wall (W), door (D), window (I), slab (S), roof (R), stair (T), railing (G), column (L), beam (B), footing (U), dimension (E) and text (A). It changes with the place:
+- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting and measuring (H), and then trimming (J) and splitting (Z); after them what is drawn: room (M), wall (W), door (D), window (I), slab (S), roof (R), stair (T), railing (G), column (L), beam (B), footing (U), dimension (E) and text (A). It changes with the place:
 
 | Place | Tools |
 |---|---|
@@ -153,6 +153,15 @@ Shift and a click adds a piece to what is picked, or takes it out. Shift and a d
 - When they are all of one kind, the sizes at the right are for all of them: one that says "varies" is not the same in each, and writing there makes it the same.
 
 Each of these is one step for undo. A piece that cannot be drawn exactly the way it was turned or mirrored is named under the drawing, to look at it. What an included file has is changed in that file. Tables on a sheet stay where they are.
+
+### Cutting, lengthening and splitting
+
+These two are icons of the strip, under Measure, and work on walls, beams and whatever else goes from one point to another, in the plan and in 3D. Before each click the drawing shows how it comes out. They go on until Esc, and each click is one step for undo.
+
+- **Trim or extend** (J): click the piece to reach, and then each wall or beam that has to get there, on the part that stays. The other end gets longer or shorter up to it, always along its own line. A wall or a beam is reached at its axis, so the corner closes as a drawn one does; the line of its axis counts beyond its ends too. A slab or a roof is reached at its edge, and a column at its centre.
+- **Split** (Z): click where to cut. It holds on to the middle and to where other walls meet it. A number and Enter cut that far from the nearest end. The first part keeps the name, and what stands on the wall goes on standing on the part that is under it.
+
+Doors, windows and the rest stay where they were, except what is on the very end that moves. When one would be cut in two or left without its wall nothing changes, and the line below names it. What the wall was joined to, like a slab or another wall, stays too, and so do rooms and notes: only a dimension from one end of the wall to the other goes with it. What the piece counts from its start, like the `columns` of `confined_wall` or the `sink` of `worktop`, is counted again from the new one, so it stays too. A list with none left, `columns: []`, is as if it were not written: the wall places its own. A piece that would not come out as the same one cut there, like a stair, a ramp or a worktop with its sink in two, is left as it is, and the line below says so.
 
 ### Sheets
 
