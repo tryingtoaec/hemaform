@@ -5,6 +5,7 @@ priv const SHEET_THICK: f64 = 1.0
 priv const FINE_STEPS: u64 = 48
 priv const FLAT_ENOUGH: f64 = 0.001
 priv const MOST_KNOTS: u64 = 2000
+priv const MOST_RIM: u64 = 1000
 priv const MOST_DEGREE: u64 = 12
 
 priv struct Spline { degree: u64, spots: Vec<V3>, weights: Vec<f64>, knots: Vec<f64> }
@@ -47,15 +48,17 @@ priv fn blends(knots: Vec<f64>, degree: u64, count: u64, t: f64) -> (u64, Vec<f6
     (at - degree, move out)
 }
 
+priv fn degree_of(n: f64) -> u64 { std.f64.clamp(n, 0.0, (MOST_DEGREE + 1).to_f64()).to_u64() }
+
 priv fn Ifc.spline(mut f: Ifc, r: Record) -> Option<Spline> {
     let spots = [f.point(p) for p in r.refs(1)]
-    let degree = r.number(0).to_u64()
-    let n = spots.len()
+    let degree = degree_of(r.number(0))
+    let n = std.num.min(spots.len(), MOST_KNOTS)
     let (knots, own): (Vec<f64>, u64) = match r.name {
         "IFCBSPLINECURVEWITHKNOTS" | "IFCRATIONALBSPLINECURVEWITHKNOTS" => (spread_knots(numbers_in(r.list(6)), numbers_in(r.list(5))), 8u64),
-        _ => ([((i + std.num.max(degree, 1) - 1) / std.num.max(degree, 1)).to_f64() for i in 0..std.num.min(n + degree + 1, MOST_KNOTS)], 5),
+        _ => ([((i + std.num.max(degree, 1) - 1) / std.num.max(degree, 1)).to_f64() for i in 0..n + degree + 1], 5),
     }
-    if r.name == "IFCBEZIERCURVE" || r.name == "IFCRATIONALBEZIERCURVE" { knots[n + degree] = knots[n + degree - 1] }
+    if (r.name == "IFCBEZIERCURVE" || r.name == "IFCRATIONALBEZIERCURVE") && n > 0 { knots[n + degree] = knots[n + degree - 1] }
     let weights = numbers_in(r.list(own))
     if weights.len() != n || weights.any({ w => !(w > 0.0) }) { weights = Vec.filled(n, 1.0) }
     if !sound_knots(knots, degree, n) { f.miss("a curve whose knots do not fit its points"); return .None }
@@ -239,7 +242,7 @@ priv fn Ifc.bent_of(mut f: Ifc, r: Record) -> Option<Bent> {
             for item in r.list(2) { if item is .List(own) { rows.push([f.point(id) for id in refs_in(own)]) } }
             let weights: Vec<Vec<f64>> = []
             for item in r.list(12) { if item is .List(own) { weights.push(numbers_in(own)) } }
-            let (degree, up_degree) = (r.number(0).to_u64(), r.number(1).to_u64())
+            let (degree, up_degree) = (degree_of(r.number(0)), degree_of(r.number(1)))
             let (across, up) = (spread_knots(numbers_in(r.list(9)), numbers_in(r.list(7))), spread_knots(numbers_in(r.list(10)), numbers_in(r.list(8))))
             let wide = if rows.is_empty() { 0 } else { rows[0].len() }
             if !rows.all({ row => row.len() == wide }) || !sound_knots(across, degree, rows.len()) || !sound_knots(up, up_degree, wide) { f.miss("a surface whose knots do not fit its points"); return .None }
@@ -603,6 +606,7 @@ fn Ifc.bent_shell(mut f: Ifc, shell: u64, frame: Frame, mut out: Vec<Skin>) {
         let face = f.file.record(id)
         let loops: Vec<Vec<V3>> = []
         for bound in face.refs(0) { loops.push(f.bound_line(bound, mut known)) }
+        if loops.fold(0u64, { sum, line => sum + line.len() }) > MOST_RIM { f.miss("a face with more than $MOST_RIM points round it"); return }
         let on = f.file.record(face.ref(1))
         if on.name == "" || on.name == "IFCPLANE" { if flat_skin(loops, frame) is .Some(skin) { skins.push(move skin) }; continue }
         let b = f.bent_of(on) ?? return
@@ -658,20 +662,34 @@ priv fn agreed(move skins: Vec<Skin>) -> Vec<Skin> {
     move skins
 }
 
+priv fn joined_cells(all: Vec<Loose>, ajar: bool) -> Option<Vec<Cell>> {
+    let skins: Vec<Skin> = []
+    for l in all { if ajar || !l.ajar { for s in l.skins { skins.push(s.clone()) } } }
+    skins = agreed(move skins)
+    if gaping(skins) { .None } else { closed_cells(skins) }
+}
+
 fn Ifc.join_loose(mut f: Ifc, mut out: Vec<Shape>) {
     let all = std.mem.take(mut f.loose)
-    if all.is_empty() { return }
-    let skins: Vec<Skin> = []
-    for l in all { for s in l.skins { skins.push(Skin { ring: s.ring.clone(), keys: [], holes: s.holes.clone() }) } }
-    if closed_cells(agreed(move skins)) is .Some(cells) { out.push(Shape { cells, color: all[0].color }); return }
+    if all.all({ l => l.ajar }) { return }
+    let color = all[[i for i in 0..all.len()].find({ i => !all[i].ajar }) ?? 0].color
+    if joined_cells(all, false) is .Some(cells) { out.push(Shape { cells, color }); return }
+    if all.any({ l => l.ajar }) && all.all({ l => !l.ajar || l.shape is .Some(_) }) && joined_cells(all, true) is .Some(cells) {
+        for l in all { if l.ajar && l.shape is .Some(at) { out[at].cells.clear(); color = l.color } }
+        out.push(Shape { cells, color })
+        return
+    }
     for l in all {
+        if l.ajar { continue }
         let skins = agreed(l.skins.clone())
         let cells: Vec<Cell> = []
+        let open = false
         for group in split_skins(skins) {
             if skin_cells(skins, group) is .Some(found) { cells.append_move(found.0); continue }
+            open = true
             for i in group { for part in skins[i].pieces() { if thin_plate(part) is .Some(cell) { cells.push(move cell) } } }
         }
-        f.sheets += 1
+        if open { f.sheets += 1 }
         out.push(Shape { cells: move cells, color: l.color })
     }
 }
