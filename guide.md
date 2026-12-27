@@ -400,6 +400,8 @@ A solid cannot depend on any of these.
 - *Sheets* are the pages of the file, as they are printed, at any zoom. A file without pages has none here.
 - *Quantities* are the amounts of `hemaform check` and the sizes of `hemaform parts`. From there the CSV and the GLB are saved.
 
+A building whose GLB would pass 40 MB is shown with its pieces closed, as `detailed` false draws them, so that a phone can hold it. Its quantities are the same.
+
 In 3D a material that is more than 55 % solid is shown as if it were all solid. It needs a browser of 2023 or later. An iPhone shows a file from the Files app without running it: open it from a link, or in a browser.
 
 `hemaform export FILE OUT.glb` writes only the building in 3D, in metres, for other viewers and for augmented reality. It has one object for each piece, called as in the file, with what it takes, and stands on the zero with its middle there. A see-through material stays see-through. Notes, drawings under the model and clouds go in neither of the two.
