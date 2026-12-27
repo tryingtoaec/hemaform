@@ -112,6 +112,7 @@ bench@porch((1m, -2m), long: 1700)
 | [mcp](guide/mcp.md) | let an agent without a terminal build |
 | [examples](guide/examples.md) | read whole projects |
 | [window](guide/window.md) | use the program with a pointer |
+| [real](guide/real.md) | get a realistic picture, by day or at night with the lamps on |
 | [clouds](guide/clouds.md) | put a point cloud beside the building |
 | [camera](guide/camera.md) | film the site with a phone |
 | [scan](guide/scan.md) | turn a film into a measured cloud |
