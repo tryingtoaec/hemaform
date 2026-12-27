@@ -303,6 +303,41 @@ Members join where their solids touch, within 5 mm, and nowhere else: a tube dra
 
 It is a first check, not a signed design. It takes 1.67 off the strength, off buckling between joints and off the whole giving way sideways, 1 in 240 for sag and 200 for slenderness, with steel in mind. It is linear, loads every floor at once, and does not look at joints, soil, earthquakes, reinforced concrete, or the twist of open sections like angles. For timber write the strength for loads that stay, not the one of the laboratory.
 
+## Norms
+
+```
+norms = "peru" for "house"
+```
+
+With a line like this outside the pieces, `hemaform check` and the app also warn about what breaks the norms of that country. Each warning says the norm, the article, what it asks and what there is: `A.010 art. 23.2.c: stair riser at most 180 mm, and here it is 200 mm`. A file without the line hears of no norm.
+
+Peru is the only country so far, with rules of A.010, A.020 and A.120 of its building code, the RNE. The use is `"house"` for one family, `"apartments"`, `"hotel"`, `"office"`, `"shop"`, `"school"`, `"health"`, `"community"`, `"industry"`, `"recreation"` or `"transport"`. A file has one use.
+
+- `hemaform norms` lists every rule with its article, the uses it is for, the words of the norm in Spanish and the link to its official text.
+- `hemaform norms FILE` says which rules of its use are met, which are broken and which found nothing to measure.
+
+A rule only sees what a piece says it measures. In the library `stair`, `door` and `window` already do. In a piece of yours, name the measure as `hemaform norms` writes it:
+
+```
+piece ramp(a: point, b: point, wide = 1200, rise = 300) {
+    let long = length(b - a)
+    measure "ramp rise" = rise
+    measure "ramp slope" = rise / long * 100
+    measure "ramp width" = wide
+    along a to b { add across([(0, 0), (long, 0), (long, rise)], -wide / 2, wide / 2) in concrete }
+}
+```
+
+- Lengths are in millimetres and slopes in percent. A name no rule asks for is not a mistake; `hemaform norms FILE` lists it at the end.
+- Some rules hold only with another measure, like the height of a guard with its `guard drop`, how far one would fall. Write that one before, in the same piece. Without it the rule is not applied, and `hemaform norms FILE` says so.
+- `door` takes `into`, what it leads to: `"entrance"`, `"building"`, `"room"` for bedrooms, living rooms and kitchens, `"bath"` or `"accessible bath"`. Without it only its height is looked at. `window` takes `guarded: true` when its glass below one metre is fixed or has a rail.
+- A stair is taken as open on one side. When it goes between two walls, its piece should also measure `"stair width between walls"`.
+- What has `existing: true` is not looked at.
+
+These are some rules and not the whole norm: `0 broken` does not mean that a project complies, and who signs it answers for the rest. The plan of the town, fire, exits and the sizes of rooms are not looked at.
+
+A country is a file of data like `model/peru.blood`. A rule goes in only with its article and its words, read in the official text.
+
 ## Drawings
 
 A project is delivered on paper. A page and the views on it are pieces too, so adding a sheet is adding lines to the file. Two words make them:
@@ -420,7 +455,7 @@ The strength of the timber, the loads and the slopes of the banks are ordinary v
 
 ## From the terminal
 
-`hemaform` is one command with an action after it, and `hemaform --help` lists them. `check`, `parts`, `loads`, `sun`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
+`hemaform` is one command with an action after it, and `hemaform --help` lists them. `check`, `norms`, `parts`, `loads`, `sun`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
 
 `hemaform check FILE` reads a building and prints only what is wrong, how many pieces there are and what all of them take to build. A mistake in the text of the file is said with its line, and nothing else is.
 
