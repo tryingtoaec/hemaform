@@ -18,7 +18,7 @@ Four agents had the same paragraph, `ask.md`, and one file each. None of them ed
 | Agreement, 12 minutes in all | objected | wrote it | objected | objected |
 | First design, one after another | 16 min | 11 min | 15 min | about 23 min |
 | Second round, the four at once | 11 min | 12 min | 11 min | 14 min |
-| Third round, the four at once | 8 min | 12 min | 7 min | 12 min |
+| Third round, the four at once | 8 min | 12 min | 6 min | 12 min |
 
 An architect, an engineer and a site foreman, who had not designed it, sent it back after the first design and approved it after the third round. The times of the reviews are not in the table.
 

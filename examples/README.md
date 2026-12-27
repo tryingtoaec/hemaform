@@ -8,7 +8,7 @@ A project enters the gallery when `hemaform check` gives no warning and an archi
 
 [![The building on its corner, with the shop below and two flats above](corner-building/corner-building.jpg)](corner-building/corner-building.pdf)
 
-A shop and two flats on a lot of 10 x 16 m between neighbours. Each agent wrote one file, for the structure, the walls and rooms, the pipes and wires, or the sheets, and never touched the file of another. They wrote the first design one after another, and then corrected it twice with the four working at once, 8 to 14 minutes each time. Together it is 1,535 pieces, with no clash and no warning.
+A shop and two flats on a corner lot of 10 x 16 m with two neighbours. Each agent wrote one file, for the structure, the walls and rooms, the pipes and wires, or the sheets, and never touched the file of another. They wrote the first design one after another, and then corrected it twice with the four working at once, 6 to 14 minutes each time. Together it is 1,535 pieces, with no clash and no warning.
 
 | A living room | Cut from the street to the back |
 |---|---|
@@ -36,7 +36,7 @@ Living and dining room, kitchen and bath with laundry on the ground floor; three
 
 - What it takes: 8,711 bricks, 43.9 m³ of concrete, 2,617 kg of steel in bars, 13.6 m³ of mortar, and the rest by name with `hemaform check`.
 - To read here: [its nine sheets in PDF](house/house.pdf), [the house](house/house.hema), [what it prints](house/sheets.hema) and [its own drawings](house/drawings.hema).
-- Its weight goes from the roof through every wall to the footings with `hemaform loads`, and every wall is enough for it. Earthquakes are not worked out.
+- Its weight goes from the roof through every wall to the footings with `hemaform loads`, and every wall is enough for it, one of them with little to spare. Earthquakes are not worked out.
 - Not in it yet: electricity.
 
 ```sh
