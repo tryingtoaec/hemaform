@@ -18,3 +18,25 @@ Plan, 3D, or both side by side. Front (5) looks at the building from the front, 
 Pieces are picked and moved in these views too, with their height. The program tries the sizes, points and outlines of a piece to find which ones lift it, and changes those: `base` and `top` in one, `sill` in another. When none does, it writes `level`. Each size that moves an end up or down has a dot on that end, and a dot dragged close to a corner of another piece takes its exact place.
 
 With more than seventeen kinds of piece the shelf keeps twelve at hand, the last ones used and the ones there are most of. All (/) opens the rest in groups, and typing part of a name finds one.
+
+## A picture without the window
+
+`--clean` at the end leaves the building alone in the picture, without bars, buttons, hints or the grid of the ground, and as large as it fits. These are the views of `examples/shed/shed.hema`; the numbers after `from` are places in that shed, so each building needs its own:
+
+```sh
+hemaform view examples/shed/shed.hema --picture outside.png 1600 1000 --keys 3 --clean
+hemaform view examples/shed/shed.hema --picture street.png 1600 1000 --keys 3 --view "from 6 3 1 18 60 2" --clean
+hemaform view examples/shed/shed.hema --picture inside.png 1600 1000 --keys 3 --view "from 9 3 1.4 5 20 5" --clean
+hemaform view examples/shed/shed.hema --picture front.png 1600 1000 --keys 5 --clean
+hemaform view examples/shed/shed.hema --picture section.png 1600 1000 --keys 6 --clean
+hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --clean
+```
+
+- `from X Y Z DISTANCE TURN TILT` places the camera of the 3D view. X, Y and Z are the point it looks at, in metres. DISTANCE is how far from that point it stands. TURN is where it looks: 0 along x, 90 along y, 180 against x, 270 against y. TILT is how many degrees it looks down, from 2 to 88: it cannot look up.
+- The camera stands at X - DISTANCE cos TURN, Y - DISTANCE sin TURN, and at the height Z + DISTANCE sin TILT: about 1.6 above the floor is the eye of a person. From there a tall building leaves the bottom of the picture empty, and with Z at half its height it fills it, seen from higher up.
+- Inside a room keep the camera between the walls. What is between it and the point hides the room, and a picture of one plain colour is a camera inside a wall, or outside and looking away.
+- `--keys 5` is the front, `55` the right, `555` the back and `5555` the left.
+- `--keys 6` cuts through the middle of everything along x, the land included, so a building in a corner of its land needs a cut of its own. `6@X,Y@X,Y` clicks both ends of another cut on the plan at the left of the window, and it looks to the left of that line. Look first at the same command without `--clean`: the clicks are the pixels of that picture, of the same size.
+- `--keys '1@X,Y'` is the plan of another floor: click its height in the list at the left, in the same way.
+- `from` places only the 3D view. The others always show the whole building.
+- A file that opens on Land, like `examples/platform`, gives the 3D of the land with `--keys 3`, its sheets with `7` and the survey map with `1`, `5` or `6`.
