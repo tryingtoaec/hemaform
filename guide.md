@@ -302,6 +302,27 @@ A size is length, width and thickness along the part itself, whichever way it li
 
 `detailed` is true when someone looks inside a piece and when quantities are counted. A piece draws one block while it is false and everything it is made of when it is true. While a piece is open, pointing at a part lights it up and says its name and size.
 
+## Pieces in the same place
+
+`hemaform clashes FILE` says which pieces take the same room, the largest first:
+
+```
+clash  beam@b1 in beams.hema and drain@d1 in pipes.hema: 111 x 250 x 114 mm from (945, 3875, 2798)
+
+7 pieces, 1 clash
+```
+
+The size is that of the box around what the two share, along x, y and z, and the point is its lowest corner. A name in brackets, `gate@g (hinge plate)`, is the part that is hit. `hemaform check` does not look for this.
+
+- Pieces that touch do not clash, nor do those that go up to 5 mm into one another. Something thinner than that does when it is in the same place as another, or goes through it.
+- What goes into another piece on purpose makes its own room with `open`, and then it does not clash: a window in its wall, a drain in a sleeve, a post set in its footing. `open rod(a, b, circle(60)) from slab` is the hole for a pipe. Without it the material that both take is also counted twice.
+- So two pieces of concrete that are poured together clash while one is drawn inside the other. End the beam at the face of its column, and a wall that meets the middle of another at its face.
+- What a piece draws only while `detailed` is true can go into others: the bars of a beam that end inside its column do not clash. Two pieces whose outsides meet are looked at with all their parts, so a pipe between the studs of a wall does not clash and one through a stud does.
+- It does not look at the ground, which `open SOLID from land` digs, at the solids of one piece among themselves, nor at two pieces that both have `existing: true`.
+- Only what is drawn is looked at. A piece that leaves no way to pass, or stands outside the plot, is not a clash.
+
+`hemaform clashes FILE drain@d1` says only those of that piece, and `hemaform clashes FILE drain` those of every drain. Without a name it prints the 20 largest and how many more there are; `--json` gives them all, with `count`, and for each one its two `pieces`, its `size` and where it is `from`. It ends with 0 when there are none, 1 when there are, and 2 when there is no such file or piece. When a project is in several files, ask about the one that includes them all.
+
 ## What carries
 
 A piece can say that its solids carry load. Each of these gives back the same solid, so they go inside `add` and can hold one another:
@@ -512,11 +533,12 @@ The strength of the timber, the loads and the slopes of the banks are ordinary v
 
 ## From the terminal
 
-`hemaform` is one command with an action after it, and `hemaform --help` lists them. `check`, `norms`, `parts`, `loads`, `sun`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
+`hemaform` is one command with an action after it, and `hemaform --help` lists them. `check`, `clashes`, `norms`, `parts`, `loads`, `sun`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
 
 `hemaform check FILE` reads a building and prints only what is wrong, how many pieces there are and what all of them take to build. A mistake in the text of the file is said with its line, and nothing else is.
 
 - `hemaform check FILE wall@north` prints one piece: its size, the lowest corner of the box it fills, what its notes say, what is wrong with it and what it takes to build. `hemaform check FILE wall` prints the same for every wall.
+- `hemaform clashes FILE` prints which pieces are in the same place. `check` does not say it.
 - `hemaform parts FILE` prints the cut list and what to buy.
 - `--json` at the end of any `check` writes the answer for a program: `count`, `warnings` and `takes` for the whole building, `pieces` when a name is asked for, and `mistake` with its `line` and `text` when the file cannot be read as a building. Sizes are in millimetres.
 
