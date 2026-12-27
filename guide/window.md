@@ -208,7 +208,7 @@ Each of these is one step for undo. A piece that cannot be drawn exactly the way
 - **Ungroup** (Ctrl+Shift+G) takes what is picked out of its group: the whole group, or that one piece.
 - **To add a piece**, pick the group, Shift+click the piece and press Group again: the group keeps its name. Two groups picked together become a new one.
 - What is hidden is not picked, in a group either: the line under the drawing says how many of its pieces are, and they stay as they are when the rest is moved or deleted.
-- A copy of a whole group is another group. A copy of one of its pieces is in none.
+- A copy of a whole group is another group. Pasted, a group of several floors starts with its lowest piece on the floor of the plan. A copy of one of its pieces is in none.
 
 In the file it is `group: "1"` on the line of each piece, and a name like `"dining"` can be written there instead. It changes no amount and no drawing. What an included file has is grouped in that file, and a locked piece has to be unlocked first. A kind of piece that has a size of its own called `group` keeps it for that, and stays out.
 
