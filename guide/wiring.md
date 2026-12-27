@@ -53,7 +53,7 @@ outlet@one at (5185, 800, 400): says no watts, 11.34 m of conduit to where it be
 
 A line for each conduit, with its size, its metres, its wires with the earth, and the most that goes through it. What is lost counts from the meter. The load table comes at the end, with a line for each circuit. `points` leaves out the switches.
 
-`hemaform parts FILE` lists the conduit, its bends, the boxes and the wire of each section, `wire_2_5` the live ones and `earth_2_5` the green one. A wire is as long as its conduit from box to box, and 150 mm more at each end, those that rule 070-3002(4) wants free in a box: they are `not drawn`. What is cut and thrown away is not in it.
+`hemaform parts FILE` lists the conduit, its bends, the boxes and the wire of each section, `wire_2_5` the live ones and `earth_2_5` the green one. A wire is as long as its conduit from box to box, and 150 mm more at each end, those that rule 070-3002(4) wants free in a box. Those ends are not drawn, so buy by what `hemaform check FILE` says that all of it takes, which has them: `parts` and its list of what to buy are of what is drawn. What is cut and thrown away is in neither.
 
 ## What is checked
 
