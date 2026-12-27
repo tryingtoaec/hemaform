@@ -32,7 +32,7 @@ The 3D is lit like a day outside: the sun with its shadows, the light that comes
 
 ## A picture without the window
 
-`--clean` at the end leaves the building alone in the picture, without bars, buttons, hints or the grid of the ground, and as large as it fits. These are the views of `examples/shed/shed.hema`; the numbers after `from` are places in that shed, so each building needs its own:
+`--clean` at the end leaves the building alone in the picture, without bars, buttons, hints or the grid of the ground, and as large as it fits. In 3D it has no writing either: names of rooms, labels and marks stay in the plan and the section. These are the views of `examples/shed/shed.hema`; the numbers after `from` are places in that shed, so each building needs its own:
 
 ```sh
 hemaform view examples/shed/shed.hema --picture outside.png 1600 1000 --keys 3 --clean
