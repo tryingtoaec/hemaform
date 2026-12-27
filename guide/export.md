@@ -2,7 +2,7 @@
 
 ## A page for the phone
 
-`hemaform export FILE OUT.html` writes the whole project in one page that opens in the browser of a phone or a computer. It asks for nothing else: no program, no network, no other file. Its words are in Spanish or in English, as the browser is.
+`hemaform export FILE OUT.html` writes the whole project in one page that opens in the browser of a phone or a computer. It asks for nothing else: no program, no network, no other file. Its words are in Spanish or in English: as the `language` line of the file says, and without it as the browser is.
 
 - *3D* is the building with everything it is made of. One finger turns it, two move it and bring it closer, a tap says what a piece is, how big it is and what it takes, and two taps go to that place. With a mouse, the right button moves it and the wheel brings it closer. When it stops moving, the shadows and the light of the sky are drawn little by little.
 - The slider cuts the building at any height, and each `level` has a button that cuts it 1.1 m above, like a plan. It says its name, as in [Levels and rooms](levels.md), or its height when the file has no `level` lines. What is cut is dark. The ground is cut too, so a basement shows. *Ground* hides it.
