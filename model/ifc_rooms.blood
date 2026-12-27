@@ -2,9 +2,10 @@ namespace model
 
 priv const LEAST_FLOOR: f64 = 10000.0
 priv const SWELLS: [f64; 2] = [0.05, 1.0]
+priv const CROSSES_ITSELF: str = "an outline that crosses itself"
 priv const FINISHED: [(str, str); 3] = [("Floor", "floor"), ("Walls", "walls"), ("Ceiling", "ceiling")]
 
-priv struct RoomPart { ring: Vec<V2>, floor: f64, high: f64, holed: bool }
+priv struct RoomPart { ring: Vec<V2>, floor: f64, high: f64, holed: bool, sunk: bool, sloped: bool }
 
 priv fn loops_of(prints: Vec<Footprint>) -> Vec<Vec<V2>> {
     for by in SWELLS {
@@ -48,7 +49,15 @@ priv fn slit_to(ring: Vec<V2>, hole: Vec<V2>) -> Vec<V2> {
     move out
 }
 
-priv fn room_parts(cells: Vec<Cell>) -> Vec<RoomPart> {
+priv fn Cell.amid(c: Cell) -> V2 { c.corners.fold(V2 { x: 0.0, y: 0.0 }, { sum, p => sum.along(p.flat(), 1.0 / c.corners.len().to_f64()) }) }
+
+priv fn floor_on(cells: Vec<Cell>, z: f64) -> f64 {
+    let sum: f64 = 0.0
+    for c in cells { for f in c.faces { if f.plane.normal.z < -0.5 && ![i for i in 0..f.sides()].any({ i => c.corner(f, i).z > z + 1.0 }) { sum += c.area(f) } } }
+    sum
+}
+
+priv fn Ifc.room_parts(mut f: Ifc, cells: Vec<Cell>) -> Vec<RoomPart> {
     let prints: Vec<Footprint> = []
     for c in cells { for f in c.faces {
         if f.plane.normal.z > -0.001 { continue }
@@ -65,20 +74,48 @@ priv fn room_parts(cells: Vec<Cell>) -> Vec<RoomPart> {
     for hole in holes { if rings.find_index({ ring => in_outline(ring, hole[0]) }) is .Some(at) { rings[at] = slit_to(rings[at], hole); slits.push(at) } }
     let out: Vec<RoomPart> = []
     for i in 0..rings.len() {
-        let own = [c.clone() for c in cells if in_outline(rings[i], c.low.flat().plus(c.high.flat()).times(0.5)) || rings.len() == 1]
-        if own.is_empty() || area(rings[i]).abs() < LEAST_FLOOR || tangled(rings[i]) { continue }
+        let own = [c.clone() for c in cells if rings.len() == 1 || in_outline(rings[i], c.amid())]
+        let floor = area(rings[i]).abs()
+        if own.is_empty() || floor < LEAST_FLOOR || tangled(rings[i]) { f.miss(if floor < LEAST_FLOOR { "a floor of less than 0.01 m²" } else { CROSSES_ITSELF }); continue }
         let (low, high) = (own[0].low.z, own[0].high.z)
         for c in own { low = std.f64.min(low, c.low.z); high = std.f64.max(high, c.high.z) }
-        let mean = volume(own) / area(rings[i]).abs()
-        out.push(RoomPart { ring: rings[i].clone(), floor: low, high: if (high - low - mean).abs() < 1.0 { high - low } else { mean.round() }, holed: slits.contains(i) })
+        let mean = volume(own) / floor
+        let even = (high - low - mean).abs() < 1.0
+        let sunk = floor - floor_on(own, low) > LEAST_FLOOR + floor * 0.001
+        out.push(RoomPart { ring: rings[i].clone(), floor: low, high: if even { high - low } else { mean.round() }, holed: slits.contains(i), sunk, sloped: !even && !sunk })
     }
     out.reverse()
     move out
 }
 
+priv fn shut(line: Vec<V2>) -> bool { line[0].less(line[line.len() - 1]).size() < 1.0 }
+
+priv fn same_ring(a: Vec<V2>, b: Vec<V2>) -> bool {
+    let (p, q) = (extent_of(a), extent_of(b))
+    shut([p.0, q.0]) && shut([p.1, q.1]) && (area(a).abs() - area(b).abs()).abs() < area(a).abs() * 0.001
+}
+
+priv fn Ifc.end_to_end(mut f: Ifc, move lines: Vec<Vec<V2>>) -> Vec<Vec<V2>> {
+    let out: Vec<Vec<V2>> = []
+    while lines.try_pop() is .Some(line) {
+        while !shut(line) {
+            let end = line[line.len() - 1]
+            let next = [i for i in 0..lines.len() if !shut(lines[i]) && (shut([lines[i][0], end]) || shut([lines[i][lines[i].len() - 1], end]))]
+            if next.len() != 1 { break }
+            let more = lines.swap_remove(next[0]) ?? break
+            if !shut([more[0], end]) { more.reverse() }
+            for i in 1..more.len() { line.push(more[i]) }
+        }
+        if !shut(line) { f.miss("an outline that is not one closed line"); continue }
+        line.truncate(line.len() - 1)
+        if tangled(line) { f.miss(CROSSES_ITSELF) } else if line.len() > 2 { out.push(move line) }
+    }
+    move out
+}
+
 priv fn Ifc.footprint(mut f: Ifc, r: Record) -> Vec<Cell> {
     let frame = f.place(r.ref(5))
-    let out: Vec<Cell> = []
+    let lines: Vec<Vec<V2>> = []
     for id in f.file.record(r.ref(6)).refs(2) {
         let kind = f.file.record(id)
         if kind.text(1) != "FootPrint" { continue }
@@ -86,10 +123,20 @@ priv fn Ifc.footprint(mut f: Ifc, r: Record) -> Vec<Cell> {
             let set = f.file.record(item)
             let curves: Vec<u64> = if set.name == "IFCGEOMETRICCURVESET" || set.name == "IFCGEOMETRICSET" { set.refs(0) } else { [item] }
             for curve in curves {
-                let ring = [frame.out(p.high(0.0)) for p in f.flat_curve(curve)]
-                if !ring.is_empty() && ring.all({ p => reachable(p) }) { out.append_move(prism([p.flat() for p in ring], ring[0].z, ring[0].z + THIN, Frame.world())) }
+                let line = [frame.out(p.flat().high(0.0)) for p in f.curve(curve)]
+                if !line.is_empty() && line.all({ p => reachable(p) }) { lines.push([p.flat() for p in line]) }
             }
         }
+    }
+    let rings = f.end_to_end(move lines)
+    rings.sort_by({ (a: Vec<V2>, b: Vec<V2>) -> Ordering => area(b).abs().cmp(area(a).abs()) })
+    let out: Vec<Cell> = []
+    for i in 0..rings.len() {
+        if [k for k in 0..i].any({ k => same_ring(rings[k], rings[i]) }) { continue }
+        let own = prism(rings[i], frame.at.z, frame.at.z + THIN, Frame.world())
+        let bare = volume(without(own.clone(), out)) < volume(own) * 0.001
+        let left = if bare { without(out.clone(), own) } else { [] }
+        if bare { out = move left } else { out.append_move(move own) }
     }
     move out
 }
@@ -112,22 +159,46 @@ priv fn room_name(number: str, long: str) -> str {
     if said == "" { "" } else { ", name: ${between_quotes(said)}" }
 }
 
+priv fn Writer.twice_there(w: Writer, all: Vec<u64>) -> Map<u64, str> {
+    let out: Map<u64, str> = Map.new()
+    for id in all {
+        let r = w.file.file.record(id)
+        if r.word(9) == "GFA" { out.insert(id, "the gross area of a floor, which is not a room"); continue }
+        if r.ref(6) == 0 { continue }
+        let at = id
+        for _ in 0u64..20 {
+            at = w.links.over.lookup(at) ?? break
+            let whole = w.file.file.record(at)
+            if whole.name != "IFCSPACE" { break }
+            if whole.word(9) == "GFA" { continue }
+            if whole.word(8) == "COMPLEX" { out.insert(at, "a group of rooms, which come one by one") } else if r.word(8) == "PARTIAL" && whole.ref(6) != 0 { out.insert(id, "a part of a room that comes whole"); break }
+        }
+    }
+    move out
+}
+
 fn Writer.rooms(mut w: Writer) -> str fails { Fault } {
     let all = w.file.file.all("IFCSPACE")
     if all.is_empty() { return "" }
     let finishes = w.file.room_finishes()
-    let (many, parted, holed) = (0u64, 0u64, 0u64)
+    let twice = w.twice_there(all)
+    let (many, parted, holed, sunk, sloped, outside) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     for id in all {
+        if twice.lookup(id) is .Some(why) { w.file.miss(why); continue }
         let r = w.file.file.record(id)
         let before = std.mem.take(mut w.file.missed)
         let cells: Vec<Cell> = []
         let known = w.file.sheets
         let shapes = w.file.body(r)
         if w.file.sheets > known { w.file.sheets = known; shapes.clear(); w.file.miss("a surface that does not close a solid") }
-        for s in shapes { cells.append_move(s.settle()) }
+        for s in shapes {
+            if tangled([p.flat() for p in s.ring]) { w.file.miss(CROSSES_ITSELF); continue }
+            let own = without(s.settle(), cells)
+            cells.append_move(move own)
+        }
         let flat = cells.is_empty() && w.file.missed.is_empty()
         if flat { cells = w.file.footprint(r) }
-        let parts = room_parts(cells)
+        let parts = w.file.room_parts(cells)
         let missed = std.mem.replace(mut w.file.missed, move before)
         if !missed.is_empty() { w.file.miss("${if parts.is_empty() { "a room" } else { "part of a room" }}, for ${missed[0].0}") } else if parts.is_empty() { w.file.miss("a room, for its outline is not in the file or does not close") }
         let (level, word) = if w.floors.lookup(w.links.storey_for(w.file.file, id)) is .Some(at) { (w.levels[at].at, w.levels[at].word.clone()) } else { (0.0f64, "") }
@@ -137,10 +208,21 @@ fn Writer.rooms(mut w: Writer) -> str fails { Fault } {
             let stands = if word == "" && more == "" { "" } else { ", level: $word$more" }
             w.rows.push((level, "room(${spots_said([q.high(0.0) for q in p.ring], NOWHERE_BY)}${room_name(r.text(2), r.text(7))}, high: ${if flat || p.high < 1.0 { "0" } else { mm(p.high) }}${finishes.lookup(id) ?? ""}$stands)"))
             if p.holed { holed += 1 }
+            if p.sunk { sunk += 1 }
+            if p.sloped { sloped += 1 }
+            if r.word(9) == "EXTERNAL" && !flat { outside += 1 }
         }
         many += parts.len()
         if parts.len() > 1 { parted += 1 }
     }
     if many > 0 { w.count.push(("room", many)); w.pieces.push(std.text.trim_end(Code.read("", Files {})?.lend(Shelf.usual()?, ["room"], "")?.text)) }
-    "${if parted == 0 { "" } else { "in parts that do not touch: $parted rooms, which come as one room for each part\n" }}${if holed == 0 { "" } else { "round a hole: $holed rooms, whose outline goes in to it and back by one line, so that their area is without it\n" }}"
+    let said = ""
+    for (times, what) in [
+        (parted, "in parts that do not touch: $parted rooms, which come as one room for each part"),
+        (holed, "round a hole: $holed rooms, whose outline goes in to it and back by one line, so that their area is without it"),
+        (sunk, "with a floor that is not level: $sunk rooms, whose level is its lowest point and whose high is the mean height"),
+        (sloped, "with a ceiling that is not level: $sloped rooms, whose high is the mean height"),
+        (outside, "external: $outside rooms, whose area adds to the total like that of any other until they say high: 0"),
+    ] { if times > 0 { said.push("$what\n") } }
+    move said
 }
