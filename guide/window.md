@@ -238,7 +238,7 @@ Doors, windows and the rest stay where they were, except what is on the very end
 
 **Make alike** (Shift+E), the icon after Split, copies the sizes and the finish of one piece to others, in the plan and in 3D. With a piece picked, click each one that has to be like it; with none, click first the one to copy from. With several picked, click the one that they all have to be like. The drawing shows how each comes out before the click, each click is one step for undo, and Esc stops.
 
-A piece of the same kind takes every size, color and material and every yes or no. What says where it is stays its own: its points, its wall and its level, and the sizes called `way`, `turn`, `base`, `top`, `climb`, `left`, `hand`, `right`, `up`, `x`, `y` and `z`. So do its names, its other words and its lists, and the `people` of a room. A piece of another kind takes only the finish that both have by the same name, like the `finish` of a wall and of a slab. A locked piece, or one from another file, does not change, and the line below says why.
+A piece of the same kind takes every size, color and material and every yes or no. What says where it is stays its own: its points, its wall and its level, and the sizes called `way`, `turn`, `base`, `top`, `bottom`, `low`, `climb`, `rise`, `left`, `hand`, `right`, `up`, `x`, `y` and `z`. So do its names, its other words and its lists, and the `people` of a room. A piece of another kind takes only the finish that both have by the same name, like the `finish` of a wall and of a slab. A piece from another file does not change, and the line below says so. Neither does a locked one, and when it is one of several picked, none of them changes until it is unlocked or left out.
 
 ### Sheets
 
