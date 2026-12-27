@@ -90,6 +90,23 @@ The height that water loses in a pipe is worked out with Hazen and Williams, wit
 
 It is a first check, not a signed design: the engineer who signs goes over it. It does not look at how much a tank has to hold and how wide the pipe that fills it is, pumps, rain and its gutters, fixtures with a flush valve, the least speed of 0.60 m/s, cleanouts, how far the boxes are from one another, how far water runs beside a drain, or how high and how near a window a vent ends. Cold and hot water of one fixture add up in a pipe that serves both, a little over what the norm counts.
 
+## Inside the structure
+
+`hemaform check FILE` and `hemaform flows FILE` also measure the pipes and the conduits that run inside what holds the building up, `drain@bath: E.060 6.3.5(a): thickness of a slab, a wall or a beam against the outside of a pipe that runs in it at least 3 times, and near (2500, 3000, 2690) solid_slab@roof has 150 mm for 105: one of 50 outside would do`:
+
+| It looks at | As in |
+|---|---|
+| in a slab, a wall or a beam of concrete, a third of its thickness at most outside | E.060 6.3.5(a) |
+| two side by side there, three times the widest from middle to middle | E.060 6.3.5(b) |
+| in a `ribbed_slab`, 25 mm more of concrete where it runs than it measures outside | E.060 8.11.7 |
+| in a column, 4 % of its section among all that run in it | E.060 6.3.4 |
+| in the bricks of a `confined_wall`, conduits of 55 mm at most, upright, and no water, drain or vent | E.070 art. 2 |
+
+- Only what **runs** inside is measured: along a side of the piece that is more than three times its thickness, and for longer than that thickness. What goes through is not: a stack through a slab, a drain through a wall, a conduit up through a beam. The thickness is the one before the pipe opens its hole.
+- Article 6.3.5 lets wider and closer ones in where the structural engineer approves the plans. Until then take a wide drain under the slab or above it, and part two conduits as soon as they leave their box: two of 20, which measure 26.5, go 80 apart. Those of a `breaker_panel` go up 40 apart, so set it in a wall of bricks and not in a `concrete_wall`.
+- What is of `concrete` is a column, a beam, a slab or a wall by the name of its part, `as "slab"`, or by the name of the piece. Masonry is what a piece adds with `bearing(...)` in `brick`, `block` or `clay`. A `block_wall` does not say whether it bears, so its pipes are not measured: when it does, keep water and drains out of it.
+- It does not look at whether what runs in a slab lies between its two layers of bars, at the concrete that covers it (articles 6.3.9 and 6.3.10), at elbows and boxes, nor at two that cross. Two that slowly come together are measured halfway.
+
 ## Sheets
 
 A sheet of pipes is a `view` that names them with `of`. Their lines are seen through a slab over them, but not in a view with `notes "seen"`. In a plan, a pipe that `across` makes less than 1.5 mm wide on the paper is its line alone. In plan each one has its line, its size, its fall and an arrow; hot water has two dots between dashes, cold water one, and a vent none. The size of cold water is under its line and that of hot water over it. `name: "D1"` in a pipe is written before its size, to find on the plan what a table lists: `p.name` in a table made with `all("drain")`. A pipe is drawn whole on the plan of the floor where its longest flat stretch begins, and a stack is a ring: write one for each floor, end to end, for each plan to have its own. From a corner, `toward (-1, 1, -0.8)`, it is the drawing with all the pipes in the air. `flows("drain")` gives a `table` the same rows as `hemaform flows`: name, size and metres, then the fall in a drain, the units, the flow and the speed in a pipe with water, and the most.
