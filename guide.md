@@ -553,7 +553,7 @@ takes  glass 2.42 -> 1.87 m², 0.55 less
 - `came` and `went` are the pieces that only one version has. `changed` ones have another value, written in their line or given by their piece when the line leaves it out. `affected` ones have the same values and still come out another way: a window went into that wall, its neighbour moved, or its piece is written another way.
 - `takes` at the end is what the whole building takes, only the materials that move.
 - `warning` is one that was not there before, and `mended` one that no longer is. `text` is what changed outside the lines that place pieces: a material, a piece, the place, a file it includes.
-- Pieces that change in the same way share a line, and each word shows 20 lines at most. `hemaform compare OLD NEW wall` prints every wall that is not the same, one by one, and `wall@north` only that one.
+- Pieces that change in the same way share a line, and each word shows 20 lines at most. `hemaform compare OLD NEW wall` prints every wall that is not the same, one by one and with its place, and `wall@north` only that one. Then there is no `text` nor `takes` of the whole.
 - Pieces are compared by name. One without a name in the file is followed while only one thing of its line changes, and otherwise shows as one that went and one that came, so name the pieces that will change. The order of the lines, spaces, comments and saving the file in Studio change nothing.
 - `--json` at the end writes `came`, `went`, `changed`, `affected`, `text`, `takes`, `warnings` and `mended` as lists, and `same` as a number. What changed has `was` and `now`. When a file cannot be read as a building it writes `file` and `mistake` instead.
 
