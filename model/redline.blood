@@ -1,0 +1,408 @@
+namespace model
+
+priv const NEAR_PAPER: f64 = 0.03
+priv const LEAST_PAPER: f64 = 0.3
+priv const ROOM_PAPER: f64 = 4.0
+priv const ROUNDED_PAPER: f64 = 0.05
+priv const PLACED_PAPER: f64 = 0.5
+priv const MARKER: f64 = 0.9
+priv const HEADING: f64 = 14.0
+priv const GONE_TINT: u32 = 0xFFB3A7FF
+priv const COME_TINT: u32 = 0xA6E3A1FF
+priv const TITLES: str = "strip of titles"
+
+@derive(Copy, Eq)
+priv enum Printed { Drawn, Listed, Titled }
+
+priv struct Inked { name: str, sort: Printed, ink: Ink, at: V2, scale: f64, low: V2 = V2 { x: 0.0, y: 0.0 }, view: Option<View> = .None, photo: Option<Photo> = .None, cited: Vec<str> = [] }
+
+pub struct Proof { pub album: Album = Album {}, titles: Vec<str> = [], parts: Vec<Vec<Inked>> = [] }
+
+pub struct Redrawn { pub name: str, pub was: str, pub now: str }
+
+pub struct Redline {
+    pub fate: Fate,
+    pub name: str,
+    pub title: str,
+    pub before: str = "",
+    pub changed: Vec<Redrawn> = [],
+    pub came: Vec<str> = [],
+    pub went: Vec<str> = [],
+    was: u64 = NO_LAYER,
+    now: u64 = NO_LAYER,
+    marks: Vec<Marker> = [],
+}
+
+priv struct Marker { new: bool, part: u64, rings: Vec<Vec<V2>> }
+
+@derive(Copy)
+priv struct Penned { a: V2, b: V2, pen: f64 }
+
+priv struct Sieve { room: f64, heads: Map<u64, u64> = Map.new(), chain: Vec<(u64, u64)> = [] }
+
+pub fn Doc.proof(mut d: Doc) -> Proof {
+    d.count_for_tables()
+    let out = Proof { album: d.album() }
+    let pages = d.papers()
+    for s in out.album.sheets {
+        let parts = [Inked { name: g.name.clone(), sort: .Drawn, ink: g.ink.clone(), at: g.at, scale: g.scale, low: g.low, view: .Some(g.look.clone()), photo: g.photo.clone(), cited: g.cited.clone() } for g in s.drawings]
+        let title = ""
+        if pages.find_index({ p => p.name == s.name }) is .Some(at) {
+            title = pages[at].titled()
+            let strip = Sheet { name: "", wide: s.wide, tall: s.tall, drawings: [] }
+            furnish(mut strip, pages[at].rows, 0)
+            let low = EDGE + (if pages[at].rows.is_empty() { 0.0 } else { STRIP })
+            for id in 1..=d.last() {
+                if !(d.made_of(id) is .Some(made) && made.tables.any({ t => t.sheet == s.name })) { continue }
+                for t in on_paper(d, id, pages[at].scale).tables {
+                    if t.sheet != s.name { continue }
+                    let ink = Ink {}
+                    let _ = t.set_down(mut ink, low, 0, 0)
+                    parts.push(Inked { name: if t.name == "" { "a table" } else { t.name.clone() }, sort: .Listed, ink: move ink, at: t.at, scale: 1.0 })
+                }
+            }
+            parts.push(Inked { name: TITLES.clone(), sort: .Titled, ink: strip.ink.clone(), at: V2 { x: 0.0, y: 0.0 }, scale: 1.0 })
+        }
+        out.titles.push(title)
+        out.parts.push(move parts)
+    }
+    move out
+}
+
+priv fn cell_key(x: i64, y: i64) -> u64 { ((x + 0x40000000).to_u64() << 32) + (y + 0x40000000).to_u64() }
+
+priv fn Sieve.steps(n: Sieve, s: Penned) -> Vec<(i64, i64)> {
+    let long = s.b.less(s.a)
+    let many = (long.size() / n.room * 2.0).ceil().to_u64() + 1
+    let out: Vec<(i64, i64)> = []
+    for i in 0..=many {
+        let p = s.a.along(long, i.to_f64() / many.to_f64())
+        let c = ((p.x / n.room).floor().to_i64(), (p.y / n.room).floor().to_i64())
+        if out.is_empty() || out[out.len() - 1] != c { out.push(c) }
+    }
+    move out
+}
+
+priv fn Sieve.of(spans: Vec<Penned>, room: f64) -> Sieve {
+    let n = Sieve { room }
+    for i in 0..spans.len() {
+        for (x, y) in n.steps(spans[i]) {
+            let key = cell_key(x, y)
+            n.chain.push((i, n.heads.lookup(key) ?? 0))
+            n.heads.insert(key, n.chain.len())
+        }
+    }
+    move n
+}
+
+priv fn covered(s: Penned, other: Penned, near: f64) -> Option<(f64, f64)> {
+    let long = s.b.less(s.a).size()
+    let way = s.b.less(s.a).times(1.0 / long)
+    let from = other.a.less(s.a).dot(way)
+    let to = other.b.less(s.a).dot(way)
+    if (to - from).abs() < near { return .None }
+    let low = std.f64.max(std.f64.min(from, to), 0.0)
+    let high = std.f64.min(std.f64.max(from, to), long)
+    if high < low { return .None }
+    let off = way.cross(other.a.less(s.a))
+    let lean = (way.cross(other.b.less(s.a)) - off) / (to - from)
+    if (off + lean * (low - from)).abs() > near || (off + lean * (high - from)).abs() > near { return .None }
+    .Some(((low - near) / long, (high + near) / long))
+}
+
+priv fn bare(mine: Vec<Penned>, others: Vec<Penned>, scale: f64) -> Vec<Penned> {
+    let near = NEAR_PAPER * scale
+    let least = LEAST_PAPER * scale
+    let net = Sieve.of(others, ROOM_PAPER * scale)
+    let met: Vec<u64> = Vec.filled(others.len(), 0u64)
+    let out: Vec<Penned> = []
+    let free: Vec<(f64, f64)> = []
+    for i in 0..mine.len() {
+        let s = mine[i]
+        let long = s.b.less(s.a).size()
+        if long < least { continue }
+        free.clear()
+        free.push((0.0, 1.0))
+        for (x, y) in net.steps(s) {
+            for across in x - 1..=x + 1 {
+                for along in y - 1..=y + 1 {
+                    let at = net.heads.lookup(cell_key(across, along)) ?? 0
+                    while at != 0 {
+                        let (k, next) = net.chain[at - 1]
+                        at = next
+                        if met[k] == i + 1 { continue }
+                        met[k] = i + 1
+                        if (others[k].pen - s.pen).abs() > 0.001 { continue }
+                        if covered(s, others[k], near) is .Some(part) { take_out(mut free, part.0, part.1, least / long) }
+                    }
+                }
+            }
+            if free.is_empty() { break }
+        }
+        for (from, to) in free { if (to - from) * long >= least { out.push(Penned { a: s.a.along(s.b.less(s.a), from), b: s.a.along(s.b.less(s.a), to), pen: s.pen }) } }
+    }
+    move out
+}
+
+priv fn spans_of(ink: Ink, layers: Vec<Layer>, by: V2) -> Vec<Penned> { [Penned { a: s.a.plus(by), b: s.b.plus(by), pen: s.pen(layers) } for s in ink.strokes] }
+
+priv fn snapped(v: f64, size: f64) -> str { "${(v / size + 0.137).floor().to_i64()}" }
+
+priv fn spot_key(p: V2, size: f64) -> str { "${snapped(p.x, size)} ${snapped(p.y, size)}" }
+
+priv fn round_key(r: Round, by: V2, size: f64) -> str { "${spot_key(r.at.plus(by), size)} ${snapped(r.radius, size)} ${snapped(r.from, 0.001)} ${snapped(r.to, 0.001)}" }
+
+priv fn words_key(w: Words, by: V2, size: f64) -> str { "${spot_key(w.at.plus(by), size)} ${snapped(w.high, size)} ${spot_key(w.run, 0.001)} ${w.text}" }
+
+priv fn rims_of(ink: Ink, layers: Vec<Layer>, by: V2, colors: Vec<u32>) -> Vec<Penned> {
+    let out: Vec<Penned> = []
+    for f in ink.fills {
+        let color = layers[f.layer].color
+        if !colors.contains(color) { continue }
+        for ring in f.rings { for i in 0..ring.len() { out.push(Penned { a: ring[i].plus(by), b: ring[(i + 1) % ring.len()].plus(by), pen: color.to_f64() }) } }
+    }
+    move out
+}
+
+priv fn row_keys(ink: Ink) -> Vec<str> {
+    let rows: Vec<str> = []
+    let row: Vec<u64> = []
+    for i in 0..ink.words.len() {
+        if i == 0 || ink.words[i].at.y != ink.words[i - 1].at.y { rows.push("") }
+        rows[rows.len() - 1].push("${ink.words[i].text}\n")
+        row.push(rows.len() - 1)
+    }
+    [rows[i].clone() for i in row]
+}
+
+priv fn label_keys(ink: Ink) -> Vec<str> { [if i > 0 && ink.words[i - 1].at.x == ink.words[i].at.x { "${ink.words[i - 1].text}\n${ink.words[i].text}" } else { ink.words[i].text.clone() } for i in 0..ink.words.len()] }
+
+priv fn left_out(mine: Vec<str>, others: Vec<str>) -> Vec<u64> {
+    let there: Map<str, u64> = Map.new()
+    for key in others { there.insert(key.clone(), (there.lookup(key) ?? 0) + 1) }
+    let out: Vec<u64> = []
+    for i in 0..mine.len() {
+        let many = there.lookup(mine[i]) ?? 0
+        if many == 0 { out.push(i) } else { there.insert(mine[i].clone(), many - 1) }
+    }
+    move out
+}
+
+priv fn painted(ink: Ink, layers: Vec<Layer>, by: V2) -> Vec<(u32, V3)> {
+    let out: Vec<(u32, V3)> = []
+    for f in ink.fills {
+        let color = layers[f.layer].color
+        let at = out.find_index({ c => c.0 == color }) ?? out.len()
+        if at == out.len() { out.push((color, V3 { x: 0.0, y: 0.0, z: 0.0 })) }
+        for ring in f.rings {
+            for i in 1..ring.len() - 1 {
+                let a = ring[0].plus(by)
+                let b = ring[i].plus(by)
+                let c = ring[i + 1].plus(by)
+                let area = b.less(a).cross(c.less(a)) * 0.5
+                out[at].1 = out[at].1.along(V3 { x: (a.x + b.x + c.x) / 3.0, y: (a.y + b.y + c.y) / 3.0, z: 1.0 }, area)
+            }
+        }
+    }
+    move out
+}
+
+priv fn repainted(mine: Vec<(u32, V3)>, others: Vec<(u32, V3)>, scale: f64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for (color, sum) in mine {
+        let other = if others.find_index({ c => c.0 == color }) is .Some(at) { others[at].1 } else { V3 { x: 0.0, y: 0.0, z: 0.0 } }
+        let least = scale * scale + sum.z.abs() * 0.000001
+        let gap = sum.along(other, -1.0)
+        if gap.z.abs() > least || std.f64.max(gap.x.abs(), gap.y.abs()) > least * 1000.0 * scale { out.push(color) }
+    }
+    move out
+}
+
+priv fn banded(a: V2, b: V2, half: f64) -> Vec<V2> {
+    let way = b.less(a).unit()
+    let from = a.along(way, -half)
+    let to = b.along(way, half)
+    let side = way.left().times(half)
+    [from.less(side), to.less(side), to.plus(side), from.plus(side)]
+}
+
+priv fn Words.boxed_by(w: Words, more: f64) -> Vec<V2> {
+    let up = w.run.left()
+    [w.corner(0).along(w.run, -more).along(up, -more), w.corner(1).along(w.run, more).along(up, -more), w.corner(2).along(w.run, more).along(up, more), w.corner(3).along(w.run, -more).along(up, more)]
+}
+
+priv fn edged(ring: Vec<V2>, half: f64) -> Vec<Vec<V2>> { [banded(ring[i], ring[(i + 1) % ring.len()], half) for i in 0..ring.len() if ring[(i + 1) % ring.len()].less(ring[i]).size() > half * 0.1] }
+
+priv fn Inked.outlined(p: Inked) -> Vec<Vec<V2>> {
+    let low = V2 { x: 1.0e12, y: 1.0e12 }
+    let high = low.times(-1.0)
+    let reach = p.ink.traced()
+    for w in p.ink.words { for i in 0..4 { reach.push(w.corner(i)) } }
+    for q in reach { low = low.lowest(q); high = high.highest(q) }
+    if reach.is_empty() { return [] }
+    let far = V2 { x: 2.0, y: 2.0 }.times(p.scale)
+    low = low.less(far)
+    high = high.plus(far)
+    edged([low, V2 { x: high.x, y: low.y }, high, V2 { x: low.x, y: high.y }], MARKER * p.scale)
+}
+
+priv fn strange(p: Inked, layers: Vec<Layer>, by: V2, q: Inked, others: Vec<Layer>, back: V2) -> Vec<Vec<V2>> {
+    let out: Vec<Vec<V2>> = []
+    let half = MARKER * p.scale
+    if p.sort != .Drawn {
+        let titled = p.sort == .Titled
+        for i in left_out(if titled { label_keys(p.ink) } else { row_keys(p.ink) }, if titled { label_keys(q.ink) } else { row_keys(q.ink) }) { out.push(p.ink.words[i].boxed_by(half * 0.5)) }
+        return out
+    }
+    let size = ROUNDED_PAPER * p.scale
+    for s in bare(spans_of(p.ink, layers, by), spans_of(q.ink, others, back), p.scale) { out.push(banded(s.a.less(by), s.b.less(by), half)) }
+    for i in left_out([round_key(r, by, size) for r in p.ink.rounds], [round_key(r, back, size) for r in q.ink.rounds]) {
+        let points = p.ink.rounds[i].points(24)
+        for k in 1..points.len() { out.push(banded(points[k - 1], points[k], half)) }
+    }
+    for i in left_out([words_key(w, by, size) for w in p.ink.words], [words_key(w, back, size) for w in q.ink.words]) { out.push(p.ink.words[i].boxed_by(half)) }
+    let colors = repainted(painted(p.ink, layers, by), painted(q.ink, others, back), p.scale)
+    if !colors.is_empty() { for s in bare(rims_of(p.ink, layers, by, colors), rims_of(q.ink, others, back, colors), p.scale) { out.push(banded(s.a.less(by), s.b.less(by), half)) } }
+    move out
+}
+
+priv fn Inked.settled(p: Inked) -> V2 { if p.view is .Some(v) { v.frame.seen(V3 { x: 0.0, y: 0.0, z: 0.0 }).flat().times(-1.0).plus(p.low) } else { p.low } }
+
+priv fn one_look(a: Inked, b: Inked) -> bool {
+    if (a.scale - b.scale).abs() > 0.000001 { return false }
+    if a.view is .Some(v) && b.view is .Some(w) { v.frame.x.along(w.frame.x, -1.0).size() < 0.000001 && v.frame.y.along(w.frame.y, -1.0).size() < 0.000001 } else { true }
+}
+
+priv fn scale_said(scale: f64) -> str { "1:${trimmed_number(scale)}" }
+
+priv fn paper_said(size: V2) -> str { "${trimmed_number(size.x)} x ${trimmed_number(size.y)} mm" }
+
+priv fn one_photo(a: Option<Photo>, b: Option<Photo>) -> bool {
+    if a is .Some(p) && b is .Some(q) { p.across == q.across && p.along == q.along && (p.wide - q.wide).abs() < 1.0 && p.pixels == q.pixels } else { a is .None && b is .None }
+}
+
+priv fn moved_on_paper(a: Inked, b: Inked) -> bool {
+    if a.view is .Some(v) && v.at is .None || b.view is .Some(w) && w.at is .None { return false }
+    a.at.less(b.at).size() > PLACED_PAPER
+}
+
+priv fn Redline.look_into(mut r: Redline, was: Proof, now: Proof) {
+    let old = was.parts[r.was].view_of()
+    let new = now.parts[r.now].view_of()
+    let left = [i for i in 0..old.len]
+    for k in 0..new.len {
+        let found = left.find_index({ i => old[i].name == new[k].name && old[i].sort == new[k].sort }) ?? left.len()
+        if found == left.len() { r.came.push(new[k].name.clone()); r.marks.push(Marker { new: true, part: k, rings: new[k].outlined() }); continue }
+        let i = left[found]
+        let _ = left.remove(found) catch { std.NotFound { .. } => continue }
+        let alike = one_look(old[i], new[k])
+        let by = old[i].settled()
+        let back = new[k].settled()
+        let gone = if alike { strange(old[i], was.album.layers, by, new[k], now.album.layers, back) } else { [] }
+        let come = if alike { strange(new[k], now.album.layers, back, old[i], was.album.layers, by) } else { [] }
+        if gone.is_empty() && come.is_empty() {
+            if alike && old[i].cited == new[k].cited && one_photo(old[i].photo, new[k].photo) && !moved_on_paper(old[i], new[k]) { continue }
+            gone = old[i].outlined()
+            come = new[k].outlined()
+        }
+        let scaled = (old[i].scale - new[k].scale).abs() > 0.000001
+        r.changed.push(Redrawn { name: new[k].name.clone(), was: if scaled { scale_said(old[i].scale) } else { "" }, now: if scaled { scale_said(new[k].scale) } else { "" } })
+        r.marks.push(Marker { new: false, part: i, rings: move gone })
+        r.marks.push(Marker { new: true, part: k, rings: move come })
+    }
+    for i in left { r.went.push(old[i].name.clone()); r.marks.push(Marker { new: false, part: i, rings: old[i].outlined() }) }
+}
+
+priv fn Proof.holds_as(p: Proof, at: u64, q: Proof, other: u64) -> bool {
+    p.parts[at].len() == q.parts[other].len() && p.parts[at].any({ g => g.sort != .Titled }) && [g.name.clone() for g in p.parts[at]] == [g.name.clone() for g in q.parts[other]]
+}
+
+priv fn same_paper(was: Proof, now: Proof) -> Vec<(u64, u64)> {
+    let left = [true for _ in was.titles]
+    let pairs = [(NO_LAYER, k) for k in 0..now.titles.len()]
+    for step in 0u64..4 {
+        for p in mut pairs {
+            if p.0 != NO_LAYER { continue }
+            for i in 0..left.len() {
+                if !left[i] { continue }
+                let named_so = was.album.sheets[i].name == now.album.sheets[p.1].name
+                let titled_so = was.titles[i] == now.titles[p.1] && now.titles[p.1] != ""
+                if !(match step { 0 => named_so && (titled_so || was.holds_as(i, now, p.1)), 1 => titled_so, 2 => was.holds_as(i, now, p.1), _ => named_so }) { continue }
+                left[i] = false
+                p.0 = i
+                break
+            }
+        }
+    }
+    for i in 0..left.len() { if left[i] { pairs.push((i, NO_LAYER)) } }
+    move pairs
+}
+
+pub fn redlines(was: Proof, now: Proof) -> Vec<Redline> {
+    let out: Vec<Redline> = []
+    for (i, k) in same_paper(was, now) {
+        if i == NO_LAYER { out.push(Redline { fate: .Came, name: now.album.sheets[k].name.clone(), title: now.titles[k].clone(), was: i, now: k }); continue }
+        if k == NO_LAYER { out.push(Redline { fate: .Went, name: was.album.sheets[i].name.clone(), title: was.titles[i].clone(), was: i, now: k }); continue }
+        let r = Redline { fate: .Changed, name: now.album.sheets[k].name.clone(), title: now.titles[k].clone(), was: i, now: k }
+        if was.album.sheets[i].name != r.name { r.before = was.album.sheets[i].name.clone() }
+        let (old, new) = (r.size_in(was, true), r.size_in(now, false))
+        if old.less(new).size() > PLACED_PAPER { r.changed.push(Redrawn { name: "paper", was: paper_said(old), now: paper_said(new) }) }
+        r.look_into(was, now)
+        if r.before == "" && r.changed.is_empty() && r.came.is_empty() && r.went.is_empty() { continue }
+        out.push(move r)
+    }
+    move out
+}
+
+priv fn Ink.on_layers(mut ink: Ink, layers: Vec<u64>) {
+    for f in mut ink.fills { f.layer = layers[f.layer] }
+    for s in mut ink.strokes { s.layer = layers[s.layer] }
+    for r in mut ink.rounds { r.layer = layers[r.layer] }
+    for w in mut ink.words { w.layer = layers[w.layer] }
+}
+
+priv fn lay_beside(mut page: Sheet, p: Proof, at: u64, x: f64, layers: Vec<u64>, marks: Vec<Marker>, new: bool, tint: u64) {
+    let s = p.album.sheets[at]
+    let blank = View { frame: Frame.world(), wide: 0.0, tall: 0.0, deep: 0.0 }
+    let from = page.drawings.len()
+    for g in s.drawings { page.drawings.push(Drawing { name: g.name.clone(), ink: g.ink.clone(), at: g.at.plus(V2 { x, y: 0.0 }), scale: g.scale, wide: g.wide, tall: g.tall, north: g.north, look: blank.clone(), low: g.low, photo: g.photo.clone() }) }
+    page.drawings.push(Drawing { name: "", ink: s.ink.clone(), at: V2 { x, y: 0.0 }, scale: 1.0, wide: s.wide, tall: s.tall, north: .None, look: move blank, low: V2 { x: 0.0, y: 0.0 } })
+    for i in from..page.drawings.len() { page.drawings[i].ink.on_layers(layers) }
+    for m in marks { if m.new == new && !m.rings.is_empty() { page.drawings[from + std.num.min(m.part, s.drawings.len())].ink.fills.push(Fill { rings: m.rings.clone(), layer: tint }) } }
+}
+
+priv fn Proof.said_at(p: Proof, at: u64) -> str { "${p.album.sheets[at].name}${if p.titles[at] == "" { "" } else { " ${p.titles[at]}" }}" }
+
+priv fn Redline.size_in(r: Redline, p: Proof, old: bool) -> V2 {
+    let at = if old { r.was } else { r.now }
+    if at == NO_LAYER { return V2 { x: 0.0, y: 0.0 } }
+    V2 { x: p.album.sheets[at].wide, y: p.album.sheets[at].tall }
+}
+
+pub fn side_by_side(was: Proof, now: Proof, lines: Vec<Redline>) -> Album {
+    let out = Album {}
+    let (pen, gone, come) = (0u64, 1u64, 2u64)
+    out.layers = [Layer { name: "compared", weight: SEEN_PEN, color: 0 }, Layer { name: "gone", weight: 0.0, color: GONE_TINT }, Layer { name: "new", weight: 0.0, color: COME_TINT }]
+    let sides: Vec<Vec<u64>> = []
+    for layers in [was.album.layers.view_of(), now.album.layers.view_of()] {
+        sides.push([out.layers.len() + i for i in 0..layers.len])
+        for l in layers { out.layers.push(Layer { name: l.name.clone(), weight: l.weight, color: l.color }) }
+    }
+    for r in lines {
+        let (old, new) = (r.size_in(was, true), r.size_in(now, false))
+        if r.was == NO_LAYER { old = new }
+        if r.now == NO_LAYER { new = old }
+        let tall = std.f64.max(old.y, new.y)
+        let page = Sheet { name: r.name.clone(), wide: old.x + new.x, tall: tall + HEADING, drawings: [] }
+        if r.was != NO_LAYER { lay_beside(mut page, was, r.was, 0.0, sides[0], r.marks, false, gone) }
+        if r.now != NO_LAYER { lay_beside(mut page, now, r.now, old.x, sides[1], r.marks, true, come) }
+        line(mut page.ink, V2 { x: old.x, y: 0.0 }, V2 { x: old.x, y: page.tall }, pen, 0.35)
+        line(mut page.ink, V2 { x: 0.0, y: tall }, V2 { x: page.wide, y: tall }, pen, 0.35)
+        let there = if r.was == NO_LAYER { "" } else { was.said_at(r.was) }
+        let here = if r.now == NO_LAYER { "" } else { now.said_at(r.now) }
+        let heads = [if r.was == NO_LAYER { "Before: there was no $here" } else if r.now == NO_LAYER { "Before: $there" } else { "Before: $there, with what is gone in red" }, if r.now == NO_LAYER { "After: there is no $there" } else if r.was == NO_LAYER { "After: $here is new" } else { "After: $here, with what is new in green" }]
+        for i in 0..2 { write(mut page.ink, heads[i], V2 { x: EDGE + old.x * i.to_f64(), y: tall + HEADING * 0.5 }, 5.0, (if i == 0 { old.x } else { new.x }) - EDGE * 2.0, .Start, pen) }
+        out.sheets.push(move page)
+    }
+    move out
+}
