@@ -26,6 +26,8 @@ piece pile(at: point, wide = 250, top = 500, deep = 1200, finish = concrete) {
 
 `hemaform land plot.xyz` says how big a survey is, its lowest and highest points, and the line that uses it. `hemaform land plot.xyz house.hema` writes that line in a building with three pieces to begin with: `land`, a level `platform` that digs and fills, and a `trench` that follows the ground. It makes the building when there is none. The solid of a `platform` is only what it fills, so its box and its drawing leave out the part that is dug: draw its `edge` with `note` to see it all.
 
+The ground of an IFC comes as a survey too, with `hemaform import FILE.ifc NEW.hema`: [From other programs](export.md).
+
 ## The ground in a cloud
 
 `hemaform scan land field.ply field.land` finds the bare ground in a cloud of points in metres with z up, like the one `hemaform scan cloud` makes, and writes it as a survey. `hemaform land field.land house.hema` puts it under a building, where the cloud of that building already is. It looks at places of 25 cm; `10cm` at the end asks for finer ones, and `hemaform scan land` alone says how to write it all.
@@ -93,5 +95,5 @@ This line outside the pieces says how far north is turned from the top of the pl
 
 *Make its sheet* (S) adds a page to the file with the land at a round scale, its key, a table of what was measured and each profile, and later adds the profiles that are missing. They are the pieces `land_plan`, `land_profile` and `land_table`, there to be changed. Two words of the language make them:
 
-- `view ... shaded "height"` colours the ground of a plan; `"slope"` and `"relief"` are the others. The PDF carries it as a picture under the lines, the DXF only the lines.
+- `view ... shaded "height"` colours the ground of a plan; `"slope"` and `"relief"` are the others for land. The PDF carries it as a picture under the lines, the DXF only the lines.
 - `measured(site, [a, b])` is a list of the points of the ground under a line, without the parts nobody measured. `onto` refuses a line that leaves the ground.
