@@ -11,7 +11,7 @@ A cloud of points, like the one `hemaform scan cloud` makes, can lie where the b
 - It shows in its colours in plan, in 3D and in the views from the side. In plan it lies under the pieces; in 3D it hides what is behind it. Cut (K) opens it at the height of the plan.
 - Hollows are shaded, so a bank or a tree stands out without lights.
 - Click a point to read its x, y and height in the building. A second click gives the distance between the two, how much of it is level and how much is height. Esc clears them.
-- The wheel goes towards the point under the pointer. Cloud (8) hides and shows it. Where there is ground, Land shows the cloud only as much as its slider says, and Project starts without it.
+- The wheel goes towards the point under the pointer. Cloud (8) hides and shows it. Where there is ground, Land shows the cloud only as much as its slider says, and going from there to another place puts it away.
 
 Cloud view (0, also in Show) says how clouds look. What is chosen there is kept for the next time in `~/.local/share/hemaform/view`, or by the browser, except hidden clouds and cuts.
 
