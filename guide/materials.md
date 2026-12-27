@@ -10,6 +10,25 @@ A material is measured by `volume` unless it says `piece`, `area`, `length`, for
 
 A material can also say what a cubic metre of it weighs in kilograms, how stiff it is and at what stress it gives, both in N/mm²: `material timber = #c08a4e weighs 550 stiff 9000 strong 18`. `by weight 7850` already says the first.
 
+In the 3D of the window a material looks like what its name says. The name is read word by word between its `_`, and the first word of this list decides:
+
+| In the name | Looks like |
+|---|---|
+| `brick`, `bricks`, `adobe` | courses of 25 x 10 cm with their joints |
+| `block`, `blocks` | courses of 40 x 20 cm |
+| `concrete`, `lean`, `stone` | concrete with its pores |
+| `plaster`, `drywall`, `gypsum`, `mortar`, `grout` | a smooth wall |
+| `timber`, `wood`, `plywood`, `bamboo`, `board`, `boards`, `plank`, `planks`, `siding` | wood with its grain along the piece |
+| `steel`, `structural`, `metal`, `iron` | painted metal |
+| `aluminium`, `aluminum`, `galvanized`, `copper` | bare metal |
+| `sheet`, `sandwich`, `roofing` | corrugated sheet |
+| `tile`, `tiles` | tiles of 60 x 60 cm |
+| `ceramic`, `porcelain` | glazed and shiny |
+| `gravel`, `soil`, `excavation`, `membrane` | loose and rough |
+| anything with `glass` that is see-through | glass that mirrors the sky |
+
+So `red_brick` and `brick_18` are both brick, and any other name is plain. While someone looks inside a piece its bricks and tiles are the ones it draws, without the courses. The colour is always the one of the material. The courses are only a look: they do not change where a brick is, nor any quantity.
+
 `hemaform parts FILE` is the cut list. It names every kind of part, how many there are of each size, and what to buy: metres of each section, sheets of each thickness and how many are whole, kilograms of each tube. Write each board, stud and sheet as its own solid, also inside a loop, and it is counted by itself:
 
 ```
@@ -30,7 +49,22 @@ piece light_wall(a: point, b: point, high = 2440, every = 610) {
      2  4000 x 100 x 50                 8.00 m    0.040 m³
 ```
 
-A size is length, width and thickness along the part itself, whichever way it lies; a fourth number is the wall of a tube, and a bent `rod` is as long as its line. Sizes a millimetre apart are one line. `cut to shape` means it is not a straight length: a slanted end, a notch, a hole. A solid with a colour and no material is not listed.
+A size is length, width and thickness along the part itself, whichever way it lies; a fourth number is the wall of a tube, and a `rod` through several points is as long as its line, with the size of its section; one that lost part of its section on the way says `cut to shape`. Sizes a millimetre apart are one line. `cut to shape` means it is not a straight length: a slanted end, a notch, a hole. A solid with a colour and no material is not listed.
+
+`amount(PIECES, MATERIAL)` is a number: what those pieces take of a material, `use` included, in the unit of the material, so it can be added. `all("footing")` gives the pieces of a kind, `all("footing beam")` those of two, and `[p]` is one. Like the three lists, it is counted only when a sheet is made: anywhere else it is 0, so do not divide by it without looking, and `use`, `check`, `measure`, `guard`, `free`, `flow`, `cut`, `open` and `page` are refused after it, also inside an `if` or a `for` that comes after it. A note or a table can depend on it, and the name of a view cannot.
+
+```
+piece concrete_list(on_sheet = "S-01", at: point = (400, 300)) {
+    let rows = [["Element", "Concrete, m³"]]
+    let sum = 0
+    for kind in ["footing", "beam", "slab"] {
+        let much = amount(all(kind), concrete)
+        rows = rows + [[kind, fixed(much, 2)]]
+        sum = sum + much
+    }
+    table rows + [["Total", fixed(sum, 2)]] as "Concrete by element" on on_sheet at at
+}
+```
 
 `hemaform export FILE OUT.csv` writes the same list for a spreadsheet, with one row for each size of part: part, material, count, length, width, thickness and wall in millimetres, round or not, how many are cut to shape, metres, amount and its unit. What `use` counts goes in rows called `not drawn`, so the amounts of a material add up to what `hemaform check` says. It is separated by commas, with a point for decimals.
 
