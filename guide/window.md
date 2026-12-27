@@ -238,7 +238,7 @@ Doors, windows and the rest stay where they were, except what is on the very end
 
 What is in the box moves, and what crosses its edge gets longer or shorter: walls, beams, slabs, roofs, rooms, pipes, dimensions, the gaps of an `axis_grid`, and what the drawings of the sheets take in. Doors, windows, columns, furniture and stairs keep their size, and move when their middle is in the box. A box that ends inside a wall takes the whole wall when its middle is in. It goes through all the floors; This floor, over the drawing, does only the one in sight. The land and tables stay.
 
-What a piece counts from its start is counted again, as in cutting. A piece that says where it is with a number and not with a point, like `x: 500`, stays or keeps its size, and what an included file has stays too: the line below says how many, so look at them. Nothing changes, and the line says why, when the box takes only part of the length of a wall that has to move, when a piece would be shorter than 5 cm, or when a door would not fit in its wall. Loads and slopes are other ones in a wider building, so look at the check again.
+What a piece counts from its start is counted again, as in cutting. Some do not follow all by themselves: one that says where it is or how long it is with a number, like `x: 500` or `long: 8000`, and a slab with a list of numbers, like the `over` of `ribbed_slab`. What an included file has stays. The line below says how many, so look at them. Nothing changes, and the line says why, when the box takes only part of the length of a wall that has to move, when a piece would be shorter than 5 cm, or when a door would not fit in its wall. Loads and slopes are other ones in a wider building, so look at the check again.
 
 ### Sheets
 
