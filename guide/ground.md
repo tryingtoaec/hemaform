@@ -95,5 +95,5 @@ This line outside the pieces says how far north is turned from the top of the pl
 
 *Make its sheet* (S) adds a page to the file with the land at a round scale, its key, a table of what was measured and each profile, and later adds the profiles that are missing. They are the pieces `land_plan`, `land_profile` and `land_table`, there to be changed. Two words of the language make them:
 
-- `view ... shaded "height"` colours the ground of a plan; `"slope"` and `"relief"` are the others. The PDF carries it as a picture under the lines, the DXF only the lines.
+- `view ... shaded "height"` colours the ground of a plan; `"slope"` and `"relief"` are the others for land. The PDF carries it as a picture under the lines, the DXF only the lines.
 - `measured(site, [a, b])` is a list of the points of the ground under a line, without the parts nobody measured. `onto` refuses a line that leaves the ground.
