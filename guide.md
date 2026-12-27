@@ -103,6 +103,7 @@ bench@porch((1m, -2m), long: 1700)
 | [export](guide/export.md) | hand it over as a page for the phone, IFC, GLB or CSV, or bring an IFC in |
 | [underlay](guide/underlay.md) | draw over a DXF, a DWG, a scan or a photo |
 | [sun](guide/sun.md) | count the hours of sun, draw shadows |
+| [mcp](guide/mcp.md) | let an agent without a terminal build |
 | [examples](guide/examples.md) | read whole projects |
 | [window](guide/window.md) | use the program with a pointer |
 | [clouds](guide/clouds.md) | put a point cloud beside the building |
