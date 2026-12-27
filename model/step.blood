@@ -1,17 +1,18 @@
 namespace model
 
 priv const DEEPEST_ITEM: u64 = 40
+priv const NO_LETTER: u32 = 0xFFFFFFFF
 priv const STEP_END: str = "END-ISO-10303-21"
 
 pub enum Item { None, Ref(u64), Number(f64), Text(str), Word(str), List(Vec<Item>) }
 
 struct Record { name: str = "", items: Vec<Item> = [] }
 
-struct StepFile { bytes: Vec<u8>, at: Map<u64, u64> = Map.new(), kinds: Map<str, u64> = Map.new(), held: Vec<Vec<u64>> = [], schema: str = "" }
+struct StepFile { bytes: Vec<u8>, at: Map<u64, u64> = Map.new(), kinds: Map<str, u64> = Map.new(), held: Vec<Vec<u64>> = [], schema: str = "", lost: u64 = 0 }
 
 priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
 
-priv fn is_letter(b: u8) -> bool { b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b == '_' }
+fn is_letter(b: u8) -> bool { b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b == '_' }
 
 priv fn StepFile.byte(f: StepFile, i: u64) -> u8 { if i < f.bytes.len() { f.bytes[i] } else { 0 } }
 
@@ -43,13 +44,17 @@ priv fn StepFile.slice(f: StepFile, from: u64, to: u64) -> str {
     } }
 }
 
-priv fn StepFile.ends(f: StepFile, from: u64) -> u64 {
+priv fn StepFile.ends(f: StepFile, from: u64, mut named: Vec<u64>) -> u64 {
     let i = from
     let quoted = false
     while i < f.bytes.len() {
         if !quoted && f.bytes[i] == '/' && f.byte(i + 1) == '*' { i = f.skip(i); continue }
         if f.bytes[i] == '\'' { quoted = !quoted } else if f.bytes[i] == ';' && !quoted { return i }
         i += 1
+        if quoted || f.bytes[i - 1] != '#' { continue }
+        let to = f.past(i, is_digit)
+        named.push(std.num.parse_u64(f.slice(i, to)) ?? 0)
+        i = to
     }
     i
 }
@@ -60,6 +65,7 @@ fn StepFile.read(move bytes: Vec<u8>) -> StepFile fails { Fault } {
     if f.slice(i, i + 13) != "ISO-10303-21;" { fail Fault { line: 1, text: "this is not an IFC file written as text: it does not begin with ISO-10303-21" } }
     i += 13
     let whole = false
+    let named: Vec<u64> = []
     while i < f.bytes.len() {
         i = f.skip(i)
         if f.byte(i) != '#' {
@@ -71,7 +77,7 @@ fn StepFile.read(move bytes: Vec<u8>) -> StepFile fails { Fault } {
                 let close = f.past(quote, { b => b != '\'' })
                 if close < f.bytes.len() { f.schema = f.slice(quote, close) }
             }
-            i = f.ends(i) + 1
+            i = f.ends(i, mut named) + 1
             continue
         }
         let to = f.past(i + 1, is_digit)
@@ -82,10 +88,13 @@ fn StepFile.read(move bytes: Vec<u8>) -> StepFile fails { Fault } {
         let kind = f.kinds.lookup(name) ?? f.held.len()
         if kind == f.held.len() { f.held.push([]); f.kinds.insert(move name, kind) }
         f.held[kind].push(id)
-        i = f.ends(start) + 1
+        i = f.ends(start, mut named) + 1
     }
     if !whole && (f.schema == "" || f.schema.starts_with("IFC")) { fail Fault { line: 1, text: "this file is cut short: it ends before $STEP_END, so part of the building is missing. Copy or export it again" } }
     if !f.schema.starts_with("IFC") { fail Fault { line: 1, text: "this STEP file is not an IFC: its schema is ${if f.schema == "" { "not said" } else { f.schema }}" } }
+    let lost: Set<u64> = Set.new()
+    for id in named { if !f.at.contains(id) { lost.insert(id) } }
+    f.lost = lost.len()
     move f
 }
 
@@ -142,8 +151,9 @@ priv fn StepFile.item(f: StepFile, mut at: u64, deep: u64) -> Item {
 priv fn hex_value(text: str) -> u32 {
     let sum: u32 = 0
     for i in 0..text.len() {
-        let b = text.byte(i)
-        sum = sum << 4 | (if is_digit(b) { b - '0' } else { (b & 0xDF) - 'A' + 10 }).to_u32() & 15
+        let b = std.text.ascii_upper(text.byte(i))
+        if !is_digit(b) && (b < 'A' || b > 'F') { return NO_LETTER }
+        sum = sum << 4 | (if is_digit(b) { b - '0' } else { b - 'A' + 10 }).to_u32()
     }
     sum
 }
@@ -158,18 +168,19 @@ fn step_said(text: str) -> str {
         let rest = text[i..text.len()]
         if rest.starts_with("''") { out.push("'"); i += 2; continue }
         if rest.starts_with("\\\\") { out.push("\\"); i += 2; continue }
-        if rest.starts_with("\\X\\") && rest.len() >= 5 { say_letter(mut out, hex_value(rest[3..5])); i += 5; continue }
-        if rest.starts_with("\\S\\") && rest.len() >= 4 { say_letter(mut out, rest.byte(3).to_u32() + 128); i += 4; continue }
+        if rest.starts_with("\\X\\") && rest.len() >= 5 && rest.is_char_boundary(5) { say_letter(mut out, hex_value(rest[3..5])); i += 5; continue }
+        if rest.starts_with("\\S\\") && rest.len() >= 4 && rest.is_char_boundary(4) { say_letter(mut out, rest.byte(3).to_u32() + 128); i += 4; continue }
         if rest.starts_with("\\X2\\") || rest.starts_with("\\X4\\") {
             let wide: u64 = if rest.byte(2) == '2' { 4 } else { 8 }
             let k: u64 = 4
-            while k + wide <= rest.len() && rest.byte(k) != '\\' {
+            while k + wide <= rest.len() && rest.byte(k) != '\\' && rest.is_char_boundary(k + wide) {
                 let c = hex_value(rest[k..k + wide])
                 k += wide
-                if c >= 0xD800 && c < 0xDC00 && k + 4 <= rest.len() { c = 0x10000 + ((c & 0x3FF) << 10) + (hex_value(rest[k..k + 4]) & 0x3FF); k += 4 }
+                let low = if c >= 0xD800 && c < 0xDC00 && k + 4 <= rest.len() && rest.is_char_boundary(k + 4) { hex_value(rest[k..k + 4]) } else { 0 }
+                if low >= 0xDC00 && low < 0xE000 { c = 0x10000 + ((c & 0x3FF) << 10) + (low & 0x3FF); k += 4 }
                 say_letter(mut out, c)
             }
-            i += std.num.min(k + 4, rest.len())
+            i += if rest[k..rest.len()].starts_with("\\X0\\") { k + 4 } else { k }
             continue
         }
         let next = text.floor_char_boundary(i + 1)
