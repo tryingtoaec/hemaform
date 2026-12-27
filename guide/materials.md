@@ -23,12 +23,11 @@ In the 3D of the window a material looks like what its name says. The name is re
 | `aluminium`, `aluminum`, `galvanized`, `copper` | bare metal |
 | `sheet`, `sandwich`, `roofing` | corrugated sheet |
 | `tile`, `tiles` | tiles of 60 x 60 cm |
-| `clay` | roof tiles |
 | `ceramic`, `porcelain` | glazed and shiny |
 | `gravel`, `soil`, `excavation`, `membrane` | loose and rough |
 | anything with `glass` that is see-through | glass that mirrors the sky |
 
-So `red_brick` and `brick_18` are both brick, and any other name is plain. The colour is always the one of the material. The courses are only a look: they do not change where a brick is, nor any quantity.
+So `red_brick` and `brick_18` are both brick, and any other name is plain. While someone looks inside a piece its bricks and tiles are the ones it draws, without the courses. The colour is always the one of the material. The courses are only a look: they do not change where a brick is, nor any quantity.
 
 `hemaform parts FILE` is the cut list. It names every kind of part, how many there are of each size, and what to buy: metres of each section, sheets of each thickness and how many are whole, kilograms of each tube. Write each board, stud and sheet as its own solid, also inside a loop, and it is counted by itself:
 
