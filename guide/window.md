@@ -151,7 +151,8 @@ Push and pull (Shift+U) moves one face of a piece in the 3D. The face under the 
 - It goes in round steps, and holds on to a face of another piece that is level with it and to the corner under the pointer, so two walls end at the same height.
 - **The side of a wall** takes the wall along, with what meets it, and with Ctrl it changes the thickness. Its end changes the length, and its top the height of that wall alone. The doors stay where they are.
 - **The side of a slab, a roof or a room** moves between the two beside it. The sides, the top and the sill of a hole are those of its door or its window.
-- It stops before a size gets under 1 cm or a door is left out of its wall, and the line says so.
+- It stops while the piece is still 1 cm thick there, and before a door is left out of its wall, and the line says so. A face that would change a locked piece says it at once and is not taken.
+- A change of the file from outside, or a size typed in the panel, lets go of the face and leaves the tool on.
 - A second click in the same place repeats the last distance, for one face after another.
 - The right button turns the view meanwhile. Esc puts the face back, and once more leaves. Each face is one step for undo.
 
