@@ -154,37 +154,63 @@ priv fn unlined(text: str) -> str {
 
 struct Watched { came: Vec<Warned>, still: Vec<Warned>, went: Vec<Warned> }
 
-priv fn heard(all: Vec<Warned>, renamed: Map<str, str>) -> Vec<(str, Warned)> {
+priv fn in_name(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '@' || b >= 128 }
+
+priv fn with_new_names(text: str, renamed: Map<str, str>) -> str {
+    let out = ""
+    let (at, done): (u64, u64) = (0, 0)
+    while at < text.len() {
+        if !in_name(text.byte(at)) { at += 1; continue }
+        let to = at
+        while to < text.len() && in_name(text.byte(to)) { to += 1 }
+        if renamed.lookup(text[at..to]) is .Some(name) { out.push(text[done..at]); out.push(name); done = to }
+        at = to
+    }
+    out.push(text[done..text.len()])
+    out
+}
+
+priv fn heard(all: Vec<Warned>, renamed: Map<str, str>, said: Set<str>) -> Vec<(str, Warned)> {
     let known: Set<str> = Set.new()
     let out: Vec<(str, Warned)> = []
     for w in all {
-        let key = "${renamed.lookup(w.name) ?? w.name} ${unlined(w.text)}"
+        let same = "${renamed.lookup(w.name) ?? w.name} ${unlined(w.text)}"
+        let key = if said.contains(same) { same } else { with_new_names("${w.name} ${unlined(w.text)}", renamed) }
         if known.insert(key.clone()) { out.push((key, w.clone())) }
     }
     move out
 }
 
-priv fn unmatched(all: Vec<(str, Warned)>, others: Vec<(str, Warned)>) -> Vec<(str, Warned)> {
-    let there: Set<str> = Set.new()
-    for w in others { there.insert(w.0.clone()) }
+priv fn keys_of(all: Vec<(str, Warned)>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for w in all { out.insert(w.0.clone()) }
+    move out
+}
+
+priv fn unmatched(all: Vec<(str, Warned)>, there: Set<str>) -> Vec<(str, Warned)> {
     [(model.without_figures(w.0), w.1.clone()) for w in all if !there.contains(w.0)]
 }
 
 priv fn watched(was: model.Doc, before: Vec<Warned>, now: model.Doc, after: Vec<Warned>, found: model.Comparison) -> Watched {
     let renamed: Map<str, str> = Map.new()
-    for t in found.twins { if t.was != 0 && t.now != 0 { renamed.insert(was.called(t.was), now.called(t.now)) } }
-    for s in found.same { renamed.insert(was.called(s.0), now.called(s.1)) }
+    let pairs = [(t.was, t.now) for t in found.twins if t.was != 0 && t.now != 0]
+    pairs.append_move(found.same.clone())
+    for (old, new) in pairs {
+        renamed.insert(was.called(old), now.called(new))
+        renamed.insert("@${was.tag(old)}", "@${now.tag(new)}")
+    }
     told_apart(before, after, renamed)
 }
 
 fn told_apart(before: Vec<Warned>, after: Vec<Warned>, renamed: Map<str, str>) -> Watched {
-    let old = heard(before, renamed)
-    let new = heard(after, Map.new())
-    let gone = unmatched(old, new)
+    let new = heard(after, Map.new(), Set.new())
+    let said = keys_of(new)
+    let old = heard(before, renamed, said)
+    let gone = unmatched(old, said)
     let left: Map<str, u64> = Map.new()
     for w in gone { left.insert(w.0.clone(), (left.lookup(w.0) ?? 0) + 1) }
     let out = Watched { came: [], still: [], went: [] }
-    for (key, w) in unmatched(new, old) {
+    for (key, w) in unmatched(new, keys_of(old)) {
         let many = left.lookup(key) ?? 0
         if many == 0 { out.came.push(w.clone()) } else { left.insert(key.clone(), many - 1); out.still.push(w.clone()) }
     }
@@ -246,9 +272,15 @@ priv fn ids_asked(d: model.Doc, asked: str) -> Set<u64> {
     move out
 }
 
-priv fn proved_and_strained(d: model.Doc) -> (model.Proof, Option<model.Strain>) needs { std.tasks.Tasks } {
-    let (album, strain) = drawn_and_strained(d)
-    (d.proof(move album), move strain)
+priv struct Judged { proof: model.Proof, warnings: Vec<Warned> }
+
+priv fn judged(d: model.Doc, walks: bool, missing: Vec<(u64, str)>) -> Judged needs { std.tasks.Tasks } {
+    let own = d.clone()
+    own.count_for_tables()
+    let (album, strain) = drawn_and_strained(own)
+    let proof = own.proof(move album)
+    let warnings = warned_on(mut own, walks, proof.album.faults, strain, missing.clone())
+    Judged { proof: move proof, warnings: move warnings }
 }
 
 fn compared(files: [str], asked: str, out: str, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
@@ -256,12 +288,11 @@ fn compared(files: [str], asked: str, out: str, json: bool) -> u8 needs { std.sy
     let code = opened_or(files[0], { f => misread(files[0], f, json) }) { mut was =>
         opened_or(files[1], { f => misread(files[1], f, json) }) { mut now =>
             read = true
-            was.count_for_tables()
-            now.count_for_tables()
-            let ((old, strain), (new, strained)) = all { proved_and_strained(was), proved_and_strained(now) }
             let walks = was.walkable() && now.walkable()
-            let before = warned_on(mut was, walks, old.album.faults, strain, unlaid(was, files[0]))
-            let after = warned_on(mut now, walks, new.album.faults, strained, unlaid(now, files[1]))
+            let (gone, come) = (unlaid(was, files[0]), unlaid(now, files[1]))
+            let (first, last) = all { judged(was, walks, gone), judged(now, walks, come) }
+            let Judged { proof: old, warnings: before } = move first
+            let Judged { proof: new, warnings: after } = move last
             let found = model.compare(mut was, mut now)
             let bare = out != "" && old.album.sheets.is_empty() && new.album.sheets.is_empty() && !(found.twins.is_empty() && found.text.is_empty())
             if bare {
