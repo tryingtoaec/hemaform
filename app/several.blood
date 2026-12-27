@@ -1,0 +1,254 @@
+namespace app
+
+@derive(Copy)
+pub enum Haul { Off, Ready { copy: bool }, Held { copy: bool, from: model.V2, up: f64 } }
+
+priv const TURNS: [(str, f64); 5] = [("A quarter to the left", 90.0), ("A quarter to the right", -90.0), ("Half a turn", 180.0), ("45° to the left", 45.0), ("45° to the right", -45.0)]
+priv const EDGES: [(str, model.Edge); 6] = [("Left", .Left), ("Centre", .Centre), ("Right", .Right), ("Bottom", .Bottom), ("Middle", .Middle), ("Top", .Top)]
+
+pub fn State.crowd(s: State) -> bool { s.group.len() > 1 && s.group.contains(s.picked) }
+
+pub fn State.chosen(s: State) -> Vec<u64> { if s.crowd() { s.group.clone() } else if s.picked != 0 { [s.picked] } else { [] } }
+
+fn State.only(s: State) -> u64 { if s.crowd() { 0 } else { s.picked } }
+
+fn State.choose(mut s: State, ids: Vec<u64>) {
+    s.picked = if ids.is_empty() { 0 } else { ids[ids.len() - 1] }
+    s.group = ids.clone()
+}
+
+fn State.keep_chosen(mut s: State) {
+    if s.group.is_empty() { return }
+    let left = [id for id in s.group if s.doc.has(id)]
+    if left.contains(s.picked) || s.picked == 0 && left.len() < s.group.len() { s.choose(left) } else { s.group = [] }
+}
+
+fn State.alike(s: State) -> bool {
+    let kind = s.doc.element(s.picked).kind
+    s.chosen().all({ id => s.doc.element(id).kind == kind })
+}
+
+fn State.chosen_said(s: State) -> str {
+    if !s.crowd() { return said_piece(s.doc, s.picked) }
+    if s.alike() { "${said_kind(s.kind())}, ${s.group.len()} pieces" } else { "${s.group.len()} pieces" }
+}
+
+fn State.varies(s: State, name: str) -> bool {
+    if !s.crowd() { return false }
+    let now = s.now(name).written()
+    s.group.any({ id => (s.doc.value(id, name) ?? .None).written() != now })
+}
+
+priv fn State.can_choose(s: State, id: u64) -> bool { s.doc.has(id) && !s.doc.is_ground(id) && !s.doc.traced.contains(id) && !s.is_drawing(id) }
+
+priv fn State.on_this_floor(s: State, id: u64) -> bool {
+    let .Some(made) = s.doc.made_of(id) else { return false }
+    if made.solid.bodies.is_empty() { (s.doc.level(id) - s.level).abs() < 1.0 } else { made.high.z >= s.level - 1.0 && made.low.z < s.doc.cut }
+}
+
+fn State.choose_floor(mut s: State) {
+    let flat = s.sight == .Plan || s.sight == .Both
+    s.choose([id for id in 1..=s.doc.last() if s.can_choose(id) && (!flat || s.on_this_floor(id))])
+}
+
+fn State.choose_alike(mut s: State) {
+    if s.picked == 0 { return }
+    let kind = s.doc.element(s.picked).kind
+    let floor = model.level_of(s.tree.storeys, s.doc.level(s.picked))
+    s.choose([id for id in 1..=s.doc.last() if s.can_choose(id) && s.doc.element(id).kind == kind && model.level_of(s.tree.storeys, s.doc.level(id)) == floor])
+}
+
+fn State.toggle_pick(mut s: State, id: u64) {
+    let all = s.chosen()
+    if all.contains(id) { all.retain({ known => known != id }) } else { all.push(id) }
+    s.choose(all)
+}
+
+priv fn meets(ring: Vec<model.V2>, low: model.V2, high: model.V2) -> bool {
+    let ways: Vec<model.V2> = [v2(1.0, 0.0), v2(0.0, 1.0)]
+    for i in 0..ring.len() { ways.push(ring[(i + 1) % ring.len()].less(ring[i]).left()) }
+    let box = [low, v2(high.x, low.y), high, v2(low.x, high.y)]
+    ways.all({ way =>
+        let (a, b, c, d) = (1.0e12f64, -1.0e12f64, 1.0e12f64, -1.0e12f64)
+        for p in ring { a = std.f64.min(a, p.dot(way)); b = std.f64.max(b, p.dot(way)) }
+        for p in box { c = std.f64.min(c, p.dot(way)); d = std.f64.max(d, p.dot(way)) }
+        a <= d && c <= b
+    })
+}
+
+priv fn seen_rings(e: Eye, made: model.Made) -> Vec<Vec<model.V2>> {
+    let out: Vec<Vec<model.V2>> = []
+    for body in made.solid.bodies { for cell in body.cells {
+        let spots: Vec<model.V3> = []
+        for f in cell.faces { for i in 0..f.sides() {
+            let p = cell.corner(f, i)
+            if (!e.upright || p.along(e.at, -1.0).dot(e.ahead) > -1.0) && e.shows(p) is .Some(at) { spots.push(v3(at.x, at.y, 0.0)) }
+        } }
+        if spots.len() > 2 { out.push(model.hull(spots)) }
+    } }
+    if !made.solid.bodies.is_empty() { return move out }
+    for n in made.notes { for (a, b) in n.strokes() { if e.shows(a) is .Some(p) && e.shows(b) is .Some(q) { out.push([p, q]) } } }
+    move out
+}
+
+fn State.boxed(s: State, from: model.V2, to: model.V2) -> Vec<u64> {
+    let e = s.eye_at(from) ?? return []
+    let (low, high) = (from.lowest(to), from.highest(to))
+    let touched = to.x < from.x
+    let out: Vec<u64> = []
+    for id in 1..=s.doc.last() {
+        if !s.can_choose(id) || e.plan() && !s.on_this_floor(id) { continue }
+        let .Some(made) = s.doc.made_of(id) else { continue }
+        let rings = seen_rings(e, made)
+        if rings.is_empty() { continue }
+        let taken = if touched && !made.solid.bodies.is_empty() { rings.any({ ring => meets(ring, low, high) }) } else { rings.all({ ring => ring.all({ p => p.x >= low.x && p.y >= low.y && p.x <= high.x && p.y <= high.y }) }) }
+        if taken { out.push(id) }
+    }
+    move out
+}
+
+fn State.choose_boxed(mut s: State, from: model.V2, to: model.V2) {
+    let all = s.chosen()
+    for id in s.boxed(from, to) { if !all.contains(id) { all.push(id) } }
+    s.choose(all)
+}
+
+fn box_marks(s: State, mut c: ui.canvas.Ctx) {
+    let .Box { from } = s.grab else { return }
+    if !s.dragging { return }
+    let (a, b) = (from.lowest(s.pointer), from.highest(s.pointer))
+    let touched = s.pointer.x < from.x
+    let corners = [a, v2(b.x, a.y), b, v2(a.x, b.y)]
+    let ground = if touched { red(0.10) } else { ink(0.07) }
+    c.tri_solid(pt(corners[0]), pt(corners[1]), pt(corners[2]), ground, 0)
+    c.tri_solid(pt(corners[0]), pt(corners[2]), pt(corners[3]), ground, 0)
+    for i in 0u64..4 { line(mut c, corners[i], corners[(i + 1) % 4], 1.2, if touched { red(1.0) } else { ink(0.8) }) }
+}
+
+priv fn State.try_carry(mut s: State, by: model.V2, up: f64, copy: bool) {
+    s.copies = []
+    if by.size() < 1.0 && up == 0.0 { return }
+    let model.Carried { edit, .. } = s.doc.carry(s.chosen(), model.Carry.by(by), copy)
+    if edit.changes.is_empty() { return }
+    if up != 0.0 { s.doc.raise(mut edit, up) }
+    if copy { s.copies = [c.id for c in edit.changes if !(c.element.host() is .Some(seat) && edit.changes.any({ other => other.id == seat.host }))] }
+    s.doc.attempt(move edit)
+}
+
+fn State.push_chosen(mut s: State, at: model.V2, from: model.V3, copy: bool) {
+    s.doc.cancel()
+    let e = s.eye_at(at) ?? return
+    if e.upright {
+        let gone = e.ray(at).0.along(from, -1.0).dot(e.right)
+        s.try_carry(e.right.flat().times(model.stepped(gone, step_for(e.size_of(SNAP, from)))), 0.0, copy)
+        return
+    }
+    let (p, reach) = s.ground(at, from.z) ?? return
+    let by = p.less(from.flat())
+    s.try_carry(v2(model.stepped(by.x, step_for(reach)), model.stepped(by.y, step_for(reach))), 0.0, copy)
+}
+
+fn State.keep_copies(mut s: State) {
+    s.doc.keep()
+    let made = [id for id in s.copies if s.doc.has(id)]
+    s.copies = []
+    if !made.is_empty() { s.choose(made) }
+}
+
+fn State.haul_start(mut s: State, copy: bool) {
+    if s.picked == 0 { return }
+    s.tool = ""
+    s.stop_cutting()
+    s.haul = .Ready { copy }
+}
+
+fn State.paste(mut s: State) {
+    let ids = [id for id in s.clipped if s.doc.has(id)]
+    if ids.is_empty() || s.sight == .Sheets { return }
+    s.rest()
+    s.tool = ""
+    s.choose(ids)
+    let from = s.doc.centre(ids) ?? return
+    let floor = s.tree.storeys[model.level_of(s.tree.storeys, s.doc.level(ids[0]))].at
+    s.haul = .Held { copy: true, from, up: if (s.level - floor).abs() < 1.0 { 0.0 } else { s.level - floor } }
+    s.haul_follow(s.pointer)
+}
+
+fn State.haul_follow(mut s: State, at: model.V2) {
+    s.doc.cancel()
+    s.copies = []
+    s.aim_level = s.level
+    let start: Option<model.V2> = if s.haul is .Held { from, .. } { .Some(from) } else { .None }
+    s.aim = s.seek(at, s.level, start, .None, 0)
+    let .Held { copy, from, up } = s.haul else { return }
+    let aim = s.aim ?? return
+    let way = aim.at.less(from)
+    if millimetres(s.typed) is .Some(mm) && way.size() > 1.0 {
+        aim = model.Aim { at: from.along(way.unit(), mm).round(), hold: .Line, guide: .Some(from) }
+        s.aim = .Some(aim)
+    }
+    s.try_carry(aim.at.less(from), up, copy)
+}
+
+fn State.haul_press(mut s: State, at: model.V2) {
+    s.haul_follow(at)
+    let aim = s.aim ?? return
+    if s.haul is .Ready { copy } { s.haul = .Held { copy, from: aim.at, up: 0.0 }; return }
+    if !s.doc.trying() { return }
+    s.doc.keep()
+    s.copies = []
+    s.typed = ""
+    s.aim = .None
+    if s.haul is .Held { copy: false, .. } { s.haul = .Off }
+}
+
+fn State.haul_key(mut s: State, key: str) -> bool {
+    if !(s.haul is .Held { .. }) { return false }
+    if key == "enter" { s.haul_press(s.pointer) } else if s.type_digit(key) { s.haul_follow(s.pointer) } else { return false }
+    true
+}
+
+fn State.hauling(s: State) -> bool { !(s.haul is .Off) }
+
+fn State.haul_said(s: State) -> str {
+    match s.haul {
+        .Off => "",
+        .Ready { .. } => "Click the point to hold by, like a corner. Esc stops",
+        .Held { copy, .. } => if copy { "Click where the copy goes, or type how far and press Enter. Click again for another one, Esc stops" } else { "Click where it goes, or type how far and press Enter. Esc stops" },
+    }
+}
+
+fn State.haul_long(s: State) -> str {
+    let .Held { from, .. } = s.haul else { return "" }
+    let aim = s.aim ?? return ""
+    metres(aim.at.less(from).size())
+}
+
+fn State.carry_about(mut s: State, by: |model.V2| -> model.Carry) {
+    let centre = s.doc.centre(s.chosen()) ?? return
+    let model.Carried { edit, kept } = s.doc.carry(s.chosen(), by(centre), false)
+    if edit.changes.is_empty() { s.told = if s.doc.file_of(s.picked) == "" { "This goes with what it stands on: turn that instead" } else { "This is in ${s.doc.file_of(s.picked)}. Open that file to change it" }; return }
+    s.doc.apply(move edit)
+    if kept.is_empty() { return }
+    s.told = if kept.len() == 1 { "The ${plain_kind(s.doc.element(kept[0]).kind)} cannot be drawn exactly that way: look at how it came out" } else { "${kept.len()} pieces cannot be drawn exactly that way: look at how they came out" }
+}
+
+fn State.give_all(mut s: State, name: str, value: model.Value) {
+    let kind = s.kind()
+    let edit = model.Edit {}
+    for id in s.chosen() { if s.doc.element(id).kind == kind { for c in s.doc.set(id, name, value.clone()).changes { edit.put(c.id, c.element.clone()) } } }
+    s.doc.attempt(move edit)
+}
+
+fn State.change_choices(s: State) -> Vec<Choice> {
+    if s.doc.is_ground(s.picked) || s.doc.traced.contains(s.picked) { return [] }
+    let out: Vec<Choice> = [Choice { text: "Move", key: "", msg: .Haul(false) }, Choice { text: "Copy", key: "", msg: .Haul(true) }, Choice { text: "Turn", key: "", on: s.menu == .Turn, msg: .Menu(.Turn) }, Choice { text: "Mirror", key: "", on: s.menu == .Mirror, msg: .Menu(.Mirror) }]
+    if s.crowd() { out.push(Choice { text: "Align", key: "", on: s.menu == .Align, msg: .Menu(.Align) }) } else { out.push(Choice { text: "All like this", key: "", msg: .Alike }) }
+    move out
+}
+
+fn turn_choices() -> Vec<Choice> { [Choice { text: text.clone(), key: "", msg: .Spin(turn) } for (text, turn) in TURNS] }
+
+fn mirror_choices() -> Vec<Choice> { [Choice { text: "Left to right", key: "", msg: .Mirror(true) }, Choice { text: "Top to bottom", key: "", msg: .Mirror(false) }] }
+
+fn align_choices() -> Vec<Choice> { [Choice { text: text.clone(), key: "", msg: .Align(edge), rule: edge == .Bottom } for (text, edge) in EDGES] }
