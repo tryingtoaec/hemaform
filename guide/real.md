@@ -7,16 +7,16 @@ hemaform view house.hema --picture night.png 1600 1000 --keys 3 --clean --night
 
 `--real` draws the 3D by following the light: the sun and its soft shadows, the light of the sky, what one wall throws on the next, glass, and metal that mirrors what is around it. `--night` does the same after sunset, with the lamps on. Everything else is as in any picture: `--view` places the camera, `--clean` takes away the bars, and materials look like what their name says. `hemaform help window` tells about the first, `hemaform help materials` about the last.
 
-- It works with a graphics card or without one. Without one a picture of 1600 x 1000 takes from one to ten minutes with 4 cores: about one for a house from outside, three to five for a big hall, and ten for a room at night. Nothing is printed meanwhile, so give the command fifteen. Ask first for a small one, 480 x 300, to see that the camera is where it should be.
+- It works with a graphics card or without one. Without one a picture of 1600 x 1000 takes from one to ten minutes with 4 cores: about one for a house from outside, five to eight for a big hall, and ten for a room. Nothing is printed meanwhile, so give the command fifteen. Ask first for a small one, 480 x 300, to see that the camera is where it should be.
 - Behind glass, along edges and in the darkest corners a fine grain can be left.
-- It is for the 3D of a building in daylight. With a plan, a section, the land alone, loads or the hours of a whole day of sun, it says so and draws nothing.
+- It is for the 3D of a building in daylight. With a plan, a section, the land alone, loads, a comparison or the hours of a whole day of sun, it says so and draws nothing.
 - With a `place` in the file, `--sun 2026-06-21T18:10` puts the sun where it is at that hour. Once it is down it is night by itself, without `--night`.
 - With the cut of the plan (K) on, light comes in through the cut, and the cut itself is dark.
 - Clouds of points, drawings laid under the building, marks and dimensions are left out.
 
 ## Lamps
 
-A part is a lamp when its name, or the name of its material, ends in `lamp`: `in lamp`, `as "wall lamp"`, `as "outside lamp, 50 W"`. The lamps of `wiring.hema` already are. It shines from all its faces, with its own colour.
+A part is a lamp when its name, or the name of its material, ends in `lamp`: `in lamp`, `as "wall lamp"`, `as "outside lamp, 50 W"`. The lamps of `wiring.hema` already are. It shines from all its faces, with its own colour made a little warmer.
 
 ```
 material lamp = #fff1d6 weighs 100
