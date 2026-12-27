@@ -15,6 +15,7 @@ A line like `add`, `page` or `note` outside a piece draws nothing, and gives a w
   - A value is written as in the file, between quotes when it has brackets: `'a=(4m, 0)'`, `'on=face(@north, 0, 2300, 0)'`. A size that is a text gets its quotes alone, `into=entrance`. `level` and `existing` are given in the same way.
   - A piece without a name gets one in the file, the one `check` calls it by. What is placed inside a `for`, an `if` or a `let` is changed by hand, and it says on which line.
   - When a value does not fit, nothing is written. It ends with 0 when the change is written, even if it brings warnings.
+- `hemaform rename FILE door@study office` gives a piece another name, in its line and wherever the file and what it includes say `@study`. A name inside a comment or a text stays. A piece without a name gets its first one. When another file beside `FILE` includes it and says that name, it changes nothing and says from which file to do it. It ends with 0 when the name is changed.
 - `hemaform clashes FILE` prints which pieces are in the same place. `check` only says how many clashes there are.
 - `hemaform rooms FILE` prints the levels and the rooms of each, with area and height: [Levels and rooms](levels.md).
 - `hemaform parts FILE` prints the cut list, what to buy and, at the end, all that the building takes, counting what is not drawn, like the mortar of a wall.
