@@ -68,7 +68,7 @@ This sheet has a plan with its section right under it, a detail and three tables
 
 ```
 paper(name: "A-06", title: "Plan and details", project: "House", date: "2026-08-11", size: "A2", scale: 50)
-plan((0, 0), (8m, 6m), name: "Ground floor", on_sheet: "A-06", sizes: "wall", at: (40, 230))
+plan((0, 0), (8m, 6m), name: "Ground floor", on_sheet: "A-06", sizes: "wall", at: (40, 210))
 section((-1m, 3m), (9m, 3m), name: "Section A", on_sheet: "A-06", heights: [0, 2900], at: (59, 80))
 section((1800, -500), (1800, 700), name: "Window sill", on_sheet: "A-06", by: 10, foot: -400, head: 1200, at: (300, 230))
 opening_table(on_sheet: "A-06", at: (300, 170))
@@ -186,7 +186,7 @@ A solid or a room cannot depend on any of these, except on `levels()` when they 
 - `dimension@b: "2.40" is written over "0.10" of chain@a in Plan on S-01: move it 375 mm up or 653 mm right`. The millimetres are of the building and the directions of the paper. Change `off`, `right`, `up` or the place of the text by that much, or move the other one the opposite way. Two rows of dimensions read well with 7 mm of paper between them, `7 * scale`.
 - `chain@a: "1.00" is written over its own "0.10" in Plan on S-01: part them 253 mm up or 375 mm left`. Both are of the same piece: use smaller letters, a bigger drawing, or a piece that moves the text away when there is no room, as `chain` of `hemaform new` does.
 - `axis@1: the mark "1" is cut by the lower edge of Plan on S-01: make its view 340 mm larger there`. The box of the `view` has to reach that much farther on that side. It is also said of a text, and of a dimension whose number shows and whose line does not. What is all out of the box is left out and is no fault. A dimension of the whole building that crosses a detail prints its line without its number there and gives no warning: name with `of` the pieces that the detail shows.
-- `door@2: it is cut by the left edge of Section A on S-01, and its hole is not: make its view 393 mm larger there`. An open door goes past the edge of the view and leaves a line that ends nowhere. In `section`, begin the line that much farther out.
+- `door@2: it is cut by the left edge of Section A on S-01, and its hole is not: make its view 393 mm larger there`. An open door goes past the edge of the view and leaves a line that ends nowhere. In `section` begin the line that much farther out, and in `plan` take its corner that much farther.
 - `plan@p: Plan does not fit on S-01 at 1:50: 34 mm past the right edge, with "8.00" of chain@a. It takes 440 x 180 mm with its title, and there are 400 x 261. Try 1:75`. These millimetres are of paper. When there is room for it, move its `at` by what it goes past; when there is not, use a bigger sheet or another scale, or bring the text it names closer.
 - `section@s: Section A lies over Plan on S-01, near (120, 85) of its paper`, from the lower left corner. Views without `at` keep out of each other's way, but not of a view with a place nor of a table: when there are some of those on the sheet, give a place to them all.
 - `paper@p: the views without `at` do not fit together on S-01: in rows they take 282 mm of height with their titles, and there are 261`. Each one would fit by itself.
