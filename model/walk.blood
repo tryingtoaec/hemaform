@@ -1,0 +1,460 @@
+namespace model
+
+priv const PACE: f64 = 150.0
+priv const PLOT_SIDE: i64 = 32
+priv const BAND: f64 = 3000.0
+priv const STEP_UP: f64 = 250.0
+priv const AROUND: f64 = PACE * 0.5 - 1.0
+priv const SOLE: f64 = 35.0
+priv const STRIDE: u64 = 3
+priv const KNEE: f64 = 450.0
+priv const DEEP: f64 = 1000.0
+priv const CHEST: f64 = 1200.0
+priv const WAY_OUT: u64 = 6
+priv const NEXT_TO: f64 = 3.0
+priv const STUB: f64 = 1500.0
+priv const LEAF: f64 = 100.0
+priv const RAIL: f64 = 60.0
+priv const CROUCH: f64 = 700.0
+priv const LEAST_ROOM: f64 = 1.0
+priv const UNKNOWN: f64 = -1.0e12
+priv const MOST_PACES: u64 = 5000000
+priv const FOUR_WAYS: [(i64, i64); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)]
+priv const EIGHT_WAYS: [(i64, i64); 8] = [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (-1, -1), (1, -1)]
+const ON_PURPOSE: str = "open edge"
+
+@derive(Copy)
+priv struct Height { low: f64, high: f64, by: u64, soft: bool, firm: bool, door: bool, rail: bool }
+
+@derive(Copy)
+priv struct Tread { z: f64, by: u64, rail: bool }
+
+@derive(Copy)
+priv struct Walker { x: i64, y: i64, z: f64, by: u64, far: u64 }
+
+@derive(Copy)
+priv struct Fall { x: i64, y: i64, z: f64, by: u64, dx: i64, dy: i64 }
+
+priv struct Plot { spans: Vec<Vec<Height>>, earth: Vec<f64>, rooms: Vec<u64> }
+
+priv struct Walk { plots: Map<(i64, i64, i64), Plot>, held: Map<u64, Vec<Body>>, rooms: Vec<(u64, Room)>, flat: f64, shut: bool = false, paces: u64 = 0 }
+
+@derive(Copy, Eq)
+priv enum Gait { Slips, Walks, Falls }
+
+priv fn pace_of(v: f64) -> i64 { (v / PACE).floor().to_i64() }
+
+priv fn tile_of(n: i64) -> i64 { (n.to_f64() / PLOT_SIDE.to_f64()).floor().to_i64() }
+
+priv fn spot_middle(x: i64, y: i64) -> V2 { V2 { x: (x.to_f64() + 0.5) * PACE, y: (y.to_f64() + 0.5) * PACE } }
+
+priv fn plot_key(x: i64, y: i64, z: f64) -> (i64, i64, i64) { (tile_of(x), tile_of(y), (z / BAND).floor().to_i64()) }
+
+priv fn column_in(x: i64, y: i64) -> u64 { ((y - tile_of(y) * PLOT_SIDE) * PLOT_SIDE + x - tile_of(x) * PLOT_SIDE).to_u64() }
+
+priv fn stand_key(x: i64, y: i64, z: f64) -> (i64, i64, i64) { (x, y, z.round().to_i64()) }
+
+fn Cell.over_spot(c: Cell, p: V2, reach: f64) -> Option<(f64, f64)> {
+    let (low, high) = (c.low.z, c.high.z)
+    let slopes = false
+    for f in c.faces {
+        let n = f.plane.normal
+        let gap = f.plane.shift + reach * (n.x.abs() + n.y.abs()) - n.x * p.x - n.y * p.y
+        if n.z.abs() < 0.0000001 { if gap < 0.0 { return .None }; continue }
+        if n.z > 0.0 { high = std.f64.min(high, gap / n.z) } else { low = std.f64.max(low, gap / n.z) }
+        if low >= high { return .None }
+        if n.z.abs() < 0.999999 { slopes = true }
+    }
+    if low >= high || slopes && c.lies_off(p, reach) { .None } else { .Some((low, high)) }
+}
+
+priv fn Cell.lies_off(c: Cell, p: V2, reach: f64) -> bool {
+    let run = V2 { x: 0.0, y: 0.0 }
+    for f in c.faces {
+        let n = (f.to - f.from).to_u64()
+        for i in 0..n {
+            let edge = c.corner(f, (i + 1) % n).flat().less(c.corner(f, i).flat())
+            if edge.size() > run.size() { run = edge }
+        }
+    }
+    if run.size() < 1.0 { return false }
+    let across = run.unit().left()
+    let (low, high) = c.shadow(across.high(0.0))
+    let (at, far) = (across.dot(p), reach * (across.x.abs() + across.y.abs()))
+    at + far < low || at - far > high
+}
+
+priv fn Cell.like_rail(c: Cell) -> bool {
+    let slim: Vec<V3> = []
+    for f in c.faces {
+        let (low, high) = c.shadow(f.plane.normal)
+        if high - low >= RAIL { continue }
+        if slim.any({ n => n.cross(f.plane.normal).size() > 0.5 }) { return true }
+        slim.push(f.plane.normal)
+    }
+    false
+}
+
+priv fn Walk.earth_at(w: Walk, d: Doc, p: V2, near: Vec<u64>) -> f64 {
+    let top = if d.surveys.is_empty() { w.flat } else if d.footing(p) is .Some(f) { f.at.z } else { UNKNOWN }
+    if near.any({ i => w.rooms[i].1.floor < top - SUNK && in_outline(w.rooms[i].1.edge, p) }) { UNKNOWN } else { top }
+}
+
+priv fn Doc.lets_through(d: Doc, id: u64) -> bool {
+    let made = d.made[id - 1]
+    !made.free.is_empty() && d.element(id).host() is .Some(_) || made.measures.any({ m => m.name.starts_with("door ") })
+}
+
+priv fn Room.meets(r: Room, from: V2, to: V2) -> bool {
+    let (least, most) = extent_of(r.edge)
+    least.x < to.x && most.x > from.x && least.y < to.y && most.y > from.y
+}
+
+priv fn Walk.tired(mut w: Walk) -> bool {
+    w.paces += 1
+    w.paces >= MOST_PACES
+}
+
+priv fn heap(mut spans: Vec<Vec<Height>>, key: (i64, i64, i64), c: Cell, on: Height) {
+    let (left, back) = (key.0 * PLOT_SIDE, key.1 * PLOT_SIDE)
+    if c.high.z < on.low || c.low.z > on.high { return }
+    for j in std.num.max(pace_of(c.low.y), back)..=std.num.min(pace_of(c.high.y), back + PLOT_SIDE - 1) {
+        for i in std.num.max(pace_of(c.low.x), left)..=std.num.min(pace_of(c.high.x), left + PLOT_SIDE - 1) {
+            if c.over_spot(spot_middle(i, j), AROUND) is .Some(met) && met.1 > on.low && met.0 < on.high { spans[column_in(i, j)].push(Height { low: met.0, high: met.1, firm: c.over_spot(spot_middle(i, j), SOLE) is .Some(_), ..on }) }
+        }
+    }
+}
+
+priv fn Walk.lay(mut w: Walk, d: Doc, x: i64, y: i64, z: f64) {
+    let key = plot_key(x, y, z)
+    if w.plots.contains(key) { return }
+    let side = PLOT_SIDE.to_f64() * PACE
+    let from = V2 { x: key.0.to_f64() * side, y: key.1.to_f64() * side }
+    let to = V2 { x: from.x + side, y: from.y + side }
+    let low = key.2.to_f64() * BAND - DEEP - 1.0
+    let high = low + DEEP + BAND + STEP_UP + CHEST
+    let spans: Vec<Vec<Height>> = [[] for _ in 0..PLOT_SIDE * PLOT_SIDE]
+    for id in d.within(from, to) {
+        if !d.has(id) { continue }
+        let made = d.made[id - 1]
+        if made.high.z < low || made.low.z > high { continue }
+        if made.opened && !w.held.contains(id) { w.held.insert(id, d.outside(id)) }
+        let hung = d.element(id).host() is .Some(_)
+        let small = std.f64.max(made.high.x - made.low.x, made.high.y - made.low.y) < STUB
+        let door = d.lets_through(id)
+        let as_door = Height { low, high, by: id, soft: false, firm: true, door: true, rail: false }
+        if door { for o in made.open { heap(mut spans, key, o, as_door) } }
+        for body in drawn(d, w.held, id) {
+            for c in body.cells {
+                if door && (hung || c.least() < LEAF) && made.open.any({ o => !apart(c, o) }) { continue }
+                if door && made.open.is_empty() && c.least() < LEAF { heap(mut spans, key, c, as_door) } else { heap(mut spans, key, c, Height { soft: hung || body.material == NO_MATERIAL || small && c.least() < LEAF, door: false, rail: c.like_rail(), ..as_door }) }
+            }
+        }
+    }
+    let near = [i for i in 0..w.rooms.len() if w.rooms[i].1.meets(from, to)]
+    let earth: Vec<f64> = []
+    for j in 0..PLOT_SIDE { for i in 0..PLOT_SIDE { earth.push(w.earth_at(d, spot_middle(key.0 * PLOT_SIDE + i, key.1 * PLOT_SIDE + j), near)) } }
+    let rooms = [i for i in near if w.rooms[i].1.floor < high && w.rooms[i].1.floor + std.f64.max(w.rooms[i].1.high, STEP_UP) > low]
+    w.plots.insert(key, Plot { spans: move spans, earth: move earth, rooms: move rooms })
+}
+
+priv fn Walk.foothold(mut w: Walk, d: Doc, x: i64, y: i64, z: f64) -> Option<Tread> {
+    w.lay(d, x, y, z)
+    let .Some(floor) = w.plots.get_view(plot_key(x, y, z)) else { return .None }
+    let at = column_in(x, y)
+    let top = Tread { z: if floor.earth[at] > z + STEP_UP { UNKNOWN } else { floor.earth[at] }, by: 0, rail: false }
+    for s in floor.spans[at] { if s.firm && (w.shut || !s.door) && s.high <= z + STEP_UP && (s.high > top.z || s.high == top.z && top.rail) { top = Tread { z: s.high, by: s.by, rail: s.rail } } }
+    if top.z < z - DEEP { .None } else { .Some(top) }
+}
+
+priv fn Walk.clear(mut w: Walk, d: Doc, x: i64, y: i64, z: f64, gait: Gait) -> bool {
+    let side: i64 = if gait == .Slips { 0 } else { 1 }
+    for j in y - side..=y + side { for i in x - side..=x + side {
+        w.lay(d, i, j, z)
+        let .Some(floor) = w.plots.get_view(plot_key(i, j, z)) else { return false }
+        let over = z + if i == x && j == y { STEP_UP } else { KNEE }
+        for s in floor.spans[column_in(i, j)] {
+            if s.low >= z + CHEST || s.high <= over || s.soft && gait == .Slips || s.door && !(w.shut && gait == .Falls) { continue }
+            if gait != .Falls || s.low < z + CROUCH || s.high < z + CHEST || s.rail { return false }
+        }
+    } }
+    true
+}
+
+priv fn Walk.room_at(mut w: Walk, d: Doc, x: i64, y: i64, z: f64) -> Option<u64> {
+    w.lay(d, x, y, z)
+    let .Some(floor) = w.plots.get_view(plot_key(x, y, z)) else { return .None }
+    floor.rooms.find({ i => z >= w.rooms[i].1.floor - STEP_UP && z < w.rooms[i].1.floor + std.f64.max(w.rooms[i].1.high, STEP_UP) && in_outline(w.rooms[i].1.edge, spot_middle(x, y)) })
+}
+
+priv fn Walk.stands_in(mut w: Walk, d: Doc, i: u64, gait: Gait) -> Vec<Walker> {
+    let out: Vec<Walker> = []
+    let r = w.rooms[i].1.clone()
+    let (low, high) = extent_of(r.edge)
+    for y in pace_of(low.y)..=pace_of(high.y) { for x in pace_of(low.x)..=pace_of(high.x) {
+        if w.tired() { return out }
+        if !in_outline(r.edge, spot_middle(x, y)) { continue }
+        if w.foothold(d, x, y, r.floor) is .Some(on) && (on.z - r.floor).abs() <= STEP_UP && (if gait == .Slips { w.clear(d, x, y, on.z, gait) } else { w.stands(d, x, y, on.z) }) { out.push(Walker { x, y, z: on.z, by: on.by, far: 0 }) }
+    } }
+    move out
+}
+
+priv fn Walk.stands(mut w: Walk, d: Doc, x: i64, y: i64, z: f64) -> bool {
+    for j in y - 1..=y + 1 { for i in x - 1..=x + 1 { if w.foothold(d, i, j, z + KNEE - STEP_UP) is .Some(on) && on.z >= z - KNEE && !(on.rail && i == x && j == y) { continue }; return false } }
+    w.clear(d, x, y, z, .Walks)
+}
+
+priv fn Walk.steps_of(mut w: Walk, d: Doc, id: u64) -> Vec<Walker> {
+    let out: Vec<Walker> = []
+    for body in d.outside(id) { for c in body.cells {
+        for y in pace_of(c.low.y)..=pace_of(c.high.y) { for x in pace_of(c.low.x)..=pace_of(c.high.x) {
+            if w.tired() { return out }
+            let .Some((_, z)) = c.over_spot(spot_middle(x, y), AROUND) else { continue }
+            if w.foothold(d, x, y, z) is .Some(on) && on.by == id && w.stands(d, x, y, on.z) { out.push(Walker { x, y, z: on.z, by: id, far: 0 }) }
+        } }
+    } }
+    move out
+}
+
+priv fn Walk.goes_over(mut w: Walk, d: Doc, s: Walker, dx: i64, dy: i64) -> bool {
+    let (x, y) = (s.x + 2 * dx, s.y + 2 * dy)
+    w.foothold(d, x, y, s.z) is .None && w.stands(d, s.x, s.y, s.z) && w.clear(d, s.x + dx, s.y + dy, s.z, .Falls) && w.clear(d, x, y, s.z, .Falls)
+}
+
+priv fn Walk.drops(mut w: Walk, d: Doc, x: i64, y: i64, z: f64) -> bool {
+    for j in y - 1..=y + 1 { for i in x - 1..=x + 1 { if w.foothold(d, i, j, z) is .Some(_) { return false } } }
+    w.clear(d, x, y, z, .Falls)
+}
+
+priv fn Walk.falls(mut w: Walk, d: Doc, move queue: Vec<Walker>) -> Vec<Fall> {
+    let out: Vec<Fall> = []
+    let seen: Set<(i64, i64, i64)> = Set.new()
+    queue.retain({ s => seen.insert(stand_key(s.x, s.y, s.z)) })
+    let next: u64 = 0
+    while next < queue.len() && !w.tired() {
+        let s = queue[next]
+        next += 1
+        for (dx, dy) in FOUR_WAYS {
+            let (x, y) = (s.x + dx, s.y + dy)
+            let .Some(on) = w.foothold(d, x, y, s.z) else { continue }
+            if seen.contains(stand_key(x, y, on.z)) || !w.stands(d, x, y, on.z) { continue }
+            let far = if on.by != 0 || w.room_at(d, x, y, on.z) is .Some(_) { 0 } else { s.far + 1 }
+            let _ = seen.insert(stand_key(x, y, on.z))
+            if far < WAY_OUT { queue.push(Walker { x, y, z: on.z, by: on.by, far }) }
+        }
+        if s.by == 0 { continue }
+        for (dx, dy) in EIGHT_WAYS {
+            if w.falls_from(d, s, dx, dy) { out.push(Fall { x: s.x + dx, y: s.y + dy, z: s.z, by: s.by, dx, dy }); break }
+        }
+    }
+    move out
+}
+
+priv fn Walk.falls_from(mut w: Walk, d: Doc, s: Walker, dx: i64, dy: i64) -> bool { w.goes_over(d, s, dx, dy) && w.drops(d, s.x + 3 * dx, s.y + 3 * dy, s.z) }
+
+priv fn Doc.doorway(d: Doc, id: u64) -> Vec<Cell> {
+    if !d.lets_through(id) { return [] }
+    let made = d.made[id - 1]
+    let out = made.open.clone()
+    if out.is_empty() { for body in made.solid.bodies { for c in body.cells { if c.least() < LEAF { out.push(c.clone()) } } } }
+    out.retain({ c => c.high.z - c.low.z > CHEST })
+    move out
+}
+
+priv fn Cell.crossed_by(c: Cell, x: i64, y: i64, dx: i64, dy: i64) -> bool { [0i64, 1, 2, 3].any({ k => c.over_spot(spot_middle(x + k * dx, y + k * dy), AROUND) is .Some(_) }) }
+
+priv fn Walk.below_door(mut w: Walk, d: Doc, id: u64) -> (f64, V3) {
+    let deepest: f64 = 0.0
+    let sill = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    let near = [i for i in 0..w.rooms.len()]
+    for c in d.doorway(id) {
+        let from = pace_of(c.low.x) - 3
+        for y in pace_of(c.low.y) - 3..=pace_of(c.high.y) + 3 { for x in from..=pace_of(c.high.x) + 3 {
+            if w.tired() { break }
+            w.shut = false
+            let Some(on) = w.foothold(d, x, y, c.low.z) else { continue }
+            if on.by == 0 || (on.z - c.low.z).abs() > STEP_UP { continue }
+            let s = Walker { x, y, z: on.z, by: on.by, far: 0 }
+            for (dx, dy) in EIGHT_WAYS {
+                w.shut = false
+                if !c.crossed_by(x, y, dx, dy) || ![0i64, 1, 2, 3].any({ k => w.room_at(d, x - k * dx, y - k * dy, on.z) is .Some(_) }) || !w.falls_from(d, s, dx, dy) { continue }
+                w.shut = true
+                if w.falls_from(d, s, dx, dy) || w.on_purpose(Fall { x: x + dx, y: y + dy, z: on.z, by: id, dx, dy }) { continue }
+                let deep = d.depth_at(w, spot_middle(x + 3 * dx, y + 3 * dy), on.z, near)
+                if deep > deepest { deepest = deep; sill = c.low.flat().plus(c.high.flat()).times(0.5).high(on.z) }
+            }
+        } }
+    }
+    w.shut = true
+    (deepest, sill)
+}
+
+priv fn Walk.upstairs(w: Walk, x: i64, y: i64, z: f64) -> bool {
+    let .Some(floor) = w.plots.get_view(plot_key(x, y, z)) else { return false }
+    let earth = floor.earth[column_in(x, y)]
+    earth != UNKNOWN && z - earth > DEEP
+}
+
+priv fn Walk.shut_in(mut w: Walk, d: Doc, i: u64, mut known: Map<(i64, i64, i64), bool>) -> Option<Vec<u64>> {
+    let queue = w.stands_in(d, i, .Slips)
+    if queue.is_empty() { return .None }
+    let seen: Set<(i64, i64, i64)> = Set.new()
+    queue.retain({ s => seen.insert(stand_key(s.x, s.y, s.z)) })
+    let reached: Vec<u64> = [i]
+    let open = false
+    let next: u64 = 0
+    let every = [k for k in 0..w.rooms.len()]
+    while !open && !w.tired() {
+        if next == queue.len() {
+            let .Some(over) = w.room_over(d, queue, reached) else { break }
+            reached.push(over)
+            for s in w.stands_in(d, over, .Slips) { if seen.insert(stand_key(s.x, s.y, s.z)) { queue.push(s) } }
+            continue
+        }
+        let s = queue[next]
+        next += 1
+        for (dx, dy) in FOUR_WAYS {
+            let (x, y) = (s.x + dx, s.y + dy)
+            if w.goes_over(d, s, dx, dy) {
+                let at = Walker { x: s.x + 2 * dx, y: s.y + 2 * dy, z: s.z - d.depth_at(w, spot_middle(s.x + 2 * dx, s.y + 2 * dy), s.z, every), by: 0, far: 0 }
+                if at.z == s.z { open = true } else if seen.insert(stand_key(at.x, at.y, at.z)) { queue.push(at) }
+                continue
+            }
+            let gap: u64 = 1
+            while gap < STRIDE && w.foothold(d, x, y, s.z) is .None && w.clear(d, x, y, s.z, .Slips) { x += dx; y += dy; gap += 1 }
+            let .Some(on) = w.foothold(d, x, y, s.z + KNEE - STEP_UP) else { continue }
+            if seen.contains(stand_key(x, y, on.z)) || !w.clear(d, x, y, on.z, .Slips) { continue }
+            if known.lookup(stand_key(x, y, on.z)) ?? false { open = true; continue }
+            let far: u64 = 0
+            if w.room_at(d, x, y, on.z) is .Some(room) { if !reached.contains(room) { reached.push(room) } } else { far = s.far + 1 }
+            if far >= WAY_OUT && !w.upstairs(x, y, on.z) { open = true }
+            let _ = seen.insert(stand_key(x, y, on.z))
+            queue.push(Walker { x, y, z: on.z, by: on.by, far })
+        }
+    }
+    if w.paces >= MOST_PACES { return .None }
+    for s in queue { known.insert(stand_key(s.x, s.y, s.z), open) }
+    if open { .None } else { .Some(move reached) }
+}
+
+priv fn Walk.room_over(mut w: Walk, d: Doc, below: Vec<Walker>, reached: Vec<u64>) -> Option<u64> {
+    for i in 0..w.rooms.len() {
+        if reached.contains(i) { continue }
+        let (edge, z) = (w.rooms[i].1.edge.clone(), w.rooms[i].1.floor)
+        for s in below { if s.z < z - DEEP && s.z > z - 2.0 * BAND && in_outline(edge, spot_middle(s.x, s.y)) && w.foothold(d, s.x, s.y, z) is .None && w.clear(d, s.x, s.y, z, .Slips) { return .Some(i) } }
+    }
+    .None
+}
+
+priv fn Doc.depth_at(d: Doc, w: Walk, p: V2, z: f64, near: Vec<u64>) -> f64 {
+    let earth = w.earth_at(d, p, near)
+    let top = if earth > z { UNKNOWN } else { earth }
+    for id in d.within(p, p) {
+        if !d.has(id) || d.made[id - 1].low.z > z { continue }
+        for body in drawn(d, w.held, id) { for c in body.cells {
+            if p.x < c.low.x || p.x > c.high.x || p.y < c.low.y || p.y > c.high.y || c.low.z > z { continue }
+            if c.over_spot(p, AROUND) is .Some(met) && met.1 < z { top = std.f64.max(top, met.1) }
+        } }
+    }
+    if top == UNKNOWN { 0.0 } else { z - top }
+}
+
+priv fn Walk.on_purpose(w: Walk, f: Fall) -> bool {
+    w.rooms.any({ r => r.1.purpose == ON_PURPOSE && r.1.floor < f.z + STEP_UP && [-3i64, 0, 3].any({ k => in_outline(r.1.edge, spot_middle(f.x + k * f.dx, f.y + k * f.dy)) }) })
+}
+
+priv fn Fall.near(f: Fall, dx: i64, dy: i64, dz: i64) -> (i64, i64, i64) { (pace_of(f.x.to_f64() * PACE / NEXT_TO) + dx, pace_of(f.y.to_f64() * PACE / NEXT_TO) + dy, (f.z / STEP_UP).floor().to_i64() + dz) }
+
+priv struct Edge { falls: Vec<Fall>, long: f64 }
+
+priv fn length_of(falls: Vec<Fall>) -> f64 {
+    let (left, right, back, front) = (falls[0].x, falls[0].x, falls[0].y, falls[0].y)
+    for f in falls { left = std.num.min(left, f.x); right = std.num.max(right, f.x); back = std.num.min(back, f.y); front = std.num.max(front, f.y) }
+    let (wide, deep) = ((right - left + 1).to_f64(), (front - back + 1).to_f64())
+    PACE * if left == right || back == front { wide * deep } else { (wide * wide + deep * deep).sqrt() }
+}
+
+priv fn edges_of(falls: Vec<Fall>) -> Vec<Edge> {
+    let left: Map<(i64, i64, i64), Vec<Fall>> = Map.new()
+    for f in falls {
+        let here = left.remove(f.near(0, 0, 0)) ?? []
+        here.push(f)
+        left.insert(f.near(0, 0, 0), move here)
+    }
+    let out: Vec<Edge> = []
+    for f in falls {
+        let run: Vec<Fall> = left.remove(f.near(0, 0, 0)) ?? continue
+        let long = length_of(run)
+        let next: u64 = 0
+        while next < run.len() {
+            let g = run[next]
+            next += 1
+            for dx in -1i64..=1 { for dy in -1i64..=1 { for dz in -1i64..=1 { if left.remove(g.near(dx, dy, dz)) is .Some(more) { long += length_of(more); run.append_move(move more) } } } }
+        }
+        out.push(Edge { falls: move run, long })
+    }
+    move out
+}
+
+priv fn most_under(run: Vec<Fall>) -> u64 {
+    let ids = [f.by for f in run]
+    let (best, most) = (0u64, 0u64)
+    for id in ids { let n = [x for x in ids if x == id].len(); if n > most { best = id; most = n } }
+    best
+}
+
+priv fn rounded_to(v: f64) -> str { trimmed_number((v / 50.0).round() * 50.0) }
+
+priv fn near_point(p: V3) -> str { "(${rounded_to(p.x)}, ${rounded_to(p.y)}, ${trimmed_number(p.z.round())})" }
+
+priv fn Doc.edge_text(d: Doc, w: Walk, edge: Edge) -> Option<str> {
+    let deepest: f64 = 0.0
+    let near = [i for i in 0..w.rooms.len()]
+    let low = FARTHEST
+    let high = FARTHEST.times(-1.0)
+    for f in edge.falls {
+        deepest = std.f64.max(deepest, d.depth_at(w, spot_middle(f.x + 2 * f.dx, f.y + 2 * f.dy), f.z, near))
+        let p = spot_middle(f.x, f.y).plus(V2 { x: f.dx.to_f64(), y: f.dy.to_f64() }.times(PACE * 0.5)).high(f.z)
+        low = low.lowest(p)
+        high = high.highest(p)
+    }
+    if deepest < DEEP { return .None }
+    .Some("one can fall ${decimals(deepest * 0.001, 2)} m off its edge, along some ${decimals(edge.long * 0.001, 1)} m between ${near_point(low)} and ${near_point(high)}: put a railing or a wall there")
+}
+
+pub fn Doc.walked(d: Doc) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let low: f64 = 1.0e12
+    for id in 1..=d.last() { if d.has(id) && !d.made[id - 1].solid.bodies.is_empty() { low = std.f64.min(low, d.made[id - 1].low.z) } }
+    let w = Walk { plots: Map.new(), held: Map.new(), rooms: d.rooms(), flat: d.code.ground ?? (if low <= SUNK { 0.0 } else { UNKNOWN }) }
+    let known: Map<(i64, i64, i64), bool> = Map.new()
+    let met: Set<u64> = Set.new()
+    for i in 0..w.rooms.len() {
+        let r = w.rooms[i].1
+        if !r.covered() || r.area() < LEAST_ROOM || r.purpose.contains("light well") || r.purpose == ON_PURPOSE || met.contains(i) { continue }
+        let .Some(shut) = w.shut_in(d, i, mut known) else { continue }
+        for k in shut { let _ = met.insert(k) }
+        let names = [w.rooms[k].1.name.clone() for k in shut]
+        out.push((w.rooms[i].0, if names.len() == 1 { "no door, gap or stair leads into ${names[0]}" } else { "no door, gap or stair leads from outside into ${listed_names(names)}" }))
+    }
+    w.shut = true
+    let from: Vec<Walker> = []
+    for i in 0..w.rooms.len() { from.append_move(w.stands_in(d, i, .Walks)) }
+    if !from.is_empty() { for id in 1..=d.last() { if d.has(id) && d.made[id - 1].measures.any({ m => m.name.ends_with("stair riser") }) { from.append_move(w.steps_of(d, id)) } } }
+    let falls = [f for f in w.falls(d, move from) if !w.on_purpose(f)]
+    for edge in edges_of(falls) { if edge.falls.len() > 1 { if d.edge_text(w, edge) is .Some(text) { out.push((most_under(edge.falls), text.clone())) } } }
+    if !w.rooms.is_empty() {
+        for id in 1..=d.last() {
+            if !d.has(id) { continue }
+            let (deep, sill) = w.below_door(d, id)
+            if deep >= DEEP { out.push((id, "the door at ${near_point(sill)} opens on a drop of ${decimals(deep * 0.001, 2)} m: put a floor or a railing behind it, or a room with use: \"open edge\" if it is a lift")) }
+        }
+    }
+    move out
+}
+
+priv fn listed_names(names: Vec<str>) -> str {
+    let most: u64 = 4
+    if names.len() > most { return "${std.text.join(names.slice(0, most), ", ")} and ${names.len() - most} more" }
+    "${std.text.join(names.slice(0, names.len() - 1), ", ")} and ${names[names.len() - 1]}"
+}

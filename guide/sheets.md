@@ -2,7 +2,7 @@
 
 A project is delivered on paper. A page and the views on it are pieces too, so adding a sheet is adding lines to the file. Two words make them:
 
-- `page SIZE as NAME by SCALE with ROWS` is a sheet of paper: `"A0"` to `"A4"` lying down, or its millimetres, like `(420, 594)`. `ROWS` is its strip of titles, a list of pairs of label and text.
+- `page SIZE as NAME by SCALE with ROWS` is a sheet of paper: `"A0"` to `"A4"` lying down, `"A3 upright"` standing, or its millimetres, like `(420, 594)`. `ROWS` is its strip of titles, a list of pairs of label and text.
 - `view SOLID toward DIRECTION as NAME on PAGE at PLACE by SCALE of KINDS notes "seen"` looks into a solid from outside it. The solid is not built: it is the space the view covers. The side it is looked at from is the cut, and its depth is how far one sees. A piece that starts within that depth is drawn whole.
 
 What comes after the first two values can be left out, in any order, except `on`. Without `at` the views share the page between them; `at (x, y)` puts the lower left corner of the box there, in millimetres of paper, and what is written around it stays out of the count: two views with the same `y` line up. Without `by`, or `by 0`, a view takes the scale of its page. The frame of a sheet is 10 mm inside the paper and its strip of titles is 16 mm high, and under each view goes its title: on a sheet with a strip, `at (20, 45)` is a safe lower left corner for a view with nothing written round it, and `at (75, 75)` for one with dimensions or heights. `of "pile post"` draws only those kinds of piece, of notes too, and `inside "pile"` draws those opened, with everything they are made of. What is buried in another part of its piece, like the steel in a pile, shows through it.
@@ -15,8 +15,9 @@ What comes after the first two values can be left out, in any order, except `on`
 - A plan of each floor, with the dimensions of its walls, or of its posts when it has no walls, and where the sections go. Floors that are the same, and say the same, share one plan, "Floors 2 to 5". Then the plan of the roof, and the site when there is a survey.
 - Two sections, with the height of each floor. They look for a place near the middle that cuts the stair, walls and openings, and does not run along a wall. Look at where they went, and move them if another place says more.
 - The four elevations.
+- "Schedules": a table of the rooms, with their finishes, when the file has `room`, and one of the doors and windows. The plans write the mark of each one, `D1` or `W2`, unless the project has a `tag` of its own beside a door or a window, or the plan is smaller than 1:100.
 
-With `level` lines in the file, those are the floors: each one with walls, posts or a room on it has a plan with its name, and the plans, that of the roof too, and the heights are written with the words, so they go with them when a height changes. Without them, a floor is the ground, or a flat surface that is not small next to the largest one, with walls or four posts standing on it. Two of them less than 900 mm apart are one floor, and one more than 1.2 m under the ground is a "Basement". When it finds a floor that is none, or misses one, write the levels.
+With `level` lines in the file, those are the floors: each one with walls, posts or a room on it has a plan with its name, and the plans, that of the roof too, and the heights are written with the words, so they go with them when a height changes. Without them, a floor is the ground, or a flat surface that is not small next to the largest one, with walls or four posts standing on it. Two of them less than 900 mm apart are one floor, and one more than 1.2 m under the ground is a "Basement". A floor less than 1.8 m over bare ground takes the place of the ground, and a platform with walls on one of its edges alone, like a loading dock or a terrace, is no floor. When it finds a floor that is none, or misses one, write the levels.
 
 A plan writes no dimensions when its floor already has pieces called `dimension` or `chain`, or when its walls do not follow x and y. What is up to 6 m from the building, like a fence or a tree, goes on the sheets with it. When there are more of the same kind farther away, like the trees of a garden, the elevations and the first sheet leave that kind out, so that the building stays large, unless one of them touches the building. With a survey they show everything. A small thing without floors, like a table, gets one plan from above.
 
@@ -26,7 +27,7 @@ It does not know what a detail has to show: add details and sheets after it, and
 
 ## The pieces of a sheet
 
-The file that `hemaform new` writes brings the pieces to make sheets with, and `hemaform sheets` adds to a file the ones that it is missing. If the file already has a piece called `plan` that is something else, the new one is called `sheet_plan`. They are pieces like the rest, so change them or write yours:
+The file that `hemaform new` writes brings the pieces to make sheets with, and `hemaform sheets` adds to a file the ones that it is missing. `include "drawings.hema"`, of the folder `pieces`, brings them to a file made with `all.hema`, and `hemaform pieces house.hema paper plan section` writes only those in any other; `sizes` and `of` then say the wall you use, like `"brick_wall"`. If the file already has a piece called `plan` that is something else, the new one is called `sheet_plan`. They are pieces like the rest, so change them or write yours:
 
 ```
 paper(name: "A-01", title: "Plans", project: "House", date: "2026-08-11")
@@ -38,16 +39,18 @@ elevation("front", on_sheet: "A-02", heights: [0, 2900, 5700])
 elevation("right", on_sheet: "A-02")
 ```
 
-- `paper` is a sheet with its strip of titles. `size` is `"A2"` and `scale` 50 when nothing is said.
+- `paper` is a sheet with its strip of titles. `size` is `"A2"` and `scale` 50 when nothing is said, and `size: "A3 upright"` stands it up.
 - `plan(a, b)` looks down on the building that has `a` and `b` as opposite corners, cut 1200 above its `level`. On the ground it sees 1.8 m under that level, and on an upper floor 400 mm, so that the open doors of the floor under it stay out; `deep` says how far down from the cut. In a file that already had its `plan`, it sees what that piece says, 3 m in the older ones. The plan of a roof goes higher and no deeper than the roof, like `cut_at: 7m, deep: 2m`, so that the names and dimensions of the floors under it stay out.
 - `sizes: "wall"` writes two rows of dimensions on each side of the plan: every piece of those kinds and every opening on that side, also in a wall that stands up to 1.5 m farther in, and the whole from outside to outside. `sizes: "wall post"` counts both kinds. It counts what the cut goes through, so a window over the cut is not there: raise it with `cut_at`. An opening is a gap in one piece: through a gap between two walls it sees what stands behind, and a wall and its pilasters made as one piece are measured by the pilasters alone. Walls have to follow x and y.
 - `marks` says where each section goes, with a letter and the name of the section, and on which sheet it is.
-- `through(a, b)` is one row of dimensions along a line, with the rooms and the walls between them. It is a piece of its own, not of a view: it goes on every plan that sees that height, so give it the `level` of its floor.
+- `tags: ["D", "W"]` writes the mark of each door in its gap and that of each window beside it, the ones of `opening_table`. Give both the same letters: `["P", "V"]` in the plan and `doors: "P", windows: "V"` in the table. A window over the cut has its mark too. For a view of your own, `opening_tags(doors: "D", windows: "W")`.
+- `through(a, b)` is one row of dimensions along a line, with the rooms and the walls between them. It goes from the first wall that the line meets to the last, so begin and end it outside the building: what is before the first or after the last is not written. It is a piece of its own, not of a view: it goes on every plan that sees that height, so give it the `level` of its floor.
 - `section(a, b)` looks to the left of the line from `a` to `b`, with `a` on the left of the paper, and sees 12 m that way, or `deep`. It takes in all the height that is built, or goes from `foot` to `head`. `heights` writes those levels on its left and what is between them.
 - `elevation(side)` shows the whole building from one side: `"front"` looks along y, `"right"` from the right of that, then `"back"` and `"left"`. It leaves out what is under `ground`. A section and an elevation draw the line of the `ground`, unless the file has the piece `land`: then they cut it.
 - `plan`, `section` and `elevation` take the scale of their sheet, or their own: `section((-500, 1m), (500, 1m), name: "Detail 1", on_sheet: "A-02", by: 10, foot: -900, head: 500)` is a detail. They also take `only: "wall roof"` to draw those kinds alone, which leaves out pieces of notes too unless they are named, and `at: (x, y)` for the place on the sheet.
 
 - `overview(on_sheet: "A-01")` is the building from above its front right corner, or from where `toward` says. `sheet_list` and `quantities` are the tables of the first sheet, with `at` for their upper left corner.
+- `opening_table(on_sheet: "A-05")` has a row for each kind of door and window: its mark, its size, how high its sill is over the floor, in metres, and how many there are. `room_table(on_sheet: "A-05")` has the rooms of each level with their area, their height and a column for each finish that some room says. For other columns or words, write a piece like them from the lists they use, `openings` and `rooms`.
 
 They use each other, and `dimension`, `chain` and `level`, so copy them all when you do it by hand. When its pieces would be too close to read, a plan writes only the size of the whole on that side, and a section only its heights. For a view of your own, `around(a, b, of: "wall")` writes the dimensions of a plan, `cut_mark(of: "Section A", name: "A")` one mark at the ends of its section, and `rises([0, 2900])` the heights, inside `upright a to b`: after a `view`, in the same piece.
 
@@ -58,6 +61,40 @@ What is cut is drawn heavy and filled with the colour of its material, what lies
 A section cuts the ground too, as it was measured less what was dug, and fills it. The ground beyond the cut is not drawn. A plan shows its contour lines where nothing covers them, every fifth one heavier and with its height.
 
 A material can be hatched where it is cut, with one line outside the pieces, below the material: `hatch concrete = "stones"`. The others are `"lines"`, `"cross"`, `"grain"`, `"dots"` and `"plain"`. The spacing is the same on paper at any scale.
+
+## A sheet of your own, place by place
+
+This sheet has a plan with its section right under it, a detail and three tables, on an A2 of 594 x 420:
+
+```
+paper(name: "A-06", title: "Plan and details", project: "House", date: "2026-08-11", size: "A2", scale: 50)
+plan((0, 0), (8m, 6m), name: "Ground floor", on_sheet: "A-06", sizes: "wall", at: (40, 210))
+section((-1m, 3m), (9m, 3m), name: "Section A", on_sheet: "A-06", heights: [0, 2900], at: (59, 80))
+section((1800, -500), (1800, 700), name: "Window sill", on_sheet: "A-06", by: 10, foot: -400, head: 1200, at: (300, 230))
+opening_table(on_sheet: "A-06", at: (300, 170))
+room_table(on_sheet: "A-06", at: (300, 110))
+quantities(on_sheet: "A-06", at: (440, 170))
+```
+
+Work the places out in millimetres of paper, which is the size of the building divided by the scale:
+
+- What can be used of the sheet goes from 10 to its width less 10, and from 26, over the strip of titles, to its height less 10. Under each view go 18 mm for its title.
+- `at` is the lower left corner of what a view sees, not of the building. `plan` sees 37 mm more than its corners on each side, or than the walls when it writes `sizes`: this one is 8.2 m / 50 + 74 = 238 mm wide and its wall begins at x = 40 + 37 = 77. A `section` begins where its line does, and its heights need 32 mm more on the left, or 17 more for each one that is close under another: this one starts 900 mm before the wall, 18 mm of paper, so with x = 59 its wall is at 77 too, right under that of the plan. It goes from `foot` to `head`, or without them from 10 mm of paper under all that is built to 10 over it, and `at` is at its lowest point.
+- `at` can be negative, when a view sees empty land on that side: what cannot leave the sheet is what is drawn.
+- For a table `at` is the upper left corner. It takes 7 mm for its name and 4.75 for each row, with that of the titles.
+- Give a place to every view of the sheet or to none.
+
+Without any `at`, the views of a sheet share it by themselves, in the order they are written, and that is enough for a plan and its section on an A3:
+
+```
+paper(name: "A-07", title: "Plan and section", project: "House", date: "2026-08-11", size: "A3", scale: 75)
+plan((0, 0), (8m, 6m), name: "Plan", on_sheet: "A-07", sizes: "wall", marks: [["B", "Section B"]])
+section((-1m, 3m), (9m, 3m), name: "Section B", on_sheet: "A-07", heights: [0, 2900])
+```
+
+Tables are not in that share, so with one of them give a place to the views too.
+
+`hemaform export` says what does not fit or lies over something else, and by how much. Then open the PDF and look at it.
 
 ## Dimensions, axes and labels
 
@@ -72,11 +109,11 @@ The program knows none of these either: they are pieces of the library made with
 
 `size` is the height of the letters in millimetres of paper, 2.5 unless you say it and 5 in `axis`, so a dimension reads the same at 1:50 and at 1:10. `off`, `right` and `up` are in the building; multiply by `scale` to give them in paper. `reach` is the longest the side lines of a dimension go, also in paper.
 
-A dimension follows the pieces that have a point where it has one: move or stretch the wall and it says the new length. Dragging its own end only measures something else, and typing its length moves what it measures. In plan each floor shows its own notes, those with its `level`. A file without these pieces can have them by copying them from the one `hemaform new` writes.
+A dimension follows the pieces that have a point where it has one: move or stretch the wall and it says the new length. Dragging its own end only measures something else, and typing its length moves what it measures. Its ends are points, not a `face`: a wall of 200 drawn from `(0, 0)` to `(8m, 0)` has its faces 100 to each side of that line, so the clear width to the one in front, at 6m, is `dimension((2m, 100), (2m, 5900))`. To measure from the walls themselves, wherever they are, use `through`. In plan each floor shows its own notes, those with its `level`. A file without these pieces can have them by copying them from the one `hemaform new` writes.
 
 ## What goes with a view
 
-Notes written after a `view`, in the same piece, are printed only on that view, wherever they are, and do not show in the model. There a piece can also ask what is built, so its dimensions follow the building:
+Notes written after a `view`, in the same piece, are printed only on that view, wherever they are, and do not show in the model. In a piece with several views each note goes to the one written last before it, so write the notes of each view right after it, inside the same `for` when there is one. There a piece can also ask what is built, so its dimensions follow the building:
 
 ```
 piece pile_plan(name = "Piles", on_sheet = "S-01") {
@@ -104,50 +141,38 @@ piece foot_detail(on_sheet = "A-05") {
 }
 ```
 
+A view `by 1` that shows nothing but the notes of its own piece is a diagram: they are drawn in millimetres of paper, and its title goes without a scale. `wiring_legend` and `one_line` of `pieces/wiring.hema` are two.
+
 Loose notes, those of other pieces, are cut where the box of the view ends, so make the box of a plan larger than them. A plan cut at 1200 does not show a window whose sill is higher.
 
 - `all("pile post")` is a list of the pieces of those kinds, and `all()` of everything that builds something, but the land. `all("wall", a, b)` are those in the box between two points: at one height, `(0, 0, 1200)` and `(8m, 6m, 1200)`, what a plan cuts there. `p.wide` reads a value of one. `low(p)` and `high(p)` are the corners of the box it fills, measured in the building, and `low(all())` of the box they all fill.
 - `crossed("wall", a, b)` is a list of the points where the line from `a` to `b` goes into those kinds of piece or out of them, in order, and `""` is any kind. An opening counts as out, and two pieces side by side as one. Give the points a height to pass above the sill: `(0, 0, 1200)`. The line sees whole the pieces where it starts and where it ends. `crossed("wall", a, b, 1500)` looks from the line to its left, as far as that, and gives the edges of what it sees: the openings of a wall that stands behind columns. It does not look through an opening.
 - `sort(points, (1, 0))` puts points in order along a direction and leaves one of those at the same place.
 - `levels()` is the list of levels from the lowest up, each one `[name, height, height to the next]`, with 0 to the next in the last. When the levels have names it goes outside the pieces too, and can build. `for l in levels() { plan((0, 0), (8m, 5m), name: l[0], on_sheet: "A-01", level: l[1]) }` is a plan of each floor.
-- `rooms()` is the list of rooms, those of the lowest level first, each one `[name, level, area in m², height, perimeter, outline, finishes]`. The finishes are pairs like `["Floor", "tile"]`, and there are none when the room says none.
+- `rooms()` is the list of rooms, those of the lowest level first, each one `[name, level, area in m², height, perimeter, outline, finishes]`, with lengths in millimetres. The finishes are pairs like `["Floor", "tile"]`, and there are none when the room says none.
+- `openings("D", "W")` is the list of doors and windows, in the order of their marks, each one `[mark, kind, width, height, sill, level, middle of its foot, way from there to the face toward the middle of the building]`, all in millimetres. They are the pieces that stand on a wall with `on:` and open it from side to side, 300 x 300 or more. The size is that of the hole in the wall, and those with the same kind, size and sill, to the centimetre, share a mark. What starts at the floor or at the foot of its wall takes the first letter, whatever its kind is called, and the rest the second. The sill is measured from the floor its wall stands on, or from the highest `level` that the wall goes on over for a storey more: in a wall as high as two floors, without `level` lines, those above are measured from the ground. A piece that opens several holes counts as one, and a hole that the wall itself leaves, or a `curtain_wall`, is not there.
 - `page_of("Section A")` is the name of the sheet that view is on, and `frame_of("Section A")` its four corners in the building, from the lower left one and round. A mark made with them cannot point to the wrong sheet: it moves with the section, and a name that does not exist is a warning. The title of the view says on which other sheets it is marked.
 
-`table ROWS as TITLE on PAGE at PLACE size 2.5` writes a list of rows, each one a list of texts and numbers. The first row is the head, `at` is the upper left corner, and what does not fit under it goes on beside it. Columns are as wide as they need. `sheets()` is a list of the sheets, each with its name and what its strip of titles says under "Title". Four lists come from the building, the first three with the same figures as `hemaform parts`:
+`table ROWS as TITLE on PAGE at PLACE size 2.5` writes a list of rows, each one a list of texts and numbers. The first row is the head, `at` is the upper left corner, and what does not fit under it goes on beside it. Columns are as wide as they need. `sheets()` is a list of the sheets, each with its name and what its strip of titles says under "Title": with that label in another language the second is empty. Four lists come from the building, the first three with the same figures as `hemaform parts`:
 
 - `amounts()`: material, amount. An amount is a text with its unit, like `2.052 m³`.
 - `parts()`: name, material, count, length, width, thickness, wall, round or not, metres, amount, how many are cut to shape. Metres and amount are texts with their unit; the sizes and counts are numbers.
-- `stock()`: `"length"`, `"sheet"` or `"unit"`, material, count, length, width, thickness, wall, round or not, metres, amount, how many are whole.
-- `flows("drain")`: what each pipe of drain carries, as `hemaform help pipes` says.
+- `stock()`: `"length"`, `"sheet"` or `"unit"`, material, count, length, width, thickness, wall, round or not, metres, amount, how many are whole. In what is bought by the metre the length is that of its longest piece; in sheets, length and width are those of the largest one.
+- `flows("drain")`: what each pipe of drain carries, as `hemaform help pipes` says. `flows("circuit")` is the load table of `hemaform help wiring`.
+
+`amount(all("beam"), concrete)` is a number to add instead of a text: `hemaform help materials`.
 
 ```
-piece quantities(on_sheet = "S-01", at: point = (400, 380)) { table [["Material", "Amount"]] + amounts() as "Quantities" on on_sheet at at }
+piece materials_used(on_sheet = "S-01", at: point = (400, 380)) { table [["Material", "Amount"]] + amounts() as "Materials" on on_sheet at at }
 ```
 
-A schedule of doors or windows is a row for each one, from what `all` gives:
+A schedule of anything else is a row for each one, from what `all` gives:
 
 ```
-piece schedule(of = "door", on_sheet = "A-01", at: point = (30, 380)) {
+piece schedule(of = "footing", on_sheet = "S-01", at: point = (30, 380)) {
     let rows = [["Number", "Wide", "High"]]
-    for d in all(of) { rows = rows + [[count(rows), d.wide, d.high]] }
+    for f in all(of) { rows = rows + [[count(rows), f.wide, f.high]] }
     table rows as "Schedule of " + of + "s" on on_sheet at at
-}
-```
-
-```
-piece room_table(on_sheet = "S-01", at: point = (400, 380)) {
-    let rows = [["Room", "Level", "m²", "Height", "Floor", "Walls", "Ceiling"]]
-    for r in rooms() {
-        let high = if r[3] > 0 { fixed(r[3] / 1000, 2) } else { "open" }
-        let row = [r[0], r[1], fixed(r[2], 2), high]
-        for what in ["Floor", "Walls", "Ceiling"] {
-            let said = ""
-            for f in r[6] { if f[0] == what { said = f[1] } }
-            row = row + [said]
-        }
-        rows = rows + [row]
-    }
-    table rows as "Rooms" on on_sheet at at
 }
 ```
 
@@ -155,7 +180,7 @@ A solid or a room cannot depend on any of these, except on `levels()` when they 
 
 ## On paper
 
-`hemaform export FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns of what cannot be read, as `hemaform check` does.
+`hemaform export FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns of what cannot be read, as `hemaform check` does. `hemaform export FILE OUT.pdf` writes only the PDF, with that name, and `OUT.dxf` only the DXF. A survey or a drawing that the project reads is never written over.
 
 ## What cannot be read
 
@@ -164,8 +189,10 @@ A solid or a room cannot depend on any of these, except on `levels()` when they 
 - `dimension@b: "2.40" is written over "0.10" of chain@a in Plan on S-01: move it 375 mm up or 653 mm right`. The millimetres are of the building and the directions of the paper. Change `off`, `right`, `up` or the place of the text by that much, or move the other one the opposite way. Two rows of dimensions read well with 7 mm of paper between them, `7 * scale`.
 - `chain@a: "1.00" is written over its own "0.10" in Plan on S-01: part them 253 mm up or 375 mm left`. Both are of the same piece: use smaller letters, a bigger drawing, or a piece that moves the text away when there is no room, as `chain` of `hemaform new` does.
 - `axis@1: the mark "1" is cut by the lower edge of Plan on S-01: make its view 340 mm larger there`. The box of the `view` has to reach that much farther on that side. It is also said of a text, and of a dimension whose number shows and whose line does not. What is all out of the box is left out and is no fault. A dimension of the whole building that crosses a detail prints its line without its number there and gives no warning: name with `of` the pieces that the detail shows.
+- `door@2: it is cut by the left edge of Section A on S-01, and its hole is not: make its view 393 mm larger there`. An open door goes past the edge of the view and leaves a line that ends nowhere. In `section` begin the line that much farther out, and in `plan` take its corner that much farther.
 - `plan@p: Plan does not fit on S-01 at 1:50: 34 mm past the right edge, with "8.00" of chain@a. It takes 440 x 180 mm with its title, and there are 400 x 261. Try 1:75`. These millimetres are of paper. When there is room for it, move its `at` by what it goes past; when there is not, use a bigger sheet or another scale, or bring the text it names closer.
-- `section@s: Section A lies over Plan on S-01, near (120, 85) of its paper`, from the lower left corner.
+- `section@s: Section A lies over Plan on S-01, near (120, 85) of its paper. With `at (262, 45)` Section A is clear of the rest`. That place, from the lower left corner, is the nearest one with room for it. Views without `at` keep out of each other's way, but not of a view with a place nor of a table: when there are some of those on the sheet, give a place to them all.
+- `paper@p: the views without `at` do not fit together on S-01: in rows they take 282 mm of height with their titles, and there are 261`. Each one would fit by itself.
 - A view that shows nothing, a page that does not exist, and two pages with one name.
 
-A text hides the lines under it, so a name wider than its room hides the walls, and that gives no warning: use smaller letters or two lines. `hemaform check FILE cut_mark` lists the pieces of a kind with what each one says, to find one that has no name in the file.
+A text hides the lines under it, so a name wider than its room hides the walls, and that gives no warning: use smaller letters or two lines. `hemaform check FILE label` lists the pieces of a kind with what each one says, to find one that has no name in the file; what a piece writes inside itself is in what that piece says. What a `plan` or a `section` writes, like a `cut_mark`, shows only on its sheet.

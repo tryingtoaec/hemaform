@@ -7,7 +7,7 @@ priv const FACING: f64 = 0.5
 priv const SKEWED: f64 = 0.43
 priv const BINS: f64 = 12.0
 priv const LONGEST_STEP: f64 = 150.0
-priv const PATCH: f64 = 300.0
+const PATCH: f64 = 300.0
 priv const CLOSEST: f64 = 25.0
 priv const MOST_PATCHES: f64 = 200000.0
 priv const UNEVEN: f64 = 0.01
@@ -15,10 +15,12 @@ const DEAD: str = "dead"
 const LIVE: str = "live"
 
 pub enum Work {
-    Member { a: V3, b: V3, pinned: bool },
+    Member { a: V3, b: V3, pinned: bool, concrete: f64 },
     Support { at: V3, pinned: bool },
     Load { force: V3, name: str },
     Push { at: V3, force: V3, name: str },
+    Bearing { way: V3, fill: bool },
+    Spans { way: V3, strong: f64 },
 }
 
 @derive(Copy)
@@ -43,13 +45,16 @@ struct Bone {
     high: V2,
     fibre: V2,
     material: u64,
+    concrete: f64 = 0.0,
+    web: f64 = 0.0,
+    cracks: V2 = V2 { x: 0.0, y: 0.0 },
     evens: Vec<Even> = [],
     presses: Vec<Press> = [],
     stops: Vec<Stop> = [],
 }
 
 @derive(Copy)
-struct Foot { id: u64, at: V3, pinned: bool, joint: u64, base: u64 }
+struct Foot { id: u64, at: V3, pinned: bool, joint: u64, base: u64, under: Under = .Nothing }
 
 @derive(Copy)
 struct Joint { at: V3, known: bool = false, bones: u64 = 0, held: bool = false }
@@ -57,15 +62,23 @@ struct Joint { at: V3, known: bool = false, bones: u64 = 0, held: bool = false }
 @derive(Copy)
 priv struct Share { at: V3, area: f64 }
 
-priv struct Deck { id: u64, name: str, cells: Vec<Cell>, plane: Plane, sheet: Vec<Cell>, area: f64, loads: Vec<Even>, lots: Vec<Lot>, pushes: Vec<(V3, Even)>, near: Vec<u64> = [] }
+priv struct Deck { id: u64, name: str, cells: Vec<Cell>, plane: Plane, sheet: Vec<Cell>, area: f64, loads: Vec<Even>, lots: Vec<Lot>, pushes: Vec<(V3, Even)>, near: Vec<u64> = [], way: Option<V3> = .None, strong: f64 = 0.0, material: u64 = 0 }
+
+const RIB_ASIDE: f64 = 150.0
+const RIB_CUT: f64 = 500.0
+
+struct Floor { id: u64, cells: Vec<Cell>, normal: V3, bears: Vec<u64>, under: Vec<u64>, way: Option<V3> }
 
 @derive(Copy, Eq)
 priv enum Sort { Bone, Deck, Foot }
 
 @derive(Copy)
-priv struct Near { low: V3, high: V3, sort: Sort, at: u64 }
+priv struct Near { low: V3, high: V3, sort: Sort, at: u64, wall: bool = false }
 
 struct Bones {
+    kinds: Vec<Material> = [],
+    ribbed: Vec<Ribs> = [],
+    stood: Vec<(u64, V3)> = [],
     bones: Vec<Bone> = [],
     feet: Vec<Foot> = [],
     grounds: Vec<Ground> = [],
@@ -74,6 +87,11 @@ struct Bones {
     cases: Vec<str> = [DEAD, LIVE],
     notes: Vec<(u64, str)> = [],
     unsaid: Vec<u64> = [],
+    walls: Vec<Wall> = [],
+    floors: Vec<Floor> = [],
+    landings: Vec<Landing> = [],
+    solved: bool = false,
+    late: Vec<(u64, f64)> = [],
     priv links: Vec<u64> = [],
     priv decks: Vec<Deck> = [],
     priv rooms: Vec<Near> = [],
@@ -85,10 +103,12 @@ priv fn steered(v: V3, from: Frame, to: Frame) -> V3 { to.turned(V3 { x: v.dot(f
 
 fn Work.carried(w: Work, from: Frame, to: Frame) -> Work {
     match w {
-        .Member { a, b, pinned } => .Member { a: shown(a, from, to), b: shown(b, from, to), pinned },
+        .Member { a, b, pinned, concrete } => .Member { a: shown(a, from, to), b: shown(b, from, to), pinned, concrete },
         .Support { at, pinned } => .Support { at: shown(at, from, to), pinned },
         .Load { force, name } => .Load { force: steered(force, from, to), name: name.clone() },
         .Push { at, force, name } => .Push { at: shown(at, from, to), force: steered(force, from, to), name: name.clone() },
+        .Bearing { way, fill } => .Bearing { way: steered(way, from, to), fill },
+        .Spans { way, strong } => .Spans { strong, way: steered(way, from, to) },
     }
 }
 
@@ -98,13 +118,13 @@ fn Bone.nearest(b: Bone, p: V3) -> f64 { std.num.clamp(p.along(b.axes.at, -1.0).
 
 priv fn Bone.along_plane(b: Bone, normal: V3) -> bool { b.axes.x.dot(normal).abs() < SKEWED }
 
-priv fn Bone.reach(b: Bone, way: V3) -> f64 {
+fn Bone.reach(b: Bone, way: V3) -> f64 {
     let y = way.dot(b.axes.y)
     let z = way.dot(b.axes.z)
     std.f64.max(y * b.low.x, y * b.high.x) + std.f64.max(z * b.low.y, z * b.high.y)
 }
 
-priv fn Bone.meets(b: Bone, along: f64, p: V3, more: f64) -> bool {
+fn Bone.meets(b: Bone, along: f64, p: V3, more: f64) -> bool {
     let gap = p.along(b.at(along), -1.0)
     let size = gap.size()
     size < 0.001 || size <= b.reach(gap.times(1.0 / size)) + more + CONTACT
@@ -184,12 +204,18 @@ priv fn laid_on(cells: Vec<Cell>, plane: Plane, size: f64) -> Vec<Share> {
 
 priv fn faced(cells: Vec<Cell>, f: Frame, low: f64, high: f64, takes: |Cell, Face| -> bool) -> Vec<Cell> {
     let out: Vec<Cell> = []
-    for c in cells { for side in c.faces { if takes(c, side) { out.append_move(prism([f.seen(c.corner(side, i)).flat() for i in 0..side.sides()], low, high, f)) } } }
+    for c in cells {
+        for side in c.faces {
+            if !takes(c, side) { continue }
+            let ring = [f.seen(c.corner(side, i)).flat() for i in 0..side.sides()]
+            if area(ring).abs() >= 1.0 { out.append_move(prism(ring, low, high, f)) }
+        }
+    }
     move out
 }
 
 priv fn still_covered(whole: Vec<Cell>, left: Vec<Cell>, plane: Plane) -> Vec<Cell> {
-    let across = plane.normal.cross(if plane.normal.z.abs() > 0.9 { V3 { x: 1.0, y: 0.0, z: 0.0 } } else { V3 { x: 0.0, y: 0.0, z: 1.0 } }).unit()
+    let across = plane.normal.cross(if plane.normal.z.abs() > 0.9 { V3 { x: 1.0, y: 0.0, z: 0.0 } } else { UP }).unit()
     let f = Frame { at: plane.normal.times(plane.shift), x: across, y: plane.normal.cross(across), z: plane.normal }
     let sheet = faced(whole, f, -1.0, 0.0, { c, side => c.lies_on(side, plane) })
     let bare = without(sheet.clone(), faced(left, f, -2.0, 1.0, { _, side => side.plane.normal.dot(plane.normal) > 0.0001 }))
@@ -295,6 +321,7 @@ priv fn Bones.sweep(mut w: Bones) {
             if !overlap(rooms[i], rooms[j]) { continue }
             let (a, b) = if rooms[i].sort == .Bone { (rooms[i], rooms[j]) } else { (rooms[j], rooms[i]) }
             if a.sort != .Bone { continue }
+            if a.wall || b.wall { if b.sort == .Deck { w.decks[b.at].near.push(a.at) }; continue }
             match b.sort {
                 .Bone => w.join(a.at, b.at),
                 .Deck => w.decks[b.at].near.push(a.at),
@@ -335,7 +362,56 @@ priv fn Bones.finest(w: Bones, some: Vec<u64>, normal: V3) -> f64 {
     least * 0.5
 }
 
-priv fn Bones.between_two(w: Bones, some: Vec<u64>, p: V3, normal: V3) -> Vec<(u64, f64, f64)> {
+fn Bones.shared_by(w: Bones, floor: Floor, p: V3, some: Vec<u64>) -> Vec<(u64, f64, f64)> {
+    let best: f64 = 1.0e12
+    let found: Option<(u64, f64)> = .None
+    for i in some {
+        let at = w.bones[i].nearest(p)
+        let gap = w.aside(i, at, p, UP)
+        let size = gap.size()
+        if size < best && (size < 0.001 || size <= w.bones[i].reach(gap.unit()) + CONTACT) { best = size; found = .Some((i, at)) }
+    }
+    if found is .Some((i, at)) { [(i, at, 1.0)] } else { w.between_two(w.met_by_rib(floor.bears, p, floor.way, floor.cells), p, floor.normal) }
+}
+
+fn runs_through(cells: Vec<Cell>, eye: V3, way: V3) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for c in cells {
+        let .Some((from, to)) = c.struck(eye, way) else { continue }
+        let (low, high) = (1.0e12f64, -1.0e12f64)
+        for q in c.corners { let off = q.along(eye, -1.0).dot(way); low = std.f64.min(low, off); high = std.f64.max(high, off) }
+        if std.f64.max(from, low) < std.f64.min(to, high) { out.push((std.f64.max(from, low), std.f64.min(to, high))) }
+    }
+    out.sort_by({ (a: (f64, f64), b: (f64, f64)) -> Ordering => a.0.cmp(b.0) })
+    move out
+}
+
+priv fn Bones.met_by_rib(w: Bones, some: Vec<u64>, p: V3, way: Option<V3>, cells: Vec<Cell>) -> Vec<u64> {
+    let .Some(along) = way else { return some.clone() }
+    let (low, high) = around_cells(cells)
+    let normal = if along.z.abs() > 0.9 { UP.cross(along).unit() } else { along.cross(UP.cross(along)).unit() }
+    let eye = p.along(normal, low.along(high, 1.0).times(0.5).along(p, -1.0).dot(normal))
+    let runs = runs_through(cells, eye, along)
+    let (from, to) = (0.0f64, 0.0f64)
+    for run in runs { if run.0 <= std.f64.max(to, 0.0) + RIB_CUT { to = std.f64.max(to, run.1) } }
+    for k in 0..runs.len() { if runs[runs.len() - 1 - k].1 >= from - RIB_CUT { from = std.f64.min(from, runs[runs.len() - 1 - k].0) } }
+    let across = normal.cross(along).unit()
+    let at = p.dot(across)
+    let met: Vec<u64> = []
+    let held: Vec<u64> = []
+    for i in some {
+        let b = w.bones[i]
+        let (start, end) = (b.at(0.0), b.at(b.long))
+        let (a, z) = (start.dot(across), end.dot(across))
+        if at < std.f64.min(a, z) - RIB_ASIDE || at > std.f64.max(a, z) + RIB_ASIDE { continue }
+        met.push(i)
+        let far = b.at(if (z - a).abs() < 1.0 { b.nearest(p) } else { std.num.clamp((at - a) / (z - a), 0.0, 1.0) * b.long }).along(p, -1.0).dot(along)
+        if far >= from - RIB_ASIDE && far <= to + RIB_ASIDE { held.push(i) }
+    }
+    if !held.is_empty() { move held } else if !met.is_empty() { move met } else { some.clone() }
+}
+
+fn Bones.between_two(w: Bones, some: Vec<u64>, p: V3, normal: V3) -> Vec<(u64, f64, f64)> {
     let (first, along) = w.nearest_of(some, p)
     let near = w.aside(first, along, p, normal)
     for i in some {
@@ -408,55 +484,99 @@ priv fn Bones.beyond(w: Bones, some: Vec<u64>, p: V3, normal: V3, move shares: V
     move shares
 }
 
-priv fn Bones.rest(mut w: Bones, from: u64, bone: u64, case: u64, down: f64) {
+fn Bones.rest(mut w: Bones, from: u64, to: u64, case: u64, down: f64) {
     let i = w.rests.len()
     while i > 0 && w.rests[i - 1].from == from {
         i -= 1
-        if w.rests[i].bone == bone && w.rests[i].case == case { w.rests[i].down += down; return }
+        if w.rests[i].to == to && w.rests[i].case == case { w.rests[i].down += down; return }
     }
-    w.rests.push(Rest { from, bone, case, down })
+    w.rests.push(Rest { from, to, case, down })
 }
 
-priv fn Bones.lay(mut w: Bones) {
+priv fn Bones.runs_over(w: Bones, bone: u64, deck: Deck) -> bool {
+    let b = w.bones[bone]
+    if b.axes.x.z.abs() >= 0.7071 { return false }
+    let near = [o.id for o in w.bones if o.id == b.id || o.stops.any({ s => b.stops.any({ t => t.joint == s.joint }) })]
+    let feet = [f.at for f in w.feet if near.contains(f.id)]
+    feet.is_empty() || feet.any({ at => !hit_under(deck.cells, at) })
+}
+
+priv fn Bones.lay(mut w: Bones, members: u64) {
     let decks = std.mem.take(mut w.decks)
     for deck in decks {
+        let own = [i for i in deck.near if i < members]
         for (at, load) in deck.pushes {
-            if deck.near.is_empty() { w.notes.push((deck.id, "what pushes it goes nowhere: no member touches ${deck.where()}")); continue }
-            let (i, along) = w.nearest_of(deck.near, at)
+            if own.is_empty() { w.notes.push((deck.id, "what pushes it goes nowhere: no member touches ${deck.where()}")); continue }
+            let (i, along) = w.nearest_of(own, at)
             w.bones[i].presses.push(Press { case: load.case, at: along, force: load.force })
-            w.rest(deck.id, i, load.case, -load.force.z)
+            w.rest(deck.id, w.bones[i].id, load.case, -load.force.z)
         }
         if deck.loads.is_empty() { continue }
         let ways: Vec<V3> = [deck.plane.normal, deck.plane.normal.times(-1.0)]
-        let under = [i for i in deck.near if deck.rests_on(w.bones[i], ways)]
+        let level = deck.plane.normal.z.abs() >= 0.7071
+        let under: Vec<u64> = if level && w.bones.len() > members { [i for i in deck.near if deck.rests_on(w.bones[i], [UP]) || i < members && w.runs_over(i, deck) && deck.rests_on(w.bones[i], ways)] } else { [] }
+        if under.is_empty() { under = [i for i in own if deck.rests_on(w.bones[i], ways)] }
+        let touched = under.clone()
+        if deck.way is .Some(way) {
+            let across = [i for i in under if w.bones[i].axes.x.dot(way).abs() < 0.7071]
+            if !across.is_empty() { under = move across }
+        }
         let below: Vec<u64> = []
-        if under.is_empty() && deck.plane.normal.z.abs() < 0.7071 {
+        if under.is_empty() && !level {
             let along = deck.plane.normal.cross(UP).unit()
             let around: Vec<V3> = [UP, UP.times(-1.0), along, along.times(-1.0)]
-            under = [i for i in deck.near if deck.rests_on(w.bones[i], around)]
+            under = [i for i in own if deck.rests_on(w.bones[i], around)]
             below = [i for i in under if deck.rests_on(w.bones[i], [UP])]
         }
-        if under.is_empty() { w.notes.push((deck.id, "its load goes nowhere: no member touches ${deck.where()}")); continue }
+        if under.is_empty() { w.notes.push((deck.id, "its load goes nowhere: no member${if w.bones.len() > members { " or wall that bears" } else { "" }} touches ${deck.where()}")); continue }
         let flat = if below.is_empty() { deck.plane.normal } else { UP }
         let bears = if below.is_empty() { under.clone() } else { below.clone() }
         let size = std.f64.max(std.f64.min(w.finest(under, deck.plane.normal), w.finest(bears, flat)), (deck.area * 4.0 / MOST_PATCHES).sqrt())
         for l in deck.lots { for (at, much) in l.chunks(size) {
-            for (bone, along, share) in w.between_two(bears, at, flat) {
+            for (bone, along, share) in w.between_two(w.met_by_rib(bears, at, deck.way, deck.cells), at, flat) {
                 w.bones[bone].presses.push(Press { case: 0, at: along, force: UP.times(-much * share), lifts: share < 0.0 })
-                w.rest(deck.id, bone, 0, much * share)
+                w.rest(deck.id, w.bones[bone].id, 0, much * share)
             }
         } }
         for p in laid_on(deck.sheet, deck.plane, size) {
-            let beside = w.between_two(under, p.at, deck.plane.normal)
-            let beneath = if below.is_empty() { beside.clone() } else { w.between_two(below, p.at, UP) }
+            let beside = w.between_two(w.met_by_rib(under, p.at, deck.way, deck.cells), p.at, deck.plane.normal)
+            let beneath = if below.is_empty() { beside.clone() } else { w.between_two(w.met_by_rib(below, p.at, deck.way, deck.cells), p.at, UP) }
             for load in deck.loads {
                 for (bone, at, share) in (if load.force.z < -0.7071 * load.force.size() { beneath } else { beside }) {
                     w.bones[bone].presses.push(Press { case: load.case, at, force: load.force.times(p.area * share), lifts: share < 0.0 })
-                    w.rest(deck.id, bone, load.case, -load.force.z * p.area * share)
+                    w.rest(deck.id, w.bones[bone].id, load.case, -load.force.z * p.area * share)
                 }
             }
         }
+        if deck.strong > 0.0 && level && deck.way is .Some(way) {
+            let (dead, live) = (0.0f64, 0.0f64)
+            for l in deck.lots { for (_, much) in l.chunks(size) { dead += much / deck.area } }
+            let other = ""
+            for load in deck.loads { if load.case == 0 { dead -= load.force.z } else if w.cases[load.case] == LIVE { live -= load.force.z } else { other = w.cases[load.case].clone() } }
+            w.ribbed.push(Ribs { id: deck.id, cells: deck.cells.clone(), way, strong: deck.strong, material: deck.material, dead, live, lines: [(w.bones[i].at(0.0), w.bones[i].at(w.bones[i].long)) for i in under], sides: [(w.bones[i].at(0.0), w.bones[i].at(w.bones[i].long)) for i in touched if w.bones[i].axes.x.dot(way).abs() >= 0.7071], flat: deck.plane.normal.z.abs() > 0.99999, other })
+        }
+        if level && w.bones.len() > members { w.floors.push(Floor { id: deck.id, cells: deck.cells.clone(), normal: deck.plane.normal, bears: move under, under: touched, way: deck.way }) }
     }
+}
+
+fn Bones.all_that_bears(w: Bones) -> Bones {
+    let all = Bones { bones: [b.clone() for b in w.bones] }
+    for t in w.walls { all.bones.push(t.bone()) }
+    move all
+}
+
+priv fn Bones.stack(mut w: Bones, members: u64) {
+    for i in members..w.bones.len() {
+        for p in std.mem.take(mut w.bones[i].presses) { w.walls[i - members].bare = false; w.walls[i - members].takes.push(Taken { case: p.case, at: p.at, high: w.walls[i - members].high - 1.0, down: -p.force.z }) }
+    }
+    w.bones.truncate(members)
+    for i in 0..w.feet.len() {
+        let f = w.feet[i]
+        let under = w.beneath(f.id, [f.at])
+        if under is .Wall(_) || under is .Floor(_) { w.feet[i].under = under; w.grounds[f.base].raised = true }
+    }
+    w.landings = w.descend()
+    w.solved = true
 }
 
 priv fn Bones.settle(mut w: Bones) {
@@ -569,7 +689,7 @@ priv fn Bones.stood_on(mut w: Bones, d: Doc, id: u64, body: Body, cells: Vec<Cel
     w.grounds.len() - 1
 }
 
-priv fn Bones.take(mut w: Bones, d: Doc, id: u64, body: Body, tools: Vec<Cell>, heft: Heft, mut nth: u64) {
+priv fn Bones.take(mut w: Bones, d: Doc, id: u64, body: Body, tools: Vec<Cell>, heft: Heft, mut nth: u64, mut raised: Vec<Raised>) {
     let left: Vec<Cell> = if touches(body.cells, tools) { without(body.cells.clone(), tools) } else { body.cells.clone() }
     let holed = volume(left) < volume(body.cells) * 0.999999
     if left.is_empty() && body.work.any({ work => !(work is .Load { .. }) }) { w.notes.push((id, "other pieces open away all of a part of it that carries")) }
@@ -578,14 +698,18 @@ priv fn Bones.take(mut w: Bones, d: Doc, id: u64, body: Body, tools: Vec<Cell>, 
     let base = w.stood_on(d, id, body, if left.is_empty() { body.cells } else { left }, heft)
     let loads: Vec<Even> = []
     let pushes: Vec<(V3, Even)> = []
+    let bears: Option<(V3, bool)> = .None
+    let way: Option<V3> = .None
+    let strong: f64 = 0.0
     for work in body.work {
         match work {
-            .Member { a, b, pinned } => {
+            .Member { a, b, pinned, concrete } => {
                 nth += 1
                 let mark = if nth == 1 { "" } else { " (its member $nth)" }
                 if b.along(a, -1.0).size() < 1.0 { w.notes.push((id, "a member needs two different points$mark")); continue }
                 let .Some(bone) = boned(body.cells, a, b) else { w.notes.push((id, "there is nothing solid halfway between the ends of its member$mark")); continue }
-                if body.material == NO_MATERIAL || d.code.materials[body.material].stiff <= 0.0 || d.code.materials[body.material].strong <= 0.0 {
+                if body.material == NO_MATERIAL && concrete > 0.0 { w.notes.push((id, "a member needs a material$mark")); continue }
+                if concrete == 0.0 && (body.material == NO_MATERIAL || d.code.materials[body.material].stiff <= 0.0 || d.code.materials[body.material].strong <= 0.0) {
                     w.notes.push((id, "a member needs a material that says how stiff and how strong it is$mark"))
                     continue
                 }
@@ -594,6 +718,14 @@ priv fn Bones.take(mut w: Bones, d: Doc, id: u64, body: Body, tools: Vec<Cell>, 
                 bone.nth = nth
                 bone.pinned = pinned
                 bone.material = body.material
+                if concrete > 0.0 {
+                    bone.concrete = concrete
+                    let (web, cracks) = bone.profile(body.cells)
+                    bone.web = web
+                    bone.cracks = cracks
+                    bone.material = w.kinds.len()
+                    w.kinds.push(Material { stiff: 4700.0 * concrete.sqrt(), strong: concrete, ..d.code.materials[body.material].clone() })
+                }
                 for at in [0.0f64, bone.long] { bone.stops.push(Stop { at, joint: w.link() }) }
                 if holed || !heft.whole || !bone.even(body.cells) {
                     for l in heft.lots { for (at, much) in bone.strips(l) { bone.presses.push(Press { case: 0, at, force: V3 { x: 0.0, y: 0.0, z: -much } }) } }
@@ -608,8 +740,12 @@ priv fn Bones.take(mut w: Bones, d: Doc, id: u64, body: Body, tools: Vec<Cell>, 
             },
             .Load { force, name } => loads.push(Even { case: w.case(name), force: force.times(GRAVITY * 0.000001) }),
             .Push { at, force, name } => pushes.push((at, Even { case: w.case(name), force: force.times(GRAVITY) })),
+            .Bearing { way: along, fill } => bears = .Some((along, fill)),
+            .Spans { way: along, strong: of } => { way = .Some(along); strong = of },
         }
     }
+    if bears is .Some(_) && (!pushes.is_empty() || loads.any({ l => l.force.z.abs() < l.force.size() * 0.999 })) { w.notes.push((id, "it is a wall that bears, and loads does not work out what pushes it, only the weight on it: judge that by hand")) }
+    if bears is .Some((along, fill)) { raised.push(Raised { id, way: along, fill, cells: body.cells.clone(), left: move left, material: body.material, lots: heft.lots.clone(), loads: move loads }); return }
     if loads.is_empty() && pushes.is_empty() { return }
     let plane = broadest(body.cells).0
     let sheet: Vec<Cell> = body.cells.clone()
@@ -636,27 +772,38 @@ priv fn Bones.take(mut w: Bones, d: Doc, id: u64, body: Body, tools: Vec<Cell>, 
         if heft.unknown() { w.notes.push((id, "its material does not say what it weighs")) }
     }
     w.rooms.push(Near { low: low.along(CORNER, -CONTACT), high: high.along(CORNER, CONTACT), sort: .Deck, at: w.decks.len() })
-    w.decks.push(Deck { id, name: body.name.clone(), cells: if left.is_empty() { body.cells.clone() } else { left }, plane, sheet: move sheet, area, loads: move loads, lots: move lots, pushes: move pushes })
+    w.decks.push(Deck { id, name: body.name.clone(), cells: if left.is_empty() { body.cells.clone() } else { left }, plane, sheet: move sheet, area, loads: move loads, lots: move lots, pushes: move pushes, way, strong, material: body.material })
 }
 
-priv const UP: V3 = V3 { x: 0.0, y: 0.0, z: 1.0 }
+const UP: V3 = V3 { x: 0.0, y: 0.0, z: 1.0 }
 
 priv const CORNER: V3 = V3 { x: 1.0, y: 1.0, z: 1.0 }
 
 fn Doc.bones(d: Doc) -> Bones {
-    let w = Bones {}
+    let w = Bones { kinds: d.code.materials.clone() }
+    let walls: Vec<WallRun> = []
     for id in 1..=d.last() {
         let .Some(made) = d.made_of(id) else { continue }
         let bodies = made.uncut()
         if !bodies.any({ body => !body.work.is_empty() && !body.cells.is_empty() }) { continue }
         let nth: u64 = 0
+        let raised: Vec<Raised> = []
         let tools = if made.shell.is_empty() && !made.hides { [] } else { d.openings(id) }
         let hefts = d.hefts(id, made, tools)
-        for i in 0..bodies.len() { if !bodies[i].work.is_empty() && !bodies[i].cells.is_empty() { for m in hefts[i].unsaid { keep_material(mut w.unsaid, m) }; w.take(d, id, bodies[i], tools, hefts[i], mut nth) } }
+        for i in 0..bodies.len() { if !bodies[i].work.is_empty() && !bodies[i].cells.is_empty() { for m in hefts[i].unsaid { keep_material(mut w.unsaid, m) }; w.take(d, id, bodies[i], tools, hefts[i], mut nth, mut raised) } }
+        walls.append_move(stretches(move raised))
     }
-    if w.bones.is_empty() { return w }
+    w.raise(move walls)
+    if w.bones.is_empty() && w.walls.is_empty() { return w }
+    let members = w.bones.len()
+    for t in w.walls {
+        let (low, high) = around_cells(t.cells)
+        w.rooms.push(Near { low: low.along(CORNER, -CONTACT), high: high.along(CORNER, CONTACT), sort: .Bone, at: w.bones.len(), wall: true })
+        w.bones.push(t.bone())
+    }
     w.sweep()
-    w.lay()
+    w.lay(members)
+    if !w.walls.is_empty() { w.stack(members) }
     w.settle()
     move w
 }

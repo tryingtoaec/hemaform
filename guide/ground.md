@@ -1,5 +1,7 @@
 # The ground: surveys, earthworks and the land on a sheet
 
+When nobody measured it, `ground = -150`, a line outside the pieces, says how high it is: here, 150 under the floor. Without it the ground is at 0. A piece can read it as `ground`.
+
 ```
 survey site = "plot.xyz" from (512300m, 8664100m, 3250m) every 500
 material soil = #8a7a5c
@@ -12,7 +14,7 @@ A survey is a file beside the building with one point on each line, `x y z` in m
 - `onto(site, point)` is that point on the ground, so `onto(site, at).z` is its height. `onto(site, [a, b])` is the line from `a` to `b` lying on the ground, with a point wherever it bends: a profile, or the way of a path.
 - `under(site)` is everything under the surface. `solid * under(site)` is the part of a solid that is in the ground and `solid - under(site)` the part that stands out of it. `under(site, outline)` keeps the ground inside an outline.
 - The ground stays where it was measured: `move`, `turn` and `level` do not change it, and `onto` and `under` always speak of it before anything was dug. That is why the order of the pieces does not matter.
-- A piece digs with `open SOLID from land`, and counts what it dug with `use SOLID * under(site) of excavation`. The ground itself is not counted.
+- A piece digs with `open SOLID from land`, and counts what it dug with `use SOLID * under(site) of excavation`. The ground itself is not counted. For two solids that overlap it is `use (a + (b - a)) * under(site) of excavation`: `a + b` counts what they share twice.
 
 ```
 piece pile(at: point, wide = 250, top = 500, deep = 1200, finish = concrete) {
