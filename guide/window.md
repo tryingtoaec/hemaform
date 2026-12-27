@@ -20,7 +20,7 @@ Draw what exists, in Show, writes what is drawn with `existing: true`, with the 
 
 Around the drawing:
 
-- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting and measuring (H); then what is drawn: room (M), wall (W), door (D), window (I), slab (S), roof (R), stair (T), railing (G), column (L), beam (B), footing (U), dimension (E) and text (A). It changes with the place:
+- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting and measuring (H), and then trimming (J) and splitting (Z); after them what is drawn: room (M), wall (W), door (D), window (I), slab (S), roof (R), stair (T), railing (G), column (L), beam (B), footing (U), dimension (E) and text (A). It changes with the place:
 
 | Place | Tools |
 |---|---|
@@ -43,7 +43,7 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
 - **Under it** is what a click does now, and the length of what is picked or being drawn.
 - **The panel** at the right has the sizes, the materials and the sheets. The next part tells it.
 
-Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C), Fit (F) and Walk through it (Shift+V). Quantities count what exists too.
+Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C), Fit (F) and Walk through it (Shift+V). Quantities count what exists too. In a small window the wheel rolls the menu.
 
 The floors of the tree are the levels that the file names. Where it names none, the heights less than 2 m apart make one floor, called by the height that has more pieces, and the height being drawn on is always there.
 
@@ -53,7 +53,7 @@ The name of the file opens a menu with the last projects. Ctrl+O shows them all,
 
 The same menu, the one of the name of the file, has Export and Import.
 
-- **Export** writes the PDF or the DXF of the sheets, the IFC, the GLB, the HTML for the phone or the CSV, beside the project and with its name. `hemaform export` writes them, so they are the same files: a project without sheets gets the set made for it, and exporting again writes over the last one. An IFC or a DXF that another program made, or a drawing that lies under the project, is never written over: the file is then `house-2.ifc`. A card says where the file is, and what could not be counted or read. You can keep drawing while it is made.
+- **Export** writes the PDF or the DXF of the sheets, the IFC, the GLB, the HTML for the phone or the CSV, beside the project and with its name. `hemaform export` writes them, so they are the same files: a project without sheets gets the set made for it, and exporting again writes over the last one the window made, if nobody changed it since. Any other file with that name, like one made by another program or a CSV you worked on, is never written over: the new one is then `house-2.csv`. A card says where the file is, and what could not be counted or read. You can keep drawing while it is made.
 - **PNG, this view** saves the view in hand, with its camera and nothing around it, at twice the size it has in the window. It never writes over another: the next is `house-2.png`.
 - **Import IFC, DXF or DWG** shows the files of those kinds in the folders. An IFC becomes a project of its own beside it, `house-2.hema` for `house.ifc`, so that exporting it leaves the first alone, and the card says how many pieces came in and what did not. A drawing goes under the project that is open, as an `underlay`, and the card says what is not shown. It is copied beside the project when it is not there. A drawing made more than a kilometre from its zero comes with its lower left corner at (0, 0), and any other keeps its place, so that several of one site match.
 
@@ -66,6 +66,7 @@ Copy this floor up repeats a floor on top of itself. On a land, Floor from the g
 What a tool can do besides one piece at a time is over the drawing, after its types, and stays as it was left until it is clicked again.
 
 - **Rectangle** is for walls, beams, footings and railings, which come four at a time, and for whatever is drawn by its corners, like a slab, a roof or a room. Click a corner and then the opposite one, or type the size and press Enter: `10000x8000`, `60x40` and `10,5x8` are across and then up the plan, to the side where the pointer is. A number under 200, or with a point, is in metres. One alone, like `10000`, is only how wide it is, and `x8000` only how deep. The four walls are one step for undo. A pool (P) starts with it on: two corners draw it, and with it off any other shape, corner by corner.
+- **By its middle** is where a wall runs from the points that are clicked. Click it to draw by the **outer face** or the **inner face** instead: a lot or a room as it was measured, whatever the wall is thick. The program tells outside from inside by the way the walls go round. One wall alone does not say it, so by its outer face it goes to the left of the way it is drawn, and by its inner face to the right, and moves when a corner shows that it was the other way. Click a corner of a wall that was already there to go on along that face of it, or to end there: that wall is trimmed at the corner with the footing or the beam on the same ends, and stays on its side. A rectangle drawn like that is as large as it is typed, from face to face, and undo takes back the last wall without leaving the line.
 - **Fill the wall** is for doors, windows and whatever stands on the foot of a wall. A click puts as many as fit, each as far from the next as from the ends, with half its width or more between them. It keeps clear of the corners, the walls that meet that one, its doors and windows, and its columns, and fills each stretch between them. With the pointer on the wall, type how many you want in each stretch, like `3`, and click or press Enter; they can then be closer. They are one step for undo.
 
 ### Sizes and materials
@@ -95,6 +96,22 @@ The small square with an arrow, at the top of the tree, at the top of the sizes 
 
 The next time the program starts, everything is in one window again. In a browser there is one page, so all of it stays there.
 
+### Larger or smaller
+
+Ctrl and + makes the interface larger, Ctrl and - smaller, and Ctrl and 0 leaves it at 100 %. They are in Show too, and work while something is being written. It goes from 80 % to 175 % in steps, and text, icons, panels and drawings change together, also in the windows taken out. It adds to the scale that the screen already has.
+
+- The interface needs 720 x 480 to have room for its panels, so in a small window it does not grow past what fits. If the window is made smaller later, the interface shrinks until there is room again.
+- The size is kept for the next time, in `~/.local/share/hemaform/taste` on this computer and in the browser itself for a page. What cannot be read there is left out.
+- A picture made with `--picture` is always at 100 %.
+
+### Dark or light
+
+Dark, in Show, or `*`, makes the panels, the plan, the elevations and the section dark with light lines, and again light. It is kept as the size is, and the windows taken out change too.
+
+- The 3D stays as it is, because its light is that of the day, and so do the sheets, which are the white paper that is printed.
+- Land keeps its paper, and so does a plan while it shows hours of sun: their colours are read against a legend.
+- A picture is light whatever this computer keeps. `hemaform view FILE --picture OUT.png --keys '*1'` is the plan in dark.
+
 ### In Spanish or in English
 
 A project that says its `language` ([sheets](sheets.md)) is shown in it. Any other is shown as the computer speaks: in Spanish when `LC_ALL`, `LC_MESSAGES` or `LANG` starts with `es`, or when the browser is in Spanish, and in English if not. `LANG=en hemaform view FILE` opens it in English that once, and a picture made with `--picture` follows the same rule.
@@ -115,6 +132,7 @@ What each window shows is chosen in it, whatever the others show. The two button
 - Front (5) is the elevation, and again the right, the back and the left.
 - Section (6) asks for a line on the plan and shows the building cut there, looking to the left of the line, as a `section` on paper does: what is cut is heavy and has the colour of its material. Drag the line to move the cut, its ends to turn it, and click its middle to look the other way. Two windows with a section have a line each.
 - Sheets (7) puts a sheet alone, and Esc goes back. From the tree, or from the button of a window, the sheet stays beside the model. One window at a time shows sheets. A click on a drawing of the sheet opens that section or that floor.
+- With a sheet in hand, "Project data" in the bar writes once, for every sheet, the project, the client, the place, who drew and checked it and the date, and keeps the revisions: its mark, its date, what changes and in which sheets. Save writes the [lines](sheets.md#the-data-of-the-project-and-its-revisions) in the file, as one step for undo. A box left empty adds nothing, and what follows a line, like a note after `//`, stays. "Revisions here" puts their table on that sheet, in a clear place when there is one.
 
 Pieces are picked and moved in these views too, with their height. The program tries the sizes, points and outlines of a piece to find which ones lift it, and changes those: `base` and `top` in one, `sill` in another. When none does, it writes `level`. Each size that moves an end up or down has a dot on that end, and a dot dragged close to a corner of another piece takes its exact place. The end of a wall takes along what meets it there; the corner of a slab or a roof moves alone.
 
@@ -130,6 +148,17 @@ Shift+V, or Walk through it over the drawing, stands you in the 3D with your eye
 
 In a picture, `--keys '@X,Y V'` stands at the point of the plan that is clicked, `w` is one step ahead and `d` one to the right: `hemaform view examples/house/house.hema --picture OUT.png --keys '@520,560 Vwww' --clean`. X and Y are pixels of that picture without `--clean`.
 
+### Names, dimensions and marks
+
+On a plan and in the 3D, what a drawing says is dragged off what it covers, and what it names stays where it is.
+
+- **The name of a room** is dragged by its letters. Near the middle of the room it goes back to it. The room is moved with the walls round it: Shift and a drag draws a box over them all.
+- **A label or a tag** is dragged by its text, and the point of its arrow stays. Dragged by its line, all of it moves.
+- **A dimension** is dragged by its line, nearer to what it measures or farther from it. Its ends change what it measures.
+- **Dimensions and notes**, in Show, hides the dimensions, labels, tags, axes and whatever else is drawn and not built, like the outline of a lot, in every window until it is chosen again. They leave the tree meanwhile, and the names of the rooms stay. It writes nothing in the file, the sheets keep them all, and drawing a new one brings them back.
+
+Move, over the drawing, takes all of any of them somewhere else. What is dragged is written in the sizes `right` and `up` of the piece, or in `off` for a dimension. A piece of your own that writes a text and has sizes with those names is dragged the same way.
+
 ### Several pieces at once
 
 Shift and a click adds a piece to what is picked, or takes it out. Shift and a drag draws a box over the drawing: to the right it takes what is whole inside, to the left everything that it touches. All like this, over the drawing, takes every piece of that kind on the same floor, and Ctrl+A the whole floor. In a specialty the box and Ctrl+A take only its own pieces. In the 3D the box works too, and Shift with the right button moves the view.
@@ -141,6 +170,15 @@ Shift and a click adds a piece to what is picked, or takes it out. Shift and a d
 - When they are all of one kind, the sizes at the right are for all of them: one that says "varies" is not the same in each, and writing there makes it the same.
 
 Each of these is one step for undo. A piece that cannot be drawn exactly the way it was turned or mirrored is named under the drawing, to look at it. What an included file has is changed in that file. Tables on a sheet stay where they are.
+
+### Cutting, lengthening and splitting
+
+These two are icons of the strip, under Measure, and work on walls, beams and whatever else goes from one point to another, in the plan and in 3D. Before each click the drawing shows how it comes out. They go on until Esc, and each click is one step for undo.
+
+- **Trim or extend** (J): click the piece to reach, and then each wall or beam that has to get there, on the part that stays. The other end gets longer or shorter up to it, always along its own line. A wall or a beam is reached at its axis, so the corner closes as a drawn one does; the line of its axis counts beyond its ends too. A slab or a roof is reached at its edge, and a column at its centre.
+- **Split** (Z): click where to cut. It holds on to the middle and to where other walls meet it. A number and Enter cut that far from the nearest end. The first part keeps the name, and what stands on the wall goes on standing on the part that is under it.
+
+Doors, windows and the rest stay where they were, except what is on the very end that moves. When one would be cut in two or left without its wall nothing changes, and the line below names it. What the wall was joined to, like a slab or another wall, stays too, and so do rooms and notes: only a dimension from one end of the wall to the other goes with it. What the piece counts from its start, like the `columns` of `confined_wall` or the `sink` of `worktop`, is counted again from the new one, so it stays too. A list with none left, `columns: []`, is as if it were not written: the wall places its own. A piece that would not come out as the same one cut there, like a stair, a ramp or a worktop with its sink in two, is left as it is, and the line below says so.
 
 ### Sheets
 
@@ -205,6 +243,8 @@ hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --cl
 
 `!` and a number in the bar say that something is to be mended. That, the key `!`, or Problems in Show, opens the list in the place of the tree. It says what `hemaform check` and `hemaform clashes` say, and is made again when you stop editing. Loads and sheets take longer, so they wait for you to press "Look at the loads too", which turns Loads on, and "Look at the sheets too", which draws them all once. Until then the count at the top says that they are apart: "Nothing to mend, loads and sheets apart".
 
+A warning that goes away by changing one size of its piece says it when you open it: "Height 88 cm → 1 m", with **Mend it like this** below, and a second way when there is one. They are the sizes that `hemaform check` says "would do", without those that would give the piece another warning, like a window that goes past the edge of its wall. A length carries what meets that end, as in the sizes. What it does to the pieces around is looked at right after. With two warnings or more, **See what can be mended at once** lists each piece with what would change, the nearest size for each, and only then offers to mend them all. Lengths are not in that list: they are mended one by one. Either way is one step of Undo. What is locked, or in an included file, is counted and left as it is, and a warning with no size to answer it offers nothing.
+
 - **In the same place** are the pieces that clash, each pair with how deep one goes into the other. Click it: the building turns to a veil, one piece is orange and the other blue, and a red box is the room that both take. Click one of the two under it to take it and mend it. The list is the same from every specialty, and both pieces show even where one of them is in grey or hidden. From Land, what is not of the land opens in Coordination.
 - **Warnings** say what is wrong with a piece: click to go to it and read the whole text. So are the pipes that run inside the structure, what was left in the air over the opening of another piece and what counts twice. Falls, rooms without a way in and walls that stop short are there too, and need rooms to be looked at: see [walk](walk.md). In a building so big that looking takes long, they wait for you to press "Look for falls and ways in again" after a change.
 - A mistake in the text of a file comes first, in red. A line that does nothing where it is written is a warning of the project.
@@ -215,7 +255,9 @@ The arrows go from one line to the next, and Esc lets go of it. For a picture, `
 
 ## Approving what someone else did
 
-While a project is open, Studio follows its file, and what an agent or another program writes there shows at once. It is also kept apart until you say yes: "5 to approve" appears in the bar, and that or `=` opens the list. What you draw yourself in the window is yours and does not wait.
+While a project is open, Studio follows its file, and what an agent or another program writes there shows at once. It is also kept apart until you say yes: "5 to approve" appears in the bar, and that or `=` opens the list. What you draw yourself in the window is yours and does not wait. What you have in hand goes on when the file changes: a piece you drag, a wall half drawn, a size half typed. Only when what you hold is taken out of the file is it let go.
+
+Undo takes back what was done to the project's own file, by you or by an agent, and reads it with what the included files say now. What an included file changed is no step of its own and stays, because that file is still as it was written: reject it to put it back. Sizes come back as plain numbers only when that moment was never written in the file, when it needs something that the included files no longer have, or when an agent has since changed a note or something else that moves no piece; that change of the agent stays. While an included file cannot be read, what you draw is saved all the same, with the last sizes that could be read. The bar says "What you draw is not saved until that is mended" when the project itself cannot be read either, and once it is mended what you drew is still there and is saved.
 
 An agent can still write in the file by itself. When what it changed had a lock, the bar says so, like "5 to approve, 1 locked", also the next time you open the project; the list names those pieces before anything else, and each one has "locked" on its line. The first time that a project is opened on a computer there is nothing to compare it with, so that starts then.
 
@@ -230,7 +272,7 @@ Click a line of the list, or a piece in any view, to go to it and read what it w
 
 - **Approve all** takes the project as it is now: what comes later is compared with this.
 - **Reject this** puts one piece back as it was and leaves the rest. A door brings back the wall it stood on, and a new wall leaves with its doors. A piece of an included file, or one that came out of it, goes back with that whole file, and the button says which. One that changed because its `piece` is written another way goes back only with everything, and so does what something else needs as it is now.
-- **Reject all** puts back everything that came from outside, and keeps what you drew.
+- **Reject all** puts back everything that came from outside, and keeps what you drew. If you raised a wall whose length an included file had changed, the length goes back and the height stays.
 
 What you draw or change while something waits is yours: it counts as approved, also when it is a piece that the agent had changed. The one exception is what cannot be there without what waits, like a door in a new wall, a piece of a new kind, or a wall that came out of an included file: it waits with it, and is in the list. So is the code, when you write in it while other lines of it wait.
 
