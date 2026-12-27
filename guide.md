@@ -79,7 +79,7 @@ bench@porch((1m, -2m), long: 1700)
 - `hemaform add house.hema 'window@bath(on: face(@south, 0, 5m, 0), sill: 1.8m)'` writes a new piece beside the last of its kind, in the right file, and says what came of it, like `set`. Several go in one command, each between quotes, and a name that is taken is refused. `hemaform remove house.hema window@bath` takes it out.
 - `hemaform check house.hema wall@south` says where it is and in which file. A project can be `house.hema` and the files it includes: check and export the whole, and edit each piece in its own.
 - What goes together is changed together, as a piece does not know what is around it. A thicker `slab` that keeps its `top` comes down into the walls under it: lower their `high`, and give the stair the new `floor`. A wider `stair` needs its railing moved. A wall moved takes its doors with it, since they stand on it, but not its neighbours: `set` names the ones it no longer touches.
-- Copy the folder before beginning, beside it and not inside, `cp -r . ../before`, and `hemaform compare ../before/house.hema house.hema` says all that changed, also what was not meant to, and which sheets print another way.
+- Copy the folder before beginning, beside it and not inside, `cp -r . ../before`, and `hemaform compare ../before/house.hema house.hema` says all that changed, also what was not meant to, and which sheets print another way; with a name like `changes.pdf` after them it draws those before and after, also for a building without sheets.
 - Finish when `check` says nothing new, `clashes` has no more than before, and the pictures look right.
 
 ## Topics
@@ -101,7 +101,7 @@ bench@porch((1m, -2m), long: 1700)
 | [pipes](guide/pipes.md) | draw drains, vents and water, and follow what flows: slopes, sizes, pressure and metres |
 | [wiring](guide/wiring.md) | draw lamps, outlets, panels and conduits, and work out loads, breakers, wires and voltage lost, with their sheet |
 | [loads](guide/loads.md) | see whether it stands, and what reaches the ground |
-| [steel](guide/steel.md) | see whether the bars and stirrups of a concrete beam are enough for its load |
+| [steel](guide/steel.md) | see whether the bars and stirrups of a concrete beam, or the bars of a ribbed slab, are enough for its load |
 | [sizes](guide/sizes.md) | begin with a size for a slab, a beam, a column or a footing, from its span and its load |
 | [ground](guide/ground.md) | use a survey, dig, fill, draw contours |
 | [compare](guide/compare.md) | see what changed between two versions |
