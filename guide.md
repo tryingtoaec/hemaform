@@ -20,7 +20,7 @@ This page is enough to begin a building or to change one. Each topic has a page 
 2. Place pieces under them, a few at a time, and run `hemaform check house.hema`: it says what is wrong, which size to change, and what the building takes. `hemaform check house.hema wall` gives the size and place of every wall, to compare with what was asked.
 3. `hemaform clashes house.hema` says which pieces are in the same place, like a pipe through a beam or a wall across a stair. `check` only counts them. `hemaform rooms house.hema` lists the floors and the rooms, with their areas.
 4. `hemaform loads house.hema`, when something carries.
-5. Add sheets with `paper`, `plan`, `section` and `elevation`, and `hemaform export house.hema`. `check` warns of a text over another, a mark cut by the edge of its view and a view that does not fit, and says how much to move it.
+5. `hemaform sheets house.hema` writes a set of sheets at the end of the file: change it, or write your own with `paper`, `plan`, `section` and `elevation`. `hemaform export house.hema` prints them. `check` warns of a text over another, a mark cut by the edge of its view and a view that does not fit, and says how much to move it.
 6. Look at it: `hemaform view house.hema --picture house.png --keys 3` draws it in 3D, `1` in plan, `6` in section and `7` its sheets. Look at the PDF as pictures too, which any program can make (`pdftoppm -r 80 -png house.pdf sheet`): a window that the plan does not reach or a name wider than its room give no warning.
 
 ```
