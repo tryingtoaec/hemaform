@@ -297,7 +297,7 @@ material concrete = #b9b5aa90
 material steel = #4a5058 by weight 7850
 ```
 
-A material is measured by `volume` unless it says `piece`, `area` or `weight` with its kilograms in a cubic metre. A colour has six digits; eight make it see-through. Quantities come from the solids, after openings are taken out; each `add` or `prism` is one piece, even when it is cut. `use 0.02 of mortar` counts what is not drawn, with the last solid added. `use SOLID of excavation` measures a solid without drawing it.
+A material is measured by `volume` unless it says `piece`, `area` or `weight` with its kilograms in a cubic metre. A colour has six digits; eight make it see-through. Quantities come from the solids, after openings are taken out; each `add` or `prism` is one piece, even when it is cut. `use 0.02 of mortar` counts what is not drawn. It goes with the last solid added in the same piece, and an opening that takes a share of that solid takes the same share of the mortar: write it after the solid, since before any it stays whole. Where another piece keeps nothing of that solid, as in `row() * box(...)`, the mortar goes too. `use SOLID of excavation` measures a solid without drawing it.
 
 A material can also say what a cubic metre of it weighs in kilograms, how stiff it is and at what stress it gives, both in N/mm²: `material timber = #c08a4e weighs 550 stiff 9000 strong 18`. `by weight 7850` already says the first.
 
