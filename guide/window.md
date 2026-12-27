@@ -68,7 +68,7 @@ The small square with an arrow, at the top of the tree and at the top of the siz
 - To place a piece of the library, click it and then click where it goes: it cannot be dragged from one window to another.
 - For the rules of a desktop that tiles its windows, like niri, sway or Hyprland, they are called `Hemaform Project` and `Hemaform Sizes`, and on Wayland their app ids are `hemaform-project` and `hemaform-sizes`.
 
-They open again beside the drawing the next time. In a browser there is one page, so the panels stay in it.
+The next time the program starts, the panels are beside the drawing again. In a browser there is one page, so the panels stay in it.
 
 ### Windows and what each shows
 
