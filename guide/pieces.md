@@ -13,6 +13,13 @@ gable_roof([(0, 0), (6m, 0), (6m, 4m), (0, 4m)], base: 2600)
 
 Change their sizes where they are placed. To change one inside, copy it into the project under another name. A file that already has a material or a piece of the same name, has to drop its own: from one that `hemaform new` started, take away its `material` lines and the pieces `room` and `room_at`.
 
+For a few pieces, or in a project that already has its own, `hemaform pieces house.hema hinged_door railing` writes only those at the end of the file, with the pieces and the materials they use, and says how each one is written. It also has those of `hemaform new`, like `wall`, `paper` or `plan`.
+
+- What the file or what it includes already has stays and is used: a door made of `wood` takes your `wood`, measured as you say. When you have another piece of the same name that lacks something, the ready one comes as `ready_plan`.
+- They are a copy, yours to change. Those of an included file are the same for all who include it.
+- A file that does not open because it places a piece it lacks takes it too, and the answer ends with what still stops it.
+- In a project of several files, write them in the one that the others include, like `base.hema`. When a file beside it includes it and would have two of the same name, nothing is changed.
+
 | File | Pieces |
 |---|---|
 | `materials.hema` | the materials all the others use |
