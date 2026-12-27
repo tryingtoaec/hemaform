@@ -5,7 +5,7 @@ hemaform view house.hema --picture day.png 1600 1000 --keys 3 --clean --real
 hemaform view house.hema --picture night.png 1600 1000 --keys 3 --clean --night
 ```
 
-`--real` draws the 3D by following the light: the sun and its soft shadows, the light of the sky, what one wall throws on the next, glass, and metal that mirrors what is around it. `--night` does the same after sunset, with the lamps on. Everything else is as in any picture: `--view` places the camera, `--clean` takes away the bars, and materials look like what their name says. `hemaform help window` tells about the first, `hemaform help materials` about the last.
+`--real` draws the 3D by following the light: the sun and its soft shadows, the light of the sky, what one wall throws on the next, glass, and metal that mirrors what is around it. `--night` does the same after sunset, with the lamps on. Everything else is as in any picture: `--view` places the camera, also parallel or with the walls upright, `--clean` takes away the bars, and materials look like what their name says. `hemaform help window` tells about the first, `hemaform help materials` about the last.
 
 - It works with a graphics card or without one. Without one a picture of 1600 x 1000 takes from one to ten minutes with 4 cores: about one for a house from outside, five to eight for a big hall, and ten for a room. Nothing is printed meanwhile, so give the command fifteen. Ask first for a small one, 480 x 300, to see that the camera is where it should be.
 - Behind glass, along edges and in the darkest corners a fine grain can be left.
