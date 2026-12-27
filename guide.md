@@ -16,7 +16,7 @@ This page is enough to begin a building or to change one. Each topic has a page 
 
 ## A project from the terminal
 
-1. `hemaform new house.hema` writes a file with the usual pieces and nothing built: `wall`, `slab`, `roof`, `stair`, `door`, `window`, `dimension`, `paper`, `plan`, `section` and others. `grep '^piece' house.hema` shows what each one takes. Change them, delete what is not used, and write the materials and pieces that are missing: none exists unless the file has it. `hemaform pieces .` brings more of them, ready to use: `hemaform help pieces`.
+1. `hemaform new house.hema` writes a file with the usual pieces and nothing built: `wall`, `slab`, `roof`, `stair`, `door`, `window`, `dimension`, `paper`, `plan`, `section` and others. `grep '^piece' house.hema` shows what each one takes. Change them, delete what is not used, and write the materials and pieces that are missing: none exists unless the file has it. `hemaform pieces house.hema hinged_door` writes in it a ready one with what it uses, and `hemaform help pieces` lists them all.
 2. Place pieces under them, a few at a time, and run `hemaform check house.hema`: it says what is wrong, which size to change, and what the building takes. `hemaform check house.hema wall` gives the size and place of every wall, to compare with what was asked.
 3. `hemaform clashes house.hema` says which pieces are in the same place, like a pipe through a beam or a wall across a stair. `check` only counts them. `hemaform rooms house.hema` lists the floors and the rooms, with their areas.
 4. `hemaform loads house.hema`, when something carries.
@@ -100,6 +100,7 @@ bench@porch((1m, -2m), long: 1700)
 | [pipes](guide/pipes.md) | draw drains, vents and water, and follow what flows: slopes, sizes, pressure and metres |
 | [wiring](guide/wiring.md) | draw lamps, outlets, panels and conduits, and work out loads, breakers, wires and voltage lost, with their sheet |
 | [loads](guide/loads.md) | see whether it stands, and what reaches the ground |
+| [sizes](guide/sizes.md) | begin with a size for a slab, a beam, a column or a footing, from its span and its load |
 | [ground](guide/ground.md) | use a survey, dig, fill, draw contours |
 | [compare](guide/compare.md) | see what changed between two versions |
 | [export](guide/export.md) | hand it over as a page for the phone, IFC, GLB or CSV, or bring an IFC in |

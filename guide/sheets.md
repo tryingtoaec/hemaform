@@ -27,7 +27,7 @@ It does not know what a detail has to show: add details and sheets after it, and
 
 ## The pieces of a sheet
 
-The file that `hemaform new` writes brings the pieces to make sheets with, and `hemaform sheets` adds to a file the ones that it is missing. `include "drawings.hema"`, of the folder `pieces`, brings them to a file made with `all.hema`; `sizes` and `of` then say the wall you use, like `"brick_wall"`. If the file already has a piece called `plan` that is something else, the new one is called `sheet_plan`. They are pieces like the rest, so change them or write yours:
+The file that `hemaform new` writes brings the pieces to make sheets with, and `hemaform sheets` adds to a file the ones that it is missing. `include "drawings.hema"`, of the folder `pieces`, brings them to a file made with `all.hema`, and `hemaform pieces house.hema paper plan section` writes only those in any other; `sizes` and `of` then say the wall you use, like `"brick_wall"`. If the file already has a piece called `plan` that is something else, the new one is called `sheet_plan`. They are pieces like the rest, so change them or write yours:
 
 ```
 paper(name: "A-01", title: "Plans", project: "House", date: "2026-08-11")
@@ -123,8 +123,10 @@ Loose notes, those of other pieces, are cut where the box of the view ends, so m
 
 - `amounts()`: material, amount. An amount is a text with its unit, like `2.052 m³`.
 - `parts()`: name, material, count, length, width, thickness, wall, round or not, metres, amount, how many are cut to shape. Metres and amount are texts with their unit; the sizes and counts are numbers.
-- `stock()`: `"length"`, `"sheet"` or `"unit"`, material, count, length, width, thickness, wall, round or not, metres, amount, how many are whole.
+- `stock()`: `"length"`, `"sheet"` or `"unit"`, material, count, length, width, thickness, wall, round or not, metres, amount, how many are whole. In what is bought by the metre the length is that of its longest piece; in sheets, length and width are those of the largest one.
 - `flows("drain")`: what each pipe of drain carries, as `hemaform help pipes` says. `flows("circuit")` is the load table of `hemaform help wiring`.
+
+`amount(all("beam"), concrete)` is a number to add instead of a text: `hemaform help materials`.
 
 ```
 piece quantities(on_sheet = "S-01", at: point = (400, 380)) { table [["Material", "Amount"]] + amounts() as "Quantities" on on_sheet at at }
