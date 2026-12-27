@@ -1,23 +1,76 @@
 # The window: looking, drawing and approving
 
-The bar has four places, and Tab goes to the next one. Each shows only what it needs.
+The bar has six places, and Tab goes to the next one. The project is the same in all of them: what changes is the tools at the left and what is seen clearly.
 
 - **Land** is the ground as a survey sheet: contours, slopes, profiles, areas and volumes. A file with land and nothing built on it opens there.
-- **Existing** is for drawing what already stands, with the cloud under the pointer. What is drawn there is written with `existing: true`.
-- **Project** is for what will be built. What exists is grey in it, and the cloud is put away.
-- **Sheets** are the drawings to print.
+- **Architecture**, **Structure**, **Water** and **Electricity** are the specialties. Each has the tools that draw its pieces, and shows its own pieces whole. The rest stays behind to draw against: solid and grey in Architecture, and like a veil in the others, where a click goes through it to what is behind. A tool that asks for a wall still finds it.
+- **Coordination** shows everything in its colours. Any other file opens there.
 
-Beside them are the views, and Show opens the rest with their keys: the inside of the pieces (X), a cut at the plan (K), Daylight (.), Quantities (Q), Sun (4), Loads (O), Cloud (8), Code (C) and Fit (F). In a narrow window the views fold into a menu of their own. Quantities count what exists too.
+### Specialties
+
+What says the specialty of a piece is told in [Exporting](export.md). Dimensions, labels and tables are of all of them.
+
+At the foot of the tree is the rest, with how many pieces each specialty has. A click on one hides it, and again shows it; each place of the bar remembers its own. Coordination has all of them there. In Structure and Water the ground starts hidden, because footings and drains are under it. A window under 1080 wide has no tree, and there they are in Show. What is hidden is not picked, and nothing drawn holds on to it, but it still counts in the quantities, the checks and the sheets. Going to a hidden piece, from a warning or by its name, shows its specialty again, and so does drawing one.
+
+In a picture, each tab goes to the next place: `hemaform view FILE --picture OUT.png --keys $'\t\t\t3'` is the structure in 3D.
+
+### What already stands
+
+Draw what exists, in Show, writes what is drawn with `existing: true`, with the cloud under the pointer, until it is chosen again. Meanwhile what will be built is pale. The rest of the time what exists is grey, and the cloud is put away.
+
+Around the drawing:
+
+- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting and measuring (H); then what is drawn: room (M), wall (W), door (D), window (I), slab (S), roof (R), stair (T), railing (G), column (L), beam (B), footing (U), dimension (E) and text (A). It changes with the place:
+
+| Place | Tools |
+|---|---|
+| Architecture | room (M), wall (W), door (D), window (I), slab (S), roof (R), stair (T), railing (G), furniture (N) |
+| Structure | column (L), beam (B), slab (S), wall (W), stair (T), footing (U), pile (P), truss (R), brace (Y), steel bars (N) |
+| Water | water pipe (P), drain (D), vent (N), valve (Y), water meter (M), tank (T), water heater (R), floor drain (U), inspection box (B), toilet (I), basin (L), shower (S), sink (W) |
+| Electricity | conduit (N), outlet (U), switch (S), lamp (L), junction box (B), breaker panel (P), energy meter (M), earth rod (G) |
+
+Land has its measuring tools, and a sheet has what turns the pages and saves them. A tool is there when the project, or the folder `pieces`, has a piece for it.
+- **The type** is chosen over the drawing once a tool is in hand: with Wall, each kind of wall that the project has, and after them the ready ones. The tool comes back to the last one used. A kind belongs to a tool by the last word of its name, as in `sliding_door`; in Structure only the walls that carry do, like `concrete_wall`.
+- **The tree** beside it has the views, the sheets and what is already placed, floor by floor and in families: rooms, walls, doors and windows, structure and so on, told apart by the last word of the name of the kind, as in `sliding_door`. In a specialty it has only the pieces of that one. Notes and tables have a place of their own at the end. A piece is called by its `name`, by what follows its `@`, or by its kind and length. A click opens a view or a sheet, or picks a piece and goes to it; a piece picked in the drawing is found in the tree too. Type at its top to find a view, a sheet or a piece by its name. Ctrl+B closes the tree and opens it again. The code (C) and the changes to approve take its place while they are open, and a window under 1080 wide shows only a list of the floors.
+- **The library** (/) is the other tab of the tree, with a picture of every piece that is no tool: furniture, kitchen and bathroom, trees, people and cars, pipes, and the pieces that you or an agent wrote. The ready ones of the folder `pieces` are there from the start, and the tools offer theirs as types: a brick wall, a hinged door, a concrete column. The first time one is placed, its text and the materials it takes are written in the file, which goes on needing no other; one that was only looked at leaves nothing. In a browser there are only those of the project and the plain ones that every new project starts with. Drag one to the plan or to the 3D, or click it and then click where it goes. Pressing / also starts a search by name, which finds the types of the tools too; Enter takes the first one.
+- **Over the drawing** are the name of what is picked or being drawn, what can be done with the floor, and how many windows there are.
+- **Under it** is what a click does now, and the length of what is picked or being drawn.
+
+Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Daylight (.), Quantities (Q), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C) and Fit (F). Quantities count what exists too.
+
+The floors of the tree are the levels that the file names. Where it names none, the heights less than 2 m apart make one floor, called by the height that has more pieces, and the height being drawn on is always there.
 
 The name of the file opens a menu with the last projects. Ctrl+O shows them all, with the day each was last written by the clock of this computer, and looks for others in the folders; Ctrl+N makes a new one. `hemaform view` alone starts there. In a browser a page is one file, so there is no list.
 
-On a land, From ground (9) makes the floor being drawn start at the height of the ground that is clicked.
+Copy this floor up repeats a floor on top of itself. On a land, Floor from the ground (9) makes the floor being drawn start at the height of the ground that is clicked.
 
-Plan, 3D, or both side by side. Front (5) looks at the building from the front, and again from the right, the back and the left. Section (6) asks for a line on the plan and shows the building cut there, looking to the left of the line, as a `section` on paper does: what is cut is heavy and has the colour of its material. Drag the line to move the cut, its ends to turn it, and click its middle to look the other way.
+### Windows and what each shows
+
+The five small pictures over the drawing choose the windows: one, two side by side, two one over the other, a big one and two, or four. Drag the border between them to give one more room. Land always has one.
+
+What each window shows is chosen in it, whatever the others show. The two buttons in its corner say what it is (a plan, the 3D, an elevation, a section or a sheet) and which: the floor of a plan, the side of an elevation, the sheet, or whether the 3D is whole or cut at the floor. So two floors, the 3D and a sheet can be in sight at once. Each window keeps its own floor, its own camera and its own tabs: + adds one, x closes it. The window in hand has a red line on its tab. It is the last one clicked, and what is drawn on a plan goes to the floor of that plan. A tool that only passes over another plan shows there how it would be, and nothing changes until the click.
+
+- A click on a view in the tree goes to the window that already has it. When none does, it opens where there is one like it: a floor in a window with a plan, a side in the one that has the 3D.
+- 1 leaves the plan alone and 3 the 3D; 2 brings all the windows back.
+- Front (5) is the elevation, and again the right, the back and the left.
+- Section (6) asks for a line on the plan and shows the building cut there, looking to the left of the line, as a `section` on paper does: what is cut is heavy and has the colour of its material. Drag the line to move the cut, its ends to turn it, and click its middle to look the other way. Two windows with a section have a line each.
+- Sheets (7) puts a sheet alone, and Esc goes back. From the tree, or from the button of a window, the sheet stays beside the model. One window at a time shows sheets. A click on a drawing of the sheet opens that section or that floor.
 
 Pieces are picked and moved in these views too, with their height. The program tries the sizes, points and outlines of a piece to find which ones lift it, and changes those: `base` and `top` in one, `sill` in another. When none does, it writes `level`. Each size that moves an end up or down has a dot on that end, and a dot dragged close to a corner of another piece takes its exact place.
 
-With more than eighteen kinds of piece the shelf keeps twelve at hand, the last ones used and the ones there are most of. All (/) opens the rest in groups, and typing part of a name finds one.
+### Several pieces at once
+
+Shift and a click adds a piece to what is picked, or takes it out. Shift and a drag draws a box over the drawing: to the right it takes what is whole inside, to the left everything that it touches. All like this, over the drawing, takes every piece of that kind on the same floor, and Ctrl+A the whole floor. In a specialty the box and Ctrl+A take only its own pieces. In the 3D the box works too, and Shift with the right button moves the view.
+
+- **Drag** one of them and they all go; with Ctrl they stay and a copy goes. The doors and windows of a wall go with it.
+- **Move** and **Copy** are exact: click the point to hold by, like a corner, and then where it goes, or type how far and press Enter. Copy goes on giving one more with each click until Esc.
+- **Turn**, **Mirror** and **Align** open a small menu. They turn and mirror around the middle of what is picked.
+- **Ctrl+C** and **Ctrl+V** place a copy where the next click goes, on the floor of the plan that is clicked. A door or a window alone needs a wall there. **Delete** removes them all.
+- When they are all of one kind, the sizes at the right are for all of them: one that says "varies" is not the same in each, and writing there makes it the same.
+
+Each of these is one step for undo. A piece that cannot be drawn exactly the way it was turned or mirrored is named under the drawing, to look at it. What an included file has is changed in that file. Tables on a sheet stay where they are.
+
+Measure (H) says how far apart two points are, and how much of that is across and how much is up. On the plan it holds on to what is drawn; in the 3D, a front or a section, to the corners and edges of the piece under the pointer. It writes nothing in the file: a dimension does.
 
 ## Daylight
 
@@ -26,7 +79,7 @@ The 3D is lit like a day outside: the sun with its shadows, the light that comes
 - With a `place` in the file the light follows the hour of Sun (4), and evening light is low and warm.
 - The look comes from the name of the material: see `guide/materials.md`.
 - The ground around and the hills far away are only a background, as the sky is: they are not the land of the project.
-- It is for Project, where land shows its own colour under this light. Land and Existing keep the drawn lines, and so does Project while it shows Loads, hours of sun or changes to approve.
+- It is for Coordination and Architecture, where land shows its own colour under this light. The other places keep the drawn lines, and so do these while they show what exists being drawn, Loads, hours of sun, a clash or changes to approve.
 - The plan, the front, the section and the sheets are always drawn with lines.
 - After a change the light of the sky is counted again over a few frames, so it settles just after the piece does. Pictures wait for it.
 - `hemaform view FILE --pace 1600 1000` turns once around the building and says how long a frame takes on this computer. Under 16 ms it moves without a jump.
@@ -55,6 +108,18 @@ hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --cl
 - `from` places only the 3D view. The others always show the whole building.
 - A file that opens on Land, like `examples/platform`, gives the 3D of the land with `--keys 3`, its sheets with `7` and the survey map with `1`, `5` or `6`.
 
+## Problems and rooms
+
+`!` and a number in the bar say that something is to be mended. That, the key `!`, or Problems in Show, opens the list in the place of the tree. It says what `hemaform check` and `hemaform clashes` say of the pieces, and is made again when you stop editing. Loads take longer, so they wait for you to press "Look at the loads too", which turns Loads on; what does not fit on a sheet is said in Sheets.
+
+- **In the same place** are the pieces that clash, each pair with how deep one goes into the other. Click it: the building turns to a veil, one piece is orange and the other blue, and a red box is the room that both take. Click one of the two under it to take it and mend it. The list is the same from every specialty, and both pieces show even where one of them is in grey or hidden.
+- **Warnings** say what is wrong with a piece: click to go to it and read the whole text. So are the pipes that run inside the structure, what was left in the air over the opening of another piece and what counts twice. Falls, rooms without a way in and walls that stop short are there too, and need rooms to be looked at: see [walk](walk.md). In a building so big that looking takes long, they wait for you to press "Look for falls and ways in again" after a change.
+- A mistake in the text of a file comes first, in red.
+
+**Rooms** is the other tab: every room by floor, with its area, and the area of each floor and of all of them, those without a ceiling apart, as `hemaform rooms` tells them. Click one to see its outline, its height, what goes round it and its finishes; the 3D opens at that floor, to look inside, and is whole again when you close the list.
+
+The arrows go from one line to the next, and Esc lets go of it. For a picture, `--keys '!3'` has the list open beside the 3D, and `--keys '!3@206,61'` the rooms.
+
 ## Approving what someone else did
 
 While a project is open, Studio follows its file, and what an agent or another program writes there shows at once. It is also kept apart until you say yes: "5 to approve" appears in the bar, and that or `=` opens the list. What you draw yourself in the window is yours and does not wait.
@@ -76,7 +141,7 @@ What you draw or change while something waits is yours: it counts as approved, a
 
 When an included file is deleted or broken while the project is open, the list says why, and Reject all writes it back as it was approved. A mistake in the main file is only shown in the bar: the project stays as it was until the file is mended. A project that is already broken when it is opened shows only why in the bar: once the file is mended, what changed since you approved is waiting.
 
-Nothing is lost either way. Undo takes a rejection back, and the changes wait again; a file that was missing or was not even text stays as it was put back. After you approve a piece that went from one file to another, undoing further back than that asks before the piece goes away. A version is also kept in `~/.local/share/hemaform/versions`, twenty for each project: what there was before each approval, and all that an agent had brought before the first rejection. The menu with the name of the file has the last four as "Open earlier" and "Open rejected", and opening one shows it as changes to approve. Older ones stay in that folder, with the text of every file. An included file that was not even text is kept there as it came. What is approved is remembered there too, so what an agent did while the window was closed is waiting when it opens. The first time a project is opened, what it holds counts as approved.
+Nothing is lost either way. A rejection is copied before anything is written: when the copy cannot be kept, nothing changes and the line below says so. A file that is a link stays a link, and the file it leads to is written. Undo takes a rejection back, and the changes wait again; a file that was missing or was not even text stays as it was put back. After you approve a piece that went from one file to another, undoing further back than that asks before the piece goes away. A version is also kept in `~/.local/share/hemaform/versions`, twenty for each project: what there was before each approval, and all that an agent had brought before the first rejection. The menu with the name of the file has the last four as "Open earlier" and "Open rejected", and opening one shows it as changes to approve. Older ones stay in that folder, with the text of every file. An included file that was not even text is kept there as it came. What is approved is remembered there too, so what an agent did while the window was closed is waiting when it opens. The first time a project is opened, what it holds counts as approved. Undo stops at what the file had when it was first read; what was drawn before, over a file that could not be read, is kept as "Open earlier".
 
 In a browser the answers last while the page is open, there are no earlier versions, and included files cannot be put back, since a page cannot write them.
 

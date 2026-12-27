@@ -10,7 +10,7 @@ piece wall(a: point, b: point, thick = 200, high = 2700, base = 0, finish = #f2e
 wall((0, 0), (4m, 0))
 ```
 
-A piece written this way appears on the shelf with an icon drawn from its own code. It is placed with the pointer, shows its sizes, joins, moves and undoes like any other.
+A piece written this way appears in the library of the window, or as a type of the tool that its name ends in, with a picture drawn from its own code. It is placed with the pointer, shows its sizes, joins, moves and undoes like any other.
 
 This page is enough to begin a building or to change one. Each topic has a page of its own, listed at the end: read the ones the work needs, and only then.
 
@@ -77,6 +77,7 @@ bench@porch((1m, -2m), long: 1700)
 
 - `hemaform set house.hema wall@south high=2.6m thick=150` changes a piece by its name in the file where it is written, and says what came of it. `set house.hema window sill=1m` changes all the windows. A piece with two ends is moved by giving both, `set house.hema wall@south 'a=(0, -1m)' 'b=(8m, -1m)'`; one alone makes it longer or turns it. When others are measured from it by a `let west = 3500`, `set house.hema west=3m` moves them all. `hemaform rename house.hema wall@south front` gives it another name, also where others stand on it.
 - `hemaform add house.hema 'window@bath(on: face(@south, 0, 5m, 0), sill: 1.8m)'` writes a new piece beside the last of its kind, in the right file, and says what came of it, like `set`. Several go in one command, each between quotes, and a name that is taken is refused. `hemaform remove house.hema window@bath` takes it out.
+- `hemaform repeat house.hema upper attic` puts one floor more in the building, the same as the one on the level `upper`, raises the roof and says what did not follow: `hemaform help levels`.
 - `hemaform check house.hema wall@south` says where it is and in which file. A project can be `house.hema` and the files it includes: check and export the whole, and edit each piece in its own.
 - What goes together is changed together, as a piece does not know what is around it. A thicker `slab` that keeps its `top` comes down into the walls under it: lower their `high`, and give the stair the new `floor`. A wider `stair` needs its railing moved. A wall moved takes its doors with it, since they stand on it, but not its neighbours: `set` names the ones it no longer touches.
 - Copy the folder before beginning, beside it and not inside, `cp -r . ../before`, and `hemaform compare ../before/house.hema house.hema` says all that changed, also what was not meant to, and which sheets print another way; with a name like `changes.pdf` after them it draws those before and after, also for a building without sheets.
@@ -91,17 +92,17 @@ bench@porch((1m, -2m), long: 1700)
 | [language](guide/language.md) | write a piece: solids, notes, `along`, `check`, names |
 | [commands](guide/commands.md) | use `check`, `set`, `add`, `view`, `--json` and what they end with |
 | [pieces](guide/pieces.md) | place ready pieces: brick and stud walls, footings and other foundations, stairs, pitched and flat roofs, doors, furniture |
-| [levels](guide/levels.md) | name the floors, write the rooms with their areas, repeat something on each floor |
+| [levels](guide/levels.md) | name the floors, put one floor more in a building, write the rooms with their areas |
 | [files](guide/files.md) | split a project, or share pieces between several |
 | [materials](guide/materials.md) | define a material, count amounts, get the cut list |
-| [sheets](guide/sheets.md) | draw plans, sections, elevations, dimensions, hatching, tables and door schedules, and print them |
+| [sheets](guide/sheets.md) | draw plans, sections, elevations, dimensions, hatching, tables and door schedules, and print them, in English or in Spanish |
 | [norms](guide/norms.md) | check against the building code of a country |
-| [walk](guide/walk.md) | find rooms nobody can enter, edges and doors one can fall from and walls that stop short |
+| [walk](guide/walk.md) | find rooms nobody can enter, edges and doors one can fall from, walls that stop short and railings left in the air |
 | [clashes](guide/clashes.md) | find what is in the same place, and leave out what is meant to be |
 | [pipes](guide/pipes.md) | draw drains, vents and water, and follow what flows: slopes, sizes, pressure and metres |
 | [wiring](guide/wiring.md) | draw lamps, outlets, panels and conduits, and work out loads, breakers, wires and voltage lost, with their sheet |
 | [loads](guide/loads.md) | see whether it stands, and what reaches the ground |
-| [steel](guide/steel.md) | see whether the bars and stirrups of a concrete beam, or the bars of a ribbed slab, are enough for its load |
+| [steel](guide/steel.md) | see whether the bars and stirrups of a concrete beam or column, or the bars of a ribbed slab or a footing, are enough for its load |
 | [sizes](guide/sizes.md) | begin with a size for a slab, a beam, a column or a footing, from its span and its load |
 | [ground](guide/ground.md) | use a survey, dig, fill, draw contours |
 | [compare](guide/compare.md) | see what changed between two versions |

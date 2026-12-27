@@ -1,6 +1,6 @@
-# Steel: whether the bars of a concrete beam or a ribbed slab are enough
+# Steel: whether the bars of a concrete beam, a column, a ribbed slab or a footing are enough
 
-`hemaform loads` works out how much steel a beam of reinforced concrete needs, and each rib of a slab made with blocks, and compares it with the bars and stirrups that are drawn. It follows the E.060 of Peru, for weight only: no earthquake and no wind. In Peru the earthquake often decides, so a beam that passes here is not finished.
+`hemaform loads` works out how much steel a beam of reinforced concrete needs, and each rib of a slab made with blocks, and compares it with the bars and stirrups that are drawn. It does the same with the bars and ties of a column. It follows the E.060 of Peru, for weight only: no earthquake and no wind. In Peru the earthquake often decides, so a beam that passes here is not finished.
 
 Say it with a number at the end of `member`: `member(solid, a, b, 21)` is reinforced concrete with an f'c of 21 MPa, which is 210 kg/cm². The material needs no `stiff` or `strong`: how much it gives comes from article 8.5.2, 4700 √f'c. `concrete_beam` of `pieces` writes it with `held: true`, when each end rests in a wall that bears:
 
@@ -16,7 +16,17 @@ solid_slab@floor([(-65, -65), (4065, -65), (4065, 3065), (-65, 3065)], top: 2850
 
 This one warns twice: it needs 514 mm² of steel and has 397, and its stirrups are 191 mm apart where 171 is the most. With `across: 3, every: 170` it passes, at 0.87.
 
-Its other sizes are those of the bars: `bar`, `across` and `up` for the long ones, `tie`, `every`, `close` and `zone` for the stirrups, and `strong` for the concrete. When a frame of columns holds the beam instead, write your own piece: the beam and its columns as a `member` with the number, and a `support` under each column.
+Its other sizes are those of the bars: `bar`, `across` and `up` for the long ones, `tie`, `every`, `close` and `zone` for the stirrups, and `strong` for the concrete. When a frame of columns holds the beam instead, write `framed: true` in the beam and in its columns, `concrete_column` or `round_column`:
+
+```
+include "all.hema"
+for x in [0, 4500] { for y in [0, 4000] { concrete_column((x, y), high: 2850, bar: 15.9, framed: true) } }
+for y in [0, 4000] { concrete_beam((0, y), (4500, y), top: 2850, every: 170, framed: true) }
+for x in [0, 4500] { concrete_beam((x, 0), (x, 4000), top: 2850, every: 170, framed: true) }
+solid_slab@floor([(-125, -125), (4625, -125), (4625, 4125), (-125, 4125)], top: 2850, live: 200, laid: 100)
+```
+
+A column with `root` over 0 stands on the ground, and one with `root: 0` on the column under it: its `base` is the top of that one. The four bars of 12.7 that `concrete_column` has when nothing is said are 0.81 % of its 250 x 250, under the 1 % of 10.9.1, and it warns. In a piece of your own, the beams and columns are a `member` with the number, with a `support` under each column.
 
 A ribbed slab says it with a third value in `spans`: `spans(solid, 90, 21)`. `ribbed_slab` of `pieces` writes it, with `strong` for the concrete, so its ribs are judged as soon as something holds it:
 
@@ -33,6 +43,29 @@ ribbed_slab@floor([(0, 0), (4m, 0), (4m, 8m), (0, 8m)], top: 2900, over: [0, 4m,
 
 This one warns: past 1000 mm from the middle wall the load still pulls the top of the ribs and no bar is there. With `reach: 1200` the bars are long enough and still too thin over the wall, at 1.15: it needs 148 mm² and has 127. With `top_bar: 15.875` too, it passes at 0.82. `bar` is the size of the bars at the bottom.
 
+A footing says it with a third value in `support`: `support(solid, at, 21)`. `strip_footing` of `pieces` writes it. For a pad under a column write your own piece, with the neck that takes the column in the same solid, since that is how it knows where the load comes down:
+
+```
+soil = 200
+material structural = #4a5058 by weight 7850 stiff 200000 strong 250
+piece pad(at: point, wide = 1800, thick = 400, neck = 300, bar = 12.7, every = 160) {
+    let foot = box(at.x - wide / 2, at.y - wide / 2, -1200, wide, wide, thick)
+    let top = box(at.x - neck / 2, at.y - neck / 2, thick - 1200, neck, neck, 1200 - thick)
+    add support(foot + top, at, 21) in concrete as "footing"
+    if detailed { for i in 0..floor((wide - 160) / every) + 1 {
+        let off = 80 + i * every - wide / 2
+        add rod((at.x + off, at.y - wide / 2 + 75, -1119), (at.x + off, at.y + wide / 2 - 75, -1119), bar) in steel as "bar"
+        add rod((at.x - wide / 2 + 75, at.y + off, -1106), (at.x + wide / 2 - 75, at.y + off, -1106), bar) in steel as "bar"
+    } }
+}
+piece post(at: point, dead = 0, live = 0) {
+    let column = member(box(at.x - 150, at.y - 150, 0, 300, 300, 3000), at, at + (0, 0, 3000))
+    add push(push(column, at + (0, 0, 3000), (0, 0, -dead), "dead"), at + (0, 0, 3000), (0, 0, -live)) in structural
+}
+pad@one((0, 0))
+post@above((0, 0), dead: 30000, live: 15000)
+```
+
 ## What it prints
 
 ```
@@ -43,6 +76,26 @@ beam@one shear                325  45.51 kN of the 165.55 it holds, 56.29 of the
 ```
 
 `at` is how far along from `a`. `bottom` is where the load pulls the underside and `top` where it pulls the top, as over a support in the middle or in a cantilever; each is there only when it happens. `needs` is the steel that moment asks for, and `-` when more steel would not do and the section has to grow. `has` is what a cut there goes through, on the side that is pulled. In a ribbed slab each line is the worst of all its ribs, `at` is how far along that rib, and the warning says the place in the plan. Over 1 in `use`, or with anything below missing, the beam gets a warning with its article.
+
+A column has its own table:
+
+```
+concrete column                at       kN       of     kN m    holds  grown   steel    use  under 1.4 dead + 1.7 live, at its worst
+                               mm                                kN m  times     mm²
+concrete_column@one          2650    63.59   803.61    16.94    27.60   1.00     794   0.61
+```
+
+`kN` is what presses it and `of` the most it may be pressed with. `kN m` is what bends it, both ways at once, and `holds` what it holds so pressed and bent that way. `grown` is how many times its bending grows because it is long and thin. `steel` is where it has the least.
+
+A footing has a table of its own, with the worst of its sides in each metre of width:
+
+```
+footing that spreads        presses    arm     kN m   needs     has    holds   bent  sheared  punched  in each metre, under 1.4 dead + 1.7 live
+                              kN/m²     mm              mm²     mm²     kN m
+pad@one                         214    750    60.20     531     774    86.88   0.69     0.47     0.64
+```
+
+`arm` is how far it sticks out from the neck or the stem. `plain` in `needs` says that the concrete holds without steel.
 
 ## How it gets there
 
@@ -55,14 +108,36 @@ beam@one shear                325  45.51 kN of the 165.55 it holds, 56.29 of the
 - **The most steel** is 0.75 of the balanced one, by 10.3.4. What is over it is not counted, and it warns.
 - **The least steel** is 0.22 √f'c / fy of the section, by 10.5.2, and the beam holds 1.2 times what cracks its whole section, flanges too, by 10.5.1. Neither is asked when there is a third more steel than the load needs, by 10.5.3.
 - **Shear** is 0.85 (0.17 √f'c b d + Av fy d / s), by 11.3.1.1 and 11.5.7.2. The stirrups count up to 0.66 √f'c b d, by 11.5.7.9, and up to 0.33 when they are farther apart than a quarter of `d`, by 11.5.5.3. What is nearer than `d` to the middle of a support is taken with the shear at `d`, by 11.1.3, unless another beam lands there, a single load there takes an eighth of the shear or more, or the shear falls by more than 0.3 in that stretch: then it is looked at up to the support. That article asks for a support that presses the beam from under: where a beam hangs from the side of another, judge the shear next to it by hand.
-- **Stirrups** are no farther than half of `d` nor 600 mm, by 11.5.5.1, and have at least the steel of 11.5.6.2. Where the shear is under half of what the concrete holds alone they are not asked, nor in a beam up to 250 high where the concrete alone is enough, by 11.5.6.1.
+- **Stirrups** are the bars that go up and down nearly the whole beam: all its height but 150 mm, and never under 0.65 of it, or half in a beam up to 250 high. Clips, ties of a flange and short bars do not count. They are no farther than half of `d` nor 600 mm, by 11.5.5.1, and have at least the steel of 11.5.6.2. Where the shear is under half of what the concrete holds alone they are not asked, nor in a beam up to 250 high where the concrete alone is enough, by 11.5.6.1.
 
 The floor above, with `reach: 1500`: the slab weighs 302 kg/m² with its blocks and bars, so a rib every 400 takes 0.4 x 1.4 x (302 + 200) = 281 kg/m of dead load and 0.4 x 1.7 x 200 = 136 of live, 2.76 and 1.33 kN/m. Over the middle wall that is (2.76 + 1.33) x 4² / 8 = 8.2 kN m, and 8.29 is printed. The bar of 12.7 has 127 mm², a = 127 x 420 / (0.85 x 21 x 100) = 29.8 mm, and holds 0.9 x 127 x 420 x (166 - 14.9) = 7.2 kN m.
 
 A beam of 250 x 400 with two bars of 15.9 mm at 60 mm from its underside, on two supports 5 m apart, with 800 kg/m of dead load and 400 of live, to check it by hand: it weighs 240 kg/m, so 1.4 (240 + 800) + 1.7 x 400 = 2136 kg/m, 20.95 kN/m, and 20.95 x 5² / 8 = 65.5 kN m. The bars drawn weigh the rest, up to 65.98. The two bars have 397 mm², a = 397 x 420 / (0.85 x 21 x 250) = 37.4 mm, and they hold 0.9 x 397 x 420 x (340 - 18.7) = 48.2 kN m. It is not enough, and 556 mm² would be.
 
+**A column** is a `member` with the number that leans no more than 15° from the vertical, of any section.
+
+- **What it holds** is 10.2: the concrete gives up at 0.003 and presses with 0.85 f'c, and each bar works as far as the section turns there, up to 420 MPa. It holds 0.7 of that, by 9.3.2.2, up to 0.9 when it is hardly pressed, and never more than the 0.8 x 0.7 (0.85 f'c (Ag - As) + fy As) of 10.3.6.2. It is worked out in 36 directions, so a column of a corner is judged with both bendings at once.
+- **What bends it** is never less than what presses it times 15 mm + 0.03 of its side, one way at a time and with what bends it the other way, by 10.12.3.2. Its dead load alone is looked at too, since a column pressed less can hold less. When the line of its `member` is off the middle of its section, what presses it times that distance is added.
+- **How much it grows** is 10.12.3, each way by itself, with the EI of (10-12), which is 0.4 of that of its whole section and less for what stays on it. Its length goes between the beams and supports that hold it, from line to line. A beam holds it along the beam and not across, when its other end reaches something else that carries: a frame of one line has columns that nothing holds across it, and two beams that run different ways hold it every way. It does not follow them farther: a canopy or a balcony whose beams close on each other and reach no other column counts as holding it, so see that by hand. A floor that rests straight on it does not count as holding it: draw its beams. With an end that nothing holds that way, its length counts twice and nothing is spared.
+- **The whole**, by 10.13.6: when it is a column of concrete, or what is joined to one, that would give way sideways first, it warns when that is too near once the concrete is cracked. What the beams and columns gain in bending when a building sways is not worked out: hold it with walls.
+- **Its bars** are 1 to 6 % of its section, by 10.9.1, and four or more, by 10.9.2. They are looked at in 17 cuts, 100 mm in from their ends: how they are anchored in the footing and in the beam is not looked at.
+- **Its ties** go round it, no farther than 16 of its long bars, 48 of their own thickness or its smallest side, by 7.10.5.2 (the side of the box round it, so in an L take the thickness of its legs by hand), and are as thick as 7.10.5.1 asks. A gap at its ends or where a beam joins it is given 600 mm more, the height of a beam: see by hand that the first tie is half a space from it, by 7.10.5.4, and that no bar is more than 150 mm from one held by a corner, by 7.10.5.3.
+- **Its shear** is what the concrete holds alone by 11.3.1.1. Over that it warns and does not count the ties.
+
+A column of 300 x 300 with eight bars of 15.9 that stands alone, 3 m high, with 10000 kg on it, by hand: 1.4 (10000 + 648) x 9.807 = 146.2 kN, and 146.8 with its bars. Nothing holds its top, so it is as one of 6 m: EI = 0.4 x 4700 √21 x 300⁴ / 12 / 2 = 2.91 x 10¹² N mm², which folds at π² x EI / 6000² = 797 kN. It bends at least with 146.8 x (15 + 9) mm = 3.52 kN m, and grows 1 / (1 - 146.8 / (0.75 x 797)) = 1.33 times, to 4.67. It holds 61.4.
+
+**A footing** is worked out from the ground up. The ground presses it with 1.4 dead + 1.7 live, without the slab's own weight, in a straight line from one edge to the other: even when the load is in the middle, and more on one side when it is off. Off both ways at once, each way is taken by itself. What sticks out is a cantilever from the face of the neck or stem, by 15.4.2, and a stepped footing is looked at from each step.
+
+- **Plain concrete** comes first, by chapter 22: it holds 0.65 x 0.42 √f'c in bending and 0.65 x 0.11 √f'c in shear, of a height 50 mm less than what is drawn, and has to be 300 mm high. A strip footing that sticks out less than it is high is nearly always enough like that.
+- **With bars**, where the plain one is not enough: bending is 10.2, with at least 0.0018 of the section by 9.7.2, no farther than 400 mm nor three times the height by 10.5.4, and 300 mm of height over them by 15.7. Shear is 0.85 x 0.17 √f'c at `d` from the face. Only the bars in the lower half that cross the line of the face count, all along the base, and the widest gap between two of them, or to the edge, is what 10.5.4 looks at.
+- **Punching** is 11.12.2.1 at half of `d` round the neck, or 22.5.4 for plain concrete. A side that has no room for it counts as an edge. A strip has none, and is taken to spread its load evenly along it: where more than twice its height goes by with nothing over, as past the end of a short wall, it gets a warning and is a beam to work out by hand.
+
+The footing above, by hand: 30000 kg and the column and its neck, 2292 more, are dead load, so (1.4 x 32292 + 1.7 x 15000) x 9.807 / 1.8² = 214 kN/m². It sticks out 750 mm: 214 x 0.75² / 2 = 60.2 kN m. Eleven bars of 12.7 in 1.8 m are 774 mm² in each metre, 306 mm deep: a = 774 x 420 / (0.85 x 21 x 1000) = 18.2 mm, and they hold 0.9 x 774 x 420 x (306 - 9.1) = 86.9 kN m.
+
 ## What it leaves out
 
-A floor that runs on over the beam: `loads` gives a middle support half of each span, and it takes 5/8 when the two are alike, a quarter more. Leave that quarter free in `use`: stay under 0.8. In a ribbed slab, what stands on the ribs between their supports, like a wall or a post: it warns, and does not count it. A slab with bars and no blocks is not judged, nor one that slopes, nor a rib with fewer than two supports in its line, nor a load with a name other than `"live"`: each gets a warning. Holes for pipes that cut a rib by less than 500 mm. The bars that spread the load in the topping, and how thick it is. The earthquake and the wind. It warns when a load with a name other than `"live"` bends the beam more than dead + live, and does not judge it. How far the bars go into their supports and where they lap, how far apart they are and how much concrete covers them. Sag and cracks: the sag printed is that of a section without cracks, and the real one is several times more. Twist. The T that a beam makes with the floor on it. A hole that crosses the beam. Loads on one span and not on the next, which can bend a beam of several spans more. What `loads` says that arrived on a beam after it was worked out. A beam steeper than 15° and a column are not judged, and the table says so. A beam that is pulled along its line with more than 0.005 f'c of its section, or pressed with more than 0.1 f'c of its section, gets a warning: what that takes is not counted. A beam shorter than four times its height is a deep one, which 10.7 works out in another way. The steel of solid slabs, walls and footings is not looked at yet.
+In footings: how far the bars go past the face, so see by hand that a short arm gives them room to hold; what a wind or an earthquake does; the moment that a column hands on around the neck, by 11.12.6, so a pad with its load off the middle that is over 0.8 in `punched` is one to work out by hand; the pressure of the column on the concrete, by 22.5.5; the length of a strip under an opening of its wall or under a load that weighs more than the rest, where it works as a beam; the band of 15.4.4.2 in a long pad; a hole of less than 3 in 100 of the base; and a base that is not a rectangle, or that has two columns, which get a warning. `pad_footing` and `pile` of `pieces` do not say how they carry.
+
+A floor that runs on over the beam: `loads` gives a middle support half of each span, and in truth it takes more: a quarter more when the two spans are alike and all the floor weighs the same, and more than that when one is much longer. The table names those beams: work that floor out by hand if their use leaves little room. In a ribbed slab, what stands on the ribs between their supports, like a wall or a post: it warns, and does not count it. A slab with bars and no blocks is not judged, nor one that slopes, nor a rib with fewer than two supports in its line, nor a load with a name other than `"live"`: each gets a warning. Holes for pipes that cut a rib by less than 500 mm. The bars that spread the load in the topping, and how thick it is. The earthquake and the wind. It warns when a load with a name other than `"live"` bends a beam or a column more than dead + live, or presses a column more or pulls it, and does not judge it. How far the bars go into their supports and where they lap, how far apart they are and how much concrete covers them. Sag and cracks: the sag printed is that of a section without cracks, and the real one is several times more. Twist. The T that a beam makes with the floor on it.  Loads on one span and not on the next, which can bend a beam of several spans more. What `loads` says that arrived on a beam after it was worked out. A beam steeper than 15° that is not a column is not judged, and the table says so. In a column: the moment that an earthquake or a wind brings, which often decides its size and its ties, how close its ties are at its ends by chapter 21, and the joint with the beam. Nor is a beam whose section is not the same all along it, like a haunched one, one that rises to its middle, one with a hole or a notch, or one with its ends cut aslant: it gets a warning. A beam that is pulled along its line with more than 0.005 f'c of its section, or pressed with more than 0.1 f'c of its section, gets a warning: what that takes is not counted. A beam whose clear span is no more than four times its height is a deep one, by 10.7.1: it gets a warning, because its bars pull more than what is said and 11.8 asks for bars on its sides. One with a heavy load nearer to its support than twice its height is one too, by the same article, and gets no warning: see it by hand. The steel of solid slabs and walls is not looked at yet.
 
 It is a first check, for an engineer to work out and sign. `hemaform norms` has the words of each article and its link.
