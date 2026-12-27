@@ -1,0 +1,189 @@
+namespace model
+
+priv const DEEPEST_ITEM: u64 = 40
+
+pub enum Item { None, Ref(u64), Number(f64), Text(str), Word(str), List(Vec<Item>) }
+
+struct Record { name: str = "", items: Vec<Item> = [] }
+
+struct StepFile { bytes: Vec<u8>, at: Map<u64, u64> = Map.new(), kinds: Map<str, u64> = Map.new(), held: Vec<Vec<u64>> = [], schema: str = "" }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn is_letter(b: u8) -> bool { b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b == '_' }
+
+priv fn StepFile.byte(f: StepFile, i: u64) -> u8 { if i < f.bytes.len() { f.bytes[i] } else { 0 } }
+
+priv fn StepFile.skip(f: StepFile, from: u64) -> u64 {
+    let i = from
+    loop {
+        let b = f.byte(i)
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' { i += 1; continue }
+        if b != '/' || f.byte(i + 1) != '*' { return i }
+        i += 2
+        while i < f.bytes.len() && !(f.byte(i) == '*' && f.byte(i + 1) == '/') { i += 1 }
+        i += 2
+    }
+}
+
+priv fn StepFile.past(f: StepFile, from: u64, wanted: |u8| -> bool) -> u64 {
+    let i = from
+    while i < f.bytes.len() && wanted(f.bytes[i]) { i += 1 }
+    i
+}
+
+priv fn StepFile.slice(f: StepFile, from: u64, to: u64) -> str { std.text.from_utf8_slice(f.bytes.view_of()[from..std.num.min(to, f.bytes.len())]) ?? "" }
+
+priv fn StepFile.ends(f: StepFile, from: u64) -> u64 {
+    let i = from
+    let quoted = false
+    while i < f.bytes.len() {
+        if f.bytes[i] == '\'' { quoted = !quoted } else if f.bytes[i] == ';' && !quoted { return i }
+        i += 1
+    }
+    i
+}
+
+fn StepFile.read(move bytes: Vec<u8>) -> StepFile fails { Fault } {
+    let f = StepFile { bytes: move bytes }
+    if f.bytes.len() < 13 || f.slice(0, 13) != "ISO-10303-21;" { fail Fault { line: 1, text: "this is not an IFC file written as text: it does not begin with ISO-10303-21" } }
+    let i: u64 = 13
+    while i < f.bytes.len() {
+        i = f.skip(i)
+        if f.byte(i) != '#' {
+            let to = f.past(i, is_letter)
+            if f.schema == "" && f.slice(i, to) == "FILE_SCHEMA" {
+                let quote = f.past(to, { b => b != '\'' }) + 1
+                f.schema = f.slice(quote, f.past(quote, { b => b != '\'' }))
+            }
+            i = f.ends(i) + 1
+            continue
+        }
+        let to = f.past(i + 1, is_digit)
+        let id = std.num.parse_u64(f.slice(i + 1, to)) ?? 0
+        let start = f.skip(f.skip(to) + 1)
+        let name = std.text.ascii_upper_str(f.slice(start, f.past(start, { b => is_letter(b) || is_digit(b) })))
+        f.at.insert(id, start)
+        let kind = f.kinds.lookup(name) ?? f.held.len()
+        if kind == f.held.len() { f.held.push([]); f.kinds.insert(move name, kind) }
+        f.held[kind].push(id)
+        i = f.ends(start) + 1
+    }
+    if !f.schema.starts_with("IFC") { fail Fault { line: 1, text: "this STEP file is not an IFC: its schema is ${if f.schema == "" { "not said" } else { f.schema }}" } }
+    move f
+}
+
+fn StepFile.all(f: StepFile, kind: str) -> Vec<u64> { if f.kinds.lookup(kind) is .Some(i) { f.held[i].clone() } else { [] } }
+
+fn StepFile.record(f: StepFile, id: u64) -> Record {
+    let .Some(start) = f.at.lookup(id) else { return Record {} }
+    let to = f.past(start, { b => is_letter(b) || is_digit(b) })
+    let at = f.skip(to)
+    let items = f.items(mut at, 0)
+    Record { name: std.text.ascii_upper_str(f.slice(start, to)), items: move items }
+}
+
+priv fn StepFile.items(f: StepFile, mut at: u64, deep: u64) -> Vec<Item> {
+    let out: Vec<Item> = []
+    if f.byte(at) != '(' || deep > DEEPEST_ITEM { return out }
+    at = f.skip(at + 1)
+    while at < f.bytes.len() && f.byte(at) != ')' && f.byte(at) != ';' {
+        let from = at
+        let item = f.item(mut at, deep + 1)
+        out.push(move item)
+        at = f.skip(at)
+        if f.byte(at) == ',' { at = f.skip(at + 1) } else if at == from { at += 1 }
+    }
+    at += 1
+    move out
+}
+
+priv fn StepFile.item(f: StepFile, mut at: u64, deep: u64) -> Item {
+    let b = f.byte(at)
+    let from = at
+    if b == '(' { return .List(f.items(mut at, deep)) }
+    if b == '#' { at = f.past(at + 1, is_digit); return .Ref(std.num.parse_u64(f.slice(from + 1, at)) ?? 0) }
+    if b == '\'' {
+        at += 1
+        while at < f.bytes.len() && (f.byte(at) != '\'' || f.byte(at + 1) == '\'') { at += if f.byte(at) == '\'' { 2u64 } else { 1 } }
+        at += 1
+        return .Text(step_said(f.slice(from + 1, std.num.min(at - 1, f.bytes.len()))))
+    }
+    if b == '.' { at = f.past(at + 1, { c => c != '.' && c != ',' && c != ')' }) + 1; return .Word(f.slice(from + 1, at - 1)) }
+    if is_letter(b) {
+        at = f.skip(f.past(at, { c => is_letter(c) || is_digit(c) }))
+        let arc = f.slice(from, from + 11) == "IFCARCINDEX"
+        let inside = f.items(mut at, deep)
+        if arc { return .List([.Word("ARC"), .List(move inside)]) }
+        return if inside.len() == 1 { inside.swap_remove(0) ?? .None } else { .List(move inside) }
+    }
+    at = f.past(at, { c => c != ',' && c != ')' && c != ' ' && c != '\n' && c != '\r' && c != ';' })
+    let text = f.slice(from, at)
+    if b == '$' || b == '*' { return .None }
+    .Number(std.num.parse_f64(if text.ends_with(".") { "${text}0" } else { text.replace(".E", ".0E") }) ?? return .None)
+}
+
+priv fn hex_value(text: str) -> u32 {
+    let sum: u32 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        sum = sum << 4 | (if is_digit(b) { b - '0' } else { (b & 0xDF) - 'A' + 10 }).to_u32() & 15
+    }
+    sum
+}
+
+priv fn say_letter(mut out: str, c: u32) { std.text.push_char(mut out, std.text.Char.check(c) ?? std.text.Char('?')) }
+
+fn step_said(text: str) -> str {
+    if !text.contains("\\") && !text.contains("''") { return text.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let rest = text[i..text.len()]
+        if rest.starts_with("''") { out.push("'"); i += 2; continue }
+        if rest.starts_with("\\\\") { out.push("\\"); i += 2; continue }
+        if rest.starts_with("\\X\\") && rest.len() >= 5 { say_letter(mut out, hex_value(rest[3..5])); i += 5; continue }
+        if rest.starts_with("\\S\\") && rest.len() >= 4 { say_letter(mut out, rest.byte(3).to_u32() + 128); i += 4; continue }
+        if rest.starts_with("\\X2\\") || rest.starts_with("\\X4\\") {
+            let wide: u64 = if rest.byte(2) == '2' { 4 } else { 8 }
+            let k: u64 = 4
+            while k + wide <= rest.len() && rest.byte(k) != '\\' {
+                let c = hex_value(rest[k..k + wide])
+                k += wide
+                if c >= 0xD800 && c < 0xDC00 && k + 4 <= rest.len() { c = 0x10000 + ((c & 0x3FF) << 10) + (hex_value(rest[k..k + 4]) & 0x3FF); k += 4 }
+                say_letter(mut out, c)
+            }
+            i += std.num.min(k + 4, rest.len())
+            continue
+        }
+        let next = text.floor_char_boundary(i + 1)
+        while next <= i { next += 1; while next < text.len() && !text.is_char_boundary(next) { next += 1 } }
+        out.push(text[i..next])
+        i = next
+    }
+    out
+}
+
+fn Record.ref(r: Record, at: u64) -> u64 { if at < r.items.len() && r.items[at] is .Ref(id) { id } else { 0 } }
+
+fn Record.number(r: Record, at: u64) -> f64 { if at < r.items.len() && r.items[at] is .Number(n) { n } else { 0.0 } }
+
+fn Record.text(r: Record, at: u64) -> str { if at < r.items.len() && r.items[at] is .Text(t) { t.clone() } else { "" } }
+
+fn Record.word(r: Record, at: u64) -> str { if at < r.items.len() && r.items[at] is .Word(t) { t.clone() } else { "" } }
+
+fn Record.list(r: Record, at: u64) -> Vec<Item> { if at < r.items.len() && r.items[at] is .List(all) { all.clone() } else { [] } }
+
+fn Record.refs(r: Record, at: u64) -> Vec<u64> { refs_in(r.list(at)) }
+
+fn refs_in(items: Vec<Item>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for item in items { if item is .Ref(id) { out.push(id) } }
+    move out
+}
+
+fn numbers_in(items: Vec<Item>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for item in items { if item is .Number(n) { out.push(n) } }
+    move out
+}
