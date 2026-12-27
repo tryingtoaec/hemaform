@@ -129,19 +129,23 @@ room@bed([(200, 200), (4900, 200), (4900, 4800), (200, 4800)], name: "Bedroom", 
 
 `level WORD = HEIGHT as "NAME"` outside the pieces names a floor of the building, by the height of its finished floor. The name in quotes is what drawings write, and without it the name is the word.
 
-- The word is a number wherever a number goes, also inside the pieces: `level: upper`, `base: upper - 200`, `upper + 900`. Change the height in that one line and everything written with the word goes with it. In Studio, where a piece keeps only numbers, what stands at exactly that height goes with it, and is saved with the word.
+- The word is a number wherever a number goes below that line, also inside the pieces: `level: upper`, `base: upper - 200`, `upper + 900`.
+- To raise a floor, change the height in its line: everything written with the word goes with it, and nothing else does. So write a level over the one below, `level roof = upper + 2800`, and a wall as high as its storey leaves, `high: upper - ground_floor - 200` under a slab of 200. A height typed as a number stays where it was, and `check` cannot tell that you did not want it there.
+- In Studio, a piece whose `level:` is exactly that of a floor is kept and saved with the word. Any other size or point written with it becomes a number there.
+- The top of the last storey can be a level too, like `roof`, to write the walls under it. It is then one more storey, the one with `l[2] == 0`: leave it out where you want only the floors, `if l[2] > 0`.
 - With levels, the building has those and no others: they are the storeys of the IFC and what `levels()` lists. A slab at `level: 2850` belongs to the level at 2900, since a piece goes in the highest one that starts no more than 500 mm above it. Without any, each height that some piece has as its `level:` counts as one, called `Level 2900`.
-- Two levels cannot have the same height or name, and a level cannot be called like a material or a survey.
+- Two levels cannot have the same height or name, and a level cannot be called like a material, a survey or a `let` outside the pieces.
 - `level(at, high: 620)`, the piece that writes a height, is another thing and stays as it was.
 
-`room` of the usual pieces is a room: its outline, its name and its height from floor to ceiling. It takes no material. It writes its name and its area lying on its floor, so a plan shows the rooms of its own level. `floor`, `walls` and `ceiling` are its finishes, as text for a table.
+`room` of the usual pieces is a room: its outline, its name and its height from floor to ceiling. It takes no material. It writes its name and its area lying on its floor, so a plan shows the rooms of its own level; `right` and `up` move that text, off a table or a toilet. `floor`, `walls` and `ceiling` are its finishes, as text for a table.
 
 - Draw it along the inner faces of its walls: the area is that of the outline. When all the walls round it have one thickness and their middles are known, `inset(edge, thick / 2)` is that outline.
-- Under a ceiling that slopes give the mean height, or the one the norm asks for.
-- `hemaform rooms FILE` lists the levels and the rooms of each, with area and height. `--json` adds the outline, the perimeter and the finishes.
-- `hemaform check` warns when a room goes under its walls, with the area it takes from them, when it is higher than the ceiling over it, and when two rooms are in the same place. Columns in a corner, furniture and walls that end inside a room are no mistake, and their area is not taken off.
+- Under a ceiling that slopes give the mean height, or the one the norm asks for. `high: 0` is for what has none, like a patio or a terrace: `hemaform rooms` adds those apart.
+- A room is on the level its floor is at, by the same 500 mm.
+- `hemaform rooms FILE` lists the levels and the rooms of each, with area, height and finishes, and says where a floor is not at the height of its level. `--json` adds the outline and the perimeter.
+- `hemaform check` warns when the walls round a room stand inside its outline, or more than 3 % of its area is under walls that cross it, when something covers it lower than its height, when a slab covers its floor, and when two rooms are in the same place. Columns in a corner, furniture and walls that end inside a room are no mistake, and their area is not taken off. An outline that falls short of its walls gives no warning.
 
-In a piece of your own, `room OUTLINE to HIGH as NAME from LOW with ROWS` makes one. `from` is where its floor is above the `level` of the piece, and `ROWS` a list of pairs like `[["Floor", "tile"], ["Walls", "paint"]]`; both can be left out. So a flat can bring its rooms with it:
+In a piece of your own, `room OUTLINE to HIGH as NAME from LOW with ROWS` makes one. `HIGH` and `from`, where its floor is, are measured from the `level` of the piece, and `ROWS` is a list of pairs like `[["Floor", "tile"], ["Walls", "paint"]]`; both can be left out. So a flat can bring its rooms with it:
 
 ```
 piece flat(at: point) {
@@ -614,7 +618,7 @@ A view cuts what is written outside its box, so make the box of a plan larger th
 - `all("pile post")` is a list of the pieces of those kinds. `p.wide` reads a value of one, and `low(p)` and `high(p)` are the corners of the box it fills, measured in the building.
 - `sort(points, (1, 0))` puts points in order along a direction and leaves one of those at the same place.
 - `levels()` is the list of levels from the lowest up, each one `[name, height, height to the next]`, with 0 to the next in the last. `for l in levels() { view box(-1m, -1m, l[1] - 500, 11m, 8m, 1700) toward (0, 0, -1) as l[0] on name }` is a plan of each, cut 1.2 m over its floor. When the levels have names it can also build, as in [Levels and rooms](#levels-and-rooms), also outside the pieces.
-- `rooms()` is the list of rooms, those of the lowest level first, each one `[name, level, area in m², height, perimeter, outline, finishes]`. The finishes are pairs like `["Floor", "tile"]`.
+- `rooms()` is the list of rooms, those of the lowest level first, each one `[name, level, area in m², height, perimeter, outline, finishes]`. The finishes are pairs like `["Floor", "tile"]`: those of the `room` of the usual pieces are the floor, the walls and the ceiling, so `r[6][0][1]` is what the floor is of.
 - `page_of("Section A")` is the name of the sheet that view is on, and `frame_of("Section A")` its four corners in the building, from the lower left one and round. A mark made with them cannot point to the wrong sheet: it moves with the section, and a name that does not exist is a warning. The title of the view says on which other sheets it is marked.
 
 ```
@@ -644,13 +648,30 @@ piece quantities(on_sheet = "S-01", at: point = (400, 380)) { table [["Material"
 
 ```
 piece room_table(on_sheet = "S-01", at: point = (400, 380)) {
-    let rows = [["Room", "Level", "m²", "Height"]]
-    for r in rooms() { rows = rows + [[r[0], r[1], fixed(r[2], 2), fixed(r[3] / 1000, 2)]] }
+    let rows = [["Room", "Level", "m²", "Height", "Floor", "Walls", "Ceiling"]]
+    for r in rooms() {
+        let high = if r[3] > 0 { fixed(r[3] / 1000, 2) } else { "open" }
+        rows = rows + [[r[0], r[1], fixed(r[2], 2), high, r[6][0][1], r[6][1][1], r[6][2][1]]]
+    }
     table rows as "Rooms" on on_sheet at at
 }
 ```
 
-A solid cannot depend on any of these, except on `levels()` when they have names.
+A section with the floors by their names is the same loop, inside `upright`:
+
+```
+piece named_section(a: point, b: point, name = "Section A", on_sheet = "S-01") {
+    along a to b { view box(-2m, 0, -1m, length(b - a) + 2m, 12m, 8m) toward (0, 1, 0) as name on on_sheet }
+    upright a to b {
+        for l in levels() {
+            note [(-1800, l[1]), (-300, l[1])]
+            note l[0] + "  +" + fixed(l[1] / 1000, 2) from (-1800, l[1] + 2 * scale) size 2.5 * scale
+        }
+    }
+}
+```
+
+A solid or a room cannot depend on any of these, except on `levels()` when they have names.
 
 `hemaform export FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns of what cannot be read, as `hemaform check` does.
 
@@ -692,10 +713,10 @@ The letters of a sheet on the screen are the outlines of Liberation Sans, under 
 
 - Each piece is one element, called like `wall@north`, with its colours, its materials and, under *Hemaform amounts*, what it takes to build. It carries `Existing` when it was written with `existing: true`.
 - The program knows no walls, so the last word of the name of a piece says its class: `wall` and `partition`, `slab` and `floor`, `roof`, `beam`, `girder`, `joist`, `rafter`, `purlin` and `lintel`, `column` and `post`, `door`, `window`, `stair` and `stairs`, `railing`, `pile`, `footing` and `foundation`. A `stud_wall` is a wall. Any other is an `IfcBuildingElementProxy`, which programs show just the same.
-- There is a storey for each level, with its name, as [Levels and rooms](#levels-and-rooms) says, and the ground goes in the site as a terrain. `place` gives the latitude, the longitude and the north.
+- There is a storey for each level, with its name, as [Levels and rooms](#levels-and-rooms) says. A named one keeps its identity when its height changes. The ground goes in the site as a terrain. `place` gives the latitude, the longitude and the north.
 - An element keeps its identity from one export to the next while the name of the file and of the piece stay the same, so another program can tell what changed.
 
-Notes, sheets, loads, clouds and drawings to draw over do not go, and neither does a piece that draws nothing, even if it counts something with `use`. The shapes are finished surfaces: other programs measure and place them, but do not stretch them as their own walls. A wall of loose bricks takes about 0.3 MB, so a large building drawn brick by brick makes a file of more than 100 MB.
+Rooms, notes, sheets, loads, clouds and drawings to draw over do not go, and neither does a piece that draws nothing, even if it counts something with `use`. The shapes are finished surfaces: other programs measure and place them, but do not stretch them as their own walls. A wall of loose bricks takes about 0.3 MB, so a large building drawn brick by brick makes a file of more than 100 MB.
 
 ### From other programs
 
@@ -742,7 +763,7 @@ The strength of the timber, the loads and the slopes of the banks are ordinary v
 `hemaform check FILE` reads a building and prints only what is wrong, how many pieces there are and what all of them take to build. Without a name it also draws the sheets, and warns of what cannot be read on them, as `export` does. A mistake in the text of the file is said with its line, and nothing else is.
 
 - `hemaform check FILE wall@north` prints one piece: its size, the lowest corner of the box it fills, what its notes say, what is wrong with it and what it takes to build. `hemaform check FILE wall` prints the same for every wall. The name alone is enough: `north` or `@north`.
-- `hemaform set FILE wall@north high=2.6m thick=150` changes a piece by its name and leaves the rest of the text as it is. It writes in the file where the piece is, also when `FILE` only includes it. Then it says where the piece is now, what each size was and is, and the warnings that were not there before.
+- `hemaform set FILE wall@north high=2.6m thick=150` changes a piece by its name and leaves the rest of the text as it is. It does not change a `level` line: that one is written by hand. It writes in the file where the piece is, also when `FILE` only includes it. Then it says where the piece is now, what each size was and is, and the warnings that were not there before.
   - Several names, or a kind, change together: `hemaform set FILE wall@north wall@south high=2.6m`, `hemaform set FILE window sill=1m`. A word that is a kind and a name too is the kind: `@wall` is the piece.
   - A value is written as in the file, between quotes when it has brackets: `'a=(4m, 0)'`, `'on=face(@north, 0, 2300, 0)'`. A size that is a text gets its quotes alone, `into=entrance`. `level` and `existing` are given in the same way.
   - A piece without a name gets one in the file, the one `check` calls it by. What is placed inside a `for`, an `if` or a `let` is changed by hand, and it says on which line.
