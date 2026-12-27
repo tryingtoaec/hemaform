@@ -1,0 +1,124 @@
+namespace scan
+
+priv const GLANCED: u64 = 48
+priv const LIKE: f64 = 0.3
+priv const TURNED: f64 = 0.78
+priv const NEARER: f64 = 2.2
+priv const BESIDE: u64 = 1
+
+@derive(Copy)
+struct Kin { a: u64, b: u64, share: f64 }
+
+priv fn looks_at(s: Body, lens: Optics, x: model.V3) -> bool {
+    let p = rotate(s.turn, x.along(s.centre, -1.0))
+    if p.z < 0.3 { return false }
+    let (u, v) = (p.x / p.z * lens.fx + lens.cx, p.y / p.z * lens.fy + lens.cy)
+    u > 0.0 && v > 0.0 && u < lens.wide.to_f64() && v < lens.tall.to_f64()
+}
+
+priv fn share_of(a: Body, b: Body, lens: Optics, seen: Vec<model.V3>) -> f64 {
+    if seen.is_empty() { return 0.0 }
+    let sum: f64 = 0.0
+    for x in seen {
+        if !looks_at(b, lens, x) { continue }
+        let (p, q) = (a.centre.along(x, -1.0), b.centre.along(x, -1.0))
+        let (r, s) = (p.size(), q.size())
+        if r > NEARER * s || s > NEARER * r || p.dot(q) < TURNED * r * s { continue }
+        sum += 1.0
+    }
+    sum / seen.len().to_f64()
+}
+
+struct Nearby { cell: f64, last: Map<(i64, i64), u64>, back: Vec<u64> = [] }
+
+fn Nearby.add(mut g: Nearby, spot: model.V3) {
+    let key = ((spot.x / g.cell).floor().to_i64(), (spot.y / g.cell).floor().to_i64())
+    g.back.push(g.last.lookup(key) ?? 0)
+    g.last.insert(key, g.back.len())
+}
+
+// A fixed budget per cell keeps even stationary footage linear. The caller
+// still tests overlap in 3D; this grid merely proposes pairs.
+fn Nearby.around(g: Nearby, spot: model.V3, limit: u64, mut out: Vec<u64>) {
+    out.clear()
+    let x = (spot.x / g.cell).floor().to_i64()
+    let y = (spot.y / g.cell).floor().to_i64()
+    for i in x - 1..=x + 1 {
+        for j in y - 1..=y + 1 {
+            let at = g.last.lookup((i, j)) ?? continue
+            for _ in 0..limit {
+                if at == 0 { break }
+                out.push(at - 1)
+                at = g.back[at - 1]
+            }
+        }
+    }
+}
+
+priv fn Weave.glances_at(w: Weave, keys: Vec<u64>) -> Vec<Vec<model.V3>> {
+    let slot = Vec.filled(w.shots.len(), keys.len())
+    for i in 0..keys.len() { slot[keys[i]] = i }
+    let views: Vec<Vec<model.V3>> = [Vec.with_capacity(GLANCED) for _ in keys]
+    let seen = Vec.filled(keys.len(), 0u64)
+    for j in 0..w.points.len() {
+        for i in w.starts[j]..w.starts[j + 1] {
+            if !w.kept[i] { continue }
+            let k = slot[w.beams[i].shot.to_u64()]
+            if k == keys.len() { continue }
+            seen[k] += 1
+            if seen[k] <= GLANCED { views[k].push(w.points[j]); continue }
+            // Deterministic reservoir, without storing every observation twice.
+            let pick = (j * 2654435761 + i * 40503) % 4294967291 % seen[k]
+            if pick < GLANCED { views[k][pick] = w.points[j] }
+        }
+    }
+    views
+}
+
+fn Weave.kin(w: Weave, lens: Optics, keys: Vec<u64>, chosen: [Chosen], visual: Vec<Kin>, most: u64) -> Vec<Kin> {
+    if keys.len() < 2 || chosen[keys[keys.len() - 1]].second - chosen[keys[0]].second < REVISIT { return [] }
+    let views = w.glances_at(keys)
+    let ranges: Vec<f64> = []
+    for i in 0..keys.len() {
+        if !views[i].is_empty() { ranges.push(views[i][0].along(w.shots[keys[i]].centre, -1.0).size()) }
+    }
+    ranges.sort()
+    let step = if ranges.is_empty() { 1.0 } else { std.f64.max(1.0, ranges[ranges.len() / 2]) }
+    let grid = Nearby { cell: step, last: Map.new() }
+    let all = visual.clone()
+    let before: u64 = 0
+    let around: Vec<u64> = []
+    let near: Vec<Kin> = []
+    for b in 0..keys.len() {
+        while chosen[keys[before]].second + REVISIT <= chosen[keys[b]].second {
+            grid.add(w.shots[keys[before]].centre)
+            before += 1
+        }
+        let q = w.shots[keys[b]]
+        grid.around(q.centre, 24, mut around)
+        near.clear()
+        for a in around {
+            let p = w.shots[keys[a]]
+            let share = share_of(p, q, lens, views[a])
+            if share < LIKE { continue }
+            share = std.f64.min(share, share_of(q, p, lens, views[b]))
+            if share >= LIKE { near.push(Kin { a, b, share }) }
+        }
+        near.sort_by(best_kin)
+        for i in 0..std.num.min(8, near.len()) { all.push(near[i]) }
+    }
+    all.sort_by(best_kin)
+    let taken: Set<(u64, u64)> = Set.new()
+    let out: Vec<Kin> = []
+    for k in all {
+        if out.len() == most { break }
+        let free = true
+        for a in std.num.max(k.a, BESIDE) - BESIDE..std.num.min(k.a + BESIDE + 1, keys.len()) {
+            for b in std.num.max(k.b, BESIDE) - BESIDE..std.num.min(k.b + BESIDE + 1, keys.len()) { if taken.contains((a, b)) { free = false } }
+        }
+        if !free { continue }
+        taken.insert((k.a, k.b))
+        out.push(Kin { a: keys[k.a], b: keys[k.b], share: k.share })
+    }
+    out
+}

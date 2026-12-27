@@ -1,0 +1,150 @@
+namespace scan
+
+const FEWEST_RAYS: u64 = 14
+priv const BOND_TRIES: f64 = 240.0
+
+@derive(Copy)
+struct RayPair { p: model.V3, q: model.V3 }
+
+@derive(Copy)
+struct Bond { turn: [f64; 9], way: model.V3, held: u64 = 0, angle: f64 = 0.0 }
+
+fn Bond.strain(b: Bond, r: RayPair) -> f64 {
+    let far = rotate(b.turn, r.q)
+    let (m, n) = (b.way.cross(r.p), b.way.cross(far))
+    m.dot(far) / (m.dot(m) + n.dot(n) + 1.0e-12).sqrt()
+}
+
+fn Bond.depths(b: Bond, r: RayPair, limit: f64) -> Option<(f64, f64)> {
+    if !(b.strain(r).abs() <= limit) { return .None }
+    let far = rotate(b.turn, r.q)
+    let n = r.p.cross(far)
+    let size = n.dot(n)
+    if size < 4.0 * limit * limit { return .None }
+    .Some((b.way.cross(far).dot(n) / size, b.way.cross(r.p).dot(n) / size))
+}
+
+priv fn Bond.bent(start: Bond, rays: Vec<RayPair>, who: Vec<u64>, turns: u64, grain: f64, robust: bool) -> Bond {
+    let b = start
+    let a: Vec<f64> = []
+    let g: Vec<f64> = []
+    for _ in 0..turns {
+        emptied(mut a, 25)
+        emptied(mut g, 5)
+        let side = (if b.way.x.abs() < 0.6 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) }).cross(b.way).unit()
+        let other = b.way.cross(side)
+        for i in who {
+            let far = rotate(b.turn, rays[i].q)
+            let n = rays[i].p.cross(far)
+            let (m, l) = (b.way.cross(rays[i].p), b.way.cross(far))
+            let k = grain / (m.dot(m) + l.dot(l) + 1.0e-12).sqrt()
+            let e = b.way.dot(n) * k
+            let weight = if robust { 1.0 / ((1.0 + e * e) * (1.0 + e * e)) } else { 1.0 }
+            let spin = far.cross(m).times(k)
+            let j = [spin.x, spin.y, spin.z, side.dot(n) * k, other.dot(n) * k]
+            for r in 0..5u64 {
+                g[r] -= weight * j[r] * e
+                for c in 0..=r { a[r * 5 + c] += weight * j[r] * j[c] }
+            }
+        }
+        for r in 0..5u64 { a[r * 6] += 0.0001 * a[r * 6] + 0.000001 }
+        if !solved_dense(mut a, mut g) { return b }
+        let spin = v3(g[0], g[1], g[2])
+        let size = spin.size()
+        b.turn = squared_up(product(spin_of(if size > 0.3 { spin.times(0.3 / size) } else { spin }), b.turn))
+        b.way = b.way.along(side, std.f64.clamp(g[3], -0.7, 0.7)).along(other, std.f64.clamp(g[4], -0.7, 0.7)).unit()
+        if size + g[3].abs() + g[4].abs() < 0.000000001 { break }
+    }
+    b
+}
+
+priv fn Bond.fit(b: Bond, rays: Vec<RayPair>, limit: f64) -> (f64, u64) {
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    for r in rays {
+        let e = b.strain(r) / limit
+        if e * e < 1.0 { sum += e * e; count += 1 } else { sum += 1.0 }
+    }
+    (sum, count)
+}
+
+priv fn turned_alone(rays: Vec<RayPair>, limit: f64) -> [f64; 9] {
+    let turn = UPRIGHT
+    let wide: f64 = 0.5
+    for _ in 0..14u64 {
+        let h = [0.0f64; 9]
+        let g = v3(0.0, 0.0, 0.0)
+        for r in rays {
+            let f = rotate(turn, r.q)
+            let off = r.p.along(f, -1.0)
+            let e = off.dot(off) / (wide * wide)
+            let k = 1.0 / ((1.0 + e) * (1.0 + e))
+            h = added(h, [1.0 - f.x * f.x, -f.x * f.y, -f.x * f.z, -f.y * f.x, 1.0 - f.y * f.y, -f.y * f.z, -f.z * f.x, -f.z * f.y, 1.0 - f.z * f.z], k)
+            g = g.along(f.cross(r.p), k)
+        }
+        let .Some(inverse) = invert3(h) else { break }
+        turn = squared_up(product(spin_of(rotate(inverse, g)), turn))
+        wide = std.f64.max(0.6 * wide, 2.0 * limit)
+    }
+    turn
+}
+
+priv fn Bond.facing(b: Bond, rays: Vec<RayPair>, limit: f64) -> Option<Bond> {
+    let ahead: u64 = 0
+    let behind: u64 = 0
+    let angles: Vec<f64> = []
+    for r in rays {
+        if b.strain(r).abs() > limit { continue }
+        angles.push(r.p.cross(rotate(b.turn, r.q)).size())
+        let .Some((near, far)) = b.depths(r, limit) else { continue }
+        if near > 0.0 && far > 0.0 { ahead += 1 } else if near < 0.0 && far < 0.0 { behind += 1 }
+    }
+    let most = std.num.max(ahead, behind)
+    if most < FEWEST_RAYS || most * 3 < (ahead + behind) * 2 { return .None }
+    angles.sort_unstable()
+    .Some(Bond { turn: b.turn, way: if behind > ahead { b.way.times(-1.0) } else { b.way }, held: angles.len(), angle: angles[angles.len() * 2 / 3] })
+}
+
+fn bonded(rays: Vec<RayPair>, limit: f64, least_angle: f64, mut dice: std.rand.Rng) -> Option<Bond> {
+    let n = rays.len()
+    if n < FEWEST_RAYS { return .None }
+    let turn = turned_alone(rays, limit)
+    let still: u64 = 0
+    for r in rays { if r.p.along(rotate(turn, r.q), -1.0).size() < 1.5 * limit { still += 1 } }
+    if still * 5 > n * 4 { return .None }
+
+    let best = Bond { turn, way: v3(1.0, 0.0, 0.0) }
+    let least: f64 = 1.0e300
+    let need = BOND_TRIES
+    let tried: f64 = 0.0
+    let who: Vec<u64> = [0, 0, 0, 0, 0]
+    while tried < need {
+        tried += 1.0
+        let apart = true
+        for k in 0..5u64 {
+            who[k] = dice.below(n)
+            for i in 0..k { if who[i] == who[k] { apart = false } }
+        }
+        if !apart { continue }
+        let normals = [0.0f64; 9]
+        for i in who { outer(mut normals, rays[i].p.cross(rotate(turn, rays[i].q)), 1.0) }
+        let (way, _) = flattest(normals)
+        let b = Bond { turn, way: way.unit() }.bent(rays, who, 8, 1.0 / limit, false)
+        let (sum, count) = b.fit(rays, limit)
+        if !(sum < least) { continue }
+        least = sum
+        best = b
+        let share = std.f64.clamp(count.to_f64() / n.to_f64(), 0.2, 0.99)
+        need = std.f64.min(BOND_TRIES, 10.0 + 0.002f64.ln() / (1.0 - share * share * share * share * share).ln())
+    }
+
+    let all = [i for i in 0..n]
+    for _ in 0..2u64 {
+        let b = best.bent(rays, all, 10, 1.0 / limit, true)
+        let (sum, _) = b.fit(rays, limit)
+        if sum < least { least = sum; best = b }
+    }
+    let .Some(b) = best.facing(rays, limit) else { return .None }
+    if b.held * 2 < n || still * 5 > b.held * 3 || b.angle < least_angle { return .None }
+    .Some(b)
+}

@@ -1,0 +1,273 @@
+namespace scan
+
+priv const HOW_TO_CLOUD: str = "hemaform scan cloud MODEL FRAMES OUT.ply [PIXELS] [RECORDING]  the coloured dense cloud of a COLMAP model and its frames, like\nhemaform scan cloud walk/model walk/frames walk.ply 1200"
+priv const SPILL_NS: u64 = 500000000
+priv const NARROWEST: u64 = 320
+priv const WIDEST: u64 = 2048
+
+struct Uncloudy { why: str }
+
+priv struct Times { model: u64 = 0, checking: u64 = 0, card: u64 = 0, decoding: u64 = 0, sending: u64 = 0, writing: u64 = 0, choosing: u64 = 0 }
+
+priv const RECORD: u64 = 27
+
+priv struct Ply { bytes: std.bytes.Bytes, points: u64 = 0, origins: std.bytes.Bytes, best: Best, spilled: u64 = 0 }
+
+priv fn heading(points: u64) -> str {
+    let count = "${1000000000000 + points}"
+    "ply\nformat binary_little_endian 1.0\nelement vertex ${count[1..13]}\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n"
+}
+
+priv fn snorm(packed: u32, byte: u32) -> u32 {
+    let b = (packed >> byte * 8 & 255).to_f32()
+    std.f32.to_bits(std.f32.max((if b > 127.0 { b - 256.0 } else { b }) / 127.0, -1.0))
+}
+
+priv fn part(bits: u32) -> f64 { std.f32.from_bits(bits).to_f64() }
+
+priv fn Ply.add(mut p: Ply, dots: [u32], frame: u64, from: model.V3) {
+    let i: u64 = 0
+    while i < dots.len {
+        let facing = [snorm(dots[i + 4], 0), snorm(dots[i + 4], 1), snorm(dots[i + 4], 2)]
+        for k in 0..3u64 { p.bytes.push_u32_le(dots[i + k]) }
+        for k in 0..3u64 { p.bytes.push_u32_le(facing[k]) }
+        let colour = dots[i + 3]
+        for k in 0..3u32 { p.bytes.push_byte((colour >> k * 8 & 255).to_u8()) }
+        p.origins.push_u32_le(frame.to_u32() | (colour >> 24) << 24)
+        p.best.see(Sighted { at: v3(part(dots[i]), part(dots[i + 1]), part(dots[i + 2])), facing: v3(part(facing[0]), part(facing[1]), part(facing[2])), from, angle: (colour >> 24).to_f64() / 510.0 })
+        p.points += 1
+        i += 5
+    }
+}
+
+priv fn cut_short() -> Uncloudy { Uncloudy { why: "the cloud on the disk is not whole" } }
+
+priv fn chosen_points(rough: str, origins: str, out: str, best: Best, m: Recon, points: u64) -> u64 needs { std.sys.Fs } fails { Uncloudy, std.sys.IoError } {
+    let from = [model.V3.of(s.centre()) for s in m.shots]
+    let (all, whose, file) = (std.sys.Fs.open(rough, .Read)?, std.sys.Fs.open(origins, .Read)?, std.sys.Fs.open(out, .Truncate)?)
+    defer { std.sys.Fs.close_quiet(move all); std.sys.Fs.close_quiet(move whose); std.sys.Fs.close_quiet(move file) }
+    let kept = std.bytes.Bytes.with_capacity(CHUNK * 2)
+    kept.push_str(heading(0))
+    let first = kept.len()
+    let count: u64 = 0
+    let done: u64 = 0
+    while done < points {
+        let many = std.num.min(points - done, CHUNK / RECORD)
+        let bytes = std.sys.Fs.read_exact_at(all, first + done * RECORD, many * RECORD)?
+        let marks = std.sys.Fs.read_exact_at(whose, done * 4, many * 4)?
+        let mark = std.bytes.Reader.new(marks.view_of())
+        for i in 0..many {
+            let r = std.bytes.Reader.new(bytes.view_of()[i * RECORD..(i + 1) * RECORD])
+            let v = [0.0f64; 6]
+            for k in 0..6u64 {
+                let .Some(word) = r.u32_le() else { fail cut_short() }
+                v[k] = part(word)
+            }
+            let .Some(origin) = mark.u32_le() else { fail cut_short() }
+            let g = Sighted { at: v3(v[0], v[1], v[2]), facing: v3(v[3], v[4], v[5]), from: from[(origin & 0xFFFFFF).to_u64()], angle: (origin >> 24).to_f64() / 510.0 }
+            if best.beaten(g) { continue }
+            kept.push_bytes(bytes.view_of()[i * RECORD..(i + 1) * RECORD])
+            count += 1
+        }
+        std.sys.Fs.write_all(file, kept.view_of())?
+        kept.clear()
+        done += many
+    }
+    let head = std.bytes.of_str(heading(count))
+    let _ = std.sys.write_at_non_append_fd(file, 0, head.view_of())?
+    count
+}
+
+priv fn Ply.spill(mut p: Ply, file: std.os.Fd, whose: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(file, p.bytes.view_of())?
+    std.sys.Fs.write_all(whose, p.origins.view_of())?
+    p.bytes.clear()
+    p.origins.clear()
+}
+
+priv fn Ply.take(mut p: Ply, dots: [u32], frame: u64, from: model.V3, mut teller: Teller, file: std.os.Fd, whose: std.os.Fd) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    p.add(dots, frame, from)
+    if teller.path != "" {
+        teller.hold(.Fused, now_ms(), fused_body(frame, p.points).view_of())
+        let now = std.perf.now_ns()
+        if now - p.spilled > SPILL_NS { p.spill(file, whose)?; teller.say(); p.spilled = now }
+    }
+    if p.bytes.len() >= CHUNK { p.spill(file, whose)? }
+}
+
+priv fn decoded_size(from: Optics, wide: u64) -> (u64, u64, u64) {
+    let halvings: u64 = 0
+    while halvings < 3 && from.wide >> (halvings + 1).to_u32() >= wide { halvings += 1 }
+    (halvings, (from.wide >> halvings.to_u32()) / 2 * 2, (from.tall >> halvings.to_u32()) / 2 * 2)
+}
+
+priv struct Rebuild { sweep: Sweep, decoder: std.sys.ReadPipeChild, frame: std.bytes.Bytes, rest: std.bytes.Bytes }
+
+priv fn frame_list(m: Recon, frames: str, wanted: Vec<bool>) -> str fails { Uncloudy } {
+    let list = std.bytes.Bytes.new()
+    for i in 0..wanted.len() {
+        if !wanted[i] { continue }
+        let file = std.path.join(frames, m.shots[i].name)
+        if file.contains("\n") || file.contains("\r") { fail Uncloudy { why: "a picture name contains a line break" } }
+        list.push_str("file 'file:${file.replace("'", "'\\''")}'\n")
+    }
+    list.to_str() ?? ""
+}
+
+priv fn Rebuild.solve(mut run: Rebuild, m: Recon, views: Vec<View>, s: Section, frames: str, mut cache: Cache, mut ply: Ply, mut teller: Teller, file: std.os.Fd, whose: std.os.Fd, mut times: Times) needs { Library, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Uncloudy, std.sys.IoError } {
+    run.sweep.until = s.last
+    let size = run.sweep.decoded.0 * run.sweep.decoded.1 * 3 / 2
+    loop {
+        let asked = std.perf.now_ns()
+        let want = run.sweep.next(m, views)
+        let start = std.perf.now_ns()
+        times.card += start - asked
+        match want {
+            .Frame(at) => {
+                if !read_frame(mut run.decoder, mut run.rest, mut run.frame, size)? { fail Uncloudy { why: "ffmpeg cannot decode ${std.path.join(frames, m.shots[at].name)}" } }
+                let got = std.perf.now_ns()
+                run.sweep.admit(m, views, run.frame.view_of())
+                times.decoding += got - start
+                times.sending += std.perf.now_ns() - got
+            },
+            .Points => {
+                if run.sweep.fusing is .Some(k) {
+                    cache.add(k - s.first, run.sweep.card.dots.view_of())
+                    ply.take(run.sweep.card.dots.view_of(), k, model.V3.of(m.shots[k].centre()), mut teller, file, whose)?
+                }
+                times.writing += std.perf.now_ns() - start
+            },
+            .Done => break,
+        }
+    }
+}
+
+priv fn cloud(args: [str]) -> u8 needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let wide: u64 = 1200
+    let recording = ""
+    let given = args.len
+    if given == 5 { recording = args[4].clone() }
+    if given == 4 && (std.sys.Fs.exists(std.path.join(args[3], "frames.csv")) ?? false) {
+        recording = args[3].clone()
+        given = 3
+    }
+    if given > 3 { wide = std.num.parse_u64(args[3]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 } }
+    if args.len < 3 || args.len > 5 || wide < NARROWEST || wide > WIDEST { std.sys.Stdio.eprintln(HOW_TO_CLOUD); return 2 }
+    let code: u8 = try { clouded(args[0], args[1], args[2], wide / 4 * 4, recording)?; 0 } catch {
+        Unread { why } => { std.sys.Stdio.eprintln(why); 1 },
+        Unrecorded { why } => { std.sys.Stdio.eprintln(why); 1 },
+        Unmeasured { why } => { std.sys.Stdio.eprintln(why); 1 },
+        Uncloudy { why } => { std.sys.Stdio.eprintln(why); 1 },
+        NoGpu { why } => { std.sys.Stdio.eprintln(why); 1 },
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot go on with $path"); 1 },
+    }
+    leave(code)
+}
+
+priv fn clouded(place: str, frames: str, out: str, wide: u64, recording: str) needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Unread, Unrecorded, Unmeasured, Uncloudy, NoGpu, std.sys.IoError } {
+    let times = Times {}
+    let start = std.perf.now_ns()
+    let m = framed(read_model(place)?, place)?
+    let turns: Vec<model.V3> = if recording == "" { [] } else { rolls(m, place, frames, recording)? }
+    let first = m.optics[m.shots[0].optics]
+    let tall = (wide * first.tall / first.wide + 2) / 4 * 4
+    let (halvings, across, down) = decoded_size(first, wide)
+    let filter = "scale=$across:$down:flags=area:out_range=pc"
+    for s in m.shots { if !(std.sys.Fs.exists(std.path.join(frames, s.name)) ?? false) { fail Uncloudy { why: "${s.name} is not in $frames" } } }
+    let views = plan(m, wide, tall)
+    let ranges = [v.middle for v in views if v.near > 0.0]
+    if ranges.is_empty() { fail Uncloudy { why: "no image of the model shares enough points with another" } }
+    ranges.sort_unstable()
+    let sections = sections_of(m)
+    let checking = std.perf.now_ns()
+    times.model = checking - start
+    let cache = Cache.open(out)
+    let keys = cache.recall(m, views, turns, frames, "$halvings $filter", (wide, tall), (across, down), mut sections)?
+    let teller = Teller.join(frames)
+    teller.hold(.Step, now_ms(), step_body("cloud", m.shots.len()).view_of())
+    if teller.path != "" && (std.sys.Fs.exists(std.path.join(place, FRAME_FILE)) ?? false) { teller.hold(.Metres, now_ms(), walk_body(walk_of(m, teller.names())).view_of()) }
+    if cache.ready is .Some(n) {
+        teller.hold(.Cloud, now_ms(), cloud_body(std.sys.Fs.resolve(out) ?? out, cloud.Placing {}).view_of())
+        teller.hold(.Fused, now_ms(), fused_body(m.shots.len() - 1, n).view_of())
+        teller.hold(.End, now_ms(), [])
+        teller.say()
+        let _ = print("$out: $n points from ${m.shots.len()} views at $wide x $tall, unchanged, kept the existing cloud in ${seconds(std.perf.now_ns() - start)} s\n")
+        return
+    }
+    let list = "$out.$start.frames"
+    defer { std.sys.Fs.remove(list) catch { std.sys.IoError { .. } => {} } }
+
+    let opening = std.perf.now_ns()
+    times.checking = opening - checking
+    let runs: Vec<Rebuild> = []
+    defer { for run in move runs { std.sys.ReadPipeChild.abort(move run.decoder) } }
+    if sections.any({ s => !s.held }) {
+        let w = Sweep.open(Gpu.open()?, m.shots.len(), wide, tall, (across, down))
+        w.rolls = move turns
+        w.follow(sections, views)
+        if w.wanted.any({ use_it => use_it }) {
+            std.sys.write_text(list, frame_list(m, frames, w.wanted)?)?
+            let decoder = std.sys.spawn_stdout_raw(raw(["ffmpeg", "-v", "error", "-xerror", "-nostdin", "-noautorotate", "-lowres", "$halvings", "-f", "concat", "-safe", "0", "-i", list.clone(),
+                "-vf", filter.clone(), "-f", "rawvideo", "-pix_fmt", "yuvj420p", "-fps_mode", "passthrough", "-"]), streaming())?
+            runs.push(Rebuild { sweep: move w, decoder: move decoder, frame: std.bytes.Bytes.with_capacity(across * down * 3 / 2 + 131072), rest: std.bytes.Bytes.new() })
+        }
+    }
+    let ply = Ply { bytes: std.bytes.Bytes.with_capacity(CHUNK * 2), origins: std.bytes.Bytes.new(), best: Best.new(ranges[ranges.len() / 2], views[0].lens.fx) }
+    let (rough, origins, fresh) = ("$out.$start.rough", "$out.$start.origins", "$out.$start.new")
+    let (file, whose) = (std.sys.Fs.open(rough, .Truncate)?, std.sys.Fs.open(origins, .Truncate)?)
+    defer { std.sys.Fs.close_quiet(move file); std.sys.Fs.close_quiet(move whose) }
+    defer { for name in [rough.clone(), origins.clone(), fresh.clone()] { std.sys.Fs.remove(name) catch { std.sys.IoError { .. } => {} } } }
+    ply.bytes.push_str(heading(0))
+    teller.hold(.Cloud, now_ms(), cloud_body(std.sys.Fs.resolve(rough) ?? rough, cloud.Placing {}).view_of())
+    teller.say()
+    ply.spilled = std.perf.now_ns()
+    times.card = ply.spilled - opening
+
+    let reused: u64 = 0
+    let dots: Vec<u32> = []
+    for n in 0..sections.len() {
+        let s = sections[n]
+        if s.held {
+            let reading = std.perf.now_ns()
+            if !cache.load(keys[n], s.last - s.first) { fail Uncloudy { why: "${cache.folder} changed while it was read, run it again" } }
+            let r = std.bytes.Reader.new(cache.dots(keys[n]))
+            while next_dots(mut r, mut dots) is .Some(offset) { ply.take(dots.view_of(), s.first + offset, model.V3.of(m.shots[s.first + offset].centre()), mut teller, file, whose)? }
+            reused += 1
+            times.checking += std.perf.now_ns() - reading
+        } else {
+            cache.begin(keys[n])
+            if !runs.is_empty() { runs[0].solve(m, views, s, frames, mut cache, mut ply, mut teller, file, whose, mut times)? }
+            let saving = std.perf.now_ns()
+            cache.save(m, views, frames, s, keys[n])
+            times.writing += std.perf.now_ns() - saving
+        }
+    }
+
+    let closing = std.perf.now_ns()
+    ply.spill(file, whose)?
+    let choosing = std.perf.now_ns()
+    times.writing += choosing - closing
+    let left = chosen_points(rough, origins, fresh, ply.best, m, ply.points)?
+    std.sys.Fs.rename(fresh, out)?
+    cache.completed(left)
+    cache.prune(keys, true)
+    teller.hold(.Cloud, now_ms(), cloud_body(std.sys.Fs.resolve(out) ?? out, cloud.Placing {}).view_of())
+    teller.hold(.End, now_ms(), [])
+    teller.say()
+    let end = std.perf.now_ns()
+    times.choosing = end - choosing
+    let _ = print("""
+    $out: $left points from ${m.shots.len()} views at $wide x $tall, ${ply.points - left} given up for better ones
+    $reused of ${sections.len()} sections had not changed and were not solved again
+
+    model and views   ${seconds(times.model)} s
+    earlier sections  ${seconds(times.checking)} s
+    decoding          ${seconds(times.decoding)} s
+    sending           ${seconds(times.sending)} s
+    on the card       ${seconds(times.card)} s
+    writing           ${seconds(times.writing)} s
+    choosing          ${seconds(times.choosing)} s
+    in all            ${seconds(end - start)} s
+
+    """)
+}

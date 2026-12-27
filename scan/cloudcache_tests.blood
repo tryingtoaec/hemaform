@@ -1,0 +1,208 @@
+namespace scan
+
+priv fn long_walk(from: u64, to: u64) -> (Recon, Vec<View>) {
+    let m = Recon { optics: [Optics { wide: 640, tall: 480, fx: 500.0, fy: 500.0, cx: 320.0, cy: 240.0 }] }
+    let views: Vec<View> = []
+    let count = to - from
+    for i in 0..count {
+        m.shots.push(Shot { name: "f${1000 + from + i}.jpg", optics: 0, turn: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], shift: [-0.1 * (from + i).to_f64(), 0.0, 0.0], seen: [] })
+        let sources: Vec<u64> = []
+        for back in [1u64, 32] { if i >= back { sources.push(i - back) } }
+        for ahead in [1u64, 32] { if i + ahead < count { sources.push(i + ahead) } }
+        views.push(View { sources, near: 1.0, middle: 2.0, far: 5.0, seeds: [7], lens: m.optics[0].scaled(320, 240) })
+    }
+    (m, views)
+}
+
+priv fn walk_keys(m: Recon, views: Vec<View>, files: Vec<str>) -> Vec<str> {
+    section_keys(m, views, [], files, "plain", (320, 240), (320, 240), sections_of(m))
+}
+
+priv fn written_as(m: Recon) -> Vec<str> { [s.name.clone() for s in m.shots] }
+
+priv fn changed_keys(a: Vec<str>, b: Vec<str>) -> Vec<u64> { [n for n in 0..a.len() if a[n] != b[n]] }
+
+test "sections cover the walk once and frames added at the end move none that were settled" {
+    let (m, _) = long_walk(0, 600)
+    let (longer, _) = long_walk(0, 750)
+    let (some, more) = (sections_of(m), sections_of(longer))
+    let at: u64 = 0
+    for s in some {
+        assert s.first == at && s.last > at && s.last - s.first <= LONGEST_SECTION
+        at = s.last
+    }
+    assert at == 600
+    assert some.len() > 3
+    for n in 0..some.len() - 1 { assert more[n].first == some[n].first && more[n].last == some[n].last }
+}
+
+test "a frame spoils every section whose halo reads it and no other" {
+    let (m, views) = long_walk(0, 600)
+    let sections = sections_of(m)
+    let before = walk_keys(m, views, written_as(m))
+    let n = sections.len() - 2
+    let s = sections[n]
+    let edges = [(s.first - 3 * WINDOW, true), (s.first - 3 * WINDOW - 1, false), (s.last + 2 * WINDOW - 1, true), (s.last + 2 * WINDOW, false)]
+    for (frame, reaches) in edges {
+        if frame >= m.shots.len() { continue }
+        let files = written_as(m)
+        files[frame] = "another picture"
+        let spoiled = changed_keys(before, walk_keys(m, views, files))
+        assert spoiled.contains(n) == reaches
+        assert spoiled.len() < sections.len()
+    }
+}
+
+test "a camera that moved, a turning shutter and another recipe are other sections" {
+    let (m, views) = long_walk(0, 600)
+    let files = written_as(m)
+    let sections = sections_of(m)
+    let before = walk_keys(m, views, files)
+    let still: Vec<model.V3> = Vec.filled(600, v3(0.0, 0.0, 0.0))
+    assert changed_keys(before, section_keys(m, views, still, files, "plain", (320, 240), (320, 240), sections)).is_empty()
+    still[0] = v3(0.01, 0.0, 0.0)
+    let turned = changed_keys(before, section_keys(m, views, still, files, "plain", (320, 240), (320, 240), sections))
+    assert turned.contains(0) && !turned.contains(sections.len() - 1)
+    assert changed_keys(before, section_keys(m, views, [], files, "sharper", (320, 240), (320, 240), sections)).len() == sections.len()
+    m.shots[0].shift = [0.05, 0.0, 0.0]
+    let moved_on = changed_keys(before, walk_keys(m, views, files))
+    assert moved_on.contains(0) && !moved_on.contains(sections.len() - 1)
+}
+
+test "a frame taken from the start leaves the far sections as they were" {
+    let (m, views) = long_walk(0, 600)
+    let (short, fewer) = long_walk(1, 600)
+    let (all, rest) = (walk_keys(m, views, written_as(m)), walk_keys(short, fewer, written_as(short)))
+    assert all.len() == rest.len()
+    assert all[0] != rest[0]
+    for n in 2..all.len() { assert all[n] == rest[n] }
+}
+
+test "sections come back from the disk, and only the changed or broken ones are asked for again" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let (m, views) = long_walk(0, 300)
+        std.sys.Fs.make_dir_all("/frames")?
+        for s in m.shots { std.sys.write_text("/frames/${s.name}", s.name)? }
+        let size = (320u64, 240u64)
+        let sections = sections_of(m)
+        let c = Cache.open("/walk.ply")
+        let keys = c.recall(m, views, [], "/frames", "plain", size, size, mut sections)?
+        assert sections.len() > 2
+        assert !sections.any({ s => s.held })
+        for n in 0..sections.len() {
+            c.begin(keys[n])
+            c.add(1, [1, 2, 3, 4, 5])
+            c.add(4, [6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+            c.save(m, views, "/frames", sections[n], keys[n])
+        }
+
+        let again = Cache.open("/walk.ply")
+        let same = again.recall(m, views, [], "/frames", "plain", size, size, mut sections)?
+        assert changed_keys(keys, same).is_empty()
+        assert !sections.any({ s => !s.held })
+        assert again.load(keys[0], sections[0].last - sections[0].first)
+        let r = std.bytes.Reader.new(again.dots(keys[0]))
+        let dots: Vec<u32> = []
+        assert (next_dots(mut r, mut dots) ?? 99) == 1
+        assert dots.len() == 5 && dots[4] == 5
+        assert (next_dots(mut r, mut dots) ?? 99) == 4
+        assert dots.len() == 10 && dots[9] == 15
+        assert next_dots(mut r, mut dots) is .None
+
+        std.sys.write_text("/frames/${m.shots[299].name}", "a picture taken again")?
+        let third = Cache.open("/walk.ply")
+        let _ = third.recall(m, views, [], "/frames", "plain", size, size, mut sections)?
+        assert sections[0].held
+        assert !sections[sections.len() - 1].held
+
+        let other = Cache.open("/other.ply")
+        let _ = other.recall(m, views, [], "/frames", "plain", size, size, mut sections)?
+        assert !sections.any({ s => s.held })
+    }
+}
+
+test "a finished cloud avoids even opening the sections, until an input or the output changes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let (m, views) = long_walk(0, 6)
+        std.sys.Fs.make_dir_all("/frames")?
+        for s in m.shots { std.sys.write_text("/frames/${s.name}", s.name)? }
+        let size = (320u64, 240u64)
+        let sections = sections_of(m)
+        let c = Cache.open("/walk.ply")
+        let _ = c.recall(m, views, [], "/frames", "full", size, size, mut sections)?
+        std.sys.write_text("/walk.ply", "complete point records")?
+        c.completed(175)
+        let again = Cache.open("/walk.ply")
+        let _ = again.recall(m, views, [], "/frames", "full", size, size, mut sections)?
+        assert (again.ready ?? 0) == 175
+        views[0].middle += 0.01
+        let _ = again.recall(m, views, [], "/frames", "full", size, size, mut sections)?
+        assert again.ready is .None
+        views[0].middle = 2.0
+        std.sys.write_text("/walk.ply", "truncated")?
+        let _ = again.recall(m, views, [], "/frames", "full", size, size, mut sections)?
+        assert again.ready is .None
+    }
+}
+
+test "a part cut short, altered or under another name is not taken" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let (m, views) = long_walk(0, 4)
+        let c = Cache.open("/walk.ply")
+        c.facts = ["" for _ in m.shots]
+        c.begin("one")
+        c.add(2, [1, 2, 3, 4, 5])
+        seal(mut c.bytes)
+        let whole = c.bytes.view_of().to_vec()
+        assert is_part(whole.view_of(), "one", 3)
+        assert !is_part(whole.view_of(), "two", 3)
+        assert !is_part(whole.view_of(), "one", 2)
+        for size in 0..whole.len() { assert !is_part(whole.view_of()[0..size], "one", 3) }
+        let altered = whole.clone()
+        altered[20] = altered[20] ^ 1
+        assert !is_part(altered.view_of(), "one", 3)
+        std.sys.Fs.write("/walk.ply.cache/one.part", whole.slice(0, whole.len() - 1))?
+        assert !c.load("one", 3)
+        assert !c.load("absent", 3)
+        c.begin("gone")
+        c.save(m, views, "/frames", Section { first: 0, last: 4 }, "gone")
+        assert !(std.sys.Fs.exists("/walk.ply.cache/gone.part")?)
+    }
+}
+
+test "parts of earlier runs go when they outweigh the ones in use" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let c = Cache.open("/walk.ply")
+        let fresh = data_stamp(b"used")
+        let old = data_stamp(b"earlier")
+        let earlier = "/walk.ply.cache/$old.part"
+        std.sys.Fs.write("/walk.ply.cache/$fresh.part", Vec.filled(100, 0u8))?
+        std.sys.Fs.write(earlier, Vec.filled(90, 0u8))?
+        std.sys.write_text("/walk.ply.cache/notes.part", "kept")?
+        let keys: Vec<str> = [fresh.clone()]
+        c.prune(keys, true)
+        assert std.sys.Fs.exists(earlier)?
+        std.sys.Fs.write(earlier, Vec.filled(900, 0u8))?
+        c.prune(keys, false)
+        assert std.sys.Fs.exists(earlier)?
+        c.prune(keys, true)
+        assert !(std.sys.Fs.exists(earlier)?)
+        assert std.sys.Fs.exists("/walk.ply.cache/$fresh.part")?
+        assert std.sys.Fs.exists("/walk.ply.cache/notes.part")?
+    }
+}
+
+test "without a cache nothing is written or read" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HEMAFORM_CACHE", "off")
+        let (m, views) = long_walk(0, 4)
+        let sections = sections_of(m)
+        let c = Cache.open("/walk.ply")
+        let keys = c.recall(m, views, [], "/frames", "plain", (320, 240), (320, 240), mut sections)?
+        c.begin(keys[0])
+        c.add(0, [1, 2, 3, 4, 5])
+        c.save(m, views, "/frames", sections[0], keys[0])
+        assert !sections[0].held
+        assert !(std.sys.Fs.exists("/walk.ply.cache")?)
+    }
+}

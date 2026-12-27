@@ -1,0 +1,203 @@
+namespace scan
+
+priv const HOW_TO_PLACE: str = "hemaform scan poses VIDEO FOLDER [LENS] [RECORDING] [SPACING%]  follows a video and places the cameras in FOLDER/models/0"
+priv const HOW_TO_PLACE_AGAIN: str = "hemaform scan place FOLDER LENS [RECORDING]  places cameras from the tracks in FOLDER, without following the video again"
+
+struct Unplaced { why: str }
+
+struct Desk3 {
+    folder: str, teller: Teller, spent: Vec<(str, u64)> = [], ties: Vec<cloud.Tie> = [],
+    placed: u64 = 0, points: u64 = 0, miss: f64 = 0.0, high: f64 = 0.0,
+}
+
+fn Desk3.done(mut d: Desk3, step: str, since: u64) -> u64 {
+    let now = std.perf.now_ns()
+    d.spent.push((step.clone(), now - since))
+    now
+}
+
+fn Desk3.write_scene(mut d: Desk3, s: Scene) needs { std.sys.Fs } fails { Unplaced, std.sys.IoError } {
+    if s.shots.len() < 2 || s.points.is_empty() { fail Unplaced { why: "too little parallax to place the cameras" } }
+    let errors = s.misses.clone()
+    errors.sort_unstable()
+    d.miss = errors[errors.len() / 2]
+    d.high = errors[(95 * errors.len() - 1) / 100]
+    d.placed = s.shots.len()
+    d.points = s.points.len()
+    s.save(std.path.join(d.folder, "models/0"))?
+    std.sys.Fs.write_atomic(std.path.join(d.folder, "ties.bin"), ties_body(d.ties).view_of())?
+}
+
+// The tracker already matched ordinary neighbours. Spend descriptor work
+// only at weak cuts and on different visits, including their local support.
+fn extra_pairs(chosen: [Chosen]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for b in 1..chosen.len {
+        if chosen[b].linked >= 100 { continue }
+        for i in std.num.max(b, 2) - 2..std.num.min(b + 2, chosen.len) {
+            for j in i + 1..std.num.min(b + 2, chosen.len) { out.push((i, j)) }
+        }
+    }
+    let keys = sharp_keys(chosen)
+    for k in revisits(chosen, keys) {
+        let (a, b) = (keys[k.a], keys[k.b])
+        out.push((a, b))
+        for i in [a, b] {
+            let near = if i + 1 < chosen.len { i + 1 } else { i - 1 }
+            out.push((i, near))
+            out.push((if i == a { b } else { a }, near))
+        }
+    }
+    out
+}
+
+priv fn Desk3.place(mut d: Desk3, mut walk: Walk) needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Unplaced, Unmatched, std.sys.IoError } {
+    let at = std.perf.now_ns()
+    let asked = extra_pairs(walk.chosen.view_of())
+    let far: Vec<(u64, u64)> = []
+    if !asked.is_empty() {
+        d.teller.step("match", asked.len())
+        let photos = [Photo { path: std.path.join(d.folder, "frames/${c.name}"), wide: walk.optics.wide, tall: walk.optics.tall } for c in walk.chosen]
+        let m = match_pictures(std.path.join(d.folder, "match"), photos, asked.view_of())?
+        for pair in m.found {
+            let (a, b) = (std.num.min(pair.one, pair.two), std.num.max(pair.one, pair.two))
+            if walk.chosen[b].second - walk.chosen[a].second >= REVISIT { far.push((a, b)) }
+        }
+        let extra = linked_spots(m, [], [], false)
+        for j in 0..extra.starts.len() - 1 {
+            let track = [Mark3 { shot: extra.pictures[i].to_u32(), u: extra.spots[i].x.to_f32(), v: extra.spots[i].y.to_f32() } for i in extra.starts[j]..extra.starts[j + 1]]
+            walk.threads.push(move track)
+            walk.colors.push(0xC0C0C0)
+        }
+        at = d.done("matching (${m.reused} reused, ${m.compared} new)  ", at)
+    }
+    d.teller.step("place", 0)
+    let s = visual_scene(walk)?
+    at = d.done("visual placing    ", at)
+    if !far.is_empty() { d.ties = surviving_ties(s, walk.chosen.view_of(), far) }
+    d.write_scene(s)?
+    let _ = d.done("writing the model ", at)
+}
+
+// Display only links that survived triangulation and the final adjustment.
+priv fn surviving_ties(s: Scene, chosen: [Chosen], far: Vec<(u64, u64)>) -> Vec<cloud.Tie> {
+    let names = ordered_names(chosen)
+    let order = [names.lookup(name) ?? chosen.len for name in s.names]
+    let from: Vec<Vec<u64>> = [[] for _ in 0..=chosen.len]
+    for i in 0..far.len() { from[far[i].0].push(i) }
+    let counts = Vec.filled(far.len(), 0u64)
+    let last = Vec.filled(chosen.len + 1, s.tracks.len())
+    for j in 0..s.tracks.len() {
+        for m in s.tracks[j] { last[order[m.shot.to_u64()]] = j }
+        for m in s.tracks[j] {
+            for k in from[order[m.shot.to_u64()]] { if last[far[k].1] == j { counts[k] += 1 } }
+        }
+    }
+    [cloud.Tie { a: far[i].0, b: far[i].1, shared: counts[i] } for i in 0..far.len() if counts[i] >= 8]
+}
+
+priv fn Desk3.tell_placed(mut d: Desk3, chosen: [Chosen]) needs { std.sys.Fs, std.sys.Clock } {
+    if d.teller.path == "" { return }
+    let .Ok(m) = (try read_model(std.path.join(d.folder, "models/0"))) else { return }
+    d.teller.hold(.Ties, now_ms(), ties_body(d.ties).view_of())
+    d.teller.hold(.Model, now_ms(), walk_body(walk_of(m, ordered_names(chosen))).view_of())
+    d.teller.step("placed", 0)
+}
+
+priv fn track_position(bytes: [u8], at: u64, end: u64) -> (f32, u64) fails { Unfilmed } {
+    let negative = at < end && bytes[at] == '-'
+    let start = if negative { at + 1 } else { at }
+    let (whole, dot) = natural(bytes, start, end)
+    if dot == start || dot + 3 > end || bytes[dot] != '.' { fail Unfilmed { why: "bad coordinate in tracks.txt" } }
+    let (part, next) = natural(bytes, dot + 1, dot + 3)
+    if next != dot + 3 { fail Unfilmed { why: "bad fraction in tracks.txt" } }
+    let v = whole.to_f32() + part.to_f32() * 0.01
+    (if negative { -v } else { v }, next)
+}
+
+fn read_tracks(bytes: [u8], sharp: Map<str, (u64, f64)>, sketches: Map<str, Sketch>) -> (Vec<Chosen>, Vec<Vec<Mark3>>) fails { Unfilmed } {
+    let chosen: Vec<Chosen> = []
+    let threads: Vec<Vec<Mark3>> = []
+    let at: u64 = 0
+    while at < bytes.len {
+        let end = std.bytes.find_byte(bytes, at, bytes.len, '\n')
+        if std.bytes.starts_with(bytes[at..end], b"frame ") {
+            let name = std.text.from_utf8_slice(bytes[at + 6..end]) catch { _ => fail Unfilmed { why: "bad picture name in tracks.txt" } }
+            let cut = std.text.rfind(name, "__") ?? fail Unfilmed { why: "$name has no time" }
+            if cut + 7 >= name.len() || !name.ends_with("s.jpg") { fail Unfilmed { why: "$name has no time" } }
+            let second = std.num.parse_f64(name[cut + 2..name.len() - 5]) ?? fail Unfilmed { why: "$name has no time" }
+            let .Some((number, clear)) = sharp.lookup(std.text.fmt_f64_fixed(second, 2)) else { fail Unfilmed { why: "motion.txt has no second $second for $name" } }
+            if !chosen.is_empty() && number <= chosen[chosen.len() - 1].number { fail Unfilmed { why: "$name is out of order in tracks.txt" } }
+            let sketch = sketches.lookup(name) ?? Sketch {}
+            chosen.push(Chosen { name, number, second, sharp: clear, corners: 0, linked: 0, sketch })
+        } else if end > at {
+            let (id, i) = natural(bytes, at, end)
+            if chosen.is_empty() || id == 0 || i >= end || bytes[i] != ' ' || id > bytes.len { fail Unfilmed { why: "bad corner in tracks.txt" } }
+            let (u, j) = track_position(bytes, i + 1, end)?
+            let (v, finish) = track_position(bytes, j + 1, end)?
+            if finish != end || bytes[j] != ' ' { fail Unfilmed { why: "bad corner in tracks.txt" } }
+            while threads.len() <= id { threads.push([]) }
+            let k = chosen.len() - 1
+            let n = threads[id].len()
+            if n > 0 && threads[id][n - 1].shot.to_u64() + 1 == k { chosen[k].linked += 1 }
+            chosen[k].corners += 1
+            threads[id].push(Mark3 { shot: k.to_u32(), u, v })
+        }
+        at = end + 1
+    }
+    (move chosen, move threads)
+}
+
+priv fn walked_again(folder: str, lens_file: str, take: str) -> Walk needs { std.sys.Fs, std.sys.Process } fails { Unfilmed, Unrecorded, std.sys.IoError } {
+    let text = std.sys.Fs.read_text(std.path.join(folder, "motion.txt")) catch { std.Malformed { .. } => "", _ => ? }
+    let sharp: Map<str, (u64, f64)> = Map.new()
+    for line in text.lines() {
+        let w = line.split(" ")
+        if w.len() > 2 { sharp.insert(w[1].clone(), (std.num.parse_u64(w[0]) ?? 0, std.num.parse_f64(w[2]) ?? 0.0)) }
+    }
+    let (chosen, threads) = read_tracks(std.sys.Fs.read(std.path.join(folder, "tracks.txt"))?.view_of(), sharp, saved_sketches(folder))?
+    if chosen.is_empty() { fail Unfilmed { why: "$folder has no frames in tracks.txt" } }
+    let film = probe(std.path.join(folder, "frames/${chosen[0].name}"))?
+    let glass = std.sys.Fs.read_text(lens_file) catch { std.Malformed { .. } => "", _ => ? }
+    let .Some(lens) = Lens.read(glass, film.wide, film.tall) else { fail Unfilmed { why: "$lens_file is not the lens of a video of ${film.wide} x ${film.tall}" } }
+    let colors: Vec<u32> = Vec.filled(threads.len(), 0xC0C0C0u32)
+    let recording: Option<Recording> = if take == "" { .None } else { .Some(Recording.read(take)?) }
+    Walk { optics: lens.optics(film.wide, film.tall), lens: move lens, recording: move recording, chosen: move chosen, threads: move threads, colors: move colors, teller: Teller.none() }
+}
+
+fn place(args: [str]) -> u8 needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    if args.len < 2 || args.len > 3 { std.sys.Stdio.eprintln(HOW_TO_PLACE_AGAIN); return 2 }
+    placed_cameras(Wanted { video: "", folder: args[0].clone(), lens: args[1].clone(), recording: if args.len > 2 { args[2].clone() } else { "" } })
+}
+
+fn poses(args: [str]) -> u8 needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(w) = wanted(args) else { std.sys.Stdio.eprintln(HOW_TO_PLACE); return 2 }
+    placed_cameras(w)
+}
+
+priv fn placed_cameras(w: Wanted) -> u8 needs { Library, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let (folder, take) = (w.folder.clone(), w.recording.clone())
+    let start = std.perf.now_ns()
+    let d = Desk3 { folder: folder.clone(), teller: Teller.none() }
+    try {
+        let again = w.video == ""
+        let walk = if again { walked_again(folder, w.lens, take)? } else { followed(w)? }
+        if walk.chosen.len() < 2 { fail Unplaced { why: "fewer than two views; walk across the scene instead of turning in place" } }
+        d.teller = std.mem.replace(mut walk.teller, Teller.none())
+        d.spent.push((if again { "reading tracks    " } else { "following         " }, std.perf.now_ns() - start))
+        let sensed = d.place_by_sensors(walk)?
+        if take != "" && !sensed { std.sys.Stdio.eprintln("the sensors of $take cannot start the path; using pictures alone, without metric scale") }
+        if !sensed { d.place(mut walk)? }
+        d.tell_placed(walk.chosen.view_of())
+        let steps = std.text.join(["    $step${seconds(ns)} s" for (step, ns) in d.spent.view_of()], "\n")
+        let how = if sensed { "pictures and sensors" } else { "pictures only, arbitrary scale" }
+        print("\n$how: ${d.placed}/${walk.chosen.len()} cameras, ${d.points} points, ${d.ties.len()} far pairs\nreprojection per point: median ${to_places(d.miss, 2)} px, p95 ${to_places(d.high, 2)} px\n${std.path.join(folder, "models/0")}\n\n$steps\n    in all            ${seconds(std.perf.now_ns() - start)} s\n")
+    } catch {
+        Unfilmed { why } => { std.sys.Stdio.eprintln(why); 1 },
+        Unrecorded { why } => { std.sys.Stdio.eprintln(why); 1 },
+        NoGpu { why } => { std.sys.Stdio.eprintln(why); 1 },
+        Unplaced { why } => { std.sys.Stdio.eprintln(why); 1 },
+        Unmatched { why } => { std.sys.Stdio.eprintln(why); 1 },
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot go on with $path"); 1 },
+    }
+}

@@ -1,0 +1,377 @@
+namespace scan
+
+const PATCHCARD: str = """
+struct Job {
+    size: vec2u,
+    source: u32,
+    goal: u32,
+    sigma: f32,
+    rest: u32,
+}
+
+@group(0) @binding(0) var<storage, read> job: Job;
+@group(0) @binding(1) var gray: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read_write> space: array<f32>;
+@group(0) @binding(3) var<storage, read_write> half_: array<f32>;
+@group(0) @binding(4) var<storage, read_write> scores: array<f32>;
+@group(0) @binding(5) var<storage, read_write> spots: array<vec4f>;
+@group(0) @binding(6) var<storage, read_write> report: array<u32>;
+@group(0) @binding(7) var<storage, read> counts: vec2u;
+@group(0) @binding(8) var<storage, read> left: array<u32>;
+@group(0) @binding(9) var<storage, read> right: array<u32>;
+@group(0) @binding(10) var<storage, read_write> near: array<u32>;
+
+const WIDE = 640u;
+const TALL = 360u;
+const LAYERS = 5u;
+const BASE = 1.6;
+const TAU = 6.2831853;
+
+const CELL = 40u;
+const CELLS = 16u;
+const EACH = 7u;
+const PLACES = 6300u;
+const CREW = 64u;
+const LEADS = 448u;
+const FLOOR = 2e-5;
+const EDGY = 12.1;
+const MARGIN = 6.0;
+
+const STRIDE = 34u;
+const SPAN = 18u;
+const FACETS = 16u;
+const WHEEL = 36u;
+
+const APART = 4.0;
+const ALIKE = 0.7;
+const UNIT = 0.24805;
+const NOBODY = 0xFFFFFFFFu;
+
+@compute @workgroup_size(8, 8) fn lift(@builtin(global_invocation_id) id: vec3u) {
+    if (any(id.xy >= job.size)) { return; }
+    space[job.goal + id.y * job.size.x + id.x] = textureLoad(gray, id.xy, 0).x;
+}
+
+@compute @workgroup_size(8, 8) fn halve(@builtin(global_invocation_id) id: vec3u) {
+    if (any(id.xy >= job.size)) { return; }
+    space[job.goal + id.y * job.size.x + id.x] = space[job.source + 4u * id.y * job.size.x + 2u * id.x];
+}
+
+fn bell(k: i32) -> f32 { return exp(-0.5 * f32(k * k) / (job.sigma * job.sigma)); }
+
+@compute @workgroup_size(8, 8) fn blur_across(@builtin(global_invocation_id) id: vec3u) {
+    if (any(id.xy >= job.size)) { return; }
+    let row = job.source + id.y * job.size.x;
+    let x = i32(id.x);
+    let last = i32(job.size.x) - 1;
+    let reach = i32(ceil(3.0 * job.sigma));
+    var sum = space[row + id.x];
+    var mass = 1.0;
+    for (var k = 1; k <= reach; k++) {
+        let w = bell(k);
+        sum += w * (space[row + u32(max(x - k, 0))] + space[row + u32(min(x + k, last))]);
+        mass += 2.0 * w;
+    }
+    half_[id.y * job.size.x + id.x] = sum / mass;
+}
+
+@compute @workgroup_size(8, 8) fn blur_down(@builtin(global_invocation_id) id: vec3u) {
+    if (any(id.xy >= job.size)) { return; }
+    let wide = job.size.x;
+    let y = i32(id.y);
+    let last = i32(job.size.y) - 1;
+    let reach = i32(ceil(3.0 * job.sigma));
+    var sum = half_[id.y * wide + id.x];
+    var mass = 1.0;
+    for (var k = 1; k <= reach; k++) {
+        let w = bell(k);
+        sum += w * (half_[u32(max(y - k, 0)) * wide + id.x] + half_[u32(min(y + k, last)) * wide + id.x]);
+        mass += 2.0 * w;
+    }
+    space[job.goal + id.y * wide + id.x] = sum / mass;
+}
+
+fn bend(at: u32, wide: u32) -> vec3f {
+    let twice = 2.0 * space[at];
+    return vec3f(
+        space[at - 1u] + space[at + 1u] - twice,
+        space[at - wide] + space[at + wide] - twice,
+        0.25 * (space[at + wide + 1u] + space[at - wide - 1u] - space[at + wide - 1u] - space[at - wide + 1u]),
+    );
+}
+
+@compute @workgroup_size(8, 8) fn weigh(@builtin(global_invocation_id) id: vec3u) {
+    if (any(id.xy >= job.size)) { return; }
+    let wide = job.size.x;
+    let edge = any(id.xy == vec2u(0u)) || any(id.xy + vec2u(1u) >= job.size);
+    for (var s = 0u; s < LAYERS; s++) {
+        let at = job.goal + (s * job.size.y + id.y) * wide + id.x;
+        var v = 0.0;
+        if (!edge) {
+            let q = bend(at, wide);
+            let area = BASE * BASE * exp2(f32(s) * 2.0 / 3.0);
+            v = (q.x * q.y - q.z * q.z) * area * area;
+        }
+        scores[at] = v;
+    }
+}
+
+struct Place { octave: u32, layer: u32, at: vec2u }
+
+fn start_of(octave: u32) -> u32 {
+    if (octave == 0u) { return 0u; }
+    if (octave == 1u) { return 1152000u; }
+    return 1440000u;
+}
+
+fn place_of(i: u32, cell: vec2u) -> Place {
+    var octave = 0u;
+    var rest = i;
+    if (i >= 6000u) {
+        octave = 2u;
+        rest = i - 6000u;
+    } else if (i >= 4800u) {
+        octave = 1u;
+        rest = i - 4800u;
+    }
+    let side = CELL >> octave;
+    let inner = rest % (side * side);
+    return Place(octave, rest / (side * side) + 1u, cell * side + vec2u(inner % side, inner / side));
+}
+
+fn index_of(p: Place) -> u32 { return start_of(p.octave) + (p.layer * (TALL >> p.octave) + p.at.y) * (WIDE >> p.octave) + p.at.x; }
+
+fn peak(p: Place) -> f32 {
+    let size = vec2u(WIDE >> p.octave, TALL >> p.octave);
+    let edge = vec2u(u32(ceil(MARGIN * BASE * exp2(f32(p.layer) / 3.0))));
+    if (any(p.at < edge) || any(p.at + edge >= size)) { return 0.0; }
+    let at = index_of(p);
+    let v = scores[at];
+    if (v < FLOOR) { return 0.0; }
+    let wide = i32(size.x);
+    let deep = wide * i32(size.y);
+    for (var k = 0; k < 27; k++) {
+        if (k == 13) { continue; }
+        let n = scores[u32(i32(at) + (k / 9 - 1) * deep + ((k / 3) % 3 - 1) * wide + k % 3 - 1)];
+        if (n > v || (n == v && k < 13)) { return 0.0; }
+    }
+    let q = bend(at, size.x);
+    if ((q.x + q.y) * (q.x + q.y) > EDGY * (q.x * q.y - q.z * q.z)) { return 0.0; }
+    return v;
+}
+
+fn refined(code: u32, cell: vec2u) -> vec4f {
+    if (code == 0u) { return vec4f(0.0); }
+    let p = place_of(code - 1u, cell);
+    let wide = WIDE >> p.octave;
+    let deep = wide * (TALL >> p.octave);
+    let at = index_of(p);
+    let twice = 2.0 * scores[at];
+    let a = scores[at - 1u] + scores[at + 1u] - twice;
+    let b = 0.25 * (scores[at + wide + 1u] + scores[at - wide - 1u] - scores[at + wide - 1u] - scores[at - wide + 1u]);
+    let c = scores[at - wide] + scores[at + wide] - twice;
+    let d = scores[at - deep] + scores[at + deep] - twice;
+    let g = 0.5 * vec3f(scores[at + 1u] - scores[at - 1u], scores[at + wide] - scores[at - wide], scores[at + deep] - scores[at - deep]);
+    let det = a * c - b * b;
+    var shift = vec3f(0.0);
+    if (det > 0.0) { shift = vec3f((b * g.y - c * g.x) / det, (b * g.x - a * g.y) / det, 0.0); }
+    if (d < 0.0) { shift.z = -g.z / d; }
+    shift = clamp(shift, vec3f(-0.5), vec3f(0.5));
+    let unit = f32(1u << p.octave);
+    let q = bend(at, wide);
+    let tone = select(-1.0, 1.0, q.x + q.y > 0.0);
+    return vec4f((vec2f(p.at) + shift.xy) * unit + 0.5, BASE * exp2((f32(p.layer) + shift.z) / 3.0) * unit, tone * f32(p.octave * 8u + p.layer));
+}
+
+var<workgroup> best: array<vec2f, LEADS>;
+var<workgroup> chosen: array<u32, EACH>;
+
+@compute @workgroup_size(64) fn pick(@builtin(workgroup_id) cell: vec3u, @builtin(local_invocation_index) me: u32) {
+    var top: array<vec2f, EACH>;
+    for (var i = me; i < PLACES; i += CREW) {
+        let v = peak(place_of(i, cell.xy));
+        if (v <= top[EACH - 1u].x) { continue; }
+        var k = EACH - 1u;
+        while (k > 0u) {
+            if (top[k - 1u].x >= v) { break; }
+            top[k] = top[k - 1u];
+            k--;
+        }
+        top[k] = vec2f(v, f32(i));
+    }
+    for (var k = 0u; k < EACH; k++) { best[me * EACH + k] = top[k]; }
+    workgroupBarrier();
+    if (me == 0u) {
+        for (var r = 0u; r < EACH; r++) {
+            var lead = 0u;
+            for (var i = 1u; i < LEADS; i++) {
+                if (best[i].x > best[lead].x || (best[i].x == best[lead].x && best[lead].y > best[i].y)) { lead = i; }
+            }
+            chosen[r] = select(0u, u32(best[lead].y) + 1u, best[lead].x > 0.0);
+            best[lead].x = 0.0;
+        }
+    }
+    workgroupBarrier();
+    if (me < EACH) { spots[(cell.y * CELLS + cell.x) * EACH + me] = refined(chosen[me], cell.xy); }
+}
+
+var<workgroup> sheet: array<f32, 324>;
+var<workgroup> parts: array<array<f32, WHEEL>, FACETS>;
+var<workgroup> wheel: array<f32, WHEEL>;
+var<workgroup> heading: f32;
+var<workgroup> facets: array<f32, 128>;
+
+fn seen(p: vec2f, start: u32, size: vec2u) -> f32 {
+    let q = clamp(p, vec2f(0.0), vec2f(size) - 1.001);
+    let i = vec2u(q);
+    let f = q - vec2f(i);
+    let at = start + i.y * size.x + i.x;
+    return mix(mix(space[at], space[at + 1u], f.x), mix(space[at + size.x], space[at + size.x + 1u], f.x), f.y);
+}
+
+fn lay(me: u32, middle: vec2f, along: vec2f, start: u32, size: vec2u) {
+    for (var i = me; i < SPAN * SPAN; i += FACETS) {
+        let d = vec2f(f32(i % SPAN), f32(i / SPAN)) - 8.5;
+        sheet[i] = seen(middle + vec2f(along.x * d.x - along.y * d.y, along.y * d.x + along.x * d.y), start, size);
+    }
+    workgroupBarrier();
+}
+
+fn slope(x: u32, y: u32) -> vec2f {
+    let at = (y + 1u) * SPAN + x + 1u;
+    return vec2f(sheet[at + 1u] - sheet[at - 1u], sheet[at + SPAN] - sheet[at - SPAN]);
+}
+
+fn turned(b: u32) -> f32 {
+    return wheel[(b + 34u) % WHEEL] + wheel[(b + 2u) % WHEEL] + 4.0 * (wheel[(b + 35u) % WHEEL] + wheel[(b + 1u) % WHEEL]) + 6.0 * wheel[b];
+}
+
+fn aim() -> f32 {
+    var lead = 0u;
+    var most = -1.0;
+    for (var b = 0u; b < WHEEL; b++) {
+        let v = turned(b);
+        if (v > most) {
+            most = v;
+            lead = b;
+        }
+    }
+    let before = turned((lead + 35u) % WHEEL);
+    let after = turned((lead + 1u) % WHEEL);
+    let lean = 0.5 * (before - after) / min(before - 2.0 * most + after, -1e-12);
+    return fract((f32(lead) + clamp(lean, -0.5, 0.5)) / f32(WHEEL)) * TAU;
+}
+
+@compute @workgroup_size(16) fn describe(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) me: u32) {
+    let spot = spots[group.x];
+    let out = group.x * STRIDE;
+    if (spot.w == 0.0) {
+        if (me == 0u) { report[out] = 0u; }
+        return;
+    }
+    let code = u32(abs(spot.w));
+    let octave = code / 8u;
+    let size = vec2u(WIDE >> octave, TALL >> octave);
+    let unit = f32(1u << octave);
+    let start = start_of(octave) + (code % 8u) * size.x * size.y;
+    let middle = (spot.xy - 0.5) / unit;
+    let sigma = spot.z / unit;
+
+    lay(me, middle, vec2f(0.6 * sigma, 0.0), start, size);
+    var part: array<f32, WHEEL>;
+    for (var i = me; i < 256u; i += FACETS) {
+        let g = slope(i % 16u, i / 16u);
+        let steep = length(g);
+        if (steep == 0.0) { continue; }
+        let d = vec2f(f32(i % 16u), f32(i / 16u)) - 7.5;
+        let turn = (atan2(g.y, g.x) / TAU + 1.0) * f32(WHEEL);
+        let low = floor(turn);
+        let w = steep * exp(-dot(d, d) / 12.5);
+        part[u32(low) % WHEEL] += w * (1.0 - turn + low);
+        part[(u32(low) + 1u) % WHEEL] += w * (turn - low);
+    }
+    for (var b = 0u; b < WHEEL; b++) { parts[me][b] = part[b]; }
+    workgroupBarrier();
+    for (var b = me; b < WHEEL; b += FACETS) {
+        var sum = 0.0;
+        for (var i = 0u; i < FACETS; i++) { sum += parts[i][b]; }
+        wheel[b] = sum;
+    }
+    workgroupBarrier();
+    if (me == 0u) { heading = aim(); }
+    workgroupBarrier();
+    let way = heading;
+
+    lay(me, middle, 0.75 * sigma * vec2f(cos(way), sin(way)), start, size);
+    var bins: array<f32, 8>;
+    let corner = vec2i(vec2u(me % 4u, me / 4u)) * 4 - 2;
+    for (var i = 0; i < 64; i++) {
+        let inner = vec2i(i % 8, i / 8);
+        let at = corner + inner;
+        if (any(at < vec2i(0)) || any(at > vec2i(15))) { continue; }
+        let g = slope(u32(at.x), u32(at.y));
+        let steep = length(g);
+        if (steep == 0.0) { continue; }
+        let d = vec2f(at) - 7.5;
+        let share = 1.0 - abs(vec2f(inner) - 3.5) / 4.0;
+        let turn = (atan2(g.y, g.x) / TAU + 1.0) * 8.0;
+        let low = floor(turn);
+        let w = steep * share.x * share.y * exp(-dot(d, d) / 128.0);
+        bins[u32(low) % 8u] += w * (1.0 - turn + low);
+        bins[(u32(low) + 1u) % 8u] += w * (turn - low);
+    }
+    for (var b = 0u; b < 8u; b++) { facets[me * 8u + b] = bins[b]; }
+    workgroupBarrier();
+    var power = 0.0;
+    for (var i = 0u; i < 128u; i++) { power += facets[i] * facets[i]; }
+    let gain = 1.0 / sqrt(max(power, 1e-12));
+    var sum = 0.0;
+    for (var i = 0u; i < 128u; i++) { sum += min(facets[i] * gain, 0.2); }
+    let even = 1.0 / max(sum, 1e-6);
+    for (var h = 0u; h < 2u; h++) {
+        let i = me * 8u + h * 4u;
+        let v = min(vec4f(facets[i], facets[i + 1u], facets[i + 2u], facets[i + 3u]) * gain, vec4f(0.2)) * even;
+        report[out + 2u + me * 2u + h] = pack4x8unorm(sqrt(v) * (512.0 / 255.0));
+    }
+    if (me == 0u) {
+        let at = vec2u(round(spot.xy * 64.0));
+        report[out] = (at.x << 16u) | at.y;
+        report[out + 1u] = (min(u32(way / TAU * 65536.0), 65535u) << 16u) | select(0u, 0x8000u, spot.w > 0.0) | min(u32(round(spot.z * 1024.0)), 0x7FFFu);
+    }
+}
+
+fn whereabouts(word: u32) -> vec2f { return vec2f(f32(word >> 16u), f32(word & 0xFFFFu)) / 64.0; }
+
+@compute @workgroup_size(64) fn seek(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= counts.x) { return; }
+    let mine = id.x * STRIDE;
+    let tone = left[mine + 1u] & 0x8000u;
+    var own: array<vec4f, 32>;
+    for (var k = 0u; k < 32u; k++) { own[k] = unpack4x8unorm(left[mine + 2u + k]); }
+    var who = 0u;
+    var first = 0.0;
+    var second = 0.0;
+    var home = vec2f(-1000.0);
+    for (var j = 0u; j < counts.y; j++) {
+        let its = j * STRIDE;
+        if ((right[its + 1u] & 0x8000u) != tone) { continue; }
+        var sum = 0.0;
+        for (var k = 0u; k < 32u; k++) { sum += dot(own[k], unpack4x8unorm(right[its + 2u + k])); }
+        if (sum <= second) { continue; }
+        let at = whereabouts(right[its]);
+        let apart = distance(at, home) > APART;
+        if (sum > first) {
+            if (apart) { second = first; }
+            first = sum;
+            who = j;
+            home = at;
+        } else if (apart) { second = sum; }
+    }
+    if (first * UNIT < ALIKE) {
+        near[id.x] = NOBODY;
+        return;
+    }
+    let gaps = max(vec2f(2.0) - 2.0 * UNIT * vec2f(first, second), vec2f(0.0)) + 0.002;
+    near[id.x] = (u32(min(sqrt(gaps.x / gaps.y), 1.0) * 65534.0) << 16u) | who;
+}
+"""

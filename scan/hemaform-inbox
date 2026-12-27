@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Desktop companion: jobs belong to the login session, not to an editor window.
+set -euo pipefail
+umask 077
+export LC_ALL=C
+bin=$(dirname "$(realpath "$0")")
+base=${XDG_DATA_HOME:-$HOME/.local/share}/hemaform
+bridge=$base/bridge
+store=$base/recordings
+if [[ -s $bridge/destino.txt ]]; then store=$(<"$bridge/destino.txt"); fi
+port=4097
+reserve=20
+id_pattern='^[0-9]{8}-[0-9]{6}(-zona[0-5]-toma[0-9]+)?$'
+action=${1:-list}
+requested=${2:-}
+service=(systemd-run --user --quiet --collect --expand-environment=no -p Type=exec -p NoNewPrivileges=yes -p UMask=0077 -E "XDG_DATA_HOME=${base%/hemaform}")
+
+error() { printf 'error\t%s\n' "$1"; }
+
+address() {
+    local card
+    for card in /sys/class/net/*/wireless; do
+        [[ -d $card ]] || continue
+        card=${card%/wireless}
+        ip -4 -o addr show dev "${card##*/}" scope global | awk '{split($4,a,"/");print a[1]}'
+    done | head -n 1
+}
+
+receive() {
+    local ip
+    ip=$(address)
+    [[ -n $ip && -d $store ]] || exit 1
+    if [[ ! -s $bridge/token ]]; then head -c 18 /dev/urandom | base64 | tr '+/' '-_' > "$bridge/token"; fi
+    printf 'http://%s:%s/%s/\n' "$ip" "$port" "$(<"$bridge/token")" > "$bridge/direccion.txt"
+    HEMAFORM_PAGES=$bin/phone exec "$bin/hemaform-scan" bridge "$bridge" "$ip" "$port" "$store" "$reserve"
+}
+
+# Never present an old QR or send its secret to an address no longer ours.
+room() {
+    [[ -s $bridge/direccion.txt && -d $store ]] || return 1
+    local url reply
+    url=$(<"$bridge/direccion.txt")
+    [[ $url =~ ^http://([0-9.]+):[0-9]+/[a-zA-Z0-9_-]+/$ ]] || return 1
+    ip -o -4 addr show | grep -Fq "inet ${BASH_REMATCH[1]}/" || return 1
+    reply=$(printf 'url = "%sroom"\n' "$url" | curl -q -fs --max-time 1 --noproxy '*' -K -) || return 1
+    [[ $reply =~ \"room\":[[:space:]]*([0-9]+) ]] || return 1
+    printf '%s' "${BASH_REMATCH[1]}"
+}
+
+connect() {
+    [[ -n $(address) ]] || { error 'Join a Wi-Fi network first'; return; }
+    [[ -s $bin/phone/phone.wasm && -s $bin/phone/boot.js && -s $bin/phone/index.html ]] || { error 'The phone page is missing; run phone/build.sh'; return; }
+    if [[ ! -s $bridge/destino.txt ]]; then
+        mkdir -p "$bridge" "$store"
+        printf '%s\n' "$store" > "$bridge/destino.txt"
+    fi
+    [[ -d $store && -w $store ]] || { error 'Connect the disk for recordings'; return; }
+    "${service[@]}" --unit=hemaform-phone -p Restart=on-failure -p RestartSec=5 "$bin/hemaform-inbox" receive || error 'Cannot start the receiver; check Wi-Fi and port 4097'
+}
+
+# Each systemd unit owns its whole process group. Only the holder of this
+# lock can open the GPU, even with several application windows or queued takes.
+work() {
+    local id=$1 out=$store/Hemaform/$1 take=$store/Hemaform/$1/recording amount=$2 bytes free i
+    shift 2
+    local names=(video.mp4 video.csv frames.csv clocks.csv sensors.csv location.csv events.csv take.txt)
+    [[ $id =~ $id_pattern && $# == ${#names[@]} && -d $store ]] || exit 2
+    exec 9>"$XDG_RUNTIME_DIR/hemaform-processing.lock"
+    flock 9
+    mkdir -p "$take"
+    echo 'Preparing recording' > "$out/step"
+    read -r bytes free < <(stat -f -c '%S %a' "$out")
+    if (( bytes * free < reserve * 1000000000 + 3 * amount )); then
+        echo 'Free disk space for frames and the cloud' > "$out/step"; exit 1
+    fi
+    for i in "${!names[@]}"; do
+        if [[ $1 != - ]]; then
+            [[ $1 == /* && -s $1 ]] || { echo 'Reconnect the disk with this recording' > "$out/step"; exit 1; }
+            ln -sfnT "$1" "$take/${names[i]}"
+        fi
+        shift
+    done
+    export HEMAFORM_COVERAGE="$bridge/latest.json"
+    exec bash "$bin/process-take.sh" "$take" "$out" "${HEMAFORM_LENS:-$bin/poco-m5s.lens}"
+}
+
+case $action in
+    receive) receive ;;
+    work) shift; work "$@" ;;
+    start|stop) [[ $requested =~ $id_pattern ]] || exit 2 ;;
+    list|connect|pair) ;;
+    *) exit 2 ;;
+esac
+
+if space=$(room); then
+    printf 'receiver\t1\tReceiving · %d GB available\n' "$((space / 1000000000))"
+    if [[ $action == pair ]]; then
+        printf '%s' "$(<"$bridge/direccion.txt")" | qrencode -t ASCII -m 4 | awk '{gsub(/##/,"1"); gsub(/  /,"0"); print "qr\t" $0}' || error 'Install qrencode to pair a phone'
+    fi
+else
+    printf 'receiver\t0\tReceiver offline\n'
+    if [[ $action == connect ]]; then connect; fi
+    if [[ $action == pair ]]; then error 'Connect the receiver before pairing'; fi
+fi
+
+[[ -d $bridge/files ]] || exit 0
+[[ -x $bin/hemaform-scan ]] || { error 'Install hemaform-scan beside this app'; exit 0; }
+map=$("$bin/hemaform-scan" inbox "$bridge") || { error 'Cannot read the recording receipts'; exit 0; }
+active=$(systemctl --user list-units 'hemaform-take-*.service' --plain --no-legend --no-pager --state=active,activating,deactivating | awk '{print $1}')
+seen=false
+while IFS=$'\t' read -r id state detail bytes paths; do
+    [[ $id =~ $id_pattern ]] || continue
+    name="${id:6:2}/${id:4:2}  ${id:9:2}:${id:11:2}"
+    if [[ $id == *-toma* ]]; then name+=" · Take ${id##*-toma}"; fi
+    out=$store/Hemaform/$id
+    unit=hemaform-take-$id.service
+    project=
+    if [[ -s $base/projects/$id.hema ]]; then
+        project=$(realpath -e "$base/projects/$id.hema")
+        state=done; detail='Saved project'
+    elif [[ -s $out/$id.hema && -s $out/ground.land && -s $out/cloud.ply ]]; then
+        state=done; project=$out/$id.hema; detail='Cloud and terrain'
+        if [[ -s $out/step ]]; then detail=$(<"$out/step"); fi
+    elif [[ $active == *"$unit"* ]]; then
+        state=queued; detail='Waiting for the previous recording'
+        if [[ -s $out/step ]]; then state=running; detail=$(<"$out/step"); fi
+    elif [[ $state == ready && -s $out/step ]]; then
+        state=error; detail=$(<"$out/step")
+    fi
+    if [[ $requested == "$id" ]]; then
+        seen=true
+        if [[ $action == start && ( $state == ready || $state == error ) ]]; then
+            if [[ ! -d $store || ! -w $store ]]; then error 'Connect the disk for processing'
+            else
+                IFS=$'\t' read -r -a files <<< "$paths"
+                envs=()
+                for k in HEMAFORM_LENS HEMAFORM_DETAIL HEMAFORM_GPU VK_DRIVER_FILES WGPU_BACKEND; do
+                    if [[ -n ${!k:-} ]]; then envs+=(-E "$k=${!k}"); fi
+                done
+                if "${service[@]}" --unit="$unit" -p Nice=15 -p IOWeight=10 -p CPUQuota=400% -p TimeoutStopSec=4 -E BLOOD_THREADS=4 -E RAYON_NUM_THREADS=4 "${envs[@]}" "$bin/hemaform-inbox" work "$id" "$bytes" "${files[@]}"; then
+                    state=queued; detail='Queued'
+                else error 'Could not queue this recording'; fi
+            fi
+        elif [[ $action == stop && ( $state == running || $state == queued ) ]]; then
+            if systemctl --user stop "$unit"; then
+                state=ready; detail='Stopped'
+                if [[ -d $out ]]; then state=error; detail='Stopped · completed steps saved'; printf '%s\n' "$detail" > "$out/step"; fi
+            else error 'Could not stop this recording'; fi
+        fi
+    fi
+    printf 'take\t%s\t%s\t%s\t%s\t%s\n' "$id" "$state" "$name" "$detail" "$project"
+done <<< "$map"
+if [[ -n $requested && $seen == false ]]; then error 'The recording is no longer available'; fi

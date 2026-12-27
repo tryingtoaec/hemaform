@@ -1,0 +1,137 @@
+namespace scan
+
+const SKETCH_WORDS: u64 = 64
+const REVISIT: f64 = 8.0
+priv const TABLES: u64 = 12
+priv const LOOK_BINS: u64 = 1024
+priv const PROBES: u64 = 24
+
+@derive(Copy)
+struct Sketch { words: [u32; 64] = [0; 64] }
+
+fn Sight.sketch(s: Sight) -> Sketch {
+    let out = Sketch {}
+    let at = s.words.len() - SKETCH_WORDS
+    for i in 0..SKETCH_WORDS { out.words[i] = s.words[at + i] }
+    out
+}
+
+fn write_sketches(folder: str, chosen: [Chosen]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(8 + chosen.len * 288)
+    b.push_str("HFS1")
+    for c in chosen {
+        b.push_str(c.name)
+        b.push_byte(0)
+        for x in c.sketch.words { b.push_u32_le(x) }
+    }
+    seal(mut b)
+    std.sys.Fs.write_atomic(std.path.join(folder, "looks.bin"), b.view_of())?
+}
+
+fn saved_sketches(folder: str) -> Map<str, Sketch> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(std.path.join(folder, "looks.bin")) catch { std.sys.IoError { .. } => return Map.new() }
+    let all = bytes.view_of()
+    if all.len < 8 || !std.bytes.starts_with(all, b"HFS1") || !intact(all) { return Map.new() }
+    let out: Map<str, Sketch> = Map.new()
+    let at: u64 = 4
+    while at < all.len - 4 {
+        let end = std.bytes.find_byte(all, at, all.len - 4, 0)
+        let next = end + 1 + 4 * SKETCH_WORDS
+        if next > all.len - 4 { return Map.new() }
+        let name = std.text.from_utf8_slice(all[at..end]) catch { _ => return Map.new() }
+        let r = std.bytes.Reader.new(all[end + 1..next])
+        let s = Sketch {}
+        for i in 0..SKETCH_WORDS { s.words[i] = r.u32_le() ?? return Map.new() }
+        out.insert(move name, s)
+        at = next
+    }
+    out
+}
+
+// Each table samples ten different cells and directions. Bound the chain,
+// including on a long walk past the same texture. Never index blank sky.
+priv fn Sketch.bucket(s: Sketch, table: u64) -> u64 {
+    let bin: u64 = 0
+    for i in 0..10u64 {
+        let p = (table * 73 + i * (139 + 4 * table)) % 1024
+        let sign = s.words[p / 64 * 4 + p / 32 % 2]
+        bin = bin * 2 + ((sign >> (p % 32).to_u32()) & 1).to_u64()
+    }
+    table * LOOK_BINS + bin
+}
+
+priv fn Sketch.clear(s: Sketch) -> bool {
+    let strong: u64 = 0
+    let rows: u64 = 0
+    for i in 0..16u64 {
+        let bits = s.words[4 * i + 2].popcount().to_u64() + s.words[4 * i + 3].popcount().to_u64()
+        strong += bits
+        if bits >= 6 { rows += 1 }
+    }
+    strong >= 128 && rows >= 6
+}
+
+fn Sketch.similarity(s: Sketch, other: Sketch) -> f64 {
+    let (common, wrong) = (0u64, 0u64)
+    for k in 0..32u64 {
+        let i = k / 2 * 4 + k % 2
+        let valid = s.words[i + 2] & other.words[i + 2]
+        common += valid.popcount().to_u64()
+        wrong += ((s.words[i] ^ other.words[i]) & valid).popcount().to_u64()
+    }
+    if common < 96 { return 0.0 }
+    1.0 - (wrong + 12).to_f64() / (common + 24).to_f64()
+}
+
+// With times, the gallery and probes are the same ordered walk. Delay
+// inserting recent frames instead of letting them bury actual revisits.
+fn resembling(gallery: [Sketch], probes: [Sketch], times: [f64]) -> Vec<Kin> {
+    let out: Vec<Kin> = []
+    if gallery.len == 0 || probes.len == 0 || times.len > 0 && times[times.len - 1] - times[0] < REVISIT { return out }
+    let end = gallery.len
+    let head = Vec.filled(TABLES * LOOK_BINS, end)
+    let next = Vec.filled(TABLES * end, end)
+    let visited = Vec.filled(end, probes.len)
+    let before: u64 = 0
+    let near: Vec<Kin> = []
+    for b in 0..probes.len {
+        if !probes[b].clear() { continue }
+        while before < end && (times.len == 0 || times[before] + REVISIT <= times[b]) {
+            if gallery[before].clear() {
+                for t in 0..TABLES {
+                    let bin = gallery[before].bucket(t)
+                    next[before * TABLES + t] = head[bin]
+                    head[bin] = before
+                }
+            }
+            before += 1
+        }
+        near.clear()
+        for t in 0..TABLES {
+            let a = head[probes[b].bucket(t)]
+            for _ in 0..PROBES {
+                if a == end { break }
+                if visited[a] != b {
+                    visited[a] = b
+                    let share = probes[b].similarity(gallery[a])
+                    if share >= 0.72 { near.push(Kin { a, b, share }) }
+                }
+                a = next[a * TABLES + t]
+            }
+        }
+        near.sort_by(best_kin)
+        if near.len() > 5 && near[0].share - near[5].share < 0.025 { continue }
+        for i in 0..std.num.min(near.len(), 3) { out.push(near[i]) }
+    }
+    out
+}
+
+fn best_kin(x: Kin, y: Kin) -> Ordering {
+    if x.share > y.share { .Less } else if x.share < y.share { .Greater } else if x.a != y.a { x.a.cmp(y.a) } else { x.b.cmp(y.b) }
+}
+
+fn revisits(chosen: [Chosen], keys: Vec<u64>) -> Vec<Kin> {
+    let frames = [chosen[i].sketch for i in keys]
+    let times = [chosen[i].second for i in keys]
+    resembling(frames.view_of(), frames.view_of(), times.view_of())
+}

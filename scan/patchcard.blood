@@ -1,0 +1,149 @@
+namespace scan
+
+const PATCH_WORDS: u64 = 34
+const PATCHES: u64 = 1008
+priv const CARD_WIDE: u64 = 640
+priv const CARD_TALL: u64 = 360
+priv const CARD_LAYERS: u64 = 5
+priv const CARD_OCTAVES: u64 = 3
+priv const CARD_FLOATS: u64 = 1512000
+priv const CARD_BLURS: [f64; 5] = [1.519868, 1.226274, 1.545008, 1.946588, 2.452547]
+priv const CARD_RIVAL: u32 = 55704
+priv const CARD_NOBODY: u32 = 4294967295
+
+struct PatchSet { pixels: Vec<model.V2>, words: Vec<u32> }
+
+struct PatchCard {
+    gpu: Gpu,
+    gray: u64,
+    steps: Vec<Step>,
+    report: u64,
+    shelf: Shelfful,
+    words: Vec<u32>,
+    seek: Program,
+    counts: [u64; 2],
+    decks: [u64; 2],
+    near: [u64; 2],
+    sides: [u64; 2],
+    answers: Shelfful,
+    replies: Vec<u32>,
+}
+
+priv fn card_job(g: Gpu, wide: u64, tall: u64, source: u64, goal: u64, sigma: f64) -> Bind needs { Library } {
+    let b = g.buffer(24)
+    g.write(b, [wide.to_u32(), tall.to_u32(), source.to_u32(), goal.to_u32(), std.f32.to_bits(sigma.to_f32()), 0])
+    Bind.Buffer(b)
+}
+
+fn PatchCard.open(move gpu: Gpu) -> PatchCard needs { Library } {
+    let code = gpu.shader(PATCHCARD)
+    let lift = gpu.kernel(code, "lift")
+    let halve = gpu.kernel(code, "halve")
+    let blur_across = gpu.kernel(code, "blur_across")
+    let blur_down = gpu.kernel(code, "blur_down")
+    let weigh = gpu.kernel(code, "weigh")
+    let pick = gpu.kernel(code, "pick")
+    let describe = gpu.kernel(code, "describe")
+    let seek = gpu.kernel(code, "seek")
+
+    let gray = gpu.texture(CARD_WIDE, CARD_TALL, 1, BYTES)
+    let space = Bind.Buffer(gpu.buffer(CARD_FLOATS * 4))
+    let half = Bind.Buffer(gpu.buffer(CARD_WIDE * CARD_TALL * 4))
+    let scores = Bind.Buffer(gpu.buffer(CARD_FLOATS * 4))
+    let spots = Bind.Buffer(gpu.buffer(PATCHES * 16))
+    let report = gpu.buffer(PATCHES * PATCH_WORDS * 4)
+
+    let steps: Vec<Step> = []
+    let start: u64 = 0
+    for o in 0..CARD_OCTAVES {
+        let (wide, tall) = (CARD_WIDE >> o.to_u32(), CARD_TALL >> o.to_u32())
+        let (area, x, y) = (wide * tall, (wide + 7) / 8, (tall + 7) / 8)
+        if o == 0 {
+            steps.push(Step { kernel: lift, group: gpu.group(lift, [(0, card_job(gpu, wide, tall, 0, area, 0.0)), (1, Bind.View(gpu.view(gray, BYTES, 0, 1))), (2, space)]), x, y })
+        } else {
+            let source = start - 4 * area * (CARD_LAYERS - 3)
+            steps.push(Step { kernel: halve, group: gpu.group(halve, [(0, card_job(gpu, wide, tall, source, start, 0.0)), (2, space)]), x, y })
+        }
+        for s in 0..CARD_LAYERS {
+            if o > 0 && s == 0 { continue }
+            let source = if s == 0 { start + area } else { start + (s - 1) * area }
+            let job = card_job(gpu, wide, tall, source, start + s * area, CARD_BLURS[s])
+            steps.push(Step { kernel: blur_across, group: gpu.group(blur_across, [(0, job), (2, space), (3, half)]), x, y })
+            steps.push(Step { kernel: blur_down, group: gpu.group(blur_down, [(0, job), (2, space), (3, half)]), x, y })
+        }
+        steps.push(Step { kernel: weigh, group: gpu.group(weigh, [(0, card_job(gpu, wide, tall, 0, start, 0.0)), (2, space), (4, scores)]), x, y })
+        start += area * CARD_LAYERS
+    }
+    steps.push(Step { kernel: pick, group: gpu.group(pick, [(2, space), (4, scores), (5, spots)]), x: 16, y: 9 })
+    steps.push(Step { kernel: describe, group: gpu.group(describe, [(2, space), (5, spots), (6, Bind.Buffer(report))]), x: PATCHES, y: 1 })
+
+    let counts = [gpu.buffer(8), gpu.buffer(8)]
+    let decks = [gpu.buffer(PATCHES * PATCH_WORDS * 4), gpu.buffer(PATCHES * PATCH_WORDS * 4)]
+    let near = [gpu.buffer(PATCHES * 4), gpu.buffer(PATCHES * 4)]
+    let sides = [0u64; 2]
+    for i in 0..2u64 {
+        sides[i] = gpu.group(seek, [(7, Bind.Buffer(counts[i])), (8, Bind.Buffer(decks[i])), (9, Bind.Buffer(decks[1 - i])), (10, Bind.Buffer(near[i]))])
+    }
+    PatchCard {
+        gray, steps: move steps, report, seek, counts, decks, near, sides,
+        shelf: gpu.shelf(PATCHES * PATCH_WORDS * 4), words: Vec.filled(PATCHES * PATCH_WORDS, 0u32),
+        answers: gpu.shelf(PATCHES * 8), replies: Vec.filled(PATCHES * 2, 0u32),
+        gpu: move gpu,
+    }
+}
+
+priv fn card_place(word: u32) -> model.V2 { model.V2 { x: (word >> 16).to_f64() / 64.0, y: (word & 0xFFFF).to_f64() / 64.0 } }
+
+fn PatchCard.detect(mut c: PatchCard, gray: [u8], wide: u64, tall: u64) -> PatchSet needs { Library } {
+    assert gray.len == CARD_WIDE * CARD_TALL
+    c.gpu.paint(c.gray, CARD_WIDE, CARD_TALL, gray)
+    let batch = c.gpu.batch()
+    for s in c.steps { c.gpu.run(mut batch, s.kernel, s.group, s.x, s.y) }
+    c.gpu.gather(mut batch, c.report, c.shelf, 0, c.shelf.size)
+    let index = c.gpu.send(move batch)
+    c.gpu.expect(mut c.shelf, index)
+    c.gpu.fetch(c.shelf, mut c.words)
+
+    let live: u64 = 0
+    for i in 0..PATCHES { if c.words[i * PATCH_WORDS] != 0 { live += 1 } }
+    let out = PatchSet { pixels: Vec.with_capacity(live), words: Vec.with_capacity(live * PATCH_WORDS) }
+    let (across, down) = (wide.to_f64() / CARD_WIDE.to_f64(), tall.to_f64() / CARD_TALL.to_f64())
+    for i in 0..PATCHES {
+        let first = i * PATCH_WORDS
+        if c.words[first] == 0 { continue }
+        let at = card_place(c.words[first])
+        out.pixels.push(model.V2 { x: at.x * across, y: at.y * down })
+        for k in first..first + PATCH_WORDS { out.words.push(c.words[k]) }
+    }
+    out
+}
+
+fn PatchCard.pairs(mut c: PatchCard, a: PatchSet, b: PatchSet) -> Vec<Couple> needs { Library } {
+    let (n, m) = (a.pixels.len(), b.pixels.len())
+    assert n <= PATCHES && m <= PATCHES && a.words.len() == n * PATCH_WORDS && b.words.len() == m * PATCH_WORDS
+    if n < CARD_LEAST || m < CARD_LEAST { return [] }
+    c.gpu.write(c.counts[0], [n.to_u32(), m.to_u32()])
+    c.gpu.write(c.counts[1], [m.to_u32(), n.to_u32()])
+    c.gpu.write(c.decks[0], a.words.view_of())
+    c.gpu.write(c.decks[1], b.words.view_of())
+    let batch = c.gpu.batch()
+    c.gpu.run(mut batch, c.seek, c.sides[0], (n + 63) / 64, 1)
+    c.gpu.run(mut batch, c.seek, c.sides[1], (m + 63) / 64, 1)
+    for i in 0..2u64 { c.gpu.gather(mut batch, c.near[i], c.answers, i * PATCHES * 4, PATCHES * 4) }
+    let index = c.gpu.send(move batch)
+    c.gpu.expect(mut c.answers, index)
+    c.gpu.fetch(c.answers, mut c.replies)
+
+    let twins: Vec<Twin> = []
+    for i in 0..n {
+        let there = c.replies[i]
+        if there == CARD_NOBODY || there >> 16 > CARD_RIVAL { continue }
+        let j = (there & 0xFFFF).to_u64()
+        let back = c.replies[PATCHES + j]
+        if back == CARD_NOBODY || back >> 16 > CARD_RIVAL || (back & 0xFFFF).to_u64() != i { continue }
+        twins.push(Twin.read(a, i, b, j, there >> 16))
+    }
+    card_agreed(twins)
+}
+
+fn PatchCard.close(move c: PatchCard) needs { Library } { Gpu.close(move c.gpu) }

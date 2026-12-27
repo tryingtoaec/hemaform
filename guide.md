@@ -66,7 +66,7 @@ The bar has four places, and Tab goes to the next one. Each shows only what it n
 
 Beside them are the views, and Show opens the rest with their keys: the inside of the pieces (X), a cut at the plan (K), Quantities (Q), Sun (4), Loads (O), Cloud (8), Code (C) and Fit (F). In a narrow window the views fold into a menu of their own. Quantities count what exists too.
 
-The name of the file opens a menu with the last projects. Ctrl+O shows them all, and looks for others in the folders; Ctrl+N makes a new one. `hemaform` alone starts there. In a browser a page is one file, so there is no list.
+The name of the file opens a menu with the last projects. Ctrl+O shows them all, and looks for others in the folders; Ctrl+N makes a new one. `hemaform view` alone starts there. In a browser a page is one file, so there is no list.
 
 On a land, From ground (9) makes the floor being drawn start at the height of the ground that is clicked.
 
@@ -120,11 +120,11 @@ piece pile(at: point, wide = 250, top = 500, deep = 1200, finish = concrete) {
 }
 ```
 
-`hema land plot.xyz` says how big a survey is, its lowest and highest points, and the line that uses it. `hema land plot.xyz house.hema` writes that line in a building with three pieces to begin with: `land`, a level `platform` that digs and fills, and a `trench` that follows the ground.
+`hemaform land plot.xyz` says how big a survey is, its lowest and highest points, and the line that uses it. `hemaform land plot.xyz house.hema` writes that line in a building with three pieces to begin with: `land`, a level `platform` that digs and fills, and a `trench` that follows the ground.
 
 ### The ground in a cloud
 
-`hema land field.ply field.land` finds the bare ground in a cloud of points in metres with z up, like the one `hema cloud` makes, and writes it as a survey. `hema land field.land house.hema` puts it under a building, where the cloud of that building already is. It looks at places of 25 cm; `10cm` at the end asks for finer ones, and `hema land` alone says how to write it all.
+`hemaform scan land field.ply field.land` finds the bare ground in a cloud of points in metres with z up, like the one `hemaform scan cloud` makes, and writes it as a survey. `hemaform land field.land house.hema` puts it under a building, where the cloud of that building already is. It looks at places of 25 cm; `10cm` at the end asks for finer ones, and `hemaform scan land` alone says how to write it all.
 
 - In each place it takes the lowest points that agree with those around them. What stands on the ground goes: walls, posts, trunks, bushes, roofs and stray points, and so does the forest at the edge. A thing that rises more than 30 cm for each metre of its half width, and 7 cm more, is not ground, up to 12 m wide. A low bush with gentle sides can pass for a bump.
 - `measured well` is right to 10 cm or better, 95 times in 100; `measured poorly` is worse. A gap up to 2 m with ground on both sides is bridged and stays marked, a larger one stays open. Loose pieces under 3 % of the whole are left out, and it says how much they were.
@@ -133,7 +133,7 @@ piece pile(at: point, wide = 250, top = 500, deep = 1200, finish = concrete) {
 - Heights and doubt know nothing of an error in the whole cloud, such as a wrong scale or a tilt.
 - A cloud of 10.7 million points takes 2 seconds and 300 MB; three hectares at 10 cm open in 1.4 seconds.
 
-`hema land field.land shed.ply field.land` adds another cloud, in the same coordinates, to a land that is already made. Where they meet each weighs by how sure it is, and what they disagree on is told in the same way: also earth that was moved between the two.
+`hemaform scan land field.land shed.ply field.land` adds another cloud, in the same coordinates, to a land that is already made. Where they meet each weighs by how sure it is, and what they disagree on is told in the same way: also earth that was moved between the two.
 
 On such ground:
 
@@ -168,7 +168,7 @@ The tools at the left are pieces too. Each measure is a line of the file, so it 
 
 A volume starts at the level where as much is dug as filled. It only measures: `platform` is the piece that digs. A profile is broken where there is no ground, and pointing along it (J folds it away) marks the place on the plan. Where it is drawn taller than it is, it says how many times.
 
-A cloud without ground offers *Find the ground*, which is `hema land` with the program `hema` beside `hemaform`.
+A cloud without ground offers *Find the ground*, which is `hemaform scan land`.
 
 ```
 north = -26
@@ -197,7 +197,7 @@ underlay(at: (0, 0), file: "plan.dxf", x: 2684372.672, y: 1839965.144, scale: 10
 
 The pointer takes its ends, middles, centres and crossings as it takes those of a piece. Pick it with a click on one of its lines, or anywhere on a picture. *Set its size* asks for two points and the real distance between them. When the file changes, the drawing does too.
 
-`hema drawing FILE` says what is in a DXF or DWG: its unit, its layers, each part that stands apart with its corner and size, and what is not shown. `hema drawing FILE.dwg OUT.dxf` writes it as DXF. A DWG is read through `dwg2dxf`, from [LibreDWG](https://www.gnu.org/software/libredwg/), beside `hema` or on the `PATH`. Text is drawn with one plain stroke, a hatch as its outline, and every line as a continuous one.
+`hemaform import FILE` says what is in a DXF or DWG: its unit, its layers, each part that stands apart with its corner and size, and what is not shown. `hemaform import FILE.dwg OUT.dxf` writes it as DXF. A DWG is read through `dwg2dxf`, from [LibreDWG](https://www.gnu.org/software/libredwg/), beside `hemaform` or on the `PATH`. Text is drawn with one plain stroke, a hatch as its outline, and every line as a continuous one.
 
 `underlay` is a piece like the others. What it is made of is `trace(file, corner, right, up, layers, low, high)`: `corner` is where the zero of the drawing goes, `right` and `up` are where one of its millimetres points, and the last three can be left out. `low` and `high` are two corners of the part to show, in the millimetres of the file.
 
@@ -207,9 +207,9 @@ The pointer takes its ends, middles, centres and crossings as it takes those of 
 cloud field = "field.ply" from (12m, 3.5m, -1.2m) turn 15
 ```
 
-A cloud of points, like the one `hema cloud` makes, can lie where the building will stand. It stays in its own file, in the same folder, and this line outside the pieces puts it there. `from` is the place of the cloud where the building has its (0, 0, 0), and `turn` turns the cloud around that place, in degrees; both can be left out. The file is a binary little endian PLY in metres with z up, with `x`, `y` and `z` and, if it has them, `red`, `green` and `blue`. When it changes, the cloud does too.
+A cloud of points, like the one `hemaform scan cloud` makes, can lie where the building will stand. It stays in its own file, in the same folder, and this line outside the pieces puts it there. `from` is the place of the cloud where the building has its (0, 0, 0), and `turn` turns the cloud around that place, in degrees; both can be left out. The file is a binary little endian PLY in metres with z up, with `x`, `y` and `z` and, if it has them, `red`, `green` and `blue`. When it changes, the cloud does too.
 
-`hemaform field.ply` opens a cloud in a window with no more to do. It writes `field.hema` beside it, with that line and the usual pieces, and never touches the PLY. `hemaform one.ply two.ply` opens several clouds of one folder together, in `takes.hema`, each with its name.
+`hemaform view field.ply` opens a cloud in a window with no more to do. It writes `field.hema` beside it, with that line and the usual pieces, and never touches the PLY. `hemaform view one.ply two.ply` opens several clouds of one folder together, in `takes.hema`, each with its name.
 
 - It shows in its colours in plan, in 3D and in the views from the side. In plan it lies under the pieces; in 3D it hides what is behind it. Cut (K) opens it at the height of the plan.
 - Hollows are shaded, so a bank or a tree stands out without lights.
@@ -225,11 +225,11 @@ Cloud view (0, also in Show) says how clouds look. What is chosen there is kept 
 - *Loose points* hides those that are alone in the air and small groups more than some metres from the rest.
 - *Keep only* leaves a band of heights or a box, to look under trees and inside a roof. The pointer does not take what is cut.
 
-`--view "colour height, dark yes"` at the end of `hemaform FILE --picture OUT.png` sets the same things with the words of that file, and also `heights LOW HIGH`, `box X Y Z SIDE` and `from X Y Z DISTANCE TURN TILT`, in metres and degrees.
+`--view "colour height, dark yes"` at the end of `hemaform view FILE --picture OUT.png` sets the same things with the words of that file, and also `heights LOW HIGH`, `box X Y Z SIDE` and `from X Y Z DISTANCE TURN TILT`, in metres and degrees.
 
-The points are sorted into blocks of 8,192, each one mixed so that any part of it covers it all. For each frame it chooses the blocks in view and how many points their pixels can hold, and the card keeps those, 64 MB at a time, while 512 MB stay free. When it is full it drops what was not looked at lately, thins what is far, and says so. Sorting uses every core and needs 16 bytes for each point, then 8 while it is open; a cloud of 100 million was opened with 2.7 GB. In the browser the card holds 64 million points at once. `hemaform FILE --pace WIDE TALL` turns once around a file from three distances, or zooms over the plan of a land, without a window, and says how long a frame takes.
+The points are sorted into blocks of 8,192, each one mixed so that any part of it covers it all. For each frame it chooses the blocks in view and how many points their pixels can hold, and the card keeps those, 64 MB at a time, while 512 MB stay free. When it is full it drops what was not looked at lately, thins what is far, and says so. Sorting uses every core and needs 16 bytes for each point, then 8 while it is open; a cloud of 100 million was opened with 2.7 GB. In the browser the card holds 64 million points at once. `hemaform view FILE --pace WIDE TALL` turns once around a file from three distances, or zooms over the plan of a land, without a window, and says how long a frame takes.
 
-A cloud is only looked at: it is not printed on the sheets and the pointer does not draw on it. `hema land` makes a survey of its ground.
+A cloud is only looked at: it is not printed on the sheets and the pointer does not draw on it. `hemaform scan land` makes a survey of its ground.
 
 ## Materials and quantities
 
@@ -243,7 +243,7 @@ A material is measured by `volume` unless it says `piece`, `area` or `weight` wi
 
 A material can also say what a cubic metre of it weighs in kilograms, how stiff it is and at what stress it gives, both in N/mm²: `material timber = #c08a4e weighs 550 stiff 9000 strong 18`. `by weight 7850` already says the first.
 
-`hema parts FILE` is the cut list. It names every kind of part, how many there are of each size, and what to buy: metres of each section, sheets of each thickness and how many are whole, kilograms of each tube. Write each board, stud and sheet as its own solid, also inside a loop, and it is counted by itself:
+`hemaform parts FILE` is the cut list. It names every kind of part, how many there are of each size, and what to buy: metres of each section, sheets of each thickness and how many are whole, kilograms of each tube. Write each board, stud and sheet as its own solid, also inside a loop, and it is counted by itself:
 
 ```
 piece stud_wall(a: point, b: point, high = 2440, every = 610) {
@@ -282,9 +282,9 @@ piece beam(a: point, b: point, wide = 90, deep = 200, finish = timber) {
 
 A load or a push is `"live"` unless it ends with another name: `load(solid, (0, 0, 40), "wind")`. Three numbers instead of one are a push in any direction, turned with `along` like everything inside it. `"dead"` joins the weight of the pieces. The combinations are dead, dead and live, and each other name with dead and with both.
 
-Members join where their solids touch, within 5 mm, and nowhere else: a tube drawn 30 mm short of the next is not joined to it, and warns when nothing else holds it. A piece that says none of this is not counted, and `hema loads` tells how many there are and what they weigh.
+Members join where their solids touch, within 5 mm, and nowhere else: a tube drawn 30 mm short of the next is not joined to it, and warns when nothing else holds it. A piece that says none of this is not counted, and `hemaform loads` tells how many there are and what they weigh.
 
-`hema loads FILE` prints each member with the share it uses of what is safe, its axial force, shear, bending and sag, and what each support takes. Above 1 it is a warning on its piece, also in `hema FILE` and, in the app, while Loads is on. There O colours each member by its use, red above 1, draws how it moves many times larger and says the numbers under the pointer.
+`hemaform loads FILE` prints each member with the share it uses of what is safe, its axial force, shear, bending and sag, and what each support takes. Above 1 it is a warning on its piece, also in `hemaform check FILE` and, in the app, while Loads is on. There O colours each member by its use, red above 1, draws how it moves many times larger and says the numbers under the pointer.
 
 It is a first check, not a signed design. It takes 1.67 off the strength, off buckling between joints and off the whole giving way sideways, 1 in 240 for sag and 200 for slenderness, with steel in mind. It is linear, loads every floor at once, and does not look at joints, soil, earthquakes, reinforced concrete, or the twist of open sections like angles. For timber write the strength for loads that stay, not the one of the laboratory.
 
@@ -362,7 +362,7 @@ piece cut_mark(of = "Section A", name = "A", size = 3.5) {
 }
 ```
 
-`table ROWS as TITLE on PAGE at PLACE size 2.5` writes a list of rows, each one a list of texts and numbers. The first row is the head, `at` is the upper left corner, and what does not fit under it goes on beside it. Columns are as wide as they need. Three lists come from the building, with the same figures as `hema parts`:
+`table ROWS as TITLE on PAGE at PLACE size 2.5` writes a list of rows, each one a list of texts and numbers. The first row is the head, `at` is the upper left corner, and what does not fit under it goes on beside it. Columns are as wide as they need. Three lists come from the building, with the same figures as `hemaform parts`:
 
 - `amounts()`: material, amount.
 - `parts()`: name, material, count, length, width, thickness, wall, round or not, metres, amount, how many are cut to shape.
@@ -374,9 +374,9 @@ piece quantities(on_sheet = "S-01", at: point = (400, 380)) { table [["Material"
 
 A solid cannot depend on any of these.
 
-`hema draw FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns when a view does not fit, when it lies over another, or when its page does not exist.
+`hemaform export FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns when a view does not fit, when it lies over another, or when its page does not exist.
 
-Sheets (7) shows the pages in the app as they will be printed, at any zoom. They follow the model as it changes. Pointing at something says what it is, a click goes to it in the model, in a section through the same place, and a piece that is picked says which sheets show it. S saves the PDF and D the DXF, the same files as `hema draw`: beside the building in the window, as a download in the browser. A file without pages offers a first sheet. A page of the land comes from *Make its sheet* in Land.
+Sheets (7) shows the pages in the app as they will be printed, at any zoom. They follow the model as it changes. Pointing at something says what it is, a click goes to it in the model, in a section through the same place, and a piece that is picked says which sheets show it. S saves the PDF and D the DXF, the same files as `hemaform export`: beside the building in the window, as a download in the browser. A file without pages offers a first sheet. A page of the land comes from *Make its sheet* in Land.
 
 The letters of a sheet on the screen are the outlines of Liberation Sans, under the SIL Open Font License in `app/sans.license`.
 
@@ -390,17 +390,19 @@ One line outside the pieces says where on Earth the building stands: latitude an
 
 With a place the shadows follow a day and an hour, and the plan has a north arrow. Sun (4) opens the panel that moves them, plays a day and draws the path of the sun. Day and Year there colour the ground by its hours of direct sun, or the top of the piece that is picked; Year is the average of twelve days, one from each month. The ground is the survey where there is one, and at the height `ground` says, or 0, elsewhere. What is see-through takes no sun away, and neither do hills: only what is built is counted.
 
-`hema sun FILE 2026-06-21 door=1200,-500 table=3000,2000,750 @14` prints when the sun rises and sets, the hours of sun at each point and between which hours, the same over the top of piece 14, and the average through the year. A point is x, y and z in millimetres, and lies on the ground without z. The day from sunrise to sunset is looked at 64 times, so in Peru a time is right to about six minutes. Without a day it takes both solstices.
+`hemaform sun FILE 2026-06-21 door=1200,-500 table=3000,2000,750 @14` prints when the sun rises and sets, the hours of sun at each point and between which hours, the same over the top of piece 14, and the average through the year. A point is x, y and z in millimetres, and lies on the ground without z. The day from sunrise to sunset is looked at 64 times, so in Peru a time is right to about six minutes. Without a day it takes both solstices.
 
-`--sun 2026-06-21T08:00` at the end of `hemaform FILE --picture OUT.png` draws the shadows of that hour, and `--sun 2026-06-21` the hours of sun of that day.
+`--sun 2026-06-21T08:00` at the end of `hemaform view FILE --picture OUT.png` draws the shadows of that hour, and `--sun 2026-06-21` the hours of sun of that day.
 
 ## From the terminal
 
-`hema FILE` reads a building and prints each piece, its size, the lowest corner of the box it fills and what its notes say, every mistake with its line, what each one and all of them take to build, and the cut list. Volumes and weights under ten have three decimals, to compare with a calculation by hand. `hema open FILE` opens it in the browser and follows it: what an agent writes in the file appears in the drawing, and what a person draws is written to the file.
+`hemaform` is one command with an action after it, and `hemaform --help` lists them. `check`, `parts`, `loads`, `sun`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
 
-`hemaform FILE` opens it in its own window instead, with no server or browser. `hemaform FILE --picture OUT.png [WIDE TALL]` draws the same view to a picture without opening anything, so an agent can look at what it built. `--keys 3o` at the end presses those keys first: 3 for 3D, 5 for the front, 7 for the sheets, O for loads. `@420,300` among them clicks there, so `--keys 'p@300,400@700,380'` draws a profile. `hemaform` alone, or `--home` before `--picture`, is the list of projects.
+`hemaform check FILE` reads a building and prints each piece, its size, the lowest corner of the box it fills and what its notes say, every mistake with its line, what each one and all of them take to build, and the cut list. Volumes and weights under ten have three decimals, to compare with a calculation by hand. `hemaform serve FILE` opens it in the browser and follows it: what an agent writes in the file appears in the drawing, and what a person draws is written to the file.
 
-With `HEMA_AGENT` set to the command of an agent, both show a row to ask it for changes. `hema ask FILE TEXT` does the same from a script, and `hemaform` uses the `hema` beside it. `HEMA_PAGES` is the folder with `guide.md`, a copy of this file for the agent to read.
+`hemaform view FILE` opens it in its own window instead, with no server or browser. `hemaform view FILE --picture OUT.png [WIDE TALL]` draws the same view to a picture without opening anything, so an agent can look at what it built. `--keys 3o` at the end presses those keys first: 3 for 3D, 5 for the front, 7 for the sheets, O for loads. `@420,300` among them clicks there, so `--keys 'p@300,400@700,380'` draws a profile. `hemaform view` alone, or `--home` before `--picture`, is the list of projects.
+
+With `HEMAFORM_AGENT` set to the command of an agent, both show a row to ask it for changes. `hemaform ask FILE TEXT` does the same from a script. `HEMAFORM_PAGES` is the folder with `guide.md`, a copy of this file for the agent to read.
 
 ### From phone to project
 
@@ -408,15 +410,17 @@ Open **Hemaform** without a file. **Projects** lists recent work. Press **P** fo
 
 1. On a trusted Wi-Fi network, choose **Connect** if offline, then **Pair** (Q). Scan the private code with the phone and choose **Conectar la cámara a esta PC**. Leave Hemaform Camera open when not filming. It sends recordings automatically.
 2. Choose **Process** on a verified recording. The original movie, its frame times and sensor readings belong together; a movie alone is not enough. Uploading never starts reconstruction. Jobs run one at a time and survive closing the window. Use **Stop** to free the card and **Retry** to reuse completed steps.
-3. Choose **Open** for the cloud and its ground in one editable project. Each recording gets its own folder, suitable for `hema join`. A failed scale check stops before the dense cloud. Sensor-only scale is not a surveyed distance.
+3. Choose **Open** for the cloud and its ground in one editable project. Each recording gets its own folder, suitable for `hemaform scan join`. A failed scale check stops before the dense cloud. Sensor-only scale is not a surveyed distance.
 
-The Linux desktop needs `hema`, `hema-inbox` and its companion files from `native/build.sh` beside `hemaform`, and `phone/build.sh` for pairing. It uses a systemd user session, Bash, iproute2, curl, qrencode and flock. The receiver uses Wi-Fi port 4097 and leaves 20 GB free. By default recordings go under `~/.local/share/hemaform/recordings`, with projects in `Hemaform` there. The bridge keeps its receipts and destination in `~/.local/share/hemaform/bridge`. The bundled lens is for the POCO M5s main camera in Hemaform Camera; set `HEMA_LENS` to an absolute calibration file for another camera.
+From a terminal, `hemaform scan RECORDING OUT` does the same as **Process**. `RECORDING` is a folder with the files of one take under their own names, like `video.mp4` and `sensors.csv`. Run it again to go on from the last finished step.
+
+The Linux desktop needs what `scan/build.sh` leaves in `dist` and the program `hemaform`, all beside `hemaform-view`, and `phone/build.sh` for pairing. It uses a systemd user session, Bash, iproute2, curl, qrencode and flock. The receiver uses Wi-Fi port 4097 and leaves 20 GB free. By default recordings go under `~/.local/share/hemaform/recordings`, with projects in `Hemaform` there. The bridge keeps its receipts and destination in `~/.local/share/hemaform/bridge`. The bundled lens is for the POCO M5s main camera in Hemaform Camera; set `HEMAFORM_LENS` to an absolute calibration file for another camera.
 
 ## Photos and videos of the site
 
-`hema bridge STATE ADDRESS PORT FOLDER KEEP_GB` receives what a phone filmed, over the Wi-Fi of the house. The phone opens `http://ADDRESS:PORT/TOKEN/`, picks files and sends them in pieces of 8 MB, each with its CRC-32. A cut, a locked screen or a page opened again costs the pieces that were on their way, no more. A file is called `NAME.incompleto` until every piece is there and has been read back from the disk; then it takes its own name, or the next free one, and a line with its SHA-256 goes into `STATE/llegadas.txt`.
+`hemaform scan bridge STATE ADDRESS PORT FOLDER KEEP_GB` receives what a phone filmed, over the Wi-Fi of the house. The phone opens `http://ADDRESS:PORT/TOKEN/`, picks files and sends them in pieces of 8 MB, each with its CRC-32. A cut, a locked screen or a page opened again costs the pieces that were on their way, no more. A file is called `NAME.incompleto` until every piece is there and has been read back from the disk; then it takes its own name, or the next free one, and a line with its SHA-256 goes into `STATE/llegadas.txt`.
 
-`STATE/token` holds the word in the address, 16 letters or more. Uploaded files cannot be listed or read back. Anyone with the link can download the published terrain map, including its location. The receiver stops accepting files when less than `KEEP_GB` would be left on the disk. `HEMA_PAGES` is the folder that `phone/build.sh` makes, `dist/phone`. The traffic is plain HTTP, so use it on a network you trust. The page speaks Spanish.
+`STATE/token` holds the word in the address, 16 letters or more. Uploaded files cannot be listed or read back. Anyone with the link can download the published terrain map, including its location. The receiver stops accepting files when less than `KEEP_GB` would be left on the disk. `HEMAFORM_PAGES` is the folder that `phone/build.sh` makes, `dist/phone`. The traffic is plain HTTP, so use it on a network you trust. The page speaks Spanish.
 
 ## A camera that measures
 
@@ -424,7 +428,7 @@ The Linux desktop needs `hema`, `hema-inbox` and its companion files from `nativ
 
 ### Install
 
-With wireless debugging or a cable, `adb install -r dist/camera/hemaform-camera.apk`; MIUI also wants *Install via USB* switched on in the developer options. Without either, the build leaves the APK beside the page of `hema bridge`, which then offers *Instalar la cámara Hemaform*: tap it on the phone and let the browser install apps.
+With wireless debugging or a cable, `adb install -r dist/camera/hemaform-camera.apk`; MIUI also wants *Install via USB* switched on in the developer options. Without either, the build leaves the APK beside the page of `hemaform scan bridge`, which then offers *Instalar la cámara Hemaform*: tap it on the phone and let the browser install apps.
 
 Then tap *Conectar la cámara a esta PC* on the same page. The app shows the address and keeps it only when *Guardar* is tapped, since every take will go there. It can also be pasted, shared to the app as text, or typed. The address with its token stays in the private storage of the app.
 
@@ -464,7 +468,7 @@ On the same Wi-Fi as the paired PC, open *Tomas → Terreno PC → Actualizar*. 
 
 Near the site with a recent GPS fix, the small map switches to *PC*. Tap it to switch between the PC terrain and *Toma*, the phone's estimate. The cyan trail on *PC* is the current walk, not new measurements. If GPS is weak or you leave the area, the phone falls back to *Toma*. Allow several metres for GPS drift.
 
-The desktop offers the last successfully placed recording after **Process**. To pin a joined site instead, run `hema coverage GROUND.land METRES RECORDING STATE/coverage.json YAW DX DY` using one registered recording. The last three numbers rotate its metric cameras counterclockwise in radians, then translate them in metres into the terrain frame. Omit them if the frames already agree. Publish the joined site again after registering more takes: an individual take never replaces a pinned site. No movie or cloud needs to be reprocessed.
+The desktop offers the last successfully placed recording after **Process**. To pin a joined site instead, run `hemaform scan coverage GROUND.land METRES RECORDING STATE/coverage.json YAW DX DY` using one registered recording. The last three numbers rotate its metric cameras counterclockwise in radians, then translate them in metres into the terrain frame. Omit them if the frames already agree. Publish the joined site again after registering more takes: an individual take never replaces a pinned site. No movie or cloud needs to be reprocessed.
 
 ### The map of what was seen (*Toma*)
 
@@ -514,7 +518,7 @@ Use the original MP4 in either orientation. A player turns it by `display_rotati
 
 ## A dense cloud from a video
 
-`hema cloud MODEL FRAMES OUT.ply [PIXELS] [RECORDING]` turns the frames of a video, and where the camera was for each of them, into a cloud of coloured points. `MODEL` is a COLMAP model, binary or text, and `FRAMES` the folder its image names are read from. Pinhole, radial and OpenCV lenses are read. `PIXELS` is the width the frames are matched at, 1200 if it is left out and 2048 at most. It needs `ffmpeg` on the `PATH` and a graphics card that wgpu can compute with; `HEMA_GPU` names the `libwgpu_native.so` when it is not in `~/.local/share/hemaform/wgpu-29/lib`.
+`hemaform scan cloud MODEL FRAMES OUT.ply [PIXELS] [RECORDING]` turns the frames of a video, and where the camera was for each of them, into a cloud of coloured points. `MODEL` is a COLMAP model, binary or text, and `FRAMES` the folder its image names are read from. Pinhole, radial and OpenCV lenses are read. `PIXELS` is the width the frames are matched at, 1200 if it is left out and 2048 at most. It needs `ffmpeg` on the `PATH` and a graphics card that wgpu can compute with; `HEMAFORM_GPU` names the `libwgpu_native.so` when it is not in `~/.local/share/hemaform/wgpu-29/lib`.
 
 The points are in the coordinates of the model, so they have its scale and its up, which are arbitrary until something measured is put in. Each one has its place, its normal and its colour, in a binary PLY that CloudCompare, MeshLab and Blender open.
 
@@ -525,52 +529,52 @@ The card finds a depth and a slope for every pixel of every frame by comparing i
 - A surface already given by one frame is not given again by the next.
 - Where the walk saw a place more than once, the better view wins. The expected error of a point comes from how far it was, how wide apart the frames that found it stood, and how low they looked: seen from far and low, grass is its tips and not the ground. A point is given up when one with half its error or less lies on its own line of sight, within what it could be wrong by. For an uncertain depth from less than 4 degrees apart, a better surface between it and the camera can rule it out from farther away. A single point or a wire does not count as that surface. Two equally good views both stay, so misplaced cameras can still give two layers.
 
-A phone reads a frame row by row, and a camera that turns meanwhile bends it: at 12 degrees a second, the last row of a frame 1200 pixels wide is 4 pixels off the first. `RECORDING`, the folder of the camera of Hemaform for the same video, undoes that turn with the gyroscope, read as `metres.txt` says. It only goes with a model that `hema metres` solved with that recording, and is refused with any other, where it would do harm. Give it whenever there is one: on one walk of five minutes such a model kept 10.6 million points with it and 7.7 without. What the camera travels while a frame is read is not undone.
+A phone reads a frame row by row, and a camera that turns meanwhile bends it: at 12 degrees a second, the last row of a frame 1200 pixels wide is 4 pixels off the first. `RECORDING`, the folder of the camera of Hemaform for the same video, undoes that turn with the gyroscope, read as `metres.txt` says. It only goes with a model that `hemaform scan metres` solved with that recording, and is refused with any other, where it would do harm. Give it whenever there is one: on one walk of five minutes such a model kept 10.6 million points with it and 7.7 without. What the camera travels while a frame is read is not undone.
 
-Frames are read one at a time and at most 97 stay on the card. Hema writes the points to a temporary file beside `OUT.ply` and replaces the old cloud only after choosing the best points across the whole walk. Allow room for both.
+Frames are read one at a time and at most 97 stay on the card. Hemaform writes the points to a temporary file beside `OUT.ply` and replaces the old cloud only after choosing the best points across the whole walk. Allow room for both.
 
-Run the same command with the same output path to reuse work in `OUT.ply.cache`. If the inputs and finished cloud are unchanged, Hema leaves the file alone. If the output is missing but all its sections are present, Hema rebuilds it without decoding images or using the graphics card.
+Run the same command with the same output path to reuse work in `OUT.ply.cache`. If the inputs and finished cloud are unchanged, Hemaform leaves the file alone. If the output is missing but all its sections are present, Hemaform rebuilds it without decoding images or using the graphics card.
 
-A section also depends on the pictures it looks into on either side: changing one picture, camera pose or lens can cause neighbouring sections to be rebuilt. Changing the width affects the whole walk. The cache keeps up to 8 GiB of sections per output, skipping individual sections larger than 256 MiB. You can remove it between runs. Set `HEMA_CACHE=off` to read and write no cached matches or sections.
+A section also depends on the pictures it looks into on either side: changing one picture, camera pose or lens can cause neighbouring sections to be rebuilt. Changing the width affects the whole walk. The cache keeps up to 8 GiB of sections per output, skipping individual sections larger than 256 MiB. You can remove it between runs. Set `HEMAFORM_CACHE=off` to read and write no cached matches or sections.
 
 ## Cameras from a video
 
-`hema poses VIDEO FOLDER [LENS] [RECORDING]` finds where the camera was in the sharp frames of a video of a walk. The result is a model in COLMAP's binary format in `FOLDER/models/0`, the frames are in `FOLDER/frames`, the same ones 1600 pixels wide in `FOLDER/small`, and each step says how long it took. COLMAP itself is not needed.
+`hemaform scan poses VIDEO FOLDER [LENS] [RECORDING]` finds where the camera was in the sharp frames of a video of a walk. The result is a model in COLMAP's binary format in `FOLDER/models/0`, the frames are in `FOLDER/frames`, the same ones 1600 pixels wide in `FOLDER/small`, and each step says how long it took. COLMAP itself is not needed.
 
-`hema follow` stops after following corners on the graphics card. It writes their paths to `FOLDER/tracks.txt` and a compact picture index to `FOLDER/looks.bin`. It can save an extra frame from the same pass when too few corners carry across the gap. The index suggests places you may have returned to; it does not by itself move a camera.
+`hemaform scan follow` stops after following corners on the graphics card. It writes their paths to `FOLDER/tracks.txt` and a compact picture index to `FOLDER/looks.bin`. It can save an extra frame from the same pass when too few corners carry across the gap. The index suggests places you may have returned to; it does not by itself move a camera.
 
 `RECORDING` is the folder of the camera of Hemaform for the same video. Give it whenever there is one:
 
 - The gyroscope tells the card where to look for each corner in the next frame.
 - The gyroscope and the accelerometer give a first path in seconds, held level by gravity along the way and, when there are positions, loosely in shape by GPS. One adjustment of pictures and sensors turns it into a placing in metres with z up. The rolling of the shutter is undone from the start.
 - That placing says which frames look at the same ground at different times, and how a piece of ground seen in one looks from the other. The card searches for those pieces, bent to the other view, about a metre around where they should be, and three metres where that finds nothing. What a walk is off when it comes back is spread along it, and a second and a third adjustment close it.
-- The scale comes from the accelerometer and GPS, and was between 2 and 10 % small on the walks where it was checked. `hema metres` corrects it with the sheets.
+- The scale comes from the accelerometer and GPS, and was between 2 and 10 % small on the walks where it was checked. `hemaform scan metres` corrects it with the sheets.
 
-To check a return, Hema fits a correction on one set of patches and checks it against patches held back in other parts of the picture. If those disagree it keeps the old path.
+To check a return, Hemaform fits a correction on one set of patches and checks it against patches held back in other parts of the picture. If those disagree it keeps the old path.
 
-Without `RECORDING`, or when the sensors cannot start the path, Hema uses the pictures alone. It compares local patches in both directions on the graphics card where tracks are weak or the walk appears to return, and checks the geometry before adding matches. It starts from two views with parallax, checks the frames between them and grows the path in both directions. A turn in place is not enough. Only cameras it can place are written. Without a scale reference the distances are not metres.
+Without `RECORDING`, or when the sensors cannot start the path, Hemaform uses the pictures alone. It compares local patches in both directions on the graphics card where tracks are weak or the walk appears to return, and checks the geometry before adding matches. It starts from two views with parallax, checks the frames between them and grows the path in both directions. A turn in place is not enough. Only cameras it can place are written. Without a scale reference the distances are not metres.
 
-`hema place FOLDER LENS [RECORDING]` places the cameras again from what `hema follow` or `hema poses` left in `FOLDER`, without following the video again. The points come out grey. The median and 95th percentile of reprojection errors say how well points fit the pictures in pixels, not how accurate heights are in metres.
+`hemaform scan place FOLDER LENS [RECORDING]` places the cameras again from what `hemaform scan follow` or `hemaform scan poses` left in `FOLDER`, without following the video again. The points come out grey. The median and 95th percentile of reprojection errors say how well points fit the pictures in pixels, not how accurate heights are in metres.
 
 `SPACING%`, 4 unless you say it, is how far the picture moves between two chosen frames, as a part of its width.
 
 `LENS` is a text file with one value a line: `ancho` and `alto` (the size of the video in pixels), `f`, `cx`, `cy`, `k1`, `k2`, and `camara`, the folder its frames go to. Without it the lens is guessed and refined, and the cameras are less sure.
 
-It needs `ffmpeg` and `ffprobe` on the PATH and `libwgpu_native.so` of wgpu-native 29 (at `HEMA_GPU`, or `~/.local/share/hemaform/wgpu-29/lib/`). It does not download weights or run an external matcher.
+It needs `ffmpeg` and `ffprobe` on the PATH and `libwgpu_native.so` of wgpu-native 29 (at `HEMAFORM_GPU`, or `~/.local/share/hemaform/wgpu-29/lib/`). It does not download weights or run an external matcher.
 
 ## Seeing how it goes
 
-`hemaform walk`, with the folder given to `hema poses`, shows in a window how the work is going: the frame being followed with its corners and where they came from, then the path of the camera over the land with its points, the frames that recognise an earlier place joined by an arc, the moment it goes into metres, and the dense cloud as it fills. It can be opened late or closed at any time. Drag to turn, the wheel to come closer, F to go back. When all is done, Space plays it again.
+`hemaform view walk`, with the folder given to `hemaform scan poses`, shows in a window how the work is going: the frame being followed with its corners and where they came from, then the path of the camera over the land with its points, the frames that recognise an earlier place joined by an arc, the moment it goes into metres, and the dense cloud as it fills. It can be opened late or closed at any time. Drag to turn, the wheel to come closer, F to go back. When all is done, Space plays it again.
 
 It says the step, its counts and the time since the start. The time left is of this step only, from its own pace once there is one and from other runs before that; when neither holds, it says nothing. Without metres it shows no metres.
 
-`hema poses`, `hema follow`, `hema metres` and `hema cloud` tell what they do in `walk/progress.hemarun`, a line of small records that is only added to. `metres` and `cloud` add to it when it is beside the folder of the frames, and otherwise write nothing. If it cannot be written the work goes on without it. It holds the paths of the video and the frames. Telling took 0.14 % of the time of `follow` and 0.03 % of `cloud`; the window uses the card too, some 20 frames a second.
+`hemaform scan poses`, `hemaform scan follow`, `hemaform scan metres` and `hemaform scan cloud` tell what they do in `walk/progress.hemarun`, a line of small records that is only added to. `metres` and `cloud` add to it when it is beside the folder of the frames, and otherwise write nothing. If it cannot be written the work goes on without it. It holds the paths of the video and the frames. Telling took 0.14 % of the time of `follow` and 0.03 % of `cloud`; the window uses the card too, some 20 frames a second.
 
-`hema progress walk walk/progress.hemarun walk/metres walk.ply walk.mp4` makes that file for a run from before it existed, from what it left. The hours are those of its files and its log. Instead of `walk/metres` it takes a `frame.txt`.
+`hemaform scan progress walk walk/progress.hemarun walk/metres walk.ply walk.mp4` makes that file for a run from before it existed, from what it left. The hours are those of its files and its log. Instead of `walk/metres` it takes a `frame.txt`.
 
 ### A film of it
 
-`hemaform walk --film OUT.mp4 [WIDE TALL] [SECONDSs] [--from SECOND]` makes a film to share of a finished run, on paper, at 1920 x 1080 and 60 frames a second unless you say another size. `1080 1920` is for a phone. It rides the video at twice its speed, from `SECOND` or from where the camera looks farthest, leaves it, draws the path, bends it into metres and fills the cloud. Two more options tell more of the way, and it is as long as what it has to tell:
+`hemaform view walk --film OUT.mp4 [WIDE TALL] [SECONDSs] [--from SECOND]` makes a film to share of a finished run, on paper, at 1920 x 1080 and 60 frames a second unless you say another size. `1080 1920` is for a phone. It rides the video at twice its speed, from `SECOND` or from where the camera looks farthest, leaves it, draws the path, bends it into metres and fills the cloud. Two more options tell more of the way, and it is as long as what it has to tell:
 
 - `--field FILE.hema` goes on to the ground. The file needs a `survey` with the same origin as the cloud, a `land` with an edge, a `profile` and a `platform`. The cloud sinks into that land, its contours are drawn, the profile is cut and the platform is dug and filled from side to side. Every figure is the one the program gives: draw another platform and the film counts that one.
 - `--phone CLIP.mp4` opens with a clip of the screen of the phone, 20 by 9 and 60 frames a second. End it at `SECOND` and the film dives into the picture and rides on.
@@ -581,11 +585,11 @@ It writes no names of files, coordinates or places, but it does show the video: 
 
 ## Metres from printed sheets
 
-A model made from photos has a shape but no size and no up. `hema sheets MODEL FRAMES` gives it both from sheets of paper lying on the ground: AprilTags of the 36h11 family, numbers 1 to 24, each with a black square 160 mm wide and white around it. `MODEL` is a COLMAP model folder, text or binary, and `FRAMES` the folder of its images.
+A model made from photos has a shape but no size and no up. `hemaform scan sheets MODEL FRAMES` gives it both from sheets of paper lying on the ground: AprilTags of the 36h11 family, numbers 1 to 24, each with a black square 160 mm wide and white around it. `MODEL` is a COLMAP model folder, text or binary, and `FRAMES` the folder of its images.
 
 It finds the sheets in every frame, places each one in the model from all the frames that see it, and writes two files into `MODEL`:
 
-- `frame.txt` puts the model in metres with z up. `hema cloud` applies it when it is there, and refuses it when it was made from another model.
+- `frame.txt` puts the model in metres with z up. `hemaform scan cloud` applies it when it is there, and refuses it when it was made from another model.
 - `sheet-pairs.txt` lists pairs of frames far apart in time that see the same sheet, for closing loops.
 
 It prints each sheet with its side as measured, the angle it was seen across, and the distances between sheets. Sheets seen from wider angles weigh more, since a sheet glanced at from one spot has no certain depth. The scale comes with its uncertainty, which is how much the sheets disagree, those left out too: a model can grow or shrink along a long walk, and more sheets do not average that away. A number found in two places is reported as such, not averaged: a sheet was moved or printed twice, or the model drifted between the two visits. Up comes from the camera held level over the walk, the upright edges in the frames and, loosely, the sheets, since ground is uneven.
@@ -611,44 +615,45 @@ Each line of `sheet-pairs.txt` is two image names (a space in a name is written 
 
 ## Metres along a whole walk
 
-A model from pictures alone bends: its scale wanders as the walk goes on, and nothing says what is up. `hema metres MODEL FRAMES OUT [RECORDING]` bends it back. `RECORDING` is a folder of the camera of Hemaform, with the accelerometer and the gyroscope of the same video. It solves again for every camera and every point, so that they fit the pictures, the sensors, the 160 mm of each printed sheet and, loosely, the GPS. It undoes the rolling of the shutter with the gyroscope, and finds by itself the lens, the time the picture takes to be read, and the scale errors of the gyroscope and the accelerometer, which reach 4 % in a phone. The model has to come from `hema poses`, whose `motion.txt` says which frame of the video each picture is.
+A model from pictures alone bends: its scale wanders as the walk goes on, and nothing says what is up. `hemaform scan metres MODEL FRAMES OUT [RECORDING]` bends it back. `RECORDING` is a folder of the camera of Hemaform, with the accelerometer and the gyroscope of the same video. It solves again for every camera and every point, so that they fit the pictures, the sensors, the 160 mm of each printed sheet and, loosely, the GPS. It undoes the rolling of the shutter with the gyroscope, and finds by itself the lens, the time the picture takes to be read, and the scale errors of the gyroscope and the accelerometer, which reach 4 % in a phone. The model has to come from `hemaform scan poses`, whose `motion.txt` says which frame of the video each picture is.
 
-`OUT` gets a COLMAP model of the same frames and points, in metres with z up, that `hema cloud` takes as it is. `metres.txt` says for each ten seconds how far the camera went, and how sure its scale and its vertical are. It also measures each sheet, and says how many centimetres apart its passes lie: more than a few is a path that does not close. It never claims better than 1.6 % and 0.04° with sheets and sensors, 2.5 % with sheets alone and 8 % with sensors alone: that is how far off sheets left out of a real walk came, and how small one came without any. `misfit of the sensors` is about 0.5 when all is well; above 2, distrust the result. Nothing is written when the parts do not fit.
+`OUT` gets a COLMAP model of the same frames and points, in metres with z up, that `hemaform scan cloud` takes as it is. `metres.txt` says for each ten seconds how far the camera went, and how sure its scale and its vertical are. It also measures each sheet, and says how many centimetres apart its passes lie: more than a few is a path that does not close. It never claims better than 1.6 % and 0.04° with sheets and sensors, 2.5 % with sheets alone and 8 % with sensors alone: that is how far off sheets left out of a real walk came, and how small one came without any. `misfit of the sensors` is about 0.5 when all is well; above 2, distrust the result. Nothing is written when the parts do not fit.
 
-Begin a video by turning the phone every way, keep walking, and pass the first sheets again at the end. Turning on the spot gives no scale. Without `RECORDING` only the sheets give metres: the scale is good near them and less so than it claims in between, and `hema sheets` still has to say what is up.
+Begin a video by turning the phone every way, keep walking, and pass the first sheets again at the end. Turning on the spot gives no scale. Without `RECORDING` only the sheets give metres: the scale is good near them and less so than it claims in between, and `hemaform scan sheets` still has to say what is up.
 
 ## One map from many takes
 
 A plot filmed in several walks, on different days, becomes one map that grows take by take:
 
 ```
-hema poses monday.mp4 monday
-hema metres monday/models/0 monday/frames monday/metres monday/recording
-hema join field monday
-hema join field friday
+hemaform scan poses monday.mp4 monday
+hemaform scan metres monday/models/0 monday/frames monday/metres monday/recording
+hemaform scan join field monday
+hemaform scan join field friday
 ```
 
-A take is a folder with the `frames` and `motion.txt` of `hema poses` and the binary model of `hema metres` in `metres`. With a recording, put it or a link to it in `recording`: it gives the GPS, the date, and what is needed to undo the rolling of the shutter. Without sensors run `hema sheets` on `metres` first, which gives it an up. A `date.txt` with one line dates a take that has no GPS.
+A take is a folder with the `frames` and `motion.txt` of `hemaform scan poses` and the binary model of `hemaform scan metres` in `metres`. With a recording, put it or a link to it in `recording`: it gives the GPS, the date, and what is needed to undo the rolling of the shutter. Without sensors run `hemaform scan sheets` on `metres` first, which gives it an up. A `date.txt` with one line dates a take that has no GPS.
 
-Hema looks for overlapping views using positions and, when available, the picture index. It matches patches against takes already in the map and sets each new take down by points both saw: ground, walls and objects, never the sheets. Then the takes that touch are adjusted together in pieces of a few metres, each kept level and continuous with its neighbours. Printed sheets hold the scale. A sheet found in the same place in two takes is shared; one that moved is another sheet, and `hema join` says by how far. Hema reuses previous matches for unchanged pairs of pictures.
+Hemaform looks for overlapping views using positions and, when available, the picture index. It matches patches against takes already in the map and sets each new take down by points both saw: ground, walls and objects, never the sheets. Then the takes that touch are adjusted together in pieces of a few metres, each kept level and continuous with its neighbours. Printed sheets hold the scale. A sheet found in the same place in two takes is shared; one that moved is another sheet, and `hemaform scan join` says by how far. Hemaform reuses previous matches for unchanged pairs of pictures.
 
 One in four of the shared points is kept out of the adjustment and used to judge it. Each side places those points on its own, and most of them have to land within 25 cm of each other, wrong matches included. If not, the take is refused with its numbers and the map stays as it was. The median and 95th percentile of the height differences measure agreement between passes. Both passes can share the same error, so this is not an absolute accuracy claim.
 
-Joining a take with the same folder name replaces it. `hema unjoin MAP NAME` takes one out and lets the others go back to what they say without it.
+Joining a take with the same folder name replaces it. `hemaform scan unjoin MAP NAME` takes one out and lets the others go back to what they say without it.
 
-A take that by GPS looks at nothing within 15 m of the map starts a zone of its own, placed by GPS and gravity alone. `hema join` and `map.txt` call it APPROXIMATE and say how doubtful it is, often ten metres and several degrees: never measure from one zone to another. Inside a zone everything is measured. A later take that sees both zones ties them, and the GPS is no longer used for that. `map.txt` holds metres from the first take and no coordinates of the Earth.
+A take that by GPS looks at nothing within 15 m of the map starts a zone of its own, placed by GPS and gravity alone. `hemaform scan join` and `map.txt` call it APPROXIMATE and say how doubtful it is, often ten metres and several degrees: never measure from one zone to another. Inside a zone everything is measured. A later take that sees both zones ties them, and the GPS is no longer used for that. `map.txt` holds metres from the first take and no coordinates of the Earth.
 
-In `MAP`, each take keeps its own folder with its date and a `model` in the coordinates of the map; `hema join` prints the `hema cloud` line for each. `hema share FOLDER CLOUD.ply...` then gives every spot of ground to the cloud that has most points there, so overlapping clouds do not double it, and writes each one and `all.ply` in `FOLDER`. Coordinates are those of the first take: metres, z up.
+In `MAP`, each take keeps its own folder with its date and a `model` in the coordinates of the map; `hemaform scan join` prints the `hemaform scan cloud` line for each. `hemaform scan share FOLDER CLOUD.ply...` then gives every spot of ground to the cloud that has most points there, so overlapping clouds do not double it, and writes each one and `all.ply` in `FOLDER`. Coordinates are those of the first take: metres, z up.
 
 ## Parts
 
 - `model` holds the pieces, the elements and one way to change them, an `Edit`. Drawing, typing, code, undo and files all go through it. `model/dxf` reads drawings, and `model/cloud` point clouds and the progress of a run.
 - `app` is the program: tools, cameras, interface and shader. It does not know where it runs. `mist` paints clouds with compute shaders, `replay` and `live` show a run. A file that sits beside the building comes through `Beside`: add its name in `State.siblings`, and `beside.take(name)` gives its bytes once, each time they arrive or change. Each host only answers `beside.next()`. In the window clouds do not come that way: `native/takes` sorts them on every core and hands over each piece as it is ready, with the same `model/cloud/sorting` the browser runs a step at a time.
-- `cli` is `hema`, for agents and scripts.
+- `cli` is `hemaform`, for agents, scripts and people. It does what needs only the file, and hands `scan` and `view` to the programs beside it.
+- `scan` is `hemaform scan`: from a recording to measured land, and what receives it from the phone. It knows nothing of buildings.
 - `web` puts it in a browser.
-- `phone` is the page of `hema bridge`.
+- `phone` is the page of `hemaform scan bridge`.
 - `take` is what the camera and a PC agree on: the format, exposure, warnings and sending. `camera` is the Android app over it.
-- `native` puts it in a Linux window, over the same `app`.
+- `native` is `hemaform view`: it puts it in a Linux window, over the same `app`.
 
 ## Rules
 
@@ -664,11 +669,12 @@ Run these commands from the repository root with [Blood 0.0.24](https://github.c
 blood pkg fetch
 mkdir -p dist
 blood test model
-blood test cli --release --timeout 180
+blood test scan --release --timeout 180
 native/build.sh test
 blood test take
 blood build web --release --opt z --target wasm32-unknown-unknown --emit cdylib -o dist/hemaform.wasm
-blood build cli.main --release -o dist/hema
+blood build cli.main --release -o dist/hemaform
+scan/build.sh
 native/build.sh
 phone/build.sh
 camera/build.sh
@@ -676,4 +682,4 @@ camera/build.sh
 
 Serve `web/page/index.html`, `web/page/boot.js` and the module as raw deflate, named `hemaform.wasm.deflate`.
 
-`native/build.sh` makes `dist/hemaform`. It builds its own copy of the `ui` toolkit with `native/ui.patch`, which adds sideways scrolling, dragging out of an X11 window with any button, and drawing under the interface. `native/hemaform.svg` and `native/hemaform.desktop` are its icon and its entry in the menus: they go to `~/.local/share/icons/hicolor/scalable/apps` and `~/.local/share/applications`. It needs the headers of Wayland, xcb, xkbcommon, HarfBuzz, FreeType and Fontconfig, and `$WGPU` naming the `wgpu-linux-x86_64-release.zip` of wgpu-native 29.0.1.1. `native/build.sh test` runs the tests of `app` over that same copy.
+`native/build.sh` makes `dist/hemaform-view`. It builds its own copy of the `ui` toolkit with `native/ui.patch`, which adds sideways scrolling, dragging out of an X11 window with any button, and drawing under the interface. `native/hemaform.svg` and `native/hemaform.desktop` are its icon and its entry in the menus: they go to `~/.local/share/icons/hicolor/scalable/apps` and `~/.local/share/applications`. It needs the headers of Wayland, xcb, xkbcommon, HarfBuzz, FreeType and Fontconfig, and `$WGPU` naming the `wgpu-linux-x86_64-release.zip` of wgpu-native 29.0.1.1. `native/build.sh test` runs the tests of `app` over that same copy.
