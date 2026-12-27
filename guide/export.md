@@ -6,7 +6,7 @@
 
 - *3D* is the building with everything it is made of. One finger turns it, two move it and bring it closer, a tap says what a piece is, how big it is and what it takes, and two taps go to that place. With a mouse, the right button moves it and the wheel brings it closer. When it stops moving, the shadows and the light of the sky are drawn little by little.
 - The slider cuts the building at any height, and each `level` has a button that cuts it 1.1 m above, like a plan. It says its name, as in [Levels and rooms](levels.md), or its height when the file has no `level` lines. What is cut is dark. The ground is cut too, so a basement shows. *Ground* hides it.
-- *Sheets* are the pages of the file, as they are printed, at any zoom. A file without pages has none here.
+- *Sheets* are the pages of the file, as they are printed, at any zoom. A file without sheets shows the set that `hemaform sheets` would write.
 - *Quantities* are the amounts of `hemaform check` and the sizes of `hemaform parts`. From there the CSV and the GLB are saved. It also names the pieces that could not be counted.
 
 A building whose GLB would pass 40 MB is shown with its pieces closed, as `detailed` false draws them, so that a phone can hold it, and the GLB saved from it is that one. Its quantities are the same.
