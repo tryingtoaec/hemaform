@@ -105,7 +105,7 @@ It is a first check, not a signed design: the engineer who signs goes over it. I
 - Only what **runs** inside is measured: along a side of the piece that is more than three times its thickness, and for longer than that thickness. What goes through is not: a stack through a slab, a drain through a wall, a conduit up through a beam. The thickness is the one before the pipe opens its hole.
 - Article 6.3.5 lets wider and closer ones in where the structural engineer approves the plans. Until then take a wide drain under the slab or above it, and part two conduits as soon as they leave their box: two of 20, which measure 26.5, go 80 apart. Those of a `breaker_panel` go up 40 apart, so set it in a wall of bricks and not in a `concrete_wall`.
 - What is of `concrete` is a column, a beam, a slab or a wall by the name of its part, `as "slab"`, or by the name of the piece. Masonry is what a piece adds with `bearing(...)` in `brick`, `block` or `clay`. A `block_wall` does not say whether it bears, so its pipes are not measured: when it does, keep water and drains out of it.
-- It does not look at whether what runs in a slab lies between its two layers of bars, at the concrete that covers it (articles 6.3.9 and 6.3.10), at elbows and boxes, nor at two that cross.
+- It does not look at whether what runs in a slab lies between its two layers of bars, at the concrete that covers it (articles 6.3.9 and 6.3.10), at elbows and boxes, nor at two that cross. Two that slowly come together are measured halfway.
 
 ## Sheets
 
