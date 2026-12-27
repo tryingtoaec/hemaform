@@ -6,7 +6,7 @@ norms = "peru" for "house"
 
 With a line like this outside the pieces, `hemaform check` and the app also warn about what breaks the norms of that country. Each warning says the norm, the article, what it asks and what there is: `A.010 art. 23.2.c: stair riser at most 180 mm, and here it is 200 mm`. From the terminal it also says which size to change, and where it is measured when no size alone was found to mend it. A file without the line hears of no norm.
 
-Peru is the only country so far, with rules of A.010, A.020, A.120 and IS.010 of its building code, the RNE, and what `hemaform help pipes` tells of. The use is `"house"` for one family, `"apartments"` for two or more, `"hotel"`, `"office"`, `"shop"`, `"school"`, `"health"`, `"community"`, `"industry"`, `"recreation"` or `"transport"`. A file has one use.
+Peru is the only country so far, with rules of A.010, A.020, A.120, A.130 and IS.010 of its building code, the RNE, and what `hemaform help pipes` tells of. The use is `"house"` for one family, `"apartments"` for two or more, `"hotel"`, `"office"`, `"shop"`, `"school"`, `"health"`, `"community"`, `"industry"`, `"recreation"` or `"transport"`. A file has one use.
 
 - `hemaform norms` lists every rule with its article, the uses it is for, the words of the norm in Spanish and the link to its official text.
 - `hemaform norms FILE` says which rules of its use are met, which are broken, which are out of range, like the one for a drop of 11 m in a house of 3 m, and which found nothing to measure. `check` ends with the count, and names the measures that no rule asks for or that miss the one they need.
@@ -93,6 +93,26 @@ measure "fresh air" = box(-wide / 2, sill, -deep, wide / 2, high, deep)
 
 In a piece that makes its rooms, `room OUTLINE to HIGH as NAME for USE`.
 
-These are some rules and not the whole norm: `0 broken` does not mean that a project complies, and who signs it answers for the rest. The plan of the town, fire, exits, the least area of a home, the light wells of apartments and of groups of houses, how wide a passage must be for the people who leave by it and the places to turn a wheelchair are not looked at. Nor are the norms of each use, A.030 to A.110, which may ask for more.
+## The area of a home, light wells and ways out
+
+```
+include "homes.hema"
+include "rooms.hema"
+norms = "peru" for "apartments"
+
+home@flat(rect(0, 0, 8m, 6m))
+light_well@well((0, 6m), (4m, 6m), deep: 3200, high: 9m, sides: 4)
+room@out(rect(0, 12m, 12m, 1200), name: "Way out", use: "shared passage", people: 60)
+```
+
+`home` and `light_well` are in `pieces/homes.hema`.
+
+- `home` takes the roofed area of one home, along the outer faces of its walls and the middle of those it shares with the next one, and `others`, a list with the outlines of its other floors. In a `"house"` it is 25 m² or more, what A.020 asks of one that starts small and will grow. In `"apartments"` it is 40, or 16 with `single: true`, for a home of one person in a building of collective use. Homes of a program of the State follow rules of their own. Leave out eaves, open balconies and pergolas.
+- `light_well` is the patio of a building of `"apartments"`. `a` and `b` are the ends of the wall with the windows and the patio is to its left. `deep` is how far the wall in front is, or the edge of the land. `high` goes from the sill of its lowest window to the top of the parapet of the lower of these two walls. `sides` is how many of its four sides are walls of this building, `homes: 2` is for a building of two, and `kitchens: true` for a patio that only serves kitchens and laundries.
+- Its depth grows with that height, by stretches of 18 m, and its other side has to be half of that or more. Where the other walls have windows too, put one `light_well` for each wall that has them. The norm lets one side be up to 20 % short when the other makes up for the area: `check` warns all the same, and who signs says so.
+- In a `"house"` the patio is a `room` for `"light well"`, as above.
+- `people` in a `room` is how many leave by that passage. It needs 5 mm for each, up to the next 600, and 1200 at least; in an office with less than 50, 900. Say it only in the passages that are a way out, never in those inside a home, and count everybody of the floor who goes that way. A.020 counts 2 people for a home of one bedroom, 3 for two, 4 for three and one more for each other bedroom. For other buildings the number is in the norm of the use, A.030 to A.110. A place of health without sprinklers may need more.
+
+These are some rules and not the whole norm: `0 broken` does not mean that a project complies, and who signs it answers for the rest. The plan of the town, fire, exits, the space between the buildings of a group, how wide doors and stairs must be for the people who leave by them and the places to turn a wheelchair are not looked at. Nor are the norms of each use, A.030 to A.110, which may ask for more.
 
 A country is a file of data like `model/peru.blood`. A rule goes in only with its article and its words, read in the official text.
