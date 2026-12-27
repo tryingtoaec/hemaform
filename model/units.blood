@@ -1,0 +1,227 @@
+namespace model
+
+@derive(Copy, Eq)
+pub enum Unit { Plain, Length, Angle, Percent }
+
+priv const ASKED_OF: [(str, str); 29] = [
+    ("rect", "LLLL"), ("circle", "LLL"), ("inset", "LL"), ("band", "LLL"), ("area_of", "L"), ("middle", "L"), ("low", "L"), ("high", "L"), ("walls_round", "LL"),
+    ("box", "LLLLLL"), ("prism", "LLL"), ("across", "LLL"), ("rod", "LLL"), ("plate", "LL"), ("hull", "L"), ("move", ".L"), ("turn", ".AL"), ("trim", ".L"),
+    ("member", ".LL"), ("support", ".L"), ("push", ".L"), ("spans", ".A"), ("onto", ".L"), ("works", ".LL"), ("length", "L"), ("face", "..LL"),
+    ("sin", "A"), ("cos", "A"), ("tan", "A"),
+]
+priv const KEEPS_UNIT: str = " min max abs floor ceil round "
+priv const RATIOS: str = " sin cos tan count unit "
+
+priv struct Named { name: str, values: Vec<u64>, param: Option<u64> = .None, text: bool = false, unit: Unit = .Plain }
+
+priv struct Gauging {
+    known: Vec<Option<Vec<Unit>>>,
+    names: Vec<Named> = [],
+    units: Vec<Unit> = [],
+    maybe: Vec<(u64, Unit)> = [],
+    told: Set<u64> = Set.new(),
+    lets: Map<u64, Unit> = Map.new(),
+    ratios: Map<u64, bool> = Map.new(),
+}
+
+pub fn Code.units(c: Code, kind: str) -> Vec<Unit> {
+    let at = c.piece(kind) ?? return []
+    let g = Gauging { known: [.None for _ in c.pieces] }
+    c.gauge(mut g, at)
+}
+
+priv fn Code.gauge(c: Code, mut g: Gauging, at: u64) -> Vec<Unit> {
+    if g.known[at] is .Some(units) { return units.clone() }
+    g.known[at] = .Some([])
+    let piece = c.pieces[at]
+    let names = std.mem.replace(mut g.names, [Named { name: piece.params[i].name.clone(), values: [], param: .Some(i), text: piece.params[i].need == .Text } for i in 0..piece.params.len()])
+    let units = std.mem.replace(mut g.units, [Unit.Plain for _ in piece.params])
+    let maybe = std.mem.take(mut g.maybe)
+    for _ in 0u64..2 {
+        for i in 0..g.units.len() { g.names[i].unit = g.units[i] }
+        g.told = Set.new()
+        g.ratios = Map.new()
+        c.read_units(mut g, piece.body)
+    }
+    for (i, unit) in g.maybe { if g.units[i] == .Plain { g.units[i] = unit } }
+    let found = std.mem.replace(mut g.units, move units)
+    g.names = move names
+    g.maybe = move maybe
+    g.known[at] = .Some(found.clone())
+    move found
+}
+
+priv fn Code.read_units(c: Code, mut g: Gauging, body: Vec<u64>) {
+    let from = g.names.len()
+    for node in body { c.read_unit(mut g, node) }
+    g.names.truncate(from)
+}
+
+priv fn Code.read_unit(c: Code, mut g: Gauging, node: u64) {
+    match c.nodes[node] {
+        .Let { name, value, fresh } => {
+            c.read_unit(mut g, value)
+            if fresh {
+                let unit = g.lets.get_cloned(value) ?? .Plain
+                g.names.push(Named { name: name.clone(), values: [value], unit })
+                if unit != .Plain { c.tell_unit(mut g, value, unit) }
+                return
+            }
+            let at = g.bound(name) ?? return
+            g.names[at].values.push(value)
+            if g.names[at].unit != .Plain { let unit = g.names[at].unit; c.tell_unit(mut g, value, unit) }
+        },
+        .For { name, over, body } => {
+            c.read_unit(mut g, over)
+            let from = g.names.len()
+            g.names.push(Named { name: name.clone(), values: [over] })
+            c.read_units(mut g, body)
+            g.names.truncate(from)
+        },
+        .If { when, yes, no } => { c.read_unit(mut g, when); c.read_units(mut g, yes); c.read_units(mut g, no) },
+        .Along { from, to, body, .. } => {
+            for end in [from, to] { c.read_unit(mut g, end); c.tell_unit(mut g, end, .Length) }
+            c.read_units(mut g, body)
+        },
+        .Add { solid, .. } | .Cut(solid) | .Free(solid) | .Open { solid, .. } | .Guard { solid, .. } => c.read_unit(mut g, solid),
+        .Use { amount, .. } => c.read_unit(mut g, amount),
+        .Measure { much, .. } => c.read_unit(mut g, much),
+        .Check { holds, .. } => c.read_unit(mut g, holds),
+        .Flow { place, said, .. } => {
+            c.read_unit(mut g, place)
+            c.tell_unit(mut g, place, .Length)
+            for word in said { if word.name == "size" || word.name == "bore" || word.name == "across" { c.tell_unit(mut g, word.node, .Length) } }
+        },
+        .Room { edge, said } => {
+            c.read_unit(mut g, edge)
+            c.tell_unit(mut g, edge, .Length)
+            for word in said { if word.name == "from" || word.name == "to" { c.tell_unit(mut g, word.node, .Length) } }
+        },
+        .Note { what, place, much } => {
+            c.read_unit(mut g, what)
+            c.tell_unit(mut g, what, .Length)
+            if place is .Some(at) { c.read_unit(mut g, at.1); c.tell_unit(mut g, at.1, .Length) }
+            if much is .Some(size) { c.read_unit(mut g, size) }
+        },
+        .Not(of) | .Minus(of) | .Part { of, .. } => c.read_unit(mut g, of),
+        .Pair { op, left, right } => {
+            c.read_unit(mut g, left)
+            c.read_unit(mut g, right)
+            if op == .Under || op == .Above || op == .AtMost || op == .AtLeast || op == .Same || op == .Other { c.level_units(mut g, left, right) }
+            if op == .Over && c.nodes[right] is .Number(n) && (n == 100.0 || n >= 500.0) { c.maybe_unit(mut g, left, if n == 100.0 { .Percent } else { .Length }) }
+        },
+        .Tuple(all) | .List(all) => for one in all { c.read_unit(mut g, one) },
+        .Item { of, index } => { c.read_unit(mut g, of); c.read_unit(mut g, index) },
+        .Range { from, to, step } => { c.read_unit(mut g, from); c.read_unit(mut g, to); if step is .Some(by) { c.read_unit(mut g, by) } },
+        .Either { when, yes, no } => for one in [when, yes, no] { c.read_unit(mut g, one) },
+        .Call { name, args, .. } => c.read_call(mut g, name, args),
+        .Number(_) | .Text(_) | .Color(_) | .Flag(_) | .Name(_) | .Element(_) | .View { .. } | .Page { .. } | .Table { .. } => {},
+    }
+}
+
+priv fn Code.level_units(c: Code, mut g: Gauging, left: u64, right: u64) {
+    let (a, b) = (c.unit_of(g, left, 0), c.unit_of(g, right, 0))
+    if a != .Plain && b == .Plain { c.tell_unit(mut g, right, a) }
+    if b != .Plain && a == .Plain { c.tell_unit(mut g, left, b) }
+}
+
+priv fn Code.unit_of(c: Code, g: Gauging, node: u64, deep: u64) -> Unit {
+    if deep > 12 { return .Plain }
+    match c.nodes[node] {
+        .Name(name) => if g.bound(name) is .Some(at) { if g.names[at].unit != .Plain || g.names[at].values.is_empty() { g.names[at].unit } else { c.unit_of(g, g.names[at].values[0], deep + 1) } } else { .Plain },
+        .Minus(of) => c.unit_of(g, of, deep + 1),
+        .Pair { op, left, right } if op == .Add || op == .Less => { let unit = c.unit_of(g, left, deep + 1); if unit == .Plain { c.unit_of(g, right, deep + 1) } else { unit } },
+        .Call { name, args, .. } => if name == "length" { .Length } else if KEEPS_UNIT.contains(" $name ") && !args.is_empty() { c.unit_of(g, args[0].node, deep + 1) } else { .Plain },
+        _ => .Plain,
+    }
+}
+
+priv fn Code.read_call(c: Code, mut g: Gauging, name: str, args: Vec<Arg>) {
+    for arg in args { c.read_unit(mut g, arg.node) }
+    if (name == "floor" || name == "ceil" || name == "round") && !args.is_empty() && c.nodes[args[0].node] is .Pair { op, left, right } && op == .Over && !c.is_ratio(mut g, right) { c.level_units(mut g, left, right) }
+    if c.piece(name) is .Some(at) {
+        let units = c.gauge(mut g, at)
+        for i in 0..args.len() {
+            let to = if args[i].name == "" { i } else { c.pieces[at].params.find_index({ p => p.name == args[i].name }) ?? units.len() }
+            if to < units.len() && units[to] != .Plain && c.pieces[at].params[to].need != .Text { c.tell_unit(mut g, args[i].node, units[to]) }
+        }
+        return
+    }
+    let asked = if ASKED_OF.find_index({ known => known.0 == name }) is .Some(at) { ASKED_OF[at].1.clone() } else { "" }
+    for i in 0..args.len() {
+        let unit: Unit = if args[i].name == "roll" { .Angle } else if args[i].name == "wall" { .Length } else if i >= asked.len() { .Plain } else { match asked.byte(i) { 'L' => .Length, 'A' => .Angle, _ => .Plain } }
+        if unit != .Plain { c.tell_unit(mut g, args[i].node, unit) }
+    }
+}
+
+priv fn Gauging.bound(g: Gauging, name: str) -> Option<u64> {
+    for i in 0..g.names.len() { if g.names[g.names.len() - 1 - i].name == name { return .Some(g.names.len() - 1 - i) } }
+    .None
+}
+
+priv fn Code.maybe_unit(c: Code, mut g: Gauging, node: u64, unit: Unit) {
+    if c.nodes[node] is .Pair { op, right, .. } && op == .Times { c.maybe_unit(mut g, right, unit) }
+    if c.nodes[node] is .Name(name) && g.bound(name) is .Some(at) && g.names[at].param is .Some(i) { g.maybe.push((i, unit)) }
+}
+
+priv fn Code.tell_unit(c: Code, mut g: Gauging, node: u64, unit: Unit) {
+    if c.is_text(g, node, 0) || !g.told.insert(node) { return }
+    match c.nodes[node] {
+        .Name(name) => {
+            let at = g.bound(name) ?? return
+            if g.names[at].unit != .Plain { return }
+            g.names[at].unit = unit
+            if g.names[at].param is .Some(i) { g.units[i] = unit } else { g.lets.insert(g.names[at].values[0], unit) }
+            for value in g.names[at].values.clone() { c.tell_unit(mut g, value, unit) }
+        },
+        .Tuple(all) | .List(all) => for one in all { c.tell_unit(mut g, one, unit) },
+        .Minus(of) | .Part { of, .. } | .Item { of, .. } => c.tell_unit(mut g, of, unit),
+        .Range { from, to, step } => if step is .Some(by) { for one in [from, to, by] { c.tell_unit(mut g, one, unit) } },
+        .Either { yes, no, .. } => { c.tell_unit(mut g, yes, unit); c.tell_unit(mut g, no, unit) },
+        .Pair { op, left, right } => match op {
+            .Add | .Less => { c.tell_unit(mut g, left, unit); c.tell_unit(mut g, right, unit) },
+            .Over | .Rest => c.tell_unit(mut g, left, unit),
+            .Times => {
+                let (l, r) = (c.is_ratio(mut g, left), c.is_ratio(mut g, right))
+                if l != r { c.tell_unit(mut g, if l { right } else { left }, unit) }
+            },
+            _ => {},
+        },
+        .Call { name, args, .. } => if KEEPS_UNIT.contains(" $name ") { for arg in args { c.tell_unit(mut g, arg.node, unit) } },
+        _ => {},
+    }
+}
+
+priv fn Code.is_ratio(c: Code, mut g: Gauging, node: u64) -> bool {
+    if g.ratios.get_cloned(node) is .Some(known) { return known }
+    g.ratios.insert(node, false)
+    let found = match c.nodes[node] {
+        .Number(n) => n.abs() < 50.0,
+        .Minus(of) | .Part { of, .. } | .Item { of, .. } => c.is_ratio(mut g, of),
+        .Range { step, .. } => step is .None,
+        .Either { yes, no, .. } => c.is_ratio(mut g, yes) && c.is_ratio(mut g, no),
+        .Name(name) => if g.bound(name) is .Some(at) { !g.names[at].values.is_empty() && { let first = g.names[at].values[0]; c.is_ratio(mut g, first) } } else { name == "scale" },
+        .Pair { op, left, right } => { let (l, r) = (c.is_ratio(mut g, left), c.is_ratio(mut g, right)); l && r || op == .Over && !l && !r || (op == .Add || op == .Less) && (c.is_counter(g, left) || c.is_counter(g, right)) },
+        .Call { name, args, .. } => RATIOS.contains(" $name ") || (name == "sqrt" || KEEPS_UNIT.contains(" $name ")) && !args.is_empty() && { let first = args[0].node; c.is_ratio(mut g, first) },
+        _ => false,
+    }
+    g.ratios.insert(node, found)
+    found
+}
+
+priv fn Code.is_counter(c: Code, g: Gauging, node: u64) -> bool {
+    let .Name(name) = c.nodes[node] else { return false }
+    let at = g.bound(name) ?? return false
+    !g.names[at].values.is_empty() && c.nodes[g.names[at].values[0]] is .Range { step, .. } && step is .None
+}
+
+priv fn Code.is_text(c: Code, g: Gauging, node: u64, deep: u64) -> bool {
+    if deep > 12 { return false }
+    match c.nodes[node] {
+        .Text(_) => true,
+        .Pair { op, left, right } => op == .Add && (c.is_text(g, left, deep + 1) || c.is_text(g, right, deep + 1)),
+        .Either { yes, no, .. } => c.is_text(g, yes, deep + 1) || c.is_text(g, no, deep + 1),
+        .Name(name) => g.bound(name) is .Some(at) && (g.names[at].text || !g.names[at].values.is_empty() && c.is_text(g, g.names[at].values[0], deep + 1)),
+        _ => false,
+    }
+}
