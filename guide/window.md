@@ -51,6 +51,7 @@ Copy this floor up repeats a floor on top of itself. On a land, Floor from the g
 What a tool can do besides one piece at a time is over the drawing, after its types, and stays as it was left until it is clicked again.
 
 - **Rectangle** is for walls, beams, footings and railings, which come four at a time, and for whatever is drawn by its corners, like a slab, a roof or a room. Click a corner and then the opposite one, or type the size and press Enter: `10000x8000`, `60x40` and `10,5x8` are across and then up the plan, to the side where the pointer is. A number under 200, or with a point, is in metres. One alone, like `10000`, is only how wide it is, and `x8000` only how deep. The four walls are one step for undo.
+- **By its middle** is where a wall runs from the points that are clicked. Click it to draw by the **outer face** or the **inner face** instead: the plan of a lot or of a room as it was measured, whatever the wall is thick. The program tells outside from inside by the way the walls go round, moves the ones already drawn when that way turns out to be the other, and trims them at each corner. A rectangle drawn like that is as large as it is typed, from face to face.
 
 ### Sizes and materials
 
