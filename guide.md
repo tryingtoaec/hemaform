@@ -97,6 +97,7 @@ bench@porch((1m, -2m), long: 1700)
 | [norms](guide/norms.md) | check against the building code of a country |
 | [clashes](guide/clashes.md) | find what is in the same place, and leave out what is meant to be |
 | [pipes](guide/pipes.md) | draw drains, vents and water, and follow what flows: slopes, sizes, pressure and metres |
+| [wiring](guide/wiring.md) | draw lamps, outlets, panels and conduits, and work out loads, breakers, wires and voltage lost, with their sheet |
 | [loads](guide/loads.md) | see whether it stands, and what reaches the ground |
 | [ground](guide/ground.md) | use a survey, dig, fill, draw contours |
 | [compare](guide/compare.md) | see what changed between two versions |
