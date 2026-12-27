@@ -1,0 +1,504 @@
+namespace model
+
+priv const DRAWN_CLOSE: f64 = 2.0
+priv const ABUTS: f64 = 2.0
+priv const TURNS_BACK: f64 = 0.5
+priv const ALMOST: f64 = 0.98
+priv const HOLDS_SHORT: f64 = 0.97
+priv const FARTHEST_FACE: f64 = 600.0
+priv const FACE_STEP: f64 = 5.0
+priv const AS_CONCRETE: f64 = 2100.0
+priv const THREADS: f64 = 100.0
+priv const LAPS_ASIDE: f64 = 150.0
+
+struct Strand { line: Vec<V3>, wide: f64 }
+
+@derive(Copy)
+struct Clasp { share: f64 = 1.0, goes: f64 = 0.0, wants: f64 = 0.0, by: Asks = .Develops, hooked: bool = false, stub: bool = false, wide: f64 = 0.0 }
+
+struct Nearby { cast: Vec<Cell>, others: Vec<Cell> }
+
+@derive(Copy)
+priv struct Crossed { nth: u64, at: V2, wide: f64 }
+
+@derive(Copy)
+priv struct Tail { goes: f64 = 0.0, hooked: bool = false, holds: bool = false, whole: f64 = 0.0, tip: f64 = 0.0 }
+
+priv fn spine(c: Cell) -> Option<(V3, V3)> {
+    let normals = [f.plane.normal for f in c.faces]
+    for i in 0..normals.len() {
+        for k in i + 1..normals.len() {
+            let turn = normals[i].cross(normals[k])
+            if turn.size() < 0.1 { continue }
+            let way = turn.unit()
+            if [n for n in normals if n.dot(way).abs() < 0.001].len() < 6 { continue }
+            let sum = V3 { x: 0.0, y: 0.0, z: 0.0 }
+            let (low, high) = (1.0e12f64, -1.0e12f64)
+            for p in c.corners { sum = sum.along(p, 1.0 / c.corners.len().to_f64()); low = std.f64.min(low, p.dot(way)); high = std.f64.max(high, p.dot(way)) }
+            return .Some((sum.along(way, low - sum.dot(way)), sum.along(way, high - sum.dot(way))))
+        }
+    }
+    .None
+}
+
+fn strand_of(cells: Vec<Cell>, wide: f64, axes: Frame) -> Option<Strand> {
+    let line: Vec<V3> = []
+    if wide <= 0.0 { return .None }
+    for i in 0..cells.len() {
+        let .Some(own) = spine(cells[i]) else { return .None }
+        let (a, z) = (axes.seen(own.0), axes.seen(own.1))
+        if i == 0 {
+            let turned = cells.len() > 1 && spine(cells[1]) is .Some(next) && {
+                let (p, q) = (axes.seen(next.0), axes.seen(next.1))
+                std.f64.min(a.along(p, -1.0).size(), a.along(q, -1.0).size()) < std.f64.min(z.along(p, -1.0).size(), z.along(q, -1.0).size())
+            }
+            if turned { line.push(z); line.push(a) } else { line.push(a); line.push(z) }
+            continue
+        }
+        let last = line[line.len() - 1]
+        let (near, far) = if a.along(last, -1.0).size() <= z.along(last, -1.0).size() { (a, z) } else { (z, a) }
+        if near.along(last, -1.0).size() > wide { return .None }
+        line.push(far)
+    }
+    if line.len() < 2 { .None } else { .Some(Strand { line: move line, wide }) }
+}
+
+fn strands_of(bars: Vec<(Vec<Cell>, f64)>, axes: Frame) -> (Vec<Strand>, bool) {
+    let out: Vec<Strand> = []
+    let all = true
+    for bar in bars { if strand_of(bar.0, bar.1, axes) is .Some(s) { out.push(s.clone()) } else { all = false } }
+    (move out, all)
+}
+
+fn Rebar.drawn(r: Rebar) -> (Vec<Cell>, f64) { (r.cells.clone(), r.wide) }
+
+fn Doc.round_about(d: Doc, id: u64, low: V3, high: V3) -> Nearby {
+    let out = Nearby { cast: [], others: [] }
+    for other in d.within(low.flat(), high.flat()) {
+        for body in d.made[other - 1].solid.bodies {
+            if body.material == NO_MATERIAL { continue }
+            let weight = d.code.materials[body.material].weight
+            if weight >= HEAVY_AS_STEEL && body.rod { continue }
+            for c in settled(body.cells.clone()) {
+                if c.low.x > high.x || c.low.y > high.y || c.low.z > high.z || c.high.x < low.x || c.high.y < low.y || c.high.z < low.z { continue }
+                if weight >= AS_CONCRETE && weight < HEAVY_AS_STEEL { out.cast.push(c.clone()) }
+                if other != id { out.others.push(c.clone()) }
+            }
+        }
+    }
+    move out
+}
+
+priv fn filled_at(cells: Vec<Cell>, p: V3) -> bool { cells.any({ c => c.faces.all({ f => f.plane.normal.dot(p) <= f.plane.shift + 0.5 }) }) }
+
+priv fn Strand.ends(s: Strand) -> (f64, f64) {
+    let (low, high) = (1.0e12f64, -1.0e12f64)
+    for p in s.line { low = std.f64.min(low, p.x); high = std.f64.max(high, p.x) }
+    (low, high)
+}
+
+priv fn faces_to(way: V3) -> str { if way.z > 0.7 { "over" } else if way.z < -0.7 { "under" } else { "beside" } }
+
+priv fn Strand.reaches_aside(s: Strand, i: u64, way: V3) -> f64 {
+    let most: f64 = 0.0
+    for k in std.num.max(i, 1)..std.num.min(i + 2, s.line.len()) {
+        let on = s.line[k].along(s.line[k - 1], -1.0).unit().dot(way)
+        most = std.f64.max(most, s.wide * 0.5 * std.f64.max(1.0 - on * on, 0.0).sqrt())
+    }
+    most
+}
+
+priv fn squared(low: V2, high: V2) -> Vec<V2> { [low, V2 { x: high.x, y: low.y }, high, V2 { x: low.x, y: high.y }] }
+
+priv fn Strand.at(s: Strand, x: f64) -> Option<(u64, V3)> {
+    for i in 1..s.line.len() {
+        let (a, z) = (s.line[i - 1], s.line[i])
+        let run = z.x - a.x
+        if (a.x - x) * (z.x - x) > 0.0 || run.abs() < 0.9 * z.along(a, -1.0).size() { continue }
+        return .Some((i, a.along(z.along(a, -1.0), (x - a.x) / run)))
+    }
+    .None
+}
+
+priv fn Strand.tail(s: Strand, f: Figures, x: f64, side: f64) -> Tail {
+    let .Some((i, from)) = s.at(x) else { return Tail {} }
+    let on = (s.line[i].x - s.line[i - 1].x) * side > 0.0
+    let rest = if on { [s.line[k] for k in i..s.line.len()] } else { [s.line[i - 1 - k] for k in 0..i] }
+    let out = Tail { tip: rest[rest.len() - 1].x }
+    let (last, way) = (from, V3 { x: side, y: 0.0, z: 0.0 })
+    for k in 0..rest.len() {
+        let step = rest[k].along(last, -1.0)
+        if step.size() < 0.01 { continue }
+        if !out.hooked && k > 0 && step.unit().dot(way) < TURNS_BACK {
+            out.hooked = true
+            let back = if k + 1 < rest.len() { rest[k + 1].along(rest[k], -1.0) } else { V3 { x: 0.0, y: 0.0, z: 0.0 } }
+            out.holds = if back.dot(way) < -0.7 * back.size() { back.size() >= std.f64.max(4.0 * s.wide, 65.0) * ALMOST } else { step.size() >= f.of(.HookTail) * s.wide * ALMOST }
+        }
+        out.whole += step.size()
+        if !out.hooked { out.goes += step.size(); way = step.unit() }
+        last = rest[k]
+    }
+    out
+}
+
+priv fn cut_by(all: Vec<Strand>, x: f64) -> Vec<Crossed> {
+    let out: Vec<Crossed> = []
+    for i in 0..all.len() { if all[i].at(x) is .Some(found) { out.push(Crossed { nth: i, at: V2 { x: found.1.y, y: found.1.z }, wide: all[i].wide }) } }
+    move out
+}
+
+priv fn from_faces(ring: Vec<V2>, p: V2) -> (f64, V2) {
+    let (least, out) = (1.0e12f64, V2 { x: 0.0, y: 0.0 })
+    let round = if area(ring) > 0.0 { 1.0 } else { -1.0 }
+    for i in 0..ring.len() {
+        let side = ring[(i + 1) % ring.len()].less(ring[i]).unit()
+        let far = side.cross(p.less(ring[i])) * round
+        if far < least { least = far; out = side.left().times(-round) }
+    }
+    (least, out)
+}
+
+fn Figures.develops(f: Figures, strong: f64, bar: f64, cover: f64, clear: f64, tied: bool, beneath: f64) -> (f64, Asks) {
+    let root = std.f64.min(strong.sqrt(), f.of(.RootOfAnchor))
+    let top = if f.country.ladder(.TopBar) is .Some(l) { l.step(beneath) ?? 1.0 } else { 1.0 }
+    let thin = if f.country.ladder(.ThinBar) is .Some(l) { l.step(bar) ?? 1.0 } else { 1.0 }
+    let round = std.f64.max(std.f64.min(std.f64.min(cover + bar * 0.5, (clear + bar) * 0.5) / bar, f.of(.RoundBar)), 0.5)
+    let (long, by) = (YIELDS * top * thin / (f.of(.DevelopsBy) * root * round) * bar, Asks.DevelopsBy)
+    let open = cover >= bar - DRAWN_CLOSE && clear >= bar * (if tied { 1.0 } else { 2.0 }) - DRAWN_CLOSE
+    if open && f.country.ladder(.Develops) is .Some(l) {
+        let other = YIELDS * top / ((l.step(bar) ?? 1.0) * root) * bar
+        if other < long { long = other; by = .Develops }
+    }
+    if long < f.of(.LeastAnchor) { (f.of(.LeastAnchor), .LeastAnchor) } else { (long, by) }
+}
+
+fn Figures.hooks(f: Figures, strong: f64, bar: f64) -> f64 {
+    std.f64.max(f.of(.Hooks) * YIELDS / std.f64.min(strong.sqrt(), f.of(.RootOfAnchor)) * bar * f.of(.HookCovered), std.f64.min(8.0 * bar, 150.0))
+}
+
+priv fn Tail.clasp(t: Tail, f: Figures, strong: f64, bar: f64, long: (f64, Asks)) -> Clasp {
+    let plain = Clasp { share: std.f64.min(t.goes / long.0, 1.0), goes: t.goes, wants: long.0, by: long.1, stub: t.hooked && !t.holds, wide: bar }
+    if !t.hooked { return plain }
+    let hook = f.hooks(strong, bar)
+    let held = Clasp { share: std.f64.min((t.goes + bar * 0.5) / hook, 1.0), goes: t.goes + bar * 0.5, wants: hook, by: .Hooks, hooked: true, wide: bar }
+    if t.holds && held.share >= plain.share { held } else { plain }
+}
+
+priv fn Clasp.said(c: Clasp, f: Figures) -> str {
+    let end = if c.hooked { "to the back of its hook" } else if c.stub { "straight, for its turn is too short for the hook of ${f.cited(.HookTail)}" } else { "straight" }
+    "a bar of ${decimals(c.wide, 1)} goes ${decimals(c.goes, 0)} mm past there $end, and ${f.cited(c.by)} asks for ${decimals(c.wants, 0)}${if c.by == .DepthPast { " past where it is needed" } else if c.hooked { " at least to count all of it" } else { " to count all of it" }}"
+}
+
+priv fn clear_round(cut: Vec<Crossed>, own: Crossed) -> f64 {
+    let least: f64 = 1.0e12
+    for c in cut {
+        let clear = c.at.less(own.at).size() - (c.wide + own.wide) * 0.5
+        if c.nth != own.nth && clear > ABUTS { least = std.f64.min(least, clear) }
+    }
+    least
+}
+
+fn Figures.crowded(f: Figures, all: Vec<Strand>, inside: Vec<V2>, from: f64, to: f64, pressed: bool) -> Option<(f64, f64, f64, Asks)> {
+    let worst: Option<(f64, f64, f64, Asks)> = .None
+    let ends = [s.ends() for s in all]
+    for i in 0..all.len() {
+        for k in 0..i {
+            let (low, high) = (std.f64.max(ends[i].0, ends[k].0), std.f64.min(ends[i].1, ends[k].1))
+            let within = low <= ends[i].0 + THREADS && high >= ends[i].1 - THREADS || low <= ends[k].0 + THREADS && high >= ends[k].1 - THREADS
+            low = std.f64.max(low, from)
+            high = std.f64.min(high, to)
+            if !within || high - low < THREADS { continue }
+            for x in [low + 1.0, (low + high) * 0.5, high - 1.0] {
+                let (.Some(p), .Some(q)) = (all[i].at(x), all[k].at(x)) else { continue }
+                let (a, z) = (V2 { x: p.1.y, y: p.1.z }, V2 { x: q.1.y, y: q.1.z })
+                if from_faces(inside, a).0 < 0.0 || from_faces(inside, z).0 < 0.0 { continue }
+                let clear = a.less(z).size() - (all[i].wide + all[k].wide) * 0.5
+                if clear.abs() <= ABUTS { continue }
+                let bar = std.f64.max(all[i].wide, all[k].wide)
+                let layered = (a.y - z.y).abs() > (a.x - z.x).abs()
+                let (asks, needs) = if pressed { (Asks.PressedApart, std.f64.max(f.of(.PressedApart), 1.5 * bar)) } else if layered { (Asks.LayersApart, f.of(.LayersApart)) } else { (Asks.BarsApart, std.f64.max(f.of(.BarsApart), bar)) }
+                if clear < needs - 1.0 && (worst is .None || worst is .Some(w) && clear < w.1) { worst = .Some((x, std.f64.max(clear, 0.0), needs, asks)) }
+            }
+        }
+    }
+    worst
+}
+
+priv fn Figures.crowding(f: Figures, all: Vec<Strand>, ring: Vec<V2>, from: f64, to: f64, pressed: bool) -> Option<str> {
+    let .Some((at, clear, needs, asks)) = f.crowded(all, ring, from, to, pressed) else { return .None }
+    .Some("${decimals(at, 0)} mm along, two of its long bars leave ${decimals(clear, 0)} mm between them, and ${f.cited(asks)} asks for ${decimals(needs, 0)}")
+}
+
+priv fn Bone.outline(b: Bone) -> Option<Vec<V2>> {
+    let whole = squared(b.low, b.high)
+    let sum: f64 = 0.0
+    for ring in b.section { sum += area(ring).abs() }
+    if sum > area(whole).abs() * 0.995 { .Some(whole) } else if b.section.len() == 1 { .Some(b.section[0].clone()) } else { .None }
+}
+
+priv fn Bone.uncovered(b: Bone, f: Figures, all: Vec<Strand>, ring: Vec<V2>, from: f64, to: f64, near: Nearby) -> Option<str> {
+    let least = f.of(.CoverBeam)
+    let (worst, at, side) = (least - DRAWN_CLOSE, 0.0f64, "")
+    for s in all {
+        for i in 1..s.line.len() {
+            let (p, q) = (s.line[i - 1], s.line[i])
+            let run = q.x - p.x
+            for end in [0.0f64, 1.0] {
+                let part = end
+                if run.abs() > 0.01 { part = std.num.clamp(part, std.f64.min((from - p.x) / run, (to - p.x) / run), std.f64.max((from - p.x) / run, (to - p.x) / run)) }
+                if part < 0.0 || part > 1.0 { continue }
+                let there = p.along(q.along(p, -1.0), part)
+                if there.x < from - 0.01 || there.x > to + 0.01 { continue }
+                let (far, out) = from_faces(ring, V2 { x: there.y, y: there.z })
+                let cover = far - s.reaches_aside(if end == 0.0 { i - 1 } else { i }, V3 { x: 0.0, y: out.x, z: out.y })
+                if far < 0.0 || cover >= worst { continue }
+                let way = b.axes.y.times(out.x).along(b.axes.z, out.y)
+                if filled_at(near.cast, b.axes.out(V3 { x: std.num.clamp(there.x, from + 1.0, to - 1.0), y: there.y, z: there.z }).along(way, far + FACE_STEP)) { continue }
+                worst = cover
+                at = there.x
+                side = faces_to(way)
+            }
+        }
+    }
+    if side == "" { return .None }
+    .Some("${decimals(at, 0)} mm along, its steel has ${decimals(std.f64.max(worst, 0.0), 0)} mm of concrete $side it, and ${f.cited(.CoverBeam)} asks for ${decimals(least, 0)}")
+}
+
+priv fn Bone.stray(b: Bone, some: Vec<Rebar>, f: Figures, ring: Vec<V2>, near: Nearby) -> Option<str> {
+    for s in strands_of([r.drawn() for r in some], b.axes).0 {
+        let (low, high) = (V3 { x: 1.0e12, y: 1.0e12, z: 1.0e12 }, V3 { x: -1.0e12, y: -1.0e12, z: -1.0e12 })
+        for p in s.line { low = low.lowest(p); high = high.highest(p) }
+        let core = low.along(high, 1.0).times(0.5)
+        let (rises, ends) = (b.axes.out(high).along(b.axes.out(low), -1.0).z.abs(), b.axes.out(s.line[0]).along(b.axes.out(s.line[s.line.len() - 1]), -1.0).z.abs())
+        if s.line.len() < 4 || ends > rises * 0.5 { continue }
+        if core.x < 0.0 || core.x > b.long || from_faces(ring, V2 { x: core.y, y: core.z }).0 <= 0.0 { continue }
+        for p in s.line {
+            let (far, out) = from_faces(ring, V2 { x: p.y, y: p.z })
+            if far >= s.wide * 0.5 - 1.0 || filled_at(near.cast, b.axes.out(p).along(b.axes.y.times(out.x).along(b.axes.z, out.y), s.wide * 0.5 - 1.0)) { continue }
+            return .Some("${decimals(core.x, 0)} mm along, a stirrup of ${decimals(s.wide, 1)} is drawn past the face of its concrete, so it is not counted, and ${f.cited(.CoverBeam)} asks for ${decimals(f.of(.CoverBeam), 0)} mm of concrete over it")
+        }
+    }
+    .None
+}
+
+fn Doc.cased(d: Doc, b: Bone, c: Caged, f: Figures, pressed: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(ring) = b.outline() else { return out }
+    let (from, to) = (std.f64.max(c.from, 0.0), std.f64.min(c.to, b.long))
+    let (bars, _) = strands_of([r.drawn() for r in c.bars], b.axes)
+    let (ties, _) = strands_of([r.drawn() for r in c.ties], b.axes)
+    if f.crowding(bars, ring, from, to, pressed) is .Some(text) { out.push(text.clone()) }
+    let all = bars.clone()
+    for s in ties { all.push(s.clone()) }
+    if b.stray(c.astray, f, ring, d.near_bone(b)) is .Some(text) { out.push(text.clone()) }
+    if b.uncovered(f, all, ring, from, to, d.near_bone(b)) is .Some(text) { out.push(text.clone()) }
+    move out
+}
+
+fn Doc.near_bone(d: Doc, b: Bone) -> Nearby {
+    let (p, q) = (b.at(0.0), b.at(b.long))
+    let far = V3 { x: 700.0, y: 700.0, z: 700.0 }
+    d.round_about(b.id, p.lowest(q).along(far, -1.0), p.highest(q).along(far, 1.0))
+}
+
+priv fn Bone.zone(b: Bone, c: Caged, near: Nearby, at: f64) -> Option<(f64, f64)> {
+    let core = b.axes.y.times((b.low.x + b.high.x) * 0.5).along(b.axes.z, (b.low.y + b.high.y) * 0.5)
+    let under = core.dot(UP) + b.reach(UP.times(-1.0)) + FACE_STEP
+    for down in [0.0f64, under] {
+        let from = b.at(0.0).along(core, 1.0).along(UP, -down)
+        if !filled_at(near.others, from.along(b.axes.x, at)) { continue }
+        let (low, high) = (at, at)
+        while at - low < FARTHEST_FACE && low > c.from && filled_at(near.others, from.along(b.axes.x, low - FACE_STEP)) { low -= FACE_STEP }
+        while high - at < FARTHEST_FACE && high < c.to && filled_at(near.others, from.along(b.axes.x, high + FACE_STEP)) { high += FACE_STEP }
+        if at - low < FARTHEST_FACE && high - at < FARTHEST_FACE { return .Some((low, high)) }
+    }
+    .None
+}
+
+priv fn lapped(all: Vec<Strand>, own: u64, tip: f64, side: f64) -> bool {
+    for i in 0..all.len() {
+        if i == own { continue }
+        let (.Some(p), .Some(q)) = (all[i].at(tip - side), all[own].at(tip - side)) else { continue }
+        let (mine, other) = (all[own].ends(), all[i].ends())
+        let past = if side > 0.0 { other.1 > tip + 1.0 && other.0 > mine.0 + 1.0 } else { other.0 < tip - 1.0 && other.1 < mine.1 - 1.0 }
+        if past && p.1.along(q.1, -1.0).size() < LAPS_ASIDE + all[own].wide { return true }
+    }
+    false
+}
+
+priv fn Doc.lent_bars(d: Doc, b: Bone) -> Vec<Strand> {
+    let out: Vec<Strand> = []
+    let (p, q) = (b.at(0.0), b.at(b.long))
+    for other in d.within(p.lowest(q).flat().less(V2 { x: THREADS, y: THREADS }), p.highest(q).flat().plus(V2 { x: THREADS, y: THREADS })) {
+        if other == b.id { continue }
+        let inner = evaluate(d, other, true)
+        for body in mut inner.solid.bodies {
+            if body.bar <= 0.0 || body.material == NO_MATERIAL || d.code.materials[body.material].weight < HEAVY_AS_STEEL { continue }
+            if strand_of(settled(std.mem.take(mut body.cells)), body.bar, b.axes) is .Some(s) { out.push(s.clone()) }
+        }
+    }
+    move out
+}
+
+fn Doc.anchored(d: Doc, b: Bone, c: Caged, f: Figures, spots: Vec<(Hogged, bool)>, holds: Vec<f64>, propped: Vec<f64>) -> Vec<str> {
+    let (all, whole) = strands_of([r.drawn() for r in c.bars], b.axes)
+    if !whole || all.is_empty() { return [] }
+    let near = d.near_bone(b)
+    if b.anchors(c, f, all, near, spots, holds, propped).is_empty() { return [] }
+    for s in d.lent_bars(b) { all.push(s.clone()) }
+    b.anchors(c, f, all, near, spots, holds, propped)
+}
+
+priv fn Bone.anchors(b: Bone, c: Caged, f: Figures, all: Vec<Strand>, near: Nearby, spots: Vec<(Hogged, bool)>, holds: Vec<f64>, propped: Vec<f64>) -> Vec<str> {
+    let out: Vec<str> = []
+    let up = V2 { x: b.axes.y.z, y: b.axes.z.z }
+    let foot = b.reach(UP.times(-1.0))
+    let half = (b.reach(UP) - foot) * 0.5
+    let ring = squared(b.low, b.high)
+    let zones = [b.zone(c, near, at) for at in holds]
+    let inner = [if zones[i] is .Some(z) { z } else { (holds[i] - half - foot, holds[i] + half + foot) } for i in 0..zones.len()]
+    for below in [true, false] {
+        let worst: Option<(f64, Hogged, f64, Clasp)> = .None
+        for (h, down) in spots {
+            if down != below || h.needs <= 0.0 || h.needs > 1.0e9 || h.has < h.needs { continue }
+            if inner.any({ z => h.at > z.0 + 1.0 && h.at < z.1 - 1.0 }) { continue }
+            let cut = [k for k in cut_by(all, h.at) if from_faces(ring, k.at).0 > 0.0 && (k.at.dot(up) < half) == below]
+            let (ties, gap) = c.tied(b, h.at)
+            let tied = gap > 0.0 && ties >= f.of(.LeastTies) * b.concrete.sqrt() * b.web * gap / YIELDS && gap <= h.depth * f.of(.StirrupGap) + 1.0
+            let (sum, longest) = (0.0f64, 0.0f64)
+            let least = Clasp {}
+            for k in cut {
+                let long = f.develops(b.concrete, k.wide, from_faces(ring, k.at).0 - k.wide * 0.5, clear_round(cut, k), tied, k.at.dot(up) + foot - k.wide * 0.5)
+                longest = std.f64.max(longest, long.0)
+                let own = Clasp {}
+                for side in [-1.0f64, 1.0] {
+                    let t = all[k.nth].tail(f, h.at, side)
+                    let held = t.clasp(f, b.concrete, k.wide, long)
+                    let past = std.f64.max(h.depth, f.of(.BarsPast) * k.wide)
+                    let ends = t.hooked || t.tip < c.from + TIP || t.tip > c.to - TIP || inner.any({ z => t.tip > z.0 - 1.0 && t.tip < z.1 + 1.0 })
+                    if !ends && t.goes < past - 1.0 && !lapped(all, k.nth, t.tip, side) { held = Clasp { share: 0.0, goes: t.goes, wants: past, by: .DepthPast, wide: k.wide } }
+                    if held.share < own.share { own = held }
+                }
+                sum += own.share * k.wide * k.wide * 0.7853981633974483
+                if own.share < least.share { least = own }
+            }
+            let spare = if below && holds.any({ at => (at - h.at).abs() < longest && propped.any({ p => (p - at).abs() < 0.01 }) }) { f.of(.HeldDown) } else { 1.0 }
+            let holding = sum * spare
+            if least.share < 1.0 && holding < h.needs * HOLDS_SHORT && (worst is .None || worst is .Some(w) && holding / h.needs < w.0) { worst = .Some((holding / h.needs, h, sum, least)) }
+        }
+        if worst is .Some((_, h, sum, least)) { out.push("${decimals(h.at, 0)} mm along, ${if below { "at the bottom" } else { "at the top" }}, it needs ${decimals(h.needs, 0)} mm² of steel, and of the ${decimals(h.has, 0)} there only ${decimals(sum, 0)} are held by how far its bars go: ${least.said(f)}") }
+    }
+    for i in 1..holds.len() {
+        let best: Option<Hogged> = .None
+        for (h, down) in spots { if down && h.at > holds[i - 1] && h.at < holds[i] && (best is .None || best is .Some(known) && h.moment > known.moment) { best = .Some(h) } }
+        let .Some(h) = best else { continue }
+        if h.has <= 0.0 { continue }
+        for (k, side) in [(i - 1, -1.0f64), (i, 1.0)] {
+            let .Some(z) = zones[k] else { continue }
+            let face = if side > 0.0 { z.0 } else { z.1 }
+            let into = f.of(.IntoSupport)
+            let (sum, most) = (0.0f64, 0.0f64)
+            for own in cut_by(all, face) {
+                if from_faces(ring, own.at).0 < 0.0 || own.at.dot(up) >= half { continue }
+                let goes = all[own.nth].tail(f, face, side).whole
+                most = std.f64.max(most, goes)
+                if goes >= into - 1.0 { sum += own.wide * own.wide * 0.7853981633974483 }
+            }
+            if sum < h.has * f.of(.ThirdInto) * ALMOST { let text = "its bars at the bottom go at most ${decimals(most, 0)} mm, with their turn, into what holds it at ${decimals(holds[k], 0)} mm along, and ${f.cited(.IntoSupport)} asks that a third of them go ${decimals(into, 0)}"; if !out.contains(text) { out.push(text.clone()) } }
+        }
+    }
+    move out
+}
+
+fn Doc.stepped_into(d: Doc, b: Bone, c: Caged, f: Figures, gross: f64) -> Option<str> {
+    let low = if b.axes.x.z > 0.0 { 0.0 } else { b.long }
+    let side = if low == 0.0 { -1.0 } else { 1.0 }
+    let (all, whole) = strands_of([r.drawn() for r in c.bars], b.axes)
+    if !whole || !filled_at(d.near_bone(b).cast, b.at(low).along(UP, -50.0)) { return .None }
+    if b.steps_in(f, all, low, side, gross) is .None { return .None }
+    for s in d.lent_bars(b) { all.push(s.clone()) }
+    b.steps_in(f, all, low, side, gross)
+}
+
+priv fn Bone.steps_in(b: Bone, f: Figures, all: Vec<Strand>, low: f64, side: f64, gross: f64) -> Option<str> {
+    let (sum, some, short) = (0.0f64, 0.0f64, 1.0e12f64)
+    let wants: f64 = 0.0
+    for k in cut_by(all, low) {
+        let goes = all[k.nth].tail(f, low, side).goes
+        if goes < 1.0 || k.at.x < b.low.x || k.at.y < b.low.y || k.at.x > b.high.x || k.at.y > b.high.y { continue }
+        let long = f.presses_in(b.concrete, k.wide)
+        let own = k.wide * k.wide * 0.7853981633974483
+        some += own
+        if goes >= f.of(.LeastPressed) - 1.0 { sum += own * std.f64.min(goes / long, 1.0) }
+        if goes < short { short = goes; wants = long }
+    }
+    let least = f.of(.StepsInto) * gross
+    if some == 0.0 || sum >= least * ALMOST { return .None }
+    .Some("its bars go into what it stands on with ${decimals(some, 0)} mm², held as ${decimals(sum, 0)} by how far they go, and ${f.cited(.StepsInto)} asks for ${decimals(least, 0)}: they go ${decimals(short, 0)} mm straight down, and ${f.cited(.PressedAnchor)} asks for ${decimals(wants, 0)} to count all of them")
+}
+
+fn Figures.presses_in(f: Figures, strong: f64, bar: f64) -> f64 {
+    let root = std.f64.min(strong.sqrt(), f.of(.RootOfAnchor))
+    std.f64.max(std.f64.max(f.of(.PressedAnchor) / root, f.of(.PressedAnchorFlat)) * YIELDS * bar, f.of(.LeastPressed))
+}
+
+fn Figures.spreads_past(f: Figures, all: Vec<Strand>, laid: u64, strong: f64, wide: f64, low: f64, top: f64, needs: f64, has: f64) -> Option<(f64, str)> {
+    if has <= 0.0 || needs <= 0.0 || needs > has { return .None }
+    let ring = squared(V2 { x: -wide * 0.5, y: low }, V2 { x: wide * 0.5, y: top })
+    let cut = [k for k in cut_by(all, 0.0) if from_faces(ring, k.at).0 > 0.0 && k.at.y <= (low + top) * 0.5]
+    let (sum, much) = (0.0f64, 0.0f64)
+    let least = Clasp {}
+    for k in cut {
+        let long = f.develops(strong, k.wide, from_faces(ring, k.at).0 - k.wide * 0.5, clear_round([c for c in cut if (c.nth < laid) == (k.nth < laid)], k), false, 0.0)
+        let own = Clasp {}
+        for side in [-1.0f64, 1.0] { let held = all[k.nth].tail(f, 0.0, side).clasp(f, strong, k.wide, long); if held.share < own.share { own = held } }
+        much += k.wide * k.wide
+        sum += own.share * k.wide * k.wide
+        if own.share < least.share { least = own }
+    }
+    if much <= 0.0 || has * sum / much >= needs * HOLDS_SHORT { return .None }
+    .Some((has * sum / much / needs, "where what stands on it ends it needs ${decimals(needs, 0)} mm² of steel in each metre, and of the ${decimals(has, 0)} there only ${decimals(has * sum / much, 0)} are held by how far its bars go: ${least.said(f)}"))
+}
+
+fn Doc.earthed(d: Doc, id: u64, f: Figures, all: Vec<Strand>, axes: Frame, low: V3, high: V3, on: (V2, V2)) -> Option<str> {
+    let far = V3 { x: 700.0, y: 700.0, z: 700.0 }
+    let (p, q) = (axes.out(low), axes.out(high))
+    let near = d.round_about(id, p.lowest(q).along(far, -1.0), p.highest(q).along(far, 1.0))
+    let worst: Option<(f64, f64, Asks, V3)> = .None
+    for s in all {
+        let soil = if f.country.ladder(.CoverSoil) is .Some(l) { l.step(s.wide) ?? 0.0 } else { 0.0 }
+        for i in 0..s.line.len() {
+            let p = s.line[i]
+            if p.x < low.x || p.y < low.y || p.z < low.z || p.x > high.x || p.y > high.y || p.z > high.z { continue }
+            let outside = p.x < on.0.x || p.x > on.1.x || p.y < on.0.y || p.y > on.1.y
+            for (far, way) in [
+                (p.z - low.z, V3 { x: 0.0, y: 0.0, z: -1.0 }), (if outside { high.z - p.z } else { 1.0e12 }, UP),
+                (p.x - low.x, V3 { x: -1.0, y: 0.0, z: 0.0 }), (high.x - p.x, V3 { x: 1.0, y: 0.0, z: 0.0 }),
+                (p.y - low.y, V3 { x: 0.0, y: -1.0, z: 0.0 }), (high.y - p.y, V3 { x: 0.0, y: 1.0, z: 0.0 }),
+            ] {
+                let most = if way.z < 0.0 { f.of(.CoverGround) } else { soil }
+                let cover = far - s.reaches_aside(i, way)
+                if cover >= most - DRAWN_CLOSE { continue }
+                let bedded = filled_at(near.cast, axes.out(p.along(way, far + FACE_STEP)))
+                if bedded && way.z >= 0.0 { continue }
+                let asks = if way.z < 0.0 && !bedded { Asks.CoverGround } else { Asks.CoverSoil }
+                if asks == .CoverSoil { most = soil }
+                if cover >= most - DRAWN_CLOSE { continue }
+                if worst is .None || worst is .Some(w) && cover - most < w.0 - w.1 { worst = .Some((cover, most, asks, way)) }
+            }
+        }
+    }
+    let .Some((cover, most, asks, way)) = worst else { return .None }
+    .Some("its bars have ${decimals(std.f64.max(cover, 0.0), 0)} mm of concrete ${faces_to(way)} them, and ${f.cited(asks)} asks for ${decimals(most, 0)}")
+}
+
+fn Figures.packed(f: Figures, bars: Vec<(Vec<Cell>, f64)>, axes: Frame, low: V3, high: V3) -> Option<str> {
+    for turned in [false, true] {
+        let view = if turned { Frame { at: axes.at, x: axes.y, y: axes.x.times(-1.0), z: axes.z } } else { axes }
+        let (a, z) = (view.seen(axes.out(low)), view.seen(axes.out(high)))
+        let (from, to) = (a.lowest(z), a.highest(z))
+        let ring = squared(V2 { x: from.y, y: from.z }, V2 { x: to.y, y: to.z })
+        if f.crowded(strands_of(bars, view).0, ring, from.x, to.x, false) is .Some((_, clear, needs, asks)) { return .Some("two of its bars that run side by side leave ${decimals(clear, 0)} mm between them, and ${f.cited(asks)} asks for ${decimals(needs, 0)}") }
+    }
+    .None
+}
