@@ -59,6 +59,17 @@ The panel at the right says what is picked, or what the tool in hand is about to
 
 Ctrl+I, or Sizes in Show, folds the panel, and the drawing takes its place. Then, and in a window too narrow for it, the sizes of what is picked float over the drawing.
 
+### A panel in its own window
+
+The small square with an arrow, at the top of the tree and at the top of the sizes, takes that panel out to a window of its own, and the drawing takes its place. Show has both too. The library goes with the tree, because they are two tabs of one panel, and in a wide window it has more pieces in a row.
+
+- It is the same project: a piece picked in one window is picked in the others, and a size typed there changes the drawing at once. The keys work from any of them.
+- The same square puts the panel back, and so does closing its window, or Ctrl+B for the tree and Ctrl+I for the sizes.
+- To place a piece of the library, click it and then click where it goes: it cannot be dragged from one window to another.
+- For the rules of a desktop that tiles its windows, like niri, sway or Hyprland, they are called `Hemaform Project` and `Hemaform Sizes`, and on Wayland their app ids are `hemaform-project` and `hemaform-sizes`.
+
+They open again beside the drawing the next time. In a browser there is one page, so the panels stay in it.
+
 ### Windows and what each shows
 
 The five small pictures over the drawing choose the windows: one, two side by side, two one over the other, a big one and two, or four. Drag the border between them to give one more room. Land keeps windows of its own, a plan and a 3D to begin with, and coming back to the project finds those that were there.
