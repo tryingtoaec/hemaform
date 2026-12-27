@@ -137,9 +137,9 @@ On a plan and in the 3D, what a drawing says is dragged off what it covers, and 
 - **The name of a room** is dragged by its letters. Near the middle of the room it goes back to it. The room is moved with the walls round it: Shift and a drag draws a box over them all.
 - **A label or a tag** is dragged by its text, and the point of its arrow stays. Dragged by its line, all of it moves.
 - **A dimension** is dragged by its line, nearer to what it measures or farther from it. Its ends change what it measures.
-- **Dimensions and notes**, in Show, hides the dimensions, labels, tags, axes and whatever else is drawn and not built, like the outline of a lot, in every window until it is chosen again. The names of the rooms stay. It writes nothing in the file, the sheets keep them all, and drawing a new one brings them back.
+- **Dimensions and notes**, in Show, hides the dimensions, labels, tags, axes and whatever else is drawn and not built, like the outline of a lot, in every window until it is chosen again. They leave the tree meanwhile, and the names of the rooms stay. It writes nothing in the file, the sheets keep them all, and drawing a new one brings them back.
 
-What is dragged is written in the sizes `right` and `up` of the piece, or in `off` for a dimension. A piece of your own that writes a text and has sizes with those names is dragged the same way.
+Move, over the drawing, takes all of any of them somewhere else. What is dragged is written in the sizes `right` and `up` of the piece, or in `off` for a dimension. A piece of your own that writes a text and has sizes with those names is dragged the same way.
 
 ### Several pieces at once
 
