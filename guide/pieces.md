@@ -1,6 +1,6 @@
 # Pieces ready to use: walls, slabs, stairs, roofs, doors, furniture
 
-`pieces/` has pieces ready to use, each built of what a builder buys: bricks, bars, studs, boards. The folder is beside `guide.md`. Copy its files beside the project, since `include` reads from the same folder, and include them all or only what is needed:
+`pieces/` has pieces ready to use, each built of what a builder buys: bricks, bars, studs, boards. `hemaform pieces .` puts their files in the folder of the project, since `include` reads from the same folder, and leaves as it is a file already there. Include them all or only what is needed:
 
 ```
 hema 1
