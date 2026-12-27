@@ -1,6 +1,6 @@
 # The commands: check, set, add and what they answer
 
-`hemaform` is one command with an action after it, and `hemaform help` lists them, with the topics of this guide. `new`, `check`, `set`, `add`, `remove`, `rename`, `compare`, `rooms`, `clashes`, `norms`, `parts`, `loads`, `flows`, `sun`, `sheets`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
+`hemaform` is one command with an action after it, and `hemaform help` lists them, with the topics of this guide. `new`, `check`, `set`, `add`, `remove`, `rename`, `compare`, `rooms`, `clashes`, `norms`, `parts`, `loads`, `size`, `flows`, `sun`, `sheets`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
 
 `hemaform check FILE` reads a building and prints only what is wrong, how many pieces there are, what all of them take to build and how many clashes there are, if any. Without a name it also draws the sheets, and warns of what cannot be read on them, as `export` does. A mistake in the text of the file is said with its line, and nothing else is.
 
