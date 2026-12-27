@@ -14,12 +14,13 @@ A piece written this way appears on the shelf with an icon drawn from its own co
 
 ## A project from the terminal
 
-To make or change a building only these parts of the guide are needed: The language, Dimensions, axes and labels, Materials and quantities, What carries, Drawings and From the terminal, and The ground when there is a survey. The rest is about the app, the sun, clouds, phones and cameras.
+To make or change a building only these parts of the guide are needed: The language, Dimensions, axes and labels, Materials and quantities, Pieces in the same place, What carries, Drawings and From the terminal, and The ground when there is a survey. The rest is about the app, the sun, clouds, phones and cameras.
 
 1. `hemaform new house.hema` writes a file with the usual pieces: `wall`, `slab`, `roof`, `stair`, `door`, `window`, `dimension`, `chain`, `axis`, `label`, `tag`, `level`, those for sheets (`paper`, `plan`, `section`, `elevation`) and others. Read them, change them, delete what is not used, and write the materials and pieces that are missing: none exists unless the file has it.
 2. Place pieces under them, a few at a time, and run `hemaform check house.hema`. `hemaform check house.hema wall` gives the size and place of every wall, to compare with what was asked. `hemaform set house.hema wall@south high=2.6m` changes a piece that is there.
-3. `hemaform loads house.hema`, when something carries.
-4. Add sheets with `paper`, `plan`, `section` and `elevation`, and `hemaform export house.hema`. `hemaform check` warns of a text over another, a mark cut by the edge of its view and a view that does not fit, and says how much to move it. Look at the PDF as pictures too, which any program can make (`pdftoppm -r 80 -png house.pdf sheet`): a window that the plan does not reach or a name wider than its room give no warning.
+3. `hemaform clashes house.hema` says which pieces are in the same place, a pipe through a beam or a wall across a stair. `check` does not look for it.
+4. `hemaform loads house.hema`, when something carries.
+5. Add sheets with `paper`, `plan`, `section` and `elevation`, and `hemaform export house.hema`. `hemaform check` warns of a text over another, a mark cut by the edge of its view and a view that does not fit, and says how much to move it. Look at the PDF as pictures too, which any program can make (`pdftoppm -r 80 -png house.pdf sheet`): a window that the plan does not reach or a name wider than its room give no warning.
 
 ```
 wall@south((0, 0), (6m, 0))
@@ -51,7 +52,7 @@ Sizes are millimetres; `2.7m` and `15cm` also work. Inside a piece placed on ano
 
 - `add SOLID in MATERIAL` puts material in, `cut SOLID` takes it from this piece, `open SOLID` takes it from the piece it stands on, or from every piece it goes through when it stands on none. Doors and windows in its way stay whole and warn, since half a door is no door: move one or the other. `open SOLID from slab` opens only the pieces of that name it goes through.
 - Each `add` makes a part, and so does each solid joined with `+` inside it. A part is called after the piece that made it, so a `stud(...)` inside a `stud_wall` is a stud. `add box(0, 0, 0, long, 100, 50) in timber as "plate"` gives it another name.
-- Outlines: `rect(x, y, wide, tall)`, `circle(x, y, radius)`, both centred on (0, 0) as `rect(wide, tall)` and `circle(radius)`, `inset(outline, by)`, `band(a, b, wide)`, or a list of points. A band is a line with a width that joins its neighbours, and when two of them run one over the other, the one of its own kind, or the one nearest to its width.
+- Outlines: `rect(x, y, wide, tall)`, `circle(x, y, radius)`, both centred on (0, 0) as `rect(wide, tall)` and `circle(radius)`, `inset(outline, by)`, `band(a, b, wide)`, or a list of points. A band is a line with a width that joins its neighbours, but not a kind of piece that runs over it or over its own kind, like the footings under walls. When two others run one over the other it joins the one nearest to its width.
 - Solids: `prism(outline, from, to)` stands an outline up between two heights. `box(x, y, z, wide, deep, high)`. `rod(a, b, wide)` or `rod([a, b, c], wide)` is a round bar through points.
 - `rod(a, b, rect(50, 100), wall: 2.5, roll: 25)` is a hollow tube turned 25 degrees about its own line. The third value is any outline, seen from `b` looking back to `a` with the line at (0, 0); on an upright rod it is the plan. `wall` and `roll` can be left out, and `roll` lifts the side on the left. A number instead of an outline is a round bar with few faces: use `circle(radius)` for a smooth one.
 - `plate(corners, thick)` is a flat sheet in any position: `plate([(0, 0, 0), (0, 2440, 0), (0, 2440, 1220), (0, 0, 1220)], 12)` stands up, 12 thick. It grows towards whoever sees the corners run counterclockwise, and away from them when `thick` is negative.
@@ -102,7 +103,7 @@ window(on: face(@north, 0, 1500, 0))
 `include` outside the pieces reads another `.hema` as if it were written there: its materials, its pieces, what it places and its survey. That is how a big project is split, and how several projects share the same pieces.
 
 - The file has to be in the same folder. An included file can include others, and each one is read once however many ask for it.
-- To split a project, put the materials and pieces in one file, `base.hema`, and begin each of the others with `include "base.hema"`. Each part then opens and is checked by itself, and a file that includes them all is the whole project: `hemaform check`, `parts`, `loads` and `export` on that one count everything. A part alone can warn that nothing holds it, or that a window has lost what it was placed on, when that is in another file: check the whole before mending it.
+- To split a project, put the materials and pieces in one file, `base.hema`, and begin each of the others with `include "base.hema"`. Each part then opens and is checked by itself, and a file that includes them all is the whole project: `hemaform check`, `clashes`, `parts`, `loads` and `export` on that one count everything. A part alone can warn that nothing holds it, or that a window has lost what it was placed on, when that is in another file: check the whole before mending it.
 - To share pieces between projects of one folder, include the same file in each. A change in it reaches all of them.
 - A material goes above what starts with it, so its `include` does too.
 - An included file does not see a `let` written outside the pieces of the file that includes it.
@@ -323,6 +324,30 @@ A size is length, width and thickness along the part itself, whichever way it li
 
 `detailed` is true when someone looks inside a piece and when quantities are counted. A piece draws one block while it is false and everything it is made of when it is true. While a piece is open, pointing at a part lights it up and says its name and size.
 
+## Pieces in the same place
+
+`hemaform clashes FILE` says which pieces take the same room, the largest first:
+
+```
+clash  beam@b1 in beams.hema and drain@d1 in pipes.hema: 111 x 250 x 114 mm from (945, 3875, 2798)
+
+7 pieces, 1 clash
+```
+
+The size is that of the box around what the two share, along x, y and z, and the point is its lowest corner. A name in brackets, `gate@g (hinge plate)`, is the part that is hit. `hemaform check` does not look for this.
+
+- Pieces that touch do not clash, nor do those that go up to 5 mm into one another. For what is thinner than 12 mm, like a sheet or the wall of a tube, it is two fifths of its thickness.
+- What goes into another piece on purpose makes its own room with `open`, and then it does not clash: a window in its wall, a drain in a sleeve, a post set in its footing. `open rod(a, b, circle(60)) from slab` is the hole for a pipe. Without it the material that both take is also counted twice.
+- Two pipes that join clash when one goes into the other: end one at the face of the other, or draw both in one piece. `rod(a, b, 110)` has six sides and its corners stand out up to a tenth of the radius more than a pipe of 110: draw pipes with `circle(55)`.
+- So two pieces of concrete that are poured together clash while one is drawn inside the other. End the beam at the face of its column, and a wall that meets the middle of another at its face.
+- What a piece draws only while `detailed` is true can go into others: the bars of a beam that end inside its column do not clash. Two pieces whose outsides meet are looked at with all their parts, so a pipe between the studs of a wall does not clash and one through a stud does.
+- It does not look at the ground, which `open SOLID from land` digs, at the solids of one piece among themselves, nor at two pieces that both have `existing: true`.
+- Only what is drawn is looked at. A piece that leaves no way to pass, or stands outside the plot, is not a clash.
+
+`hemaform clashes FILE drain@d1` says only those of that piece, and `hemaform clashes FILE drain` those of every drain. Without a name it prints the 20 largest and how many more there are; `--json` gives them all, with `count`, and for each one its two `pieces`, its `size` and where it is `from`. When a project is in several files, ask about the one that includes them all.
+
+`2 pieces not drawn whole` at the end means that something in them is wrong, and a `warning` line says what for each: what they could not draw was not looked at, so mend that and ask again. `--json` has them in `warnings`. It ends with 0 when there are no clashes and every piece is drawn whole, 1 when not or when there is a mistake in the text of the file, and 2 when there is no such file or piece.
+
 ## What carries
 
 A piece can say that its solids carry load. Each of these gives back the same solid, so they go inside `add` and can hold one another:
@@ -422,7 +447,7 @@ framed_opening(on: face(@side, 0, 2m, 0), wide: 900, sill: 0, high: 2100, wall: 
 - Stairs, ramps and railings say their sizes to the norms: the width of a stair is what its railings leave free. `high` of a railing is up to the middle of its handrail. For a railing say `drop`, how far one would fall; without it the norm is not looked at.
 - The `edge` of a roof is the outside of the walls and `over` its eaves. `base` is the height of the underside of the rafters, or of the arches, over that edge, and the arches are as thick as `deep` outwards from it: to rest them on a wall use `over`, or bring `edge` in. `slope_roof` is one side alone, over any outline, for roofs of other shapes.
 - `way`, in degrees, is the direction of the ridge in `gable_roof` and the straight one in `vault_roof`. In `slope_roof` and `flat_roof` it is where the water goes. `hip_roof` has its ridge along the longer side, and `way` only says how the rectangle is turned.
-- `flat_roof` closes its low side with the parapet and leaves no outlet: open one there.
+- `parapet` of `flat_roof` counts from the highest of the finished roof, so 1100 is what the norm hears. It closes its low side with the parapet and leaves no outlet: open one there.
 - `base` of `truss` is the underside of its lower chord.
 - Fixtures and furniture have `at` in the middle of their back, on the floor, and `way` is where their front looks: 270, down in the plan, unless it says. `level` lifts them to another floor. `worktop` runs from `a` to `b` with the wall on its left, 900 high over cabinets of 870, and `sink` and `hob` are how far from `a` their middles are, 300 or more from both ends. In a kitchen that turns, start the second one 600 away from the corner. What is higher than the cut of a plan, like a hanging cabinet, is not seen in it. `cabinet` is also a wardrobe, `high: 2300, doors: 4, shelves: 3`, a shelf, `doors: 0`, or one that hangs, `bottom: 1450, plinth: 0, high: 700, deep: 330`.
 - `tree`, `person`, `car`, `sofa`, `fridge` and `cooker` are only colours: they are seen and take no material.
@@ -609,7 +634,7 @@ Notes, sheets, loads, clouds and drawings to draw over do not go, and neither do
 
 ### From other programs
 
-`hemaform import FILE.ifc` says what is built in an IFC of Revit, ArchiCAD or any other program: how many walls, slabs, doors, and what will not be brought. `hemaform import FILE.ifc NEW.hema` starts a project with it, in millimetres whatever the unit of the file, with its levels, materials, colours, place on Earth and north. It never writes over a file that is there.
+`hemaform import FILE.ifc` says what is built in an IFC of Revit, ArchiCAD or any other program: how many walls, slabs, doors, and what will not be brought. A file that was cut short, by a copy or an export that did not finish, is refused. `hemaform import FILE.ifc NEW.hema` starts a project with it, in millimetres whatever the unit of the file, with its levels, materials, colours, place on Earth and north. It never writes over a file that is there.
 
 Each element is one line of text, to read, move or change like any other:
 
@@ -647,7 +672,7 @@ The strength of the timber, the loads and the slopes of the banks are ordinary v
 
 ## From the terminal
 
-`hemaform` is one command with an action after it, and `hemaform --help` lists them. `new`, `check`, `set`, `norms`, `parts`, `loads`, `sun`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
+`hemaform` is one command with an action after it, and `hemaform --help` lists them. `new`, `check`, `set`, `compare`, `clashes`, `norms`, `parts`, `loads`, `sun`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
 
 `hemaform check FILE` reads a building and prints only what is wrong, how many pieces there are and what all of them take to build. Without a name it also draws the sheets, and warns of what cannot be read on them, as `export` does. A mistake in the text of the file is said with its line, and nothing else is.
 
@@ -657,6 +682,7 @@ The strength of the timber, the loads and the slopes of the banks are ordinary v
   - A value is written as in the file, between quotes when it has brackets: `'a=(4m, 0)'`, `'on=face(@north, 0, 2300, 0)'`. A size that is a text gets its quotes alone, `into=entrance`. `level` and `existing` are given in the same way.
   - A piece without a name gets one in the file, the one `check` calls it by. What is placed inside a `for`, an `if` or a `let` is changed by hand, and it says on which line.
   - When a value does not fit, nothing is written. It ends with 0 when the change is written, even if it brings warnings.
+- `hemaform clashes FILE` prints which pieces are in the same place. `check` does not say it.
 - `hemaform parts FILE` prints the cut list and what to buy.
 - `--json` at the end of any `check` writes the answer for a program: `count`, `warnings` and `takes` for the whole building, `pieces` when a name is asked for, and `mistake` with its `line` and `text` when the file cannot be read as a building. Sizes are in millimetres.
 
@@ -665,6 +691,41 @@ It ends with 0 when nothing is wrong in what it prints, 1 when something is, and
 `hemaform view FILE` opens it in its own window instead, with no server or browser. `hemaform view FILE --picture OUT.png [WIDE TALL]` draws the same view to a picture without opening anything, so an agent can look at what it built. `--keys 3o` at the end presses those keys first: 3 for 3D, 5 for the front, 7 for the sheets, O for loads. `@420,300` among them clicks there, so `--keys 'p@300,400@700,380'` draws a profile. `hemaform view` alone, or `--home` before `--picture`, is the list of projects.
 
 With `HEMAFORM_AGENT` set to the command of an agent, both show a row to ask it for changes. `hemaform ask FILE TEXT` does the same from a script. `HEMAFORM_PAGES` is the folder with `guide.md`, a copy of this file for the agent to read.
+
+### Two versions of a project
+
+```sh
+cp -r house before
+hemaform compare before/house.hema house/house.hema
+```
+
+`hemaform compare OLD NEW` says what NEW changes in OLD, to read before approving what someone else did. Copy the whole folder before the work begins, since what a file includes and its survey are read beside each version, and name the `.hema` file in each. With git, `git worktree add ../before HEAD` puts the last commit in a folder of its own.
+
+```
+warning  door@back: it goes past the edge of what it stands on
+text  piece slab is written another way
+came  door@back  900 x 992 x 2100 mm from (-250, 3900, 0), on wall@south, wood 0.068 m³, metal 1 u
+went  window@w2  1200 x 70 x 1200 mm from (3900, -35, 900), on wall@north, glass 1.21 m², metal 1 u
+changed  window@w1  wide 1200 -> 1800, size 1200 x 70 x 1200 -> 1800 x 70 x 1200 mm, moved (-300, 0, 0), glass 1.21 -> 1.87 m²
+affected  wall@north  plaster 13.86 -> 14.58 m²
+affected  wall@south  plaster 16.74 -> 15.17 m²
+
+1 came, 1 went, 1 changed, 2 affected, 3 the same, 1 new warning
+takes  plaster 53.28 -> 52.43 m², 0.86 less
+takes  wood 0 -> 0.068 m³, 0.068 more
+takes  glass 2.42 -> 1.87 m², 0.55 less
+```
+
+- `came` and `went` are the pieces that only one version has. `changed` ones have another value, written in their line or given by their piece when the line leaves it out. `affected` ones have the same values and still come out another way: a window went into that wall, its neighbour moved, the ground is another, or its piece is written another way. `moved` is how far the lowest corner of its box went.
+- `takes` at the end is what the whole building takes, only the materials that are not the same.
+- `warning` is one that was not there before, `still` one that was and now gives other figures, and `mended` one that is gone. `text` is a line that defines something and is written another way: a material, a piece, an `include`, a survey, the ground, the norms. A sheet is a piece like the others. The lines that place pieces, and a `let`, `for` or `if` outside a piece, show only by the pieces they change.
+- Pieces that change in the same way share a line, and `came`, `went`, `changed` and `affected` show 20 lines each at most. `hemaform compare OLD NEW wall` prints every wall that is not the same one by one, with where it was and is when it moved, and `wall@north` only that one. Then there is no `text`, nor what the whole building takes.
+- Pieces are compared by name. One without a name in the file gets it from what its line says, so it is another one after changing the line by hand. It is followed all the same when it fills the same place, or when only one thing of its line changed; if not, it shows as one that went and one that came. To be sure, write in the new file the name that `hemaform check` gives it in the old one.
+- Comments, spaces and the order of the lines are not compared, though sheets are printed in that order. Where the order changes a piece, as with `first`, that piece shows. An opening that overlaps several names only two of them in its warnings, so the order can change which ones it names.
+- A sheet, a table or a label that is written the same does not show, though what it draws or counts is another. Drawings to draw over and clouds are not opened: only their lines are compared.
+- `--json` at the end writes `came`, `went`, `changed`, `affected`, `text`, `takes`, `warnings`, `still` and `mended` as lists, and `same` as a number. What changed has `was` and `now`, and `before` is the name a piece had when it is another. When a file cannot be read as a building it writes `mistake` instead, as `check` does, with its `file`.
+
+It ends with 0 when there is nothing to tell, 1 when something is not the same, and 2 when a file cannot be read or no piece has that name.
 
 ### From phone to project
 
