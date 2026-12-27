@@ -18,7 +18,7 @@ warning  edge_railing@guard: it stands on nothing in 6 of 10 spots, the first ne
 
 The walk begins in each room of `hemaform rooms FILE` and on every stair that has a `measure "stair riser"`, and takes steps of up to 250 mm. So a project without a `room` gets none of the first four warnings, and `check` says in its last lines that it did not look. One with rooms on one floor only is looked at from there: draw them all, as [Levels and rooms](levels.md) says, before you trust the silence.
 
-- **Doors.** One goes through a door, open or shut. It is a door when it hangs on a wall and keeps some room `free`, like the usual `door` and those of the folder `pieces`, or when it has a measure whose name starts with `door`. Without either, a gate drawn from wall to wall closes the way like one more wall. A lid over a hatch is a door too:
+- **Doors.** One goes through a door, open or shut. It is a door when it hangs on a wall and keeps some room `free`, like the usual `door`, those of the folder `pieces` and its `wall_opening`, or when it has a measure whose name starts with `door`. Without either, a gate drawn from wall to wall closes the way like one more wall. A lid over a hatch is a door too:
 
 ```
 piece gate(a: point, b: point, high = 2200, finish = #8a6a4a) {
