@@ -59,6 +59,19 @@ The panel at the right says what is picked, or what the tool in hand is about to
 
 Ctrl+I, or Sizes in Show, folds the panel, and the drawing takes its place. Then, and in a window too narrow for it, the sizes of what is picked float over the drawing.
 
+### A panel or a drawing in its own window
+
+The small square with an arrow, at the top of the tree, at the top of the sizes and at the end of the tabs of each drawing, takes that part out to a window of its own, and the rest takes its place. Show has the two panels too. The library goes with the tree, because they are two tabs of one panel, and in a wide window it has more pieces in a row.
+
+- It is the same project: a piece picked in one window is picked in the others, and a size typed there changes the drawing at once. The keys work from any of them.
+- The same square puts it back, and so does closing its window, or Ctrl+B for the tree and Ctrl+I for the sizes.
+- A plan, the 3D, an elevation, a section or a sheet works the same out there: it is moved, picked, drawn on and changed in its own window, with its tabs and the two buttons of its corner. The tools and the sizes stay where they are. One drawing always stays beside the tools.
+- The five small pictures count every drawing, also those out: with four and two of them out, two share the first window. Land has its own drawings, and the windows that are out show them while it is open.
+- To place a piece of the library, click it and then click where it goes: it cannot be dragged from one window to another.
+- For the rules of a desktop that tiles its windows, like niri, sway or Hyprland, they are called `Hemaform Project`, `Hemaform Sizes` and, for a drawing, what it shows, like `Hemaform 3D`. On Wayland their app ids are `hemaform-project`, `hemaform-sizes` and `hemaform-view`.
+
+The next time the program starts, everything is in one window again. In a browser there is one page, so all of it stays there.
+
 ### Windows and what each shows
 
 The five small pictures over the drawing choose the windows: one, two side by side, two one over the other, a big one and two, or four. Drag the border between them to give one more room. Land keeps windows of its own, a plan and a 3D to begin with, and coming back to the project finds those that were there.
@@ -127,6 +140,7 @@ hemaform view examples/shed/shed.hema --picture section.png 1600 1000 --keys 6 -
 hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --clean
 ```
 
+- A big building without a graphics card takes its time: one of 1500 pieces, about 20 seconds for a plan or a section and 50 for 3D, with 4 cores. Give the command two minutes, and ask for several pictures one after another, not at once.
 - `from TURN TILT` turns the 3D view and keeps the whole building in it: `270 30` is the back seen from above, and `235 30` one of its corners. On Land the view is closer, and leaves out the edges of the land unless the line ends with `--clean`.
 - `from X Y Z DISTANCE TURN TILT` places the camera of the 3D view. X, Y and Z are the point it looks at, in metres. DISTANCE is how far from that point it stands. TURN is where it looks: 0 along x, 90 along y, 180 against x, 270 against y. TILT is how many degrees it looks down, from 2 to 88: it cannot look up.
 - The camera stands at X - DISTANCE cos TURN, Y - DISTANCE sin TURN, and at the height Z + DISTANCE sin TILT: about 1.6 above the floor is the eye of a person. From there a tall building leaves the bottom of the picture empty, and with Z at half its height it fills it, seen from higher up.
