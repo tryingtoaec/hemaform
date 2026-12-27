@@ -1,0 +1,45 @@
+# Levels and rooms
+
+```
+level ground_floor = 0 as "Ground floor"
+level upper = 2900 as "First floor"
+
+for l in levels() {
+    slab([(0, 0), (8m, 0), (8m, 5m), (0, 5m)], level: l[1])
+    wall((100, 100), (7900, 100), level: l[1])
+}
+wall@middle((5m, 200), (5m, 4900), level: upper)
+room@bed([(200, 200), (4900, 200), (4900, 4800), (200, 4800)], name: "Bedroom", level: upper, floor: "boards")
+```
+
+`level WORD = HEIGHT as "NAME"` outside the pieces names a floor of the building, by the height of its finished floor. The name in quotes is what drawings write, and without it the name is the word.
+
+- The word is a number in what is placed below that line, inside the pieces and in the levels over it: `level: upper`, `base: upper - 200`, `upper + 900`. `ground`, `north`, `soil` and `place` take their own numbers.
+- To raise a floor, change the height in its line: everything written with the word goes with it, and nothing else does. So write a level over the one below, `level roof = upper + 2800`, and a wall as high as its storey leaves, `high: upper - ground_floor - 200` under a slab of 200. A height typed as a number stays where it was, and `check` cannot tell that you did not want it there.
+- In Studio, a piece that you put on a floor is saved with its word, and one whose `level:` was typed as a number keeps the number. Any other size or point written with a word becomes a number there. When you take out the whole line of a level, or give it another word, what stood on it stays at its height. The same goes for what someone else put on it, when Studio joins two copies of the file. Erased letter by letter it goes through 290 and 29 on the way, and what stands on it with it: undo that, and take out the line at once. Putting the line back does not tie to it what stood there; undoing does.
+- The top of the last storey can be a level too, like `roof`, to write the walls under it. It is then one more storey, the one with `l[2] == 0`: leave it out where you want only the floors, `if l[2] > 0`.
+- With levels, the building has those and no others: they are the storeys of the IFC and what `levels()` lists. A slab at `level: 2850` belongs to the level at 2900, since a piece goes in the highest one that starts no more than 500 mm above it. Without any, each height that some piece has as its `level:`, and each one with the floor of a room, counts as one, called `Level 2900`.
+- Two levels cannot have the same height or name, and a level cannot be called like a material, a survey or a `let` outside the pieces.
+- `level(at, high: 620)`, the piece that writes a height, is another thing and stays as it was.
+
+`room` of the usual pieces is a room: its outline, its name and its height from floor to ceiling. It takes no material. It writes its name and its area lying on its floor, so a plan shows the rooms of its own level; `right` and `up` move that text, off a table or a toilet. `floor`, `walls` and `ceiling` are its finishes, as text for a table.
+
+- Draw it along the inner faces of its walls: the area is that of the outline. When all the walls round it have one thickness and their middles are known, `inset(edge, thick / 2)` is that outline, with their plaster counted in `thick`.
+- Under a ceiling that slopes give the mean height, or the one the norm asks for. `high: 0` is for what has none, like a patio or a terrace: `hemaform rooms` adds those apart.
+- `use` is what the room is for, like `"room"`, `"bath"` or `"passage"`: with a line of `norms`, its height, its width and its windows are looked at. See [Norms](norms.md).
+- A room is on the level its floor is at, by the same 500 mm.
+- `hemaform rooms FILE` lists the levels and the rooms of each, with area, height and finishes, and says where a floor is not at the height of its level. `--json` adds the outline and the perimeter.
+- `hemaform check` warns when a wall stands on the outline along most of one side, when three quarters of the room are lower than its height or have a slab over their floor, and when two rooms are in the same place. Columns, furniture, wardrobes and walls that end inside a room are no mistake, and their area is not taken off. An outline that falls short of its walls gives no warning, and neither does a side of less than 500 mm.
+
+In a piece of your own, `room OUTLINE to HIGH as NAME from LOW with ROWS` makes one. `HIGH` and `from`, where its floor is, are measured from the `level` of the piece, and `ROWS` is a list of pairs like `[["Floor", "tile"], ["Walls", "paint"]]`; both can be left out, and `for USE` says what it is for, as `use` does. So a flat can bring its rooms with it:
+
+```
+piece flat(at: point) {
+    along at to at + (1m, 0) {
+        room rect(0, 0, 4m, 3m) to 2400 as "Bedroom"
+        room rect(4100, 0, 2m, 3m) to 2400 as "Bathroom" with [["Floor", "tile"]]
+    }
+}
+```
+
+`area_of(outline)` is its area in m² and `middle(outline)` a point well inside it, also in an L, to write something there. `levels()` and `rooms()` are lists to draw and to make tables with: see [Sheets](sheets.md).
