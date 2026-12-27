@@ -44,7 +44,7 @@ hemaform view examples/shed/shed.hema --picture section.png 1600 1000 --keys 6 -
 hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --clean
 ```
 
-- `from TURN TILT` turns the 3D view and keeps the whole building in it: `270 30` is the back seen from above, and `235 30` one of its corners.
+- `from TURN TILT` turns the 3D view and keeps the whole building in it: `270 30` is the back seen from above, and `235 30` one of its corners. On Land the view is closer, and leaves out the edges of the land unless the line ends with `--clean`.
 - `from X Y Z DISTANCE TURN TILT` places the camera of the 3D view. X, Y and Z are the point it looks at, in metres. DISTANCE is how far from that point it stands. TURN is where it looks: 0 along x, 90 along y, 180 against x, 270 against y. TILT is how many degrees it looks down, from 2 to 88: it cannot look up.
 - The camera stands at X - DISTANCE cos TURN, Y - DISTANCE sin TURN, and at the height Z + DISTANCE sin TILT: about 1.6 above the floor is the eye of a person. From there a tall building leaves the bottom of the picture empty, and with Z at half its height it fills it, seen from higher up.
 - Inside a room keep the camera between the walls. What is between it and the point hides the room, and a picture of one plain colour is a camera inside a wall, or outside and looking away.
