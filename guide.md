@@ -315,7 +315,7 @@ Peru is the only country so far, with rules of A.010, A.020 and A.120 of its bui
 
 - `hemaform norms` lists every rule with its article, the uses it is for, the words of the norm in Spanish and the link to its official text.
 - `hemaform norms FILE` says which rules of its use are met, which are broken, which are out of range, like the one for a drop of 11 m in a house of 3 m, and which found nothing to measure. `check` ends with the count, and names the measures that no rule asks for or that miss the one they need.
-- A thing that is missing gives no warning: without a railing, the rules of guards are only not measured. Read that list before you call a project done.
+- A thing that is missing gives no warning: without a railing, the rules of guards are only not measured. Read what `hemaform norms FILE` could not measure before you call a project done.
 
 A rule only sees what a piece says it measures. In the library `stair`, `door` and `window` do. A file keeps its own copy of those pieces: one made before has to get the `measure` lines, by copying the pieces from a new file. In a piece of yours, name the measure as `hemaform norms` writes it:
 
@@ -332,11 +332,11 @@ piece ramp(a: point, b: point, wide = 1200, rise = 300) {
 A railing is a piece of yours too. `guard drop` goes first, because the others need it:
 
 ```
-piece railing(a: point, b: point, high = 1000, gap = 100, drop = 3m) {
+piece railing(a: point, b: point, high = 1020, gap = 100, drop = 3m) {
     let long = length(b - a)
     let n = ceil(long / (gap + 20))
     measure "guard drop" = drop
-    measure "guard height" = high
+    measure "guard height" = high - 20
     measure "guard gap" = (long - 20) / n - 20
     along a to b {
         add box(0, -20, high - 40, long, 40, 40) in steel
@@ -345,9 +345,9 @@ piece railing(a: point, b: point, high = 1000, gap = 100, drop = 3m) {
 }
 ```
 
-- `guard height` goes from the finished floor to the top of the railing, and `guard gap` is the clear space between bars. On the flight of a stair measure `"stair guard height"`, upright from the edge of a step. On a roof measure `"roof guard height"`.
-- Lengths are in millimetres and slopes in percent. A name no rule asks for is not a mistake, but look at it: it may be misspelt.
-- Some rules hold only with another measure, like the height of a guard with its `guard drop`, how far one would fall. Write that one before, in the same piece. Without it the rule judges nothing, and `check` says which one is missing.
+- `guard height` goes from the finished floor to the axis of the handrail, half its thickness below the top, as A.120 measures it; A.010 only says from the floor. `drop = 3m` is only where it starts: write how far one falls in each place, since the height asked for depends on it. `guard gap` is the clear space between bars. On the flight of a stair measure `"stair guard height"`, upright from the edge of a step. On a roof measure `"roof guard height"`.
+- Lengths are in millimetres and slopes in percent. A name no rule asks for is not a mistake, but look at it: it may be misspelt, or belong to another use.
+- Some rules hold only with another measure, like the height of a guard with its `guard drop`, how far one would fall. Write that one before, in the same piece. Without it the rule judges nothing, and `check` names the one that is missing. With `--json` that text is in `norms`.
 - The width of a `door` is that of its opening, frame included. It takes `into`, what it is for: `"entrance"` is the door of a dwelling, `"building"` the main door of any other building, also of one with apartments. `"room"` is for bedrooms, living rooms and kitchens, `"bath"` and `"accessible bath"` for those, and `"shared inner"` for the inner doors apartments share. Without it only its height is looked at. A.010 lets a certified fire door be lower: take the `measure "door height"` line out of a piece for it.
 - `window` takes `guarded: true` when its glass below one metre is fixed or has a rail. Its sill counts from the foot of the wall: `on.up` is how high on its face a piece was placed.
 - A stair in a dwelling is taken as open on one side, or as two flights with no wall between. A flight between two walls, also one of two with a wall between them, should also measure `"stair width between walls"`.
