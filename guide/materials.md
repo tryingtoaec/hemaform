@@ -6,14 +6,17 @@ material concrete = #b9b5aa90
 material steel = #4a5058 by weight 7850
 ```
 
-A material is measured by `volume` unless it says `piece`, `area` or `weight` with its kilograms in a cubic metre. A colour has six digits; eight make it see-through. Quantities come from the solids, after openings are taken out; each `add` or `prism` is one piece, even when it is cut. `use 0.02 of mortar` counts what is not drawn. It goes with the last solid added in the same piece, and an opening that takes a share of that solid takes the same share of the mortar: write it after the solid, since before any it stays whole. Where another piece keeps nothing of that solid, as in `row() * box(...)`, the mortar goes too. `use SOLID of excavation` measures a solid without drawing it.
+A material is measured by `volume` unless it says `piece`, `area` or `weight` with its kilograms in a cubic metre. A colour has six digits; eight make it see-through. Quantities come from the solids, after openings are taken out; each solid of an `add` is one piece, even when it is cut: two boxes joined with `+` in `by piece` bricks are 2 bricks. `use 0.02 of mortar` counts what is not drawn. It goes with the last solid added in the same piece, and an opening that takes a share of that solid takes the same share of the mortar: write it after the solid, since before any it stays whole. Where another piece keeps nothing of that solid, as in `row() * box(...)`, the mortar goes too. `use SOLID of excavation` measures a solid without drawing it.
 
 A material can also say what a cubic metre of it weighs in kilograms, how stiff it is and at what stress it gives, both in N/mm²: `material timber = #c08a4e weighs 550 stiff 9000 strong 18`. `by weight 7850` already says the first.
 
 `hemaform parts FILE` is the cut list. It names every kind of part, how many there are of each size, and what to buy: metres of each section, sheets of each thickness and how many are whole, kilograms of each tube. Write each board, stud and sheet as its own solid, also inside a loop, and it is counted by itself:
 
 ```
-piece stud_wall(a: point, b: point, high = 2440, every = 610) {
+material timber = #c08a4e
+material drywall = #e6e2d6 by area
+
+piece light_wall(a: point, b: point, high = 2440, every = 610) {
     let long = length(b - a)
     along a to b {
         for z in [0, high - 50] { add box(0, 0, z, long, 100, 50) in timber as "plate" }
