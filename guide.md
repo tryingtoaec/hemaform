@@ -308,7 +308,7 @@ A piece can say that its solids carry load. Each of these gives back the same so
 
 - `member(solid, a, b)` carries from one point to the other: `add member(rod(a, b, rect(100, 100), wall: 3), a, b) in steel`. Its section is what a cut through its middle shows, so it always is what is drawn. Its ends are rigid, like a weld; `member(solid, a, b, "pinned")` is free to bend where it meets others, like a bolt, though it cannot spin.
 - `support(solid, at)` is held by the ground at that point and cannot turn there. With `"pinned"` it holds the member by its middle line, and the member can bend there but not roll over.
-- `load(solid, 30)` rests on the members it touches, with its own weight and 30 kg on each square metre of its largest side. `load(solid, 0)` is only its weight. Each part of it goes to the nearest member. Where another piece takes it out with `open` it carries and weighs nothing, and where some of its thickness stays it still carries all its load. A `member` keeps its own weight whole.
+- `load(solid, 30)` rests on the members it touches, with its own weight and 30 kg on each square metre of its largest side. `load(solid, 0)` is only its weight. Each part of it goes to the nearest member it lies on. Where another piece takes it out with `open` it carries and weighs nothing, and where some of its thickness stays it still carries all its load. A `member` keeps its own weight whole.
 - `push(solid, at, (100, 0, 0))` is a force of 100 kg on the member it touches, or on itself when it is one.
 
 ```
@@ -319,6 +319,19 @@ piece beam(a: point, b: point, wide = 90, deep = 200, finish = timber) {
 ```
 
 A load or a push is `"live"` unless it ends with another name: `load(solid, (0, 0, 40), "wind")`. Three numbers instead of one are a push in any direction, turned with `along` like everything inside it. `"dead"` joins the weight of the pieces. The combinations are dead, dead and live, and each other name with dead and with both.
+
+A wall carries nothing on its own, but it weighs and the wind pushes it. This one stands on a beam, inside a frame, and gives both:
+
+```
+piece panel_wall(a: point, b: point, base = 200, top = 2700, thick = 150, wind = 40) {
+    along a to b {
+        let panel = box(100, -thick / 2, base, length(b - a) - 200, thick, top - base)
+        add load(load(panel, 0), (0, wind, 0), "wind") in brick as "wall"
+    }
+}
+```
+
+`load(panel, 0)` is its weight, with a brick that says `weighs`. `(0, wind, 0)` is kg/m² across it, to the left going from `a` to `b`; place it again with `-wind`, or give it another name, for the other way. When members lie against its face, like rails or posts, they take all of it. When none does, its weight goes to the member under it and its wind to the nearest of those that touch its edges. So `base` is the top of the beam and `top` the underside of the next: a gap of more than 5 mm and it touches nothing. A wall on the ground needs no `load`, unless a frame has to hold its wind.
 
 Members join where their solids touch, within 5 mm, and nowhere else: a tube drawn 30 mm short of the next is not joined to it, and warns when nothing else holds it. A piece that says none of this is not counted, and `hemaform loads` tells how many there are and what they weigh.
 
@@ -332,9 +345,9 @@ soil = 100
 
 A line like this outside the pieces says what the soil holds, in kN/m² (1 kg/cm² is 98): the number of its soil study, not one of Hemaform. With it, each solid that says `support` is judged as a footing, so say it of the one that touches the ground. It warns when it presses more than that, when it is pulled up with more than it weighs, and when it tips over because its load falls outside its base. Without the line the same table is written and nothing is judged.
 
-What comes down on a footing is what its supports take and its own weight. A push from the side turns it over the whole height down to its lowest point. Its base is what of its underside lies below its support and is flatter than 45 degrees; of two supports at one point, the lower one is on the ground. The pressure is the load over the part of the base that has it in its middle: in a rectangle, the length and the width less twice what the load is off, after Meyerhof (1953). In a base that is not the same turned around, like a triangle or an L, the whole base may take a share of it when that presses less. It leaves out the earth on top and at the sides, sliding, settling and the steel of the concrete, and takes no margin on tipping and lifting: the engineer who signs decides those.
+What comes down on a footing is what its supports take and its own weight. A push from the side turns it over the whole height down to its lowest point. Its base is its underside where it is flatter than 45 degrees and either reaches its lowest point or lies below `ground`; of two supports at one point, the lower one is on the ground. The pressure is the load over the part of the base that has it in its middle: in a rectangle, the length and the width less twice what the load is off, after Meyerhof (1953). In a base that is not the same turned around, like a triangle or an L, the whole base may take a share of it when that presses less. Give each pad a `support` of its own: several pads in one solid read as tipping before they do. It leaves out the earth on top and at the sides, sliding, settling and the steel of the concrete, and takes no margin on tipping and lifting: the engineer who signs decides those.
 
-It is a first check, not a signed design. It takes 1.67 off the strength, off buckling between joints and off the whole giving way sideways, 1 in 240 for sag and 200 for slenderness, with steel in mind. It is linear, loads every floor at once, and does not look at joints, earthquakes, reinforced concrete, or the twist of open sections like angles. For timber write the strength for loads that stay, not the one of the laboratory.
+It is a first check, not a signed design. It takes 1.67 off the strength, off buckling between joints and off the whole giving way sideways, 1 in 240 for sag and 200 for slenderness, with steel in mind. The sag is measured from the straight line between the joints that hold a member, and 1 in 240 of that length is what Table 1604.3 of the International Building Code gives floors under dead and live load, with a cantilever counted as twice its length. Here it is the same for every member and every combination: a roof with no ceiling may be allowed more, and a floor under a brittle finish less, so the engineer has the last word. It is linear, loads every floor at once, and does not look at joints, earthquakes, reinforced concrete, or the twist of open sections like angles. For timber write the strength for loads that stay, not the one of the laboratory.
 
 ## Shared pieces
 
