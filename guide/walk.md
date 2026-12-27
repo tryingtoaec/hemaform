@@ -27,7 +27,7 @@ piece gate(a: point, b: point, high = 2200, finish = #8a6a4a) {
 ```
 
 - **Edges.** A drop of less than one metre is not told, and neither is one with something in the way that stands more than 250 mm over the floor: how high a railing has to be is for the [norms](norms.md). The drop goes down to what is under it: another piece, the survey, or the ground, which without a survey is at the height of the line `ground = -150`, or at 0 without that line when the project reaches down to there.
-- **Open on purpose.** Give `use: "open edge"` to the room of a loading dock, a stage, a pool or a carport: none of its edges is told, on either side, nor the walls round it that stop short, so look at the ones that do want a railing yourself. A room has one use, so one that needs another for the norms keeps its warning. A lift is said the same way, once for all its floors:
+- **Open on purpose.** Give `use: "open edge"` to the room of a loading dock, a stage, a pool or a carport: none of its edges is told, on either side, nor the walls round it that stop short unless another room touches them, so look at the ones that do want a railing yourself. A room has one use, so one that needs another for the norms keeps its warning. A lift is said the same way, once for all its floors:
 
 ```
 room@lift([(2000, -1800), (3600, -1800), (3600, -100), (2000, -100)], name: "Lift", use: "open edge")
