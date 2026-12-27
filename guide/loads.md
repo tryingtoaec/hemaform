@@ -54,7 +54,8 @@ A wall that stands alone is judged when it says that it carries, that it stands 
 ```
 piece yard_wall(a: point, b: point, tall = 2350, thick = 150, wide = 500, deep = 750, wind = 100) {
     along a to b {
-        let (long, middle) = (length(b - a), length(b - a) / 2)
+        let long = length(b - a)
+        let middle = long / 2
         let wall = box(0, -thick / 2, 0, long, thick, tall)
         add member(load(load(wall, (0, wind, 0), "wind"), (0, -wind, 0), "wind back"), (middle, 0, 0), (middle, 0, tall)) in brick
         add support(box(0, -wide / 2, -deep, long, wide, deep), (middle, 0, 0)) in concrete
