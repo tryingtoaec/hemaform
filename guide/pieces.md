@@ -18,7 +18,7 @@ Change their sizes where they are placed. To change one inside, copy it into the
 | `materials.hema` | the materials all the others use |
 | `structure.hema` | `concrete_column` `round_column` `concrete_beam` `rebar_cage` `pad_footing` `strip_footing` `pile` `solid_slab` `ribbed_slab` `ground_slab` `retaining_wall` `steel_beam` `steel_column` `timber_post` `timber_beam` `joist_floor` |
 | `walls.hema` | `brick_wall` `confined_wall` `block_wall` `stud_wall` `partition` `concrete_wall` `sandwich_wall` `gable_wall` `stud_gable` `brick_panel` |
-| `stairs.hema` | `straight_stair` `corner_stair` `return_stair` `open_stair` `spiral_stair` `concrete_ramp` `railing` `timber_railing` `glass_railing` `flight` |
+| `stairs.hema` | `straight_stair` `corner_stair` `return_stair` `open_stair` `spiral_stair` `concrete_ramp` `railing` `timber_railing` `glass_railing` `flight` `headroom` |
 | `roofs.hema` | `slope_roof` `gable_roof` `hip_roof` `vault_roof` `flat_roof` `skylight` `scupper` `truss` |
 | `openings.hema` | `hinged_door` `double_door` `sliding_door` `garage_door` `fixed_window` `sliding_window` `casement_window` `lintel` `framed_opening` `curtain_wall` `glass_screen` |
 | `fixtures.hema` | `toilet` `basin` `shower` `bathtub` `laundry_sink` `cabinet` `worktop` `fridge` `cooker` |
@@ -48,7 +48,7 @@ hinged_door(on: face(@side, 0, 2m, 0))
 framed_opening(on: face(@side, 0, 2m, 0), wide: 900, sill: 0, high: 2100, wall: 2600)
 ```
 
-- A stair goes up from `a` towards `b` as long as it needs: `climb` is from floor to floor, `floor` the thickness of the slab it reaches, and it opens that slab where a head would touch it. `straight_stair` starts at the first step, `return_stair` ends beside where it began, and `corner_stair` and `return_stair` turn to the left unless `left: false`. One leaves `spiral_stair` outwards from its last step, whose tread the norms do not hear of. A stair puts no railing round the hole it opens: draw those with `railing`. `waist`, 150, is for short flights: a long one asks for more, and an engineer says how much.
+- A stair goes up from `a` towards `b` as long as it needs: `climb` is from floor to floor, `floor` the thickness of the slab it reaches, 200 unless you say another, and it opens that slab where a head would touch it. `straight_stair` starts at the first step, `return_stair` ends beside where it began, and `corner_stair` and `return_stair` turn to the left unless `left: false`. One leaves `spiral_stair` outwards from its last step, whose tread the norms do not hear of. A stair puts no railing round the hole it opens: draw those with `railing`. `waist`, 150, is for short flights: a long one asks for more, and an engineer says how much.
 - `concrete_ramp` leaves its underside empty: `fill: true` puts gravel under it, down to the height where it starts. `desk` is one of a school with its chairs, in the size of a child: `high` and `seat` are for the class to say.
 - Stairs, ramps and railings say their sizes to the norms: the width of a stair is what its railings leave free. `high` of a railing is up to the middle of its handrail. For a railing say `drop`, how far one would fall; without it the norm is not looked at.
 - The `edge` of a roof is the outside of the walls and `over` its eaves. `base` is the height of the underside of the rafters, or of the arches, over that edge, and the arches are as thick as `deep` outwards from it: to rest them on a wall use `over`, or bring `edge` in. `slope_roof` is one side alone, over any outline, for roofs of other shapes.
