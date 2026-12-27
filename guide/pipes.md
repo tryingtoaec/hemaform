@@ -92,12 +92,13 @@ water_pipe@down([(1950, 2000, 2800), (1700, 2000, 2800), (1700, 3250, 2800), (17
 - What a day takes is not worked out, nor compared with the tanks. With a cistern, a pump and a tank, the cistern holds at least 3/4 of it and the tank 1/3 (art. 2.4.e). A cistern alone holds all of it, and 1000 l at least (art. 2.4.d).
 - These are not checked either: the valves, the cistern 1 m or more from the walls of the neighbours and from drains (art. 2.4.h), and the two pumps of any building but the house of one family (art. 2.5.d). The waterproof plaster inside the cistern (art. 2.4.g) is not drawn or counted.
 
-The overflow falls open, with 50 of air at least under its end (art. 2.4.l), so no `drain` goes from it. `hemaform flows` says where it leaves the cistern, in `overflow`. From there a `pipe_run`, which is a pipe that nothing is worked out for, takes it into a box over the pipe that leaves it, and a `chase` opens the wall of the box:
+The overflow falls open, with 50 of air at least under its end (art. 2.4.l), so no `drain` goes from it. `hemaform flows` says where it leaves the cistern, in `overflow`. From there a `pipe_run`, which is a pipe that nothing is worked out for, takes it into a box over the pipe that leaves it, a `chase` opens the wall of the box and `pipe_mark` draws it on the plan. `flows` goes on saying that it has no pipe, and with a box in the file it asks for the drain of the basin:
 
 ```
 inspection_box@spill_box((4600, 3600), way: 90, low: -700)
 pipe_run@spill([(4700, 1750, -500), (4600, 1750, -501), (4600, 3350, -517)])
 chase([(4600, 3100, -517), (4600, 3350, -517)], circle(35), through: ["inspection_box"])
+pipe_mark([(4700, 1750, -500), (4600, 1750, -501), (4600, 3350, -517)], text: "Ø50")
 ```
 
 ## A piece of yours
