@@ -7,7 +7,7 @@ The bar has four places, and Tab goes to the next one. Each shows only what it n
 - **Project** is for what will be built. What exists is grey in it, and the cloud is put away.
 - **Sheets** are the drawings to print.
 
-Beside them are the views, and Show opens the rest with their keys: the inside of the pieces (X), a cut at the plan (K), Quantities (Q), Sun (4), Loads (O), Cloud (8), Code (C) and Fit (F). In a narrow window the views fold into a menu of their own. Quantities count what exists too.
+Beside them are the views, and Show opens the rest with their keys: the inside of the pieces (X), a cut at the plan (K), Daylight (.), Quantities (Q), Sun (4), Loads (O), Cloud (8), Code (C) and Fit (F). In a narrow window the views fold into a menu of their own. Quantities count what exists too.
 
 The name of the file opens a menu with the last projects. Ctrl+O shows them all, with the day each was last written by the clock of this computer, and looks for others in the folders; Ctrl+N makes a new one. `hemaform view` alone starts there. In a browser a page is one file, so there is no list.
 
@@ -18,6 +18,17 @@ Plan, 3D, or both side by side. Front (5) looks at the building from the front, 
 Pieces are picked and moved in these views too, with their height. The program tries the sizes, points and outlines of a piece to find which ones lift it, and changes those: `base` and `top` in one, `sill` in another. When none does, it writes `level`. Each size that moves an end up or down has a dot on that end, and a dot dragged close to a corner of another piece takes its exact place.
 
 With more than eighteen kinds of piece the shelf keeps twelve at hand, the last ones used and the ones there are most of. All (/) opens the rest in groups, and typing part of a name finds one.
+
+## Daylight
+
+The 3D is lit like a day outside: the sun with its shadows, the light that comes from every part of the sky, and materials that look like what they are. Corners, eaves and rooms get darker as they do in a building, and the cut at the plan (K) lets the day into the rooms. Daylight in Show, or a point, goes back to the drawn lines, and again to the day.
+
+- With a `place` in the file the light follows the hour of Sun (4), and evening light is low and warm.
+- The look comes from the name of the material: see `guide/materials.md`.
+- It is for Project, where land shows its own colour under this light. Land and Existing keep the drawn lines, and so does Project while it shows Loads or hours of sun.
+- The plan, the front, the section and the sheets are always drawn with lines.
+- After a change the light of the sky is counted again over a few frames, so it settles just after the piece does. Pictures wait for it.
+- `hemaform view FILE --pace 1600 1000` turns once around the building and says how long a frame takes on this computer. Under 16 ms it moves without a jump.
 
 ## A picture without the window
 
