@@ -1,0 +1,329 @@
+namespace model
+
+priv const ONE_STRIP: f64 = 1000.0
+priv const SLIM_STRIP: f64 = 50.0
+priv const NEAR_EDGE: f64 = 25.0
+priv const THIN_COVER: f64 = 30.0
+priv const SAME_BAR: f64 = 5.0
+priv const HELD_BESIDE: f64 = 300.0
+priv const ROUND_HOLE: f64 = 50.0
+priv const LEFT_SOLID: f64 = 0.499
+priv const IN_FROM_EDGE: f64 = 100.0
+priv const LOOK_ACROSS: f64 = 500.0
+
+@derive(Copy)
+priv struct SlabBar { from: f64, to: f64, at: f64, z: f64, area: f64 }
+
+@derive(Copy)
+priv struct SlabRow { area: f64 = 0.0, z: f64 = 0.0, gap: f64 = 1.0e12 }
+
+priv struct Breadth { from: f64, to: f64, holes: Vec<(f64, f64)> }
+
+@derive(Copy)
+priv struct Falls { over: f64 = 1.0, has: f64 = 0.0, asks: f64 = 0.0, spot: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+priv struct Slab { axes: Frame, low: V3, high: V3, cells: Vec<Cell>, along: Vec<SlabBar>, across: Vec<SlabBar>, thin: Falls = Falls {}, faced: Falls = Falls {}, far: Falls = Falls {}, bare: Falls = Falls {}, wide: Falls = Falls {}, holes: Option<V3> = .None }
+
+priv fn Falls.told(mut s: Falls, over: f64, has: f64, asks: f64, spot: V3) { if over > s.over + 0.001 { s = Falls { over, has, asks, spot } } }
+
+priv fn on_plan(p: V3) -> str { "(${decimals(p.x, 0)}, ${decimals(p.y, 0)})" }
+
+fn Doc.drawn_solid(d: Doc, r: Ribs, bodies: Vec<Body>) -> bool {
+    let (drawn, closed) = (0.0f64, 0.0f64)
+    for body in bodies { if body.material == r.material { drawn += volume(settled(body.cells.clone())) } }
+    for body in evaluate(d, r.id, false).solid.bodies { if body.material == r.material { closed += volume(settled(body.cells.clone())) } }
+    (drawn - closed).abs() < closed * 0.001
+}
+
+priv fn Doc.slab_bars(d: Doc, move bodies: Vec<Body>, material: u64, axes: Frame, low: V3, high: V3) -> (Vec<SlabBar>, Vec<SlabBar>, bool) {
+    let (runs, crosses): (Vec<SlabBar>, Vec<SlabBar>) = ([], [])
+    let filled = false
+    for body in mut bodies {
+        if body.material == material { continue }
+        let steel = body.material != NO_MATERIAL && d.code.materials[body.material].weight >= HEAVY_AS_STEEL
+        for c in settled(std.mem.take(mut body.cells)) {
+            let (from, to) = (V3 { x: 1.0e12, y: 1.0e12, z: 1.0e12 }, V3 { x: -1.0e12, y: -1.0e12, z: -1.0e12 })
+            for p in c.corners { let q = axes.seen(p); from = from.lowest(q); to = to.highest(q) }
+            let inside = from.highest(low).along(to.lowest(high), -1.0)
+            if inside.x > -1.0 || inside.y > -1.0 || inside.z > -1.0 { continue }
+            if !steel { filled = true; continue }
+            if to.z - from.z > NEXT_RIB { continue }
+            let core = from.along(to, 1.0).times(0.5)
+            let one: Vec<Cell> = [c.clone()]
+            let area = [steel_area(ring, body.bar) for ring in cut_across(one, Frame { at: axes.out(core), x: if to.y - from.y <= NEXT_RIB { axes.x } else { axes.y }, y: if to.y - from.y <= NEXT_RIB { axes.y } else { axes.x.times(-1.0) }, z: axes.z }) if ring.len() >= 3]
+            if area.is_empty() { continue }
+            if to.y - from.y <= NEXT_RIB { runs.push(SlabBar { from: from.x, to: to.x, at: core.y, z: core.z, area: area[0] }) }
+            if to.x - from.x <= NEXT_RIB { crosses.push(SlabBar { from: from.y, to: to.y, at: core.x, z: core.z, area: area[0] }) }
+        }
+    }
+    (joined_up(runs, high.z - low.z), joined_up(crosses, high.z - low.z), filled)
+}
+
+priv fn joined_up(some: Vec<SlabBar>, least: f64) -> Vec<SlabBar> {
+    let out: Vec<SlabBar> = []
+    let left = some.clone()
+    left.sort_by({ (a: SlabBar, b: SlabBar) -> Ordering => a.from.cmp(b.from) })
+    for b in left {
+        if out.find_index({ k => (k.at - b.at).abs() < SAME_BAR && (k.z - b.z).abs() < SAME_BAR && b.from < k.to + 2.0 }) is .Some(i) { if b.to - b.from > out[i].to - out[i].from { out[i].area = b.area }; out[i].to = std.f64.max(out[i].to, b.to) } else { out.push(b) }
+    }
+    out = [b for b in out if b.to - b.from > least]
+    out.sort_by({ (a: SlabBar, b: SlabBar) -> Ordering => a.at.cmp(b.at) })
+    move out
+}
+
+priv fn row_at(bars: Vec<SlabBar>, cut: f64, place: f64, edge: Breadth, face: (f64, f64)) -> SlabRow {
+    let row = [b for b in bars if b.from <= cut && cut < b.to && b.at > edge.from && b.at < edge.to && b.z >= face.0 && b.z < face.1]
+    if row.is_empty() { return SlabRow {} }
+    let (from, to) = edge.metre(place)
+    let (area, sum, gap) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0..=row.len() {
+        let (before, after) = (if i == 0 { edge.from } else { row[i - 1].at }, if i == row.len() { edge.to } else { row[i].at })
+        if after > from && before < to { gap = std.f64.max(gap, after - before - edge.open(before, after)) }
+        if i == row.len() { continue }
+        let start = if i == 0 { edge.from } else { (before + after) * 0.5 }
+        let end = if i + 1 == row.len() { edge.to } else { (after + row[i + 1].at) * 0.5 }
+        let share = std.f64.max(std.f64.min(end, to) - std.f64.max(start, from), 0.0) / std.f64.max(end - start, 0.001)
+        area += row[i].area * share
+        sum += row[i].area * share * row[i].z
+    }
+    if area <= 0.0 { return SlabRow {} }
+    SlabRow { area: area / (to - from) * ONE_STRIP, z: sum / area, gap }
+}
+
+priv fn Breadth.metre(b: Breadth, place: f64) -> (f64, f64) {
+    let from = std.f64.max(b.from, std.f64.min(place - ONE_STRIP * 0.5, b.to - ONE_STRIP))
+    (from, std.f64.min(b.to, from + ONE_STRIP))
+}
+
+priv fn Breadth.open(b: Breadth, from: f64, to: f64) -> f64 {
+    let sum: f64 = 0.0
+    for hole in b.holes { sum += std.f64.max(std.f64.min(hole.1, to) - std.f64.max(hole.0, from), 0.0) }
+    sum
+}
+
+priv fn Breadth.solid(b: Breadth, place: f64) -> f64 { let (from, to) = b.metre(place); 1.0 - b.open(from, to) / (to - from) }
+
+priv fn Slab.pieces_at(s: Slab, x: f64, y: f64, lengthwise: bool) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let start = if lengthwise { x } else { y }
+    for run in runs_through(s.cells, s.axes.out(V3 { x, y, z: (s.low.z + s.high.z) * 0.5 }), if lengthwise { s.axes.x } else { s.axes.y }) {
+        let (from, to) = (run.0 + start, run.1 + start)
+        let last = out.len()
+        if last > 0 && from <= out[last - 1].1 + 1.0 { out[last - 1] = (out[last - 1].0, std.f64.max(out[last - 1].1, to)) } else { out.push((from, to)) }
+    }
+    move out
+}
+
+priv fn Slab.hardly_cut(s: Slab, x: f64, y: f64, lengthwise: bool) -> bool {
+    let place = if lengthwise { y } else { x }
+    let (before, after) = if lengthwise { (s.low.y, s.high.y) } else { (s.low.x, s.high.x) }
+    let beside = s.pieces_at(x, y, !lengthwise)
+    for piece in beside { if piece.1 <= place { before = piece.1 } else if piece.0 >= place { after = std.f64.min(after, piece.0) } }
+    !beside.is_empty() && after - before <= RIB_CUT + 0.5
+}
+
+priv fn Slab.runs(s: Slab, x: f64, y: f64, lengthwise: bool) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for piece in s.pieces_at(x, y, lengthwise) {
+        let last = out.len()
+        if last > 0 {
+            let (gap, middle) = (piece.0 - out[last - 1].1, (piece.0 + out[last - 1].1) * 0.5)
+            if gap <= RIB_CUT + 0.5 && s.hardly_cut(if lengthwise { middle } else { x }, if lengthwise { y } else { middle }, lengthwise) { out[last - 1] = (out[last - 1].0, piece.1); continue }
+        }
+        out.push(piece)
+    }
+    move out
+}
+
+priv fn Slab.holed(s: Slab, x: f64, y: f64, lengthwise: bool, run: (f64, f64)) -> Breadth {
+    let holes: Vec<(f64, f64)> = []
+    for off in [-ROUND_HOLE, 0.0, ROUND_HOLE] {
+        let pieces = s.pieces_at(if lengthwise { x } else { x + off }, if lengthwise { y + off } else { y }, lengthwise)
+        for i in 1..pieces.len() { if pieces[i].0 > run.0 && pieces[i - 1].1 < run.1 && pieces[i].0 - pieces[i - 1].1 <= RIB_CUT + 0.5 { holes.push((pieces[i - 1].1, pieces[i].0)) } }
+    }
+    holes.sort_by({ (a: (f64, f64), b: (f64, f64)) -> Ordering => a.0.cmp(b.0) })
+    Breadth { from: run.0, to: run.1, holes: joined_holes(holes) }
+}
+
+priv fn joined_holes(holes: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for hole in holes {
+        let last = out.len()
+        if last > 0 && hole.0 <= out[last - 1].1 { out[last - 1] = (out[last - 1].0, std.f64.max(out[last - 1].1, hole.1)) } else { out.push(hole) }
+    }
+    move out
+}
+
+priv fn Slab.breadth(s: Slab, x: f64, y: f64, run: (f64, f64)) -> Breadth {
+    let inside = std.f64.max(std.f64.min(x, run.1 - 1.0), run.0 + 1.0) + 0.0137
+    let (near, off) = ((y - 1.0, y + 1.0), 1.0e12f64)
+    for side in s.runs(inside, y, false) { let gap = std.f64.max(side.0 - y, y - side.1); if gap < off { near = side; off = gap } }
+    s.holed(inside, y, false, near)
+}
+
+priv fn Slab.gap_beside(s: Slab, lines: Vec<(V3, V3)>, y: f64) -> f64 {
+    let seen = [(if s.axes.seen(l.0).y < s.axes.seen(l.1).y { (s.axes.seen(l.0), s.axes.seen(l.1)) } else { (s.axes.seen(l.1), s.axes.seen(l.0)) }) for l in lines]
+    let widest: f64 = 0.0
+    for before in seen {
+        if before.1.y > y - RIB_ASIDE || seen.any({ l => l.0.y <= y && l.1.y >= y && (l.0.x - before.1.x).abs() < JOINED }) { continue }
+        let after: f64 = 1.0e12
+        for l in seen { if l.1.y > before.1.y + 1.0 && (l.0.x - before.1.x).abs() < JOINED { after = std.f64.min(after, l.0.y) } }
+        if after > y + RIB_ASIDE && after < 1.0e11 { widest = std.f64.max(widest, after - before.1.y) }
+    }
+    widest
+}
+
+priv fn Slab.even(s: Slab) -> bool {
+    s.cells.all({ c => c.corners.all({ p =>
+        let other = if (p.z - s.low.z).abs() < 1.0 { s.high.z } else if (p.z - s.high.z).abs() < 1.0 { s.low.z } else { return false }
+        c.corners.any({ q => (q.z - other).abs() < 1.0 && (q.x - p.x).abs() < 1.0 && (q.y - p.y).abs() < 1.0 })
+    }) })
+}
+
+priv fn Slab.strips(s: Slab, lines: Vec<(V3, V3)>) -> Vec<f64> {
+    let turns: Vec<f64> = []
+    for c in s.cells { for p in c.corners { turns.push(s.axes.seen(p).y) } }
+    for (a, z) in lines { for p in [a, z] { let y = s.axes.seen(p).y; if y > s.low.y && y < s.high.y { turns.push(y) } } }
+    turns.sort_by({ (a: f64, b: f64) -> Ordering => a.cmp(b) })
+    let out: Vec<f64> = []
+    let last = turns[0]
+    for y in turns {
+        let wide = y - last
+        if wide < SLIM_STRIP { continue }
+        out.push(last + NEAR_EDGE)
+        let many = (wide / ONE_STRIP).ceil().to_u64()
+        if many == 1 && wide > HELD_BESIDE { out.push(last + wide * 0.5) }
+        for k in 1..many { out.push(last + wide * k.to_f64() / many.to_f64()) }
+        out.push(y - NEAR_EDGE)
+        last = y
+    }
+    move out
+}
+
+fn Doc.slab_of(d: Doc, r: Ribs, stood: Vec<(u64, V3)>, move bodies: Vec<Body>, axes: Frame, low: V3, high: V3) -> Girder {
+    let g = Girder { id: r.id, nth: 1, wide: ONE_STRIP, high: high.z - low.z, concrete: r.strong }
+    let (along, across, filled) = d.slab_bars(move bodies, r.material, axes, low, high)
+    let s = Slab { axes, low, high, cells: settled(r.cells.clone()), along: move along, across: move across }
+    if !s.even() { g.faults.push("it is not equally thick all over, and its steel is not judged: judge it by hand"); return g }
+    if filled { g.faults.push("something that is neither its concrete nor a bar is drawn inside it, and its steel is not judged: judge it by hand"); return g }
+    if s.along.is_empty() { g.faults.push("no bar is drawn along the way it spans, and its steel is not judged"); return g }
+    let f = Figures { country: peru() }
+    let (alone, tips): (Option<V3>, Option<V3>) = (.None, .None)
+    let over = Girder { faults: [], ..g }
+    for y in s.strips(r.lines) { for run in s.runs(low.x, y, true) {
+        if run.1 - run.0 <= JOINED { continue }
+        let feet = r.feet(axes, y, run.0, run.1)
+        if feet.len() == 1 && feet[0] - run.0 <= JOINED && run.1 - feet[0] <= JOINED { continue }
+        if feet.len() < 2 { alone = .Some(axes.out(V3 { x: run.0, y, z: 0.0 })); continue }
+        let spread = spread_on(feet, run.0, run.1)
+        if spread.lifted(r.dead, r.live) is .Some(x) { tips = .Some(axes.out(V3 { x, y, z: 0.0 })) }
+        let loads = (f.of(.DeadGrows) * r.dead * ONE_STRIP, f.of(.LiveGrows) * r.live * ONE_STRIP)
+        if s.gap_beside(r.lines, y) > 0.0 { over.weigh_strip(mut s, f, spread, y, loads) } else { g.weigh_strip(mut s, f, spread, y, loads) }
+    } }
+    g.judge_strip(f, s, r)
+    over.judge_strip(f, s, r)
+    g.takes_worst(over)
+    g.judge_bars(f, s)
+    if s.holes is .Some(p) { g.faults.push("at ${on_plan(p)} holes take more than half of a metre of its width, and it is judged as if they did not: judge it there by hand") }
+    if tips is .Some(p) { g.faults.push("dead + live lifts the strip at ${on_plan(p)} off its support there, and it would tip over the other one: see that what stands on it holds it down") }
+    if alone is .Some(p) { g.faults.push("the strip at ${on_plan(p)} has fewer than two supports in its line, and neither its steel nor what it hands to the strips beside it is judged: judge it by hand${s.over_gap(r, p)}") }
+    if r.pushed { g.faults.push("a push falls on it, and its steel is not judged for that: judge it by hand") }
+    if r.other != "" { g.faults.push("its steel is not judged for \"${r.other}\": a weight that people or things bring is \"live\"") }
+    for (id, p) in stood { if id == r.id { g.faults.push("a wall or a post stands on it at ${on_plan(p)}, between its supports, and its steel is not judged for that weight: judge it by hand"); break } }
+    move g
+}
+
+priv fn Girder.weigh_strip(mut g: Girder, mut s: Slab, f: Figures, spread: Spread, y: f64, loads: (f64, f64)) {
+    let run = (spread.from, spread.to)
+    let middle = (s.low.z + s.high.z) * 0.5
+    let halves = [(s.low.z, middle), (middle, s.high.z)]
+    let third = (s.high.z - s.low.z) / 3.0
+    let whole = ONE_STRIP * g.high
+    let (marks, most) = spread.marks(loads.0, loads.1)
+    for (x, sags, hogs, shear) in marks {
+        let spot = s.axes.out(V3 { x, y, z: 0.0 })
+        let share = most * if x < run.0 + TIP || x > run.1 - TIP { FAINT_AT_TIPS } else { FAINT }
+        let edge = s.breadth(x, y, run)
+        if edge.solid(y) < LEFT_SOLID { s.holes = .Some(spot) }
+        let laid = [row_at(s.along, x, y, edge, face) for face in halves]
+        let core = row_at(s.along, x, y, edge, (s.low.z + third, s.high.z - third))
+        let pulls = [(core.area * (s.high.z - core.z) > laid[0].area * (s.high.z - laid[0].z)), (core.area * (core.z - s.low.z) > laid[1].area * (laid[1].z - s.low.z))]
+        let rows = [if pulls[k] { core } else { laid[k] } for k in 0..2]
+        let deep: f64 = 0.0
+        for k in 0..2 {
+            let row = rows[k]
+            let depth = if row.area == 0.0 { 0.0 } else if k == 0 { s.high.z - row.z } else { row.z - s.low.z }
+            if row.area > 0.0 && (deep == 0.0 || depth < deep) { deep = depth }
+            let moment = if k == 0 { sags } else { -hogs }
+            if moment <= share { continue }
+            let found = f.bend(g.concrete, ONE_STRIP, g.high + 60.0 - THIN_COVER, Hogged { at: x - run.0, moment, depth, has: row.area, spot })
+            if k == 0 && found.worse_than(g.bent) { g.bent = found }
+            if k == 1 && found.worse_than(g.hogged) { g.hogged = found }
+            if row.area == 0.0 { continue }
+            let all = laid[0].area + laid[1].area
+            let least = f.of(.SlabSteel) * whole * edge.solid(y)
+            s.thin.told(least / all, all, least, spot)
+            let own = f.of(.SlabFace) * whole * edge.solid(y)
+            s.faced.told(own / row.area, row.area, own, spot)
+            let far = std.f64.min(f.of(.SlabBarsApart) * g.high, f.of(.BarsFar))
+            s.far.told(row.gap / far, row.gap, far, spot)
+        }
+        if deep == 0.0 { deep = std.f64.max(g.high - 60.0, g.high * 0.5) }
+        if spread.feet.any({ foot => (foot - x).abs() < deep - LOOK_EVERY }) { continue }
+        let holds = f.of(.ShearsAt) * f.of(.ShearHolds) * g.concrete.sqrt() * ONE_STRIP * deep
+        let found = Sheared { at: x - run.0, force: shear, plain: holds, holds, spot }
+        if found.use() > g.sheared.use() { g.sheared = found }
+    }
+    let many = ((run.1 - run.0) / LOOK_ACROSS).ceil().to_u64()
+    for k in 0..many {
+        let x = run.0 + (run.1 - run.0) * (k.to_f64() + 0.5) / many.to_f64()
+        let edge = s.breadth(x, y, run)
+        let within = if edge.to - edge.from < 2.0 * IN_FROM_EDGE { (edge.from + edge.to) * 0.5 } else { std.f64.max(edge.from + IN_FROM_EDGE, std.f64.min(y, edge.to - IN_FROM_EDGE)) }
+        let length = s.holed(x, within, true, run)
+        let rows = [row_at(s.across, within, x, length, face) for face in halves]
+        let least = f.of(.SlabSteel) * whole * length.solid(x)
+        let spot = s.axes.out(V3 { x, y: within, z: 0.0 })
+        let has = rows[0].area + rows[1].area
+        if g.across.needs == 0.0 || has * g.across.needs < g.across.has * least { g.across = Hogged { at: x - run.0, needs: least, has, spot } }
+        s.bare.told(least / std.f64.max(has, 0.001), has, least, spot)
+        let far = std.f64.min(f.of(.AcrossApart) * g.high, f.of(.AcrossFar))
+        let gap = std.f64.min(rows[0].gap, rows[1].gap)
+        if has > 0.0 { s.wide.told(gap / far, gap, far, spot) }
+    }
+}
+
+priv fn Slab.over_gap(s: Slab, r: Ribs, spot: V3) -> str {
+    let wide = s.gap_beside(r.lines, s.axes.seen(spot).y)
+    if wide <= 0.0 { "" } else { ". That strip is over a gap of ${decimals(wide, 0)} mm in what holds it, and is looked at as if nothing beside it helped: it may carry sideways, and that is to be worked out by hand" }
+}
+
+priv fn Girder.takes_worst(mut g: Girder, over: Girder) {
+    if over.bent.worse_than(g.bent) { g.bent = over.bent }
+    if over.hogged.worse_than(g.hogged) { g.hogged = over.hogged }
+    if over.sheared.use() > g.sheared.use() { g.sheared = over.sheared }
+    if g.across.needs == 0.0 || over.across.needs > 0.0 && over.across.has * g.across.needs < g.across.has * over.across.needs { g.across = over.across }
+    for fault in over.faults { g.faults.push(fault.clone()) }
+}
+
+priv fn Girder.judge_strip(mut g: Girder, f: Figures, s: Slab, r: Ribs) {
+    for (h, side) in [(g.bent, "bottom"), (g.hogged, "top")] {
+        if h.moment <= 0.0 { continue }
+        let bends = "at ${on_plan(h.spot)}, at the $side, 1.4 dead + 1.7 live bends each metre of its width with ${decimals(h.moment * 1.0e-6, 1)} kN·m"
+        let asked = if h.needs < 1.0e9 { "${decimals(h.needs, 0)} mm² of steel" } else { "to be thicker" }
+        if h.has == 0.0 { g.faults.push("$bends and no bar is drawn in that half: it needs $asked, so make the bars longer or add some, by ${f.cited(.BendsAt)} and 10.2${s.over_gap(r, h.spot)}"); continue }
+        if h.use() > 1.0 { g.faults.push("$bends: it needs $asked and has ${decimals(h.has, 0)}, which holds ${decimals(h.holds * 1.0e-6, 1)}, by ${f.cited(.BendsAt)} and 10.2${s.over_gap(r, h.spot)}") }
+        let full = f.full(g.concrete) * ONE_STRIP * h.depth
+        if h.has > full { g.faults.push("at ${on_plan(h.spot)}, at the $side, each metre of its width has ${decimals(h.has, 0)} mm² of steel, over the ${decimals(full, 0)} that ${f.cited(.MostSteel)} allows: make it thicker") }
+    }
+    let cut = g.sheared
+    if cut.use() > 1.0 { g.faults.push("at ${on_plan(cut.spot)}, 1.4 dead + 1.7 live shears each metre of its width with ${decimals(cut.force * 0.001, 1)} kN and its concrete holds ${decimals(cut.holds * 0.001, 1)}, by ${f.cited(.ShearHolds)}: make it thicker${s.over_gap(r, cut.spot)}") }
+}
+
+priv fn Girder.judge_bars(mut g: Girder, f: Figures, s: Slab) {
+    for (short, asks, what) in [(s.thin, Asks.SlabSteel, "the bars along the way it spans have"), (s.faced, Asks.SlabFace, "the bars of the face that is pulled have"), (s.bare, Asks.SlabSteel, "the bars across the way it spans have")] {
+        if short.over > 1.0 { g.faults.push("at ${on_plan(short.spot)}, $what ${decimals(short.has, 0)} mm² in each metre, and ${f.cited(asks)} asks for ${decimals(short.asks, 0)}") }
+    }
+    for (short, asks, what) in [(s.far, Asks.SlabBarsApart, "the bars along the way it spans"), (s.wide, Asks.AcrossApart, "the bars across the way it spans")] {
+        if short.over > 1.0 { g.faults.push("at ${on_plan(short.spot)}, $what leave ${decimals(short.has, 0)} mm between them or to the edge, and ${f.cited(asks)} asks for ${decimals(short.asks, 0)} or less") }
+    }
+}
