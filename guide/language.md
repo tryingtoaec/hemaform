@@ -14,6 +14,8 @@ A `foot` and a `face` are both given as `face(@north, 0, 1500, 0)`: the piece, i
 
 What follows `//` on a line is a comment. A size has a starting value, `thick = 200`. A type can be written with it or alone: `hole: ring = []`, `name: text = "A"`; the others are `number`, `material`, `color` and `flag`. The pointer draws only what has no starting value.
 
+`piece masonry(a: point, b: point) as "IfcWall" { }` says what the piece is for other programs, when its name does not: see [Export](export.md).
+
 A point may have a height: `tube(a: (0, 0, 450), b: (3m, 0, 1200))` slopes. It is measured from the `level` of the piece, so what is drawn on a floor starts at that floor, and moving an end in the plan keeps its height.
 
 Sizes are millimetres; `2.7m` and `15cm` also work. Inside a piece placed on another, x runs along it, y goes up, z comes out, `deep` is how thick it is there and `on.up` how high on it the piece was placed. The face is at z = 0, so the piece it stands on goes from z = `-deep` to 0: `open box(0, 0, -deep, wide, high, deep)` goes through it.
