@@ -20,7 +20,7 @@ Draw what exists, in Show, writes what is drawn with `existing: true`, with the 
 
 Around the drawing:
 
-- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting, measuring (H) and push and pull (Shift+U), and then trimming (J) and splitting (Z); after them what is drawn: room (M), wall (W), door (D), window (I), opening (Shift+O), slab (S), roof (R), stair (T), ramp (Shift+R), railing (G), column (L), beam (B), footing (U), axis (Shift+A), dimension (E) and text (A). It changes with the place:
+- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting, measuring (H) and push and pull (Shift+U), and then trimming (J), splitting (Z) and making alike (Shift+E); after them what is drawn: room (M), wall (W), door (D), window (I), opening (Shift+O), slab (S), roof (R), stair (T), ramp (Shift+R), railing (G), column (L), beam (B), footing (U), axis (Shift+A), dimension (E) and text (A). It changes with the place:
 
 | Place | Tools |
 |---|---|
@@ -225,21 +225,6 @@ Type how many go in all, an `x` and how far apart they are, and press Enter: `6x
 
 They all stay picked, so Repeat again makes a row of rows. Each one is a line of its own in the file, and can be changed alone.
 
-### Giving sizes and materials to others
-
-Both are over the drawing, beside Move and Copy, and in Ctrl+K. They go on until Esc, each click is one step for undo, and what is under the pointer is seen changed before the click.
-
-- **Match** (Shift+E) copies the sizes, the choices and the materials of one piece to others. With one picked it is the one to copy; with none, the first click takes it. Then click each piece that has to be like it, or Shift and drag a box around many.
-  - Two of the same kind end up the same, except where they are, their name, their texts and their lists, like the `columns` of a `confined_wall`. A size that only moves or turns the whole piece, like `base`, `top` or `way`, stays too.
-  - Between two kinds goes what both have by the same name and of the same sort: from a `wall` to a `brick_wall` the thickness, the height and the finish, from a door to a window the width, the height and the finish. It does not change one kind into another.
-  - The line under the drawing says what the next click gives, like "Click to give it Thickness 15 cm, Finish oak", or that the piece has nothing to take.
-- **Paint** (Shift+B) opens the materials of the project over the drawing, the most used first, and the ones that do not fit in More, at the end of the row. Pick one and click each face that has to be of it, of any kind of piece.
-  - In a piece with several materials, like a wall with one inside and another outside, only the one of that face changes. Where the face does not tell, and in a box, it is the one that covers the most.
-  - With pieces already picked, choosing the material paints them all at once, in one step.
-  - It writes a size of the piece that is a material, like `finish: oak`. A piece without one has its material fixed in its text, and the line says so.
-
-A value that the piece has by itself is not written. Locked pieces, and those of an included file, stay as they are, and the line says how many.
-
 ### Cutting, lengthening and splitting
 
 These two are icons of the strip, under Measure, and work on walls, beams and whatever else goes from one point to another, in the plan and in 3D. Before each click the drawing shows how it comes out. They go on until Esc, and each click is one step for undo.
@@ -248,6 +233,20 @@ These two are icons of the strip, under Measure, and work on walls, beams and wh
 - **Split** (Z): click where to cut. It holds on to the middle and to where other walls meet it. A number and Enter cut that far from the nearest end. The first part keeps the name, and what stands on the wall goes on standing on the part that is under it.
 
 Doors, windows and the rest stay where they were, except what is on the very end that moves. When one would be cut in two or left without its wall nothing changes, and the line below names it. What the wall was joined to, like a slab or another wall, stays too, and so do rooms and notes: only a dimension from one end of the wall to the other goes with it. What the piece counts from its start, like the `columns` of `confined_wall` or the `sink` of `worktop`, is counted again from the new one, so it stays too. A list with none left, `columns: []`, is as if it were not written: the wall places its own. A piece that would not come out as the same one cut there, like a stair, a ramp or a worktop with its sink in two, is left as it is, and the line below says so.
+
+### Making pieces alike
+
+**Make alike** (Shift+E), the icon after Split, copies the sizes and the finish of one piece to others, in the plan and in 3D. With a piece picked, click each one that has to be like it; with none, click first the one to copy from. With several picked, click the one that they all have to be like. The drawing shows how each comes out before the click, each click is one step for undo, and Esc stops.
+
+A piece of the same kind takes every size, color and material and every yes or no. What says where it is stays its own: its points, its wall and its level, and the sizes called `way`, `turn`, `base`, `top`, `bottom`, `low`, `climb`, `rise`, `left`, `hand`, `right`, `up`, `x`, `y` and `z`. So do its names, its other words and its lists, and the `people` of a room. A piece of another kind takes only the finish that both have by the same name, like the `finish` of a wall and of a slab. A piece from another file does not change, and the line below says so. Neither does a locked one, and when it is one of several picked, none of them changes until it is unlocked or left out.
+
+### Painting
+
+**Paint** (Shift+B) is over the drawing, beside Move and Copy, and in Ctrl+K. It opens the materials of the project, the most used first, and the ones that do not fit in More, at the end of the row. Pick one and click each face that has to be of it, of any kind of piece, in the plan and in 3D. The face is seen changed before the click, each click is one step for undo, Shift and drag a box paints many at once, and Esc stops.
+
+- In a piece with several materials, like a wall with one inside and another outside, only the one of that face changes. Where the face does not tell, and in a box, it is the one that covers the most.
+- With pieces already picked, choosing the material paints them all at once, in one step.
+- It writes a size of the piece that is a material, like `finish: oak`. A piece without one has its material fixed in its text, and the line below says so. A locked piece, or one from another file, stays as it is.
 
 ### Sheets
 
@@ -295,7 +294,7 @@ Opening a project, looking at it and closing it writes nothing. When you change 
 
 ## Daylight
 
-The 3D is lit like a day outside: the sun with its shadows, the light that comes from every part of the sky, and materials that look like what they are. Corners, eaves and rooms get darker as they do in a building, and the cut at the plan (K) lets the day into the rooms. Daylight in Show, or a point, goes back to the drawn lines, and again to the day.
+The 3D is lit like a day outside: the sun with its shadows, the light that comes from every part of the sky, and materials that look like what they are. Corners, eaves and rooms get darker as they do in a building, and the cut at the plan (K) lets the day into the rooms. Daylight in Show, or a point, goes back to the drawn lines, and again to the day. With it on, an elevation draws the shadows of eaves, canopies and recesses too, with the light over the left shoulder at 45 degrees as on a sheet, so a shadow is as high as the eave is deep. Nothing is shaded under the ground.
 
 - With a `place` in the file the light follows the hour of Sun (4), and evening light is low and warm.
 - The look comes from the name of the material: see `guide/materials.md`.
