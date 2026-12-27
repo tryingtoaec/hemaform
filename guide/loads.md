@@ -8,6 +8,8 @@ A piece can say that its solids carry load. Each of these gives back the same so
 - `push(solid, at, (100, 0, 0))` is a force of 100 kg on the member it touches, or on itself when it is one.
 
 ```
+material timber = #c08a4e weighs 550 stiff 9000 strong 18
+
 piece beam(a: point, b: point, wide = 90, deep = 200, finish = timber) {
     let long = length(b - a)
     along a to b { add member(box(0, -wide / 2, -deep / 2, long, wide, deep), (0, 0, 0), (long, 0, 0)) in finish }

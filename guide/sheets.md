@@ -49,7 +49,7 @@ The program knows none of these either: they are pieces of the library made with
 - `label(at, text: "Pile")` points at `at` from `right` and `up` of it. With both at 0 it writes the text on the point.
 - `level(at, high: 620)` writes how high the point is, `+0.620`. In a section it goes inside `upright`.
 
-`size` is the height of the letters in millimetres of paper, 2.5 unless you say it, so a dimension reads the same at 1:50 and at 1:10. `off`, `right` and `up` are in the building; multiply by `scale` to give them in paper. `reach` is the longest the side lines of a dimension go, also in paper.
+`size` is the height of the letters in millimetres of paper, 2.5 unless you say it and 5 in `axis`, so a dimension reads the same at 1:50 and at 1:10. `off`, `right` and `up` are in the building; multiply by `scale` to give them in paper. `reach` is the longest the side lines of a dimension go, also in paper.
 
 A dimension follows the pieces that have a point where it has one: move or stretch the wall and it says the new length. Dragging its own end only measures something else, and typing its length moves what it measures. In plan each floor shows its own notes, those with its `level`. A file without these pieces can have them by copying them from the one `hemaform new` writes.
 
