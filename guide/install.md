@@ -31,7 +31,8 @@ It looks at the last version published in the repository of Hemaform. If that on
 
 - It looks only when you ask, and sends nothing of yours.
 - The checksum comes from the same place as the program: it finds a download that arrived broken, not a repository that someone took over.
-- A window that is open goes on with the version it started with, until you open it again.
+- A window that is open goes on with the version it started with, until you open it again. Close it before you update a second time.
+- Keep nothing of yours in `~/.local/opt/hemaform`: a newer version takes the place of the whole folder.
 - It needs `curl` and `tar`.
 
 `hemaform version` says which one you have. To go back to the one before:
