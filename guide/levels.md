@@ -47,7 +47,7 @@ room_at@kitchen((6500, 2m), name: "Kitchen", high: 2700)
 - A wall is what stands from the floor to the ceiling, `high` over the point, up to 60 m from it: `high` greater than the walls leaves the room without any. So low walls, railings and furniture are not seen, and a column against a wall or a wardrobe up to the ceiling take their place off the room. What stands free inside, like a column, is not taken off.
 - Doors, windows and what another piece opens in a wall do not open the outline. A doorway left as a gap between two walls, or cut inside the piece of the wall, does: make it one whole wall with a door in it.
 - When the walls do not close, there is no room and `check` says why: how wide the gap is, where and between which walls, or which wall does not reach the ceiling. A gap of 10 mm or less counts as closed, and so does a wall that misses the ceiling by a twentieth of the height or less.
-- When a gap or a low wall joins two rooms, both take the whole space and `check` says which wall or gap it was. With a point in only one of them, it says when the room goes on behind a wall that misses the ceiling by up to a tenth of the height.
+- When a gap or a low wall joins two rooms, both take the whole space and `check` says which wall or gap it was. With a point in only one of them, it says when more than 1 m² of the room is behind a wall that misses the ceiling by up to a tenth of the height.
 - In Studio, a room follows the wall when you let go of it, not while you drag it.
 - For a part of an open space, or a terrace without walls, draw the outline with `room`.
 
