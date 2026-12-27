@@ -14,11 +14,15 @@ pub struct Version { pub text: str, pub files: model.Files }
 
 pub struct Left { pub word: str, pub version: Version }
 
-pub struct Lent { pub name: str, pub text: str }
+pub struct Lent { pub name: str, pub text: str, pub over: str }
 
 pub struct Earlier { pub name: str, pub rejected: bool, pub when: str }
 
 struct Told { fate: model.Fate, kind: str, was: str, now: str, file: str, rewritten: bool, at: u64 }
+
+priv struct Stand { at: u64, seen: Version, approved: str }
+
+priv struct Rejection { at: u64, was: Version, now: Version }
 
 pub struct Review {
     pub open: bool = false,
@@ -27,16 +31,21 @@ pub struct Review {
     pub outbox: Vec<Lent> = [],
     pub earlier: Vec<Earlier> = [],
     pub wish: str = "",
+    pub turn: u64 = 0,
+    pub arrivals: u64 = 0,
     told: str = "",
     all: Vec<Told> = [],
     found: model.Comparison = model.Comparison {},
     at: str = "",
     lines: Vec<ReviewLine> = [],
     from: u64 = 0,
-    priv base: Option<Version> = .None,
-    priv theirs: Set<str> = Set.new(),
-    priv shunned: Vec<str> = [],
-    priv texts: bool = false,
+    priv here: Stand = Stand { at: 0, seen: Version { text: "", files: model.Files.of("") }, approved: "" },
+    priv stands: Vec<Stand> = [],
+    priv rejections: Vec<Rejection> = [],
+    priv files: model.Files = model.Files.of(""),
+    priv revision: u64 = NOT_YET,
+    priv hopped: bool = false,
+    priv saved: bool = false,
     priv traded: Vec<(str, str, str)> = [],
     priv old: Option<model.Doc> = .None,
     priv fates: Map<u64, model.Fate> = Map.new(),
@@ -51,67 +60,160 @@ fn Told.name(t: Told) -> str { "${t.kind}@${t.mark()}" }
 
 fn fate_tone(f: model.Fate) -> u32 { match f { .Came => NEW_TONE, .Went => GONE_TONE, _ => OTHER_TONE } }
 
-pub fn State.pending(s: State) -> bool { !(s.review.base is .None) && (s.review.fresh || s.review.many() > 0) }
+pub fn State.pending(s: State) -> bool { s.review.many() > 0 || s.unread() }
+
+fn State.unread(s: State) -> bool { !(s.doc.fault is .None) && s.outside == "" && !(s.link.known is .None) && !s.doc.follows(s.review.files) }
 
 fn Review.many(r: Review) -> u64 { r.all.filter({ t => t.fate != .Affected }).len() + r.found.text.len() }
 
 pub fn State.version(s: State) -> Version { Version { text: s.doc.save(), files: s.doc.files.clone() } }
 
-fn State.begin_review(mut s: State) {
-    if s.pending() { return }
-    s.review.base = .Some(s.version())
-    s.review.theirs = Set.new()
-    s.review.texts = false
+pub fn State.approved_version(s: State) -> Version { Version { text: s.review.here.approved.clone(), files: s.review.files.clone() } }
+
+priv fn State.stands_approved(s: State) -> bool { s.review.here.approved == s.review.here.seen.text && s.doc.follows(s.review.files) }
+
+fn State.begin_approved(mut s: State) {
+    let now = s.version()
+    s.review.files = now.files.clone()
+    s.review.here = Stand { at: s.doc.steps(), approved: now.text.clone(), seen: move now }
+    s.review.revision = s.doc.revision
+    s.review.turn += 1
 }
 
-fn lent_in(d: model.Doc) -> Map<str, str> {
-    let out: Map<str, str> = Map.new()
-    for id in 1..=d.last() { if d.file_of(id) != "" { out.insert(d.tag(id), d.element(id).written()) } }
+pub fn State.keep_up(mut s: State) {
+    if s.link.known is .None { return }
+    let own = s.doc.revision != s.review.revision
+    if !own && !s.review.hopped { return }
+    let at = s.review.here.at
+    if own { s.review.stands.retain({ o => o.at <= at }); s.review.rejections.retain({ r => r.at <= at }) }
+    let now = s.version()
+    let broken = !(s.doc.fault is .None)
+    if broken { now.files = s.review.files.clone(); if (try s.doc.twin(now.text, now.files)) is .Err(_) { return } }
+    if s.review.hopped {
+        s.review.here = Stand { at, approved: now.text.clone(), seen: now.clone() }
+        for o in s.review.stands { if o.at <= at { s.review.here = o.clone() } }
+    }
+    if broken { s.review.here.seen.files = now.files.clone() }
+    let calm = s.stands_approved()
+    let approved = if calm { now.text.clone() } else { s.carried(s.review.here.approved, s.review.files, s.review.here.seen, now) }
+    if calm { s.review.files = now.files.clone() }
+    s.review.here = Stand { at: s.doc.steps(), seen: move now, approved: move approved }
+    s.review.revision = s.doc.revision
+    s.review.hopped = false
+    s.review.turn += 1
+    s.review.fresh = !calm || s.pending()
+}
+
+priv fn State.carried(s: State, approved: str, files: model.Files, from: Version, to: Version) -> str {
+    let was = s.doc.twin(from.text, from.files) catch { model.Fault { .. } => return approved.clone() }
+    let now = s.doc.twin(to.text, to.files) catch { model.Fault { .. } => return approved.clone() }
+    let texts = true
+    let waits: Set<u64> = Set.new()
+    loop {
+        let d = s.doc.twin(approved, files) catch { model.Fault { .. } => return approved.clone() }
+        let e = was.toward(now)
+        e.files = .None
+        if !texts || std.text.trim_end(d.source) != std.text.trim_end(was.source) { e.source = .None }
+        e.changes.retain({ c => !waits.contains(c.id) })
+        if e.changes.is_empty() && e.source is .None { return approved.clone() }
+        let ids = [c.id for c in e.changes]
+        let gone = [c.id for c in e.changes if c.element.gone()]
+        for at in guests_left(d, gone, ids) { e.changes.push(model.Change { id: at, element: model.Element.none() }) }
+        texts = !(e.source is .None)
+        d.apply(move e)
+        let loose = [id for id in ids if d.element(id).stands_on().any({ on => !d.has(on) && now.has(on) })]
+        if !loose.is_empty() { for id in loose { let _ = waits.insert(id) }; continue }
+        let text = d.save()
+        let wrong: u64 = 0
+        if d.fault is .None { match try model.Doc.open(text, files) { .Ok(_) => return move text, .Err(fault) => { wrong = d.tagged(mark_on(text, fault.line)) } } }
+        if ids.contains(wrong) { let _ = waits.insert(wrong) }
+        else if texts { texts = false }
+        else if !gone.is_empty() { for id in gone { let _ = waits.insert(id) } }
+        else { return approved.clone() }
+    }
+}
+
+priv fn guests_left(d: model.Doc, gone: Vec<u64>, known: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let ahead = gone.clone()
+    while !ahead.is_empty() {
+        let id = ahead.pop() catch { NotFound { .. } => break }
+        for guest in d.guests_of(id) { if !known.contains(guest) && !out.contains(guest) { out.push(guest); ahead.push(guest) } }
+    }
     move out
 }
 
-fn lent_apart(a: Map<str, str>, b: Map<str, str>) -> Vec<str> {
-    let out = [name.clone() for name in b.keys() if a.lookup(name) != b.lookup(name)]
-    for name in a.keys() { if !b.contains(name) { out.push(name.clone()) } }
-    move out
+priv fn mark_on(text: str, line: u32) -> str {
+    let lines = text.split("\n")
+    if line == 0 || line.to_u64() > lines.len() { return "" }
+    let parts = lines[line.to_u64() - 1].split("@")
+    if parts.len() < 2 { "" } else { parts[1].split("(")[0].clone() }
 }
 
-fn State.brought_outside(mut s: State, marks: Vec<str>, texts: bool) {
-    for mark in marks { if mark != "" { s.review.theirs.insert(mark.clone()) } }
-    s.review.texts = s.review.texts || texts
+fn State.tie(mut s: State, approved: str) {
+    let last = s.review.here.at
+    let at = s.doc.steps()
+    s.review.stands.retain({ o => o.at <= last && o.at != at })
+    s.review.rejections.retain({ r => r.at <= last })
+    s.review.here = Stand { at, seen: s.version(), approved: approved.clone() }
+    s.review.stands.push(s.review.here.clone())
+    s.review.revision = s.doc.revision
+    s.review.hopped = false
+    s.review.saved = false
+    s.review.fresh = true
+    s.review.turn += 1
+}
+
+fn State.hop(mut s: State, back: bool) {
+    s.keep_up()
+    if back { s.doc.undo() } else { s.doc.redo() }
+    s.review.here.at = s.doc.steps()
+    s.review.revision = s.doc.revision
+    s.review.hopped = true
     s.review.fresh = true
     s.review.told = ""
+    s.hand_files()
 }
 
 pub fn State.since(mut s: State, move base: Version, against: str) {
     let old = s.doc.twin(base.text, base.files) catch { model.Fault { .. } => return }
     let e = s.doc.toward(old)
     if e.changes.is_empty() && e.source is .None && against == "" { return }
-    let marks = lent_apart(lent_in(old), lent_in(s.doc))
-    for c in e.changes { marks.push(old.tag(c.id)); marks.push(s.doc.tag(c.id)) }
-    s.review.base = .Some(move base)
-    s.brought_outside(marks, !(e.source is .None))
+    s.review.files = base.files.clone()
+    s.tie(base.text)
     if against == "" { return }
     s.open_review()
     s.review.against = against.clone()
 }
 
 pub fn State.propose(mut s: State, move version: Version) {
+    if s.not_ready() { return }
+    s.keep_up()
     let old = s.doc.twin(version.text, version.files) catch { model.Fault { .. } => { s.review.told = "That version cannot be read any more"; return } }
     let e = s.doc.toward(old)
     if e.changes.is_empty() && e.source is .None { s.review.told = "It is the same as what is here"; return }
-    if s.pending() { s.review.left.push(Left { word: "rejected", version: s.version() }) }
-    s.begin_review()
-    let marks = lent_apart(lent_in(s.doc), lent_in(old))
-    for c in e.changes { marks.push(old.tag(c.id)); marks.push(s.doc.tag(c.id)) }
-    let texts = !(e.source is .None)
+    if s.pending() { s.keep_rejected() }
+    let approved = s.review.here.approved.clone()
     s.trade(old)
     e.writes = true
     s.doc.apply(move e)
     s.hand_files()
     s.check()
-    s.brought_outside(marks, texts)
+    s.tie(approved)
     s.open_review()
+}
+
+pub fn State.readable(s: State) -> bool { s.doc.fault is .None && s.outside == "" }
+
+priv fn State.not_ready(mut s: State) -> bool {
+    if s.readable() { return false }
+    s.review.told = "First mend what cannot be read"
+    true
+}
+
+priv fn State.keep_rejected(mut s: State) {
+    if !s.review.saved { s.review.left.push(Left { word: "rejected", version: s.version() }) }
+    s.review.saved = true
 }
 
 priv fn State.with_ground(s: State, move d: model.Doc) -> model.Doc {
@@ -122,17 +224,26 @@ priv fn State.with_ground(s: State, move d: model.Doc) -> model.Doc {
 }
 
 priv fn State.approved(s: State) -> Option<model.Doc> {
-    let .Some(base) = s.review.base else { return .None }
-    let d = s.doc.twin(base.text, base.files) catch { model.Fault { .. } => return .None }
+    let d = s.doc.twin(s.review.here.approved, s.review.files) catch { model.Fault { .. } => return .None }
     .Some(s.with_ground(move d))
 }
 
 fn State.study_review(mut s: State) {
-    if s.review.base is .None || s.doc.trying() || !(s.doc.fault is .None) { return }
+    if s.doc.trying() || s.pending() && !s.review.fresh && !s.review.open { return }
+    s.keep_up()
+    if !(s.doc.fault is .None) {
+        if !s.review.fresh || !s.unread() { return }
+        s.review.fresh = false
+        s.empty_review()
+        s.review.lines = [ReviewLine { kind: .Warned, text: s.broken() }]
+        return
+    }
     if !s.review.fresh && (!s.review.open || s.review.seen == s.doc.edition) { return }
     s.review.fresh = false
     s.review.seen = s.doc.edition
-    let was = s.approved() ?? { s.forget_review(); return }
+    s.review.haunted = .None
+    if s.stands_approved() { s.forget_review(); return }
+    let was = s.approved() ?? { s.begin_approved(); s.forget_review(); return }
     let now = s.with_ground(s.doc.twin(s.doc.save(), s.doc.files) catch { model.Fault { .. } => return })
     let found = model.compare(mut was, mut now)
     was.look_inside(.Off)
@@ -141,27 +252,28 @@ fn State.study_review(mut s: State) {
         for i in 0..found.twins.len() {
             let t = found.twins[i]
             if t.fate != fate { continue }
-            let told = Told { fate, kind: if t.now == 0 { was.element(t.was).kind } else { now.element(t.now).kind }, was: if t.was == 0 { "" } else { was.tag(t.was) }, now: if t.now == 0 { "" } else { now.tag(t.now) }, file: if t.now == 0 { was.file_of(t.was) } else { now.file_of(t.now) }, rewritten: was.element(t.was).written() != now.element(t.now).written(), at: i }
-            if fate == .Affected || !told.rewritten && s.review.texts || s.review.theirs.contains(told.was) || s.review.theirs.contains(told.now) { s.review.all.push(move told) }
+            s.review.all.push(Told { fate, kind: if t.now == 0 { was.element(t.was).kind } else { now.element(t.now).kind }, was: if t.was == 0 { "" } else { was.tag(t.was) }, now: if t.now == 0 { "" } else { now.tag(t.now) }, file: if t.now == 0 { was.file_of(t.was) } else { now.file_of(t.now) }, rewritten: was.element(t.was).written() != now.element(t.now).written(), at: i })
         }
     }
-    if !s.review.texts { found.text.clear() }
     s.review.found = move found
-    if s.review.many() == 0 { s.review.all = [] }
+    if !s.pending() { s.forget_review(); return }
     s.review.fates = Map.new()
     for t in s.review.all { if t.now != "" { s.review.fates.insert(s.doc.tagged(t.now), t.fate) } }
     s.review.old = .Some(move was)
     if s.review.told_of(s.review.at) is .None { s.review.at = "" }
-    s.review.haunted = .None
     s.tell_review()
-    if s.review.open && s.review.many() == 0 { s.close_review() }
     if s.review.open { s.doc.repaint() }
 }
 
 fn Review.told_of(r: Review, mark: str) -> Option<u64> { if mark == "" { .None } else { r.all.find_index({ t => t.mark() == mark }) } }
 
+pub fn State.unwritten(mut s: State, lent: Lent) {
+    s.link.files.give(lent.name, lent.over)
+    s.review.told = "Cannot write ${lent.name}, so it stays as it is"
+}
+
 fn State.open_review(mut s: State) {
-    if s.review.base is .None || !s.review.fresh && s.review.many() == 0 { s.review.told = "Nothing changed since you approved it"; return }
+    if !s.review.fresh && !s.pending() { s.review.told = "Nothing changed since you approved it"; return }
     if s.on_land() { s.go(.Project) }
     if s.sight == .Sheets { s.sight = s.paper.back }
     s.tool = ""
@@ -172,58 +284,100 @@ fn State.open_review(mut s: State) {
     s.review.told = ""
     s.review.open = true
     s.review.fresh = true
-    s.review.haunted = .None
     s.fit()
 }
 
 fn State.close_review(mut s: State) {
+    if !s.review.open { return }
     s.review.open = false
-    s.review.against = ""
     s.review.at = ""
     s.review.haunted = .None
     s.doc.repaint()
     s.fit()
 }
 
+priv fn State.empty_review(mut s: State) {
+    s.review.all = []
+    s.review.found = model.Comparison {}
+    s.review.old = .None
+    s.review.fates = Map.new()
+    s.review.haunted = .None
+    s.doc.repaint()
+}
+
 priv fn State.forget_review(mut s: State) {
-    let open = s.review.open
-    s.review = Review { left: std.mem.take(mut s.review.left), outbox: std.mem.take(mut s.review.outbox), earlier: std.mem.take(mut s.review.earlier), traded: std.mem.take(mut s.review.traded) }
-    if open { s.doc.repaint(); s.fit() }
+    if s.review.many() > 0 { s.empty_review() }
+    s.review.against = ""
+    s.close_review()
 }
 
 fn State.approve(mut s: State) {
-    if std.mem.take(mut s.review.base) is .Some(base) { s.review.left.push(Left { word: "approved", version: move base }) }
+    if s.not_ready() { return }
+    s.keep_up()
+    s.review.left.push(Left { word: "approved", version: s.approved_version() })
+    let (at, now) = (s.doc.steps(), s.version())
+    let stands: Vec<Stand> = []
+    for o in s.review.stands {
+        if o.at == at { continue }
+        let approved = if o.at > at { now.text.clone() } else { o.seen.text.clone() }
+        for r in s.review.rejections { if r.at > o.at && r.at <= at { approved = s.carried(approved, o.seen.files, r.was, r.now) } }
+        if o.at > at || approved != o.seen.text { stands.push(Stand { at: o.at, seen: o.seen.clone(), approved: move approved }) }
+    }
+    s.begin_approved()
+    stands.push(s.review.here.clone())
+    stands.sort_by({ (a: Stand, b: Stand) -> Ordering => if a.at < b.at { Ordering.Less } else { Ordering.Greater } })
+    s.review.stands = move stands
+    s.review.saved = false
     s.forget_review()
     s.review.told = "Approved. What changes from now on is compared with this"
 }
 
 fn State.reject(mut s: State, mark: str) {
+    if !(mark == "" && s.unread()) && s.not_ready() { return }
+    s.keep_up()
     let .Some(old) = s.approved() else { return }
-    let wanted: Vec<u64> = []
-    let file = ""
-    for t in s.review.all {
-        if mark != "" && t.mark() != mark { continue }
-        if mark != "" { file = t.file.clone() }
-        for tag in [t.was.clone(), t.now.clone()] { if tag != "" { wanted.push(old.tagged(tag)) } }
-    }
-    let e = if file != "" { s.file_as_was(old, file) } else { s.pieces_as_were(old, move wanted, mark == "" && s.review.texts) }
+    let e = if mark == "" { s.doc.toward(old) } else if s.review.told_of(mark) is .Some(i) { s.one_as_was(old, s.review.all[i]) } else { return }
     let stay = !s.home.can && e.files is .Some(_)
-    if stay {
-        e.files = .None
-        if std.text.trim_end(old.source) == std.text.trim_end(s.doc.source) { e.source = .None }
-    }
-    if e.changes.any({ c => !c.element.gone() && e.source is .None && s.doc.code.named(c.element.kind) is .None }) { s.review.told = "What it was made of is gone too. Reject all brings back both"; return }
+    if stay { e.files = .None; if std.text.trim_end(old.source) == std.text.trim_end(s.doc.source) { e.source = .None } }
     if e.changes.is_empty() && e.source is .None { if stay { s.review.told = FILES_STAY.clone() }; return }
-    s.review.left.push(Left { word: "rejected", version: s.version() })
-    for t in s.review.all { if (mark == "" || t.mark() == mark) && !(stay && t.file != "") { for tag in [t.was.clone(), t.now.clone()] { if tag != "" { s.review.theirs.remove(tag); s.review.shunned.push(tag.clone()) } } } }
+    let was = s.version()
+    if mark != "" || stay {
+        let files = if e.files is .Some(held) { held.clone() } else { s.doc.files.clone() }
+        let next = s.doc.twin(was.text, was.files) catch { model.Fault { .. } => { s.review.told = FILES_STAY.clone(); return } }
+        next.apply(move e)
+        let .Some(back) = s.read_back(next, files) else { s.review.told = "Something else needs it as it is now. Reject all takes everything back"; return }
+        e = s.doc.toward(back)
+    }
+    s.keep_rejected()
     if e.files is .Some(_) { s.trade(old); e.writes = true }
+    let approved = s.review.here.approved.clone()
     s.doc.apply(move e)
     s.hand_files()
+    let at = s.review.here.at
+    s.review.stands.retain({ o => o.at <= at })
+    s.review.rejections.retain({ r => r.at <= at })
+    s.review.here = Stand { at: s.doc.steps(), seen: s.version(), approved: move approved }
+    s.review.rejections.push(Rejection { at: s.review.here.at, was: move was, now: s.version() })
+    s.review.revision = s.doc.revision
+    s.review.turn += 1
     s.review.fresh = true
     s.review.told = if stay { FILES_STAY.clone() } else { "Rejected. Undo brings it back" }
 }
 
-priv fn State.pieces_as_were(s: State, old: model.Doc, move ahead: Vec<u64>, texts: bool) -> model.Edit {
+priv fn State.read_back(s: State, d: model.Doc, files: model.Files) -> Option<model.Doc> {
+    if d.fault is .Some(_) { return .None }
+    let text = d.save()
+    if (try model.Doc.open(text, files)) is .Err(_) { return .None }
+    let back = s.doc.twin(text, files) catch { model.Fault { .. } => return .None }
+    .Some(move back)
+}
+
+priv fn State.one_as_was(s: State, old: model.Doc, t: Told) -> model.Edit {
+    if t.file != "" { return s.file_as_was(old, t.file) }
+    s.pieces_as_were(old, [old.tagged(tag) for tag in [t.was.clone(), t.now.clone()] if tag != ""])
+}
+
+priv fn State.pieces_as_were(s: State, old: model.Doc, move ahead: Vec<u64>) -> model.Edit {
     let wanted: Set<u64> = Set.new()
     while !ahead.is_empty() {
         let id = ahead.pop() catch { NotFound { .. } => break }
@@ -233,7 +387,8 @@ priv fn State.pieces_as_were(s: State, old: model.Doc, move ahead: Vec<u64>, tex
     }
     let e = s.doc.toward(old)
     e.changes.retain({ c => wanted.contains(c.id) })
-    if !texts { e.source = .None; e.files = .None }
+    e.source = .None
+    e.files = .None
     move e
 }
 
@@ -256,13 +411,6 @@ priv fn State.trade(mut s: State, old: model.Doc) {
     }
 }
 
-fn State.retrace(mut s: State) {
-    s.hand_files()
-    for tag in s.review.shunned { s.review.theirs.insert(tag.clone()) }
-    s.review.fresh = !(s.review.base is .None)
-    s.review.told = ""
-}
-
 fn Review.trades(r: Review, name: str, a: str, b: str) -> bool { r.traded.any({ t => t.0 == name && (t.1 == a && t.2 == b || t.1 == b && t.2 == a) }) }
 
 fn State.step_change(mut s: State, by: i64) {
@@ -279,7 +427,14 @@ fn State.choose_change(mut s: State, mark: str) {
     s.tell_review()
     s.show_change()
     let .Some(box) = s.change_box() else { return }
+    if box.0.z >= s.doc.cut { s.level = s.change_level() }
     s.show_box(box.0.along(v3(1.0, 1.0, 0.0), -1200.0), box.1.along(v3(1.0, 1.0, 0.0), 1200.0))
+}
+
+priv fn State.change_level(s: State) -> f64 {
+    let .Some(i) = s.review.told_of(s.review.at) else { return s.level }
+    let t = s.review.all[i]
+    if t.now != "" { s.doc.level(s.doc.tagged(t.now)) } else if s.review.old is .Some(old) { old.level(old.tagged(t.was)) } else { s.level }
 }
 
 fn State.change_box(s: State) -> Option<(model.V3, model.V3)> {
