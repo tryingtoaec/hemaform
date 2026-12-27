@@ -52,7 +52,7 @@ Run what your change touches. `native/build.sh test` tests `app`. Following a vi
 
 - What one program leaves for another goes in a file. `model` and `cli` depend on no other row; `scan`, `app`, `web` and `native` use `model` as a package.
 - There is one command, `hemaform`, with actions. `hema` is only the extension of a file.
-- `studio/` is the old program, frozen, on Blood 0.0.20. Do not touch it, nor the CI.
+- Do not touch the CI.
 - Quantities, not prices. The load check is a first look that an engineer signs.
 
 ## Rules
