@@ -315,7 +315,7 @@ piece stud_wall(a: point, b: point, high = 2440, every = 610) {
      2  4000 x 100 x 50                 8.00 m    0.040 m³
 ```
 
-A size is length, width and thickness along the part itself, whichever way it lies; a fourth number is the wall of a tube, and a bent `rod` is as long as its line. Sizes a millimetre apart are one line. `cut to shape` means it is not a straight length: a slanted end, a notch, a hole. A solid with a colour and no material is not listed.
+A size is length, width and thickness along the part itself, whichever way it lies; a fourth number is the wall of a tube, and a `rod` through several points is as long as its line, with the size of its section. To keep only part of one write it first, `rod(...) * shape`: in `shape * rod(...)` it is measured by the box it fills. Sizes a millimetre apart are one line. `cut to shape` means it is not a straight length: a slanted end, a notch, a hole. A solid with a colour and no material is not listed.
 
 `hemaform export FILE OUT.csv` writes the same list for a spreadsheet, with one row for each size of part: part, material, count, length, width, thickness and wall in millimetres, round or not, how many are cut to shape, metres, amount and its unit. What `use` counts goes in rows called `not drawn`, so the amounts of a material add up to what `hemaform check` says. It is separated by commas, with a point for decimals.
 
@@ -502,7 +502,7 @@ piece cut_mark(of = "Section A", name = "A", size = 3.5) {
 
 - `amounts()`: material, amount. An amount is a text with its unit, like `2.052 m³`.
 - `parts()`: name, material, count, length, width, thickness, wall, round or not, metres, amount, how many are cut to shape. Metres and amount are texts with their unit; the sizes and counts are numbers.
-- `stock()`: `"length"`, `"sheet"` or `"unit"`, material, count, length, width, thickness, wall, round or not, metres, amount, how many are whole.
+- `stock()`: `"length"`, `"sheet"` or `"unit"`, material, count, length, width, thickness, wall, round or not, metres, amount, how many are whole. In what is bought by the metre the length is that of its longest piece; in sheets, length and width are those of the largest one.
 
 ```
 piece quantities(on_sheet = "S-01", at: point = (400, 380)) { table [["Material", "Amount"]] + amounts() as "Quantities" on on_sheet at at }
