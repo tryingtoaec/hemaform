@@ -1,22 +1,42 @@
 # The window: looking, drawing and approving
 
-The bar has four places, and Tab goes to the next one. Each shows only what it needs.
+The bar has six places, and Tab goes to the next one. The project is the same in all of them: what changes is the tools at the left and what is seen clearly.
 
 - **Land** is the ground as a survey sheet: contours, slopes, profiles, areas and volumes. A file with land and nothing built on it opens there.
-- **Existing** is for drawing what already stands, with the cloud under the pointer. What is drawn there is written with `existing: true`.
-- **Project** is for what will be built. What exists is grey in it, and the cloud is put away.
-- **Sheets** are the drawings to print.
+- **Architecture**, **Structure**, **Water** and **Electricity** are the specialties. Each has the tools that draw its pieces, and shows its own pieces whole. The rest stays behind to draw against, solid and grey in Architecture and like a veil in the others, where a click goes through it to what is behind. A tool that asks for a wall still finds it.
+- **Coordination** shows everything in its colours. Any other file opens there.
+
+### Specialties
+
+What says the specialty of a piece is told in [Exporting](export.md). Dimensions, labels and tables are of all of them.
+
+At the foot of the tree is the rest, with how many pieces each specialty has. A click on one hides it, and again shows it; each place of the bar remembers its own. Coordination has all of them there. In Structure and Water the ground starts hidden, because footings and drains are under it. What is hidden is not picked, but it still counts in the quantities, the checks and the sheets. Going to a hidden piece, from a warning or by its name, shows its specialty again.
+
+In a picture, each tab goes to the next place: `hemaform view FILE --picture OUT.png --keys $'\t\t\t3'` is the structure in 3D.
+
+### What already stands
+
+Draw what exists, in Show, writes what is drawn with `existing: true`, with the cloud under the pointer, until it is chosen again. Meanwhile what will be built is pale. The rest of the time what exists is grey, and the cloud is put away.
 
 Around the drawing:
 
-- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting and measuring (H); then what is drawn: room (M), wall (W), door (D), window (I), slab (S), roof (R), stair (T), railing (G), column (L), beam (B), footing (U), dimension (E) and text (A). It changes with the place: Land has its measuring tools, and Sheets turns pages and saves them.
-- **The type** is chosen over the drawing once a tool is in hand: with Wall, each kind of wall that the project has, and after them the ready ones. The tool comes back to the last one used. A kind belongs to a tool by the last word of its name, as in `sliding_door`.
-- **The tree** beside it has the views, the sheets and what is already placed, floor by floor and in families: rooms, walls, doors and windows, structure and so on, told apart by the last word of the name of the kind, as in `sliding_door`. Notes and tables have a place of their own at the end. A piece is called by its `name`, by what follows its `@`, or by its kind and length. A click opens a view or a sheet, or picks a piece and goes to it; a piece picked in the drawing is found in the tree too. Type at its top to find a view, a sheet or a piece by its name. Ctrl+B closes the tree and opens it again. The code (C) and the changes to approve take its place while they are open, and a window under 1080 wide shows only a list of the floors.
+- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting and measuring (H); then what is drawn: room (M), wall (W), door (D), window (I), slab (S), roof (R), stair (T), railing (G), column (L), beam (B), footing (U), dimension (E) and text (A). It changes with the place:
+
+| Place | Tools |
+|---|---|
+| Architecture | room (M), wall (W), door (D), window (I), slab (S), roof (R), stair (T), railing (G), furniture (N) |
+| Structure | column (L), beam (B), slab (S), wall (W), stair (T), footing (U), pile (P), truss (R), brace (Y), steel bars (N) |
+| Water | water pipe (P), drain (D), vent (N), valve (Y), water meter (M), tank (T), water heater (R), floor drain (U), inspection box (B), toilet (I), basin (L), shower (S), sink (W) |
+| Electricity | conduit (N), outlet (U), switch (S), lamp (L), junction box (B), breaker panel (P), energy meter (M), earth rod (G) |
+
+Land has its measuring tools, and a sheet has what turns the pages and saves them. A tool is there when the project, or the folder `pieces`, has a piece for it.
+- **The type** is chosen over the drawing once a tool is in hand: with Wall, each kind of wall that the project has, and after them the ready ones. The tool comes back to the last one used. A kind belongs to a tool by the last word of its name, as in `sliding_door`; in Structure only the walls that carry do, like `concrete_wall`.
+- **The tree** beside it has the views, the sheets and what is already placed, floor by floor and in families: rooms, walls, doors and windows, structure and so on, told apart by the last word of the name of the kind, as in `sliding_door`. In a specialty it has only the pieces of that one. Notes and tables have a place of their own at the end. A piece is called by its `name`, by what follows its `@`, or by its kind and length. A click opens a view or a sheet, or picks a piece and goes to it; a piece picked in the drawing is found in the tree too. Type at its top to find a view, a sheet or a piece by its name. Ctrl+B closes the tree and opens it again. The code (C) and the changes to approve take its place while they are open, and a window under 1080 wide shows only a list of the floors.
 - **The library** (/) is the other tab of the tree, with a picture of every piece that is no tool: furniture, kitchen and bathroom, trees, people and cars, pipes, and the pieces that you or an agent wrote. The ready ones of the folder `pieces` are there from the start, and the tools offer theirs as types: a brick wall, a hinged door, a concrete column. The first time one is placed, its text and the materials it takes are written in the file, which goes on needing no other; one that was only looked at leaves nothing. In a browser there are only those of the project and the plain ones that every new project starts with. Drag one to the plan or to the 3D, or click it and then click where it goes. Pressing / also starts a search by name, which finds the types of the tools too; Enter takes the first one.
 - **Over the drawing** are the name of what is picked or being drawn, what can be done with the floor, and how many windows there are.
 - **Under it** is what a click does now, and the length of what is picked or being drawn.
 
-Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Daylight (.), Quantities (Q), Sun (4), Loads (O), Cloud (8), Code (C) and Fit (F). Quantities count what exists too.
+Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Daylight (.), Quantities (Q), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C) and Fit (F). Quantities count what exists too.
 
 The floors of the tree are the levels that the file names. Where it names none, the heights less than 2 m apart make one floor, called by the height that has more pieces, and the height being drawn on is always there.
 
@@ -59,7 +79,7 @@ The 3D is lit like a day outside: the sun with its shadows, the light that comes
 - With a `place` in the file the light follows the hour of Sun (4), and evening light is low and warm.
 - The look comes from the name of the material: see `guide/materials.md`.
 - The ground around and the hills far away are only a background, as the sky is: they are not the land of the project.
-- It is for Project, where land shows its own colour under this light. Land and Existing keep the drawn lines, and so does Project while it shows Loads, hours of sun or changes to approve.
+- It is for Coordination and Architecture, where land shows its own colour under this light. The other places keep the drawn lines, and so do these while they show what exists being drawn, Loads, hours of sun or changes to approve.
 - The plan, the front, the section and the sheets are always drawn with lines.
 - After a change the light of the sky is counted again over a few frames, so it settles just after the piece does. Pictures wait for it.
 - `hemaform view FILE --pace 1600 1000` turns once around the building and says how long a frame takes on this computer. Under 16 ms it moves without a jump.
