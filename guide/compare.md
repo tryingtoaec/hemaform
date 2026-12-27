@@ -8,7 +8,7 @@ hemaform compare before/house.hema house/house.hema
 `hemaform compare OLD NEW` says what NEW changes in OLD, to read before approving what someone else did. Copy the whole folder before the work begins, since what a file includes and its survey are read beside each version, and name the `.hema` file in each. With git, `git worktree add ../before HEAD` puts the last commit in a folder of its own.
 
 ```
-warning  door@back: it goes past the edge of what it stands on: 250 mm before its start
+warning  door@back: it goes past the edge of wall@south: 250 mm before its start
 text  piece slab is written another way
 came  door@back  900 x 992 x 2100 mm from (-250, 3900, 0), on wall@south, wood 0.068 m³, metal 1 u
 went  window@w2  1200 x 70 x 1200 mm from (3900, -35, 900), on wall@north, glass 1.21 m², metal 1 u
