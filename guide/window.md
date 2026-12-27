@@ -38,7 +38,7 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
 - **Under it** is what a click does now, and the length of what is picked or being drawn.
 - **The panel** at the right has the sizes, the materials and the sheets. The next part tells it.
 
-Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C) and Fit (F). Quantities count what exists too.
+Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C), Fit (F) and Walk through it (Shift+V). Quantities count what exists too.
 
 The floors of the tree are the levels that the file names. Where it names none, the heights less than 2 m apart make one floor, called by the height that has more pieces, and the height being drawn on is always there.
 
@@ -94,6 +94,18 @@ What each window shows is chosen in it, whatever the others show. The two button
 - Sheets (7) puts a sheet alone, and Esc goes back. From the tree, or from the button of a window, the sheet stays beside the model. One window at a time shows sheets. A click on a drawing of the sheet opens that section or that floor.
 
 Pieces are picked and moved in these views too, with their height. The program tries the sizes, points and outlines of a piece to find which ones lift it, and changes those: `base` and `top` in one, `sill` in another. When none does, it writes `level`. Each size that moves an end up or down has a dot on that end, and a dot dragged close to a corner of another piece takes its exact place.
+
+### Walking through it
+
+Shift+V, or Walk through it over the drawing, stands you in the 3D with your eyes 1.60 m above the floor. The same key, or Esc, brings back the view that was there. With the pointer over a plan you start at that place, on the floor of that plan. With the pointer on the land, or on a floor of a 3D that is cut, you start there. Otherwise you start outside, in front of what is built.
+
+- **W A S D** or the arrows walk while they are held: W and S ahead and back, A and D to the sides. The left and right arrows turn. A tap is one step, of 0.30 m. With Shift it goes three times faster.
+- **Drag** to look around, up too. The wheel goes ahead and back. A click still picks a piece, to read its sizes.
+- Walls, glass, railings and furniture stop you, and you slide along them. A door lets you through, open or shut. A way in is wide enough from 0.40 m, and high enough from 1.75 m.
+- You go up and down stairs, ramps and steps of up to 0.25 m. You stop at an edge where the fall is more than 1 m. A piece that is hidden stops nobody.
+- On the plan of the floor where you are, a red dot says where you stand and which way you look. While you walk, 3 leaves the 3D alone, 2 brings the other windows back, and a dot (.) changes the daylight. The letters of the tools do nothing. Taking a tool with a click, or another view, ends the walk.
+
+In a picture, `--keys '@X,Y V'` stands at the point of the plan that is clicked, `w` is one step ahead and `d` one to the right: `hemaform view examples/house/house.hema --picture OUT.png --keys '@520,560 Vwww' --clean`. X and Y are pixels of that picture without `--clean`.
 
 ### Several pieces at once
 
