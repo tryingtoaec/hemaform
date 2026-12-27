@@ -163,10 +163,14 @@ priv fn boned(cells: Vec<Cell>, a: V3, b: V3) -> Option<Bone> {
     .Some(Bone { id: 0, nth: 0, pinned: false, axes: Frame { at: a, x: f.x, y, z: f.x.cross(y) }, long, area, iy, iz, low, high, fibre, material: 0 })
 }
 
-priv fn patched(cells: Vec<Cell>) -> (V3, Vec<Share>) {
+priv fn patched(cells: Vec<Cell>) -> (Plane, Vec<Share>) {
     let best: f64 = 0.0
     let plane = Plane { normal: V3 { x: 0.0, y: 0.0, z: 1.0 }, shift: 0.0 }
     for c in cells { for f in c.faces { let much = c.spread(f); if much > best { best = much; plane = f.plane } } }
+    (plane, laid_on(cells, plane))
+}
+
+priv fn laid_on(cells: Vec<Cell>, plane: Plane) -> Vec<Share> {
     let out: Vec<Share> = []
     for c in cells {
         for f in c.faces {
@@ -174,7 +178,27 @@ priv fn patched(cells: Vec<Cell>) -> (V3, Vec<Share>) {
             for i in 1..f.sides() - 1 { split_patch(c.corner(f, 0), c.corner(f, i), c.corner(f, i + 1), mut out) }
         }
     }
-    (plane.normal, move out)
+    move out
+}
+
+priv fn faced(cells: Vec<Cell>, f: Frame, low: f64, high: f64, takes: |Face| -> bool) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    for c in cells { for side in c.faces { if takes(side) { out.append_move(prism([f.seen(c.corner(side, i)).flat() for i in 0..side.sides()], low, high, f)) } } }
+    move out
+}
+
+priv fn still_covered(whole: Vec<Cell>, left: Vec<Cell>, plane: Plane) -> Vec<Cell> {
+    let across = plane.normal.cross(if plane.normal.z.abs() > 0.9 { V3 { x: 1.0, y: 0.0, z: 0.0 } } else { V3 { x: 0.0, y: 0.0, z: 1.0 } }).unit()
+    let f = Frame { at: plane.normal.times(plane.shift), x: across, y: plane.normal.cross(across), z: plane.normal }
+    let sheet = faced(whole, f, -1.0, 0.0, { side => side.plane.normal.dot(plane.normal) > 0.9999 && (side.plane.shift - plane.shift).abs() <= 1.0 })
+    let bare = without(sheet.clone(), faced(left, f, -2.0, 1.0, { side => side.plane.normal.dot(plane.normal) > 0.0001 }))
+    without(move sheet, bare)
+}
+
+priv fn covering(patches: Vec<Share>) -> f64 {
+    let area: f64 = 0.0
+    for p in patches { area += p.area }
+    area
 }
 
 priv fn Deck.rests_on(s: Deck, b: Bone) -> bool {
@@ -378,7 +402,7 @@ fn Bone.between(b: Bone, from: f64, to: f64) -> Vec<Press> {
     bunched(move own, to - from)
 }
 
-priv fn Bones.take(mut w: Bones, d: Doc, id: u64, body: Body, mut nth: u64) {
+priv fn Bones.take(mut w: Bones, d: Doc, id: u64, body: Body, tools: Vec<Cell>, mut nth: u64) {
     let density = if body.material == NO_MATERIAL { 0.0 } else { d.code.materials[body.material].weight }
     let weight = volume(body.cells) * 0.000000001 * density * GRAVITY
     let (low, high) = around_cells(body.cells)
@@ -416,23 +440,32 @@ priv fn Bones.take(mut w: Bones, d: Doc, id: u64, body: Body, mut nth: u64) {
         }
     }
     if loads.is_empty() && pushes.is_empty() { return }
+    let (plane, patches) = patched(body.cells)
+    let left: Vec<Cell> = body.cells.clone()
+    let share: f64 = 1.0
+    if !loads.is_empty() && touches(body.cells, tools) {
+        let whole = covering(patches)
+        left = without(move left, tools)
+        patches = laid_on(still_covered(body.cells, left, plane), plane)
+        share = covering(patches) / whole
+    }
     if own is .Some(i) {
-        let area = largest_side(body.cells)
+        let area = largest_side(body.cells) * share
         let long = w.bones[i].long
         for load in loads { w.bones[i].evens.push(Even { case: load.case, force: load.force.times(area / long) }) }
         for (at, load) in pushes { w.bones[i].presses.push(Press { case: load.case, at: w.bones[i].nearest(at), force: load.force }) }
         return
     }
-    let (normal, patches) = patched(body.cells)
-    let area: f64 = 0.0
-    for p in patches { area += p.area }
-    if area <= 0.0 { return }
+    let area = covering(patches)
+    if area <= 0.0 { loads.clear() }
+    if loads.is_empty() && pushes.is_empty() { return }
     if !loads.is_empty() {
+        let weight = volume(left) * 0.000000001 * density * GRAVITY
         loads.push(Even { case: 0, force: V3 { x: 0.0, y: 0.0, z: -weight / area } })
         if density <= 0.0 { w.notes.push((id, "its material does not say what it weighs")) }
     }
     w.rooms.push(Room { low: low.along(CORNER, -CONTACT), high: high.along(CORNER, CONTACT), sort: .Deck, at: w.decks.len() })
-    w.decks.push(Deck { id, cells: body.cells.clone(), normal, patches: move patches, loads: move loads, pushes: move pushes })
+    w.decks.push(Deck { id, cells: move left, normal: plane.normal, patches: move patches, loads: move loads, pushes: move pushes })
 }
 
 priv const CORNER: V3 = V3 { x: 1.0, y: 1.0, z: 1.0 }
@@ -442,7 +475,8 @@ fn Doc.bones(d: Doc) -> Bones {
     for id in 1..=d.last() {
         let .Some(made) = d.made_of(id) else { continue }
         let nth: u64 = 0
-        for body in made.uncut() { if !body.work.is_empty() && !body.cells.is_empty() { w.take(d, id, body, mut nth) } }
+        let tools = if made.uncut().any({ body => !body.work.is_empty() }) { d.openings(id) } else { [] }
+        for body in made.uncut() { if !body.work.is_empty() && !body.cells.is_empty() { w.take(d, id, body, tools, mut nth) } }
     }
     if w.bones.is_empty() { return w }
     w.sweep()
