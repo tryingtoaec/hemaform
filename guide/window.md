@@ -73,6 +73,18 @@ Each of these is one step for undo. A piece that cannot be drawn exactly the way
 
 Measure (H) says how far apart two points are, and how much of that is across and how much is up. On the plan it holds on to what is drawn; in the 3D, a front or a section, to the corners and edges of the piece under the pointer. It writes nothing in the file: a dimension does.
 
+## What it writes in the file
+
+Opening a project, looking at it and closing it writes nothing. When you change something, only that is written, and the rest of the file stays letter by letter: comments, empty lines, `let`, `for` and the order of the pieces.
+
+- A piece that changes keeps its line, and in it only the number that changed is another. One that you delete takes its line with it, with the comment at the end of that line.
+- A new piece goes after the last one of its kind, or at the end.
+- A piece without a name gets one the first time it changes, or when something is put on it.
+- A size written with a `let`, like `(length, 0)`, becomes a plain number when you change it, and a line says so: "wall@south no longer follows length". The `let` stays for the others.
+- What a `for` or an `if` places cannot change alone, and neither can what a `let` holds, like `let base = post((0, 0))`. **Not saved yet** opens at the bottom and says which line and how many pieces it has. **Save it** takes that `for` apart, with one line for each piece. **Undo the change** leaves the file and the building as they were. Until you answer, the file waits as it was, with whatever else you change.
+- Closing the window without an answer saves the change, and the file as it was before stays in the menu as "Open earlier", `for` included. A browser cannot keep it, so the page asks before it closes.
+- Undo in the window brings back the `for` or the `let` in the file too.
+
 ## Daylight
 
 The 3D is lit like a day outside: the sun with its shadows, the light that comes from every part of the sky, and materials that look like what they are. Corners, eaves and rooms get darker as they do in a building, and the cut at the plan (K) lets the day into the rooms. Daylight in Show, or a point, goes back to the drawn lines, and again to the day.
