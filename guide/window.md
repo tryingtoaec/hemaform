@@ -80,6 +80,14 @@ Ctrl and + makes the interface larger, Ctrl and - smaller, and Ctrl and 0 leaves
 - The size is kept for the next time, in `~/.local/share/hemaform/taste` on this computer and in the browser itself for a page. What cannot be read there is left out.
 - A picture made with `--picture` is always at 100 %.
 
+### Dark or light
+
+Dark, in Show, or `*`, makes the panels, the plan, the elevations and the section dark with light lines, and again light. It is kept as the size is, and the windows taken out change too.
+
+- The 3D stays as it is, because its light is that of the day, and so do the sheets, which are the white paper that is printed.
+- Land keeps its paper, and so does a plan while it shows hours of sun: their colours are read against a legend.
+- A picture is light whatever this computer keeps. `hemaform view FILE --picture OUT.png --keys '*1'` is the plan in dark.
+
 ### In Spanish or in English
 
 A project that says its `language` ([sheets](sheets.md)) is shown in it. Any other is shown as the computer speaks: in Spanish when `LC_ALL`, `LC_MESSAGES` or `LANG` starts with `es`, or when the browser is in Spanish, and in English if not. `LANG=en hemaform view FILE` opens it in English that once, and a picture made with `--picture` follows the same rule.
