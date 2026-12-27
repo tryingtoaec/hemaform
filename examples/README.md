@@ -51,4 +51,4 @@ These two are short, to read first and to copy from. The three reviewers did not
 | `dist/hemaform export FILE.hema OUT.glb` | the building for augmented reality |
 | `dist/hemaform export FILE.hema OUT.csv` | its quantities for a spreadsheet |
 
-These files are not kept here: they are large, and the text makes them again. [How each project is written](../guide/examples.md) is in the manual.
+Apart from the PDF of the house, these files are not kept here: they are large, and the text makes them again. [How each project is written](../guide/examples.md) is in the manual.
