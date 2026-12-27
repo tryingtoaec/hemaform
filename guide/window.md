@@ -197,6 +197,17 @@ Shift and a click adds a piece to what is picked, or takes it out. Shift and a d
 
 Each of these is one step for undo. A piece that cannot be drawn exactly the way it was turned or mirrored is named under the drawing, to look at it. What an included file has is changed in that file. Tables on a sheet stay where they are.
 
+### Grouping them
+
+**Group** (Ctrl+G), over the drawing, makes one of all that is picked: a table and its chairs, a bathroom, the posts of a frame. From then on a click on any of them picks them all, and they are moved, copied, turned, repeated and deleted together. A box, Shift+click and Ctrl+A take the whole group too, and Align keeps it as it is beside other pieces.
+
+- **One of them alone**: click it again once the group is picked. Then it moves alone, its sizes are at the right, and Shift+click brings the rest. In the tree a click picks one alone from the start.
+- **Ungroup** (Ctrl+Shift+G) takes what is picked out of its group: the whole group, or that one piece.
+- **To add a piece**, pick the group, Shift+click the piece and press Group again: the group keeps its name. Two groups picked together become a new one.
+- A copy of a whole group is another group. A copy of one of its pieces is in none.
+
+In the file it is `group: "1"` on the line of each piece, and a name like `"dining"` can be written there instead. It changes no amount and no drawing. What an included file has is grouped in that file, and a locked piece has to be unlocked first. A kind of piece that has a size of its own called `group` keeps it for that, and stays out.
+
 ### Repeating them
 
 Pick a piece, or several, and press Repeat over the drawing. How many go in all, with what was picked, is said there, and One more (+) and One fewer (-) change it. What will be placed is seen before the click, and what is typed is under the drawing. There is room for 200 at once.
