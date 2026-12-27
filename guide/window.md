@@ -46,6 +46,12 @@ The name of the file opens a menu with the last projects. Ctrl+O shows them all,
 
 Copy this floor up repeats a floor on top of itself. On a land, Floor from the ground (9) makes the floor being drawn start at the height of the ground that is clicked.
 
+### Drawing faster
+
+What a tool can do besides one piece at a time is over the drawing, after its types, and stays as it was left until it is clicked again.
+
+- **Rectangle** is for walls, beams, footings and railings, which come four at a time, and for whatever is drawn by its corners, like a slab, a roof or a room. Click a corner and then the opposite one, or type the size and press Enter: `10000x8000`, `60x40` and `10,5x8` are across and then up the plan, to the side where the pointer is. A number under 200, or with a point, is in metres. One alone, like `10000`, is only how wide it is, and `x8000` only how deep. The four walls are one step for undo.
+
 ### Sizes and materials
 
 The panel at the right says what is picked, or what the tool in hand is about to draw, in words and with units: a wall is "Length 9.00 m", "Thickness 13 cm" and "Height 2.70 m". The program knows what each number measures by what the piece does with it, so the pieces that you or an agent wrote say metres, degrees or a percentage too, in whatever language their names are.
