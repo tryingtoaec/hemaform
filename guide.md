@@ -656,7 +656,7 @@ In `MAP`, each take keeps its own folder with its date and a `model` in the coor
 
 ## Build
 
-Run these commands from the repository root with [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23). [Hemaform Studio](studio/CONTRIBUTING.md#development-tools) builds separately in `studio/` with Blood 0.0.20.
+Run these commands from the repository root with [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24). [Hemaform Studio](studio/CONTRIBUTING.md#development-tools) builds separately in `studio/` with Blood 0.0.20.
 
 ```sh
 blood pkg fetch
@@ -674,4 +674,4 @@ camera/build.sh
 
 Serve `web/page/index.html`, `web/page/boot.js` and the module as raw deflate, named `hemaform.wasm.deflate`.
 
-`native/build.sh` makes `dist/hemaform`. It builds its own copy of the `ui` toolkit with `native/ui.patch`, which adds the right and middle buttons, sideways scrolling and drawing under the interface. `native/hemaform.svg` and `native/hemaform.desktop` are its icon and its entry in the menus: they go to `~/.local/share/icons/hicolor/scalable/apps` and `~/.local/share/applications`. It needs the headers of Wayland, xcb, xkbcommon, HarfBuzz, FreeType and Fontconfig, and `$WGPU` naming the `wgpu-linux-x86_64-release.zip` of wgpu-native 29.0.1.1. `native/build.sh test` runs the tests of `app` over that same copy.
+`native/build.sh` makes `dist/hemaform`. It builds its own copy of the `ui` toolkit with `native/ui.patch`, which adds sideways scrolling, dragging out of an X11 window with any button, and drawing under the interface. `native/hemaform.svg` and `native/hemaform.desktop` are its icon and its entry in the menus: they go to `~/.local/share/icons/hicolor/scalable/apps` and `~/.local/share/applications`. It needs the headers of Wayland, xcb, xkbcommon, HarfBuzz, FreeType and Fontconfig, and `$WGPU` naming the `wgpu-linux-x86_64-release.zip` of wgpu-native 29.0.1.1. `native/build.sh test` runs the tests of `app` over that same copy.

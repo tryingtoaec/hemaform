@@ -51,7 +51,7 @@ rm -rf "$lane/take" "$lane/camera"
 cp -r take camera "$lane/"
 sed -i 's/, source: .Blood//; s/, allow_callbacks: \[[^]]*\]//' "$lane/camera/package.blood"
 [ -z "${TEST:-}" ] || sed -i "s/TEST_BUILD: bool = false/TEST_BUILD: bool = true/" "$lane/camera/orders.blood"
-echo 'Workspace { members: ["take", "camera", "pkg/**"], toolchain: "0.0.23" }' > "$lane/workspace.blood"
+echo 'Workspace { members: ["take", "camera", "pkg/**"], toolchain: "0.0.24" }' > "$lane/workspace.blood"
 cd "$lane"
 "$blood" pkg lock --offline
 "$blood" build camera --release --target aarch64-unknown-linux-android28 --emit cdylib -o "$lane/libhemaform_camera.so"
