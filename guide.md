@@ -37,6 +37,7 @@ Sizes are millimetres; `2.7m` and `15cm` also work. Inside a piece placed on ano
 - `rod(a, b, rect(50, 100), wall: 2.5, roll: 25)` is a hollow tube turned 25 degrees about its own line. The third value is any outline, seen from `b` looking back to `a` with the line at (0, 0); on an upright rod it is the plan. `wall` and `roll` can be left out, and `roll` lifts the side on the left. A number instead of an outline is a round bar with few faces: use `circle(radius)` for a smooth one.
 - `plate(corners, thick)` is a flat sheet in any position: `plate([(0, 0, 0), (0, 2440, 0), (0, 2440, 1220), (0, 0, 1220)], 12)` stands up, 12 thick. It grows towards whoever sees the corners run counterclockwise, and away from them when `thick` is negative.
 - `across(outline, from, to)` is a prism lying down: draw the outline as seen from the side, x along and z up, and it runs from one y to another. `across([(0, 0), (4m, 0), (4m, 500)], 0, 1200)` is a ramp, `across([(0, 0), (4m, 0), (2m, 1500)], 0, 200)` a gable. `solid * across(...)` gives any solid that profile.
+- `hull([a, b, c, d])` is the smallest solid without hollows that holds all the points of a list, up to 1000: a wedge from its six corners, a cut stone, the pyramid of a roof. Points inside it change nothing.
 - `+`, `-` and `*` join, subtract and intersect solids. `move(solid, (x, y, z))`, `turn(solid, degrees, (x, y))`, `trim(solid, point, direction)` keeps what is behind a plane, `paint(solid, material)`.
 - `along a to b { }` works from `a`: inside it x runs towards `b`, y to its left and z up. When `b` is higher everything inside tilts: `along (0, 0) to (4m, 0, 1m) { }` is how to lay bars or boards on a slope.
 - `let`, `name = value`, `for i in 0..5 step 2 { }`, `if`, `else`, `and`, `or`, `not`, and any other piece by its name. An `if` can give a value: `let far = if tail > 0 { tail } else { high }`.
@@ -444,6 +445,21 @@ The letters of a sheet on the screen are the outlines of Liberation Sans, under 
 - An element keeps its identity from one export to the next while the name of the file and of the piece stay the same, so another program can tell what changed.
 
 Notes, sheets, loads, clouds and drawings to draw over do not go, and neither does a piece that draws nothing, even if it counts something with `use`. The shapes are finished surfaces: other programs measure and place them, but do not stretch them as their own walls. A wall of loose bricks takes about 0.3 MB, so a large building drawn brick by brick makes a file of more than 100 MB.
+
+### From other programs
+
+`hemaform import FILE.ifc` says what is built in an IFC of Revit, ArchiCAD or any other program: how many walls, slabs, doors, and what will not be brought. `hemaform import FILE.ifc NEW.hema` starts a project with it, in millimetres whatever the unit of the file, with its levels, materials, colours, place on Earth and north. It never writes over a file that is there.
+
+Each element is one line of text, to read, move or change like any other:
+
+- `wall(edge: [...], high: 2800, base: 0, finish: brick, name: "W-01", level: 3000)` is what stands straight up from an outline: most walls, slabs and columns. Give it another height or another edge and it follows.
+- `tilted_beam(corners: [...], thick: 3000, ...)` is an outline pushed in any other direction, thick being how far.
+- `shaped_window(at: ..., parts: [...])` is everything else, as the solids it is made of, one `hull` each. It moves with `at`, but to change its shape write a piece of your own and take this one away.
+- `opening_in_wall(...)` cuts what a door or a window opens in its wall. Move it together with the door.
+
+What was called `wall@north` when Hemaform wrote the IFC keeps that name. A building drawn thousands of kilometres from its zero is brought near, and `import` says how far it was: its survey needs the same shift.
+
+It brings what is built, not how: a wall of layers comes whole, in the material of its thickest layer, and materials are measured in m³ until you say `by weight` or `by piece`. Rooms, grids, notes, terrain, reinforcement given only as data, and surfaces that do not close a solid stay out. Compare a volume or two with the program it came from before relying on it.
 
 ## The sun
 
