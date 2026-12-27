@@ -16,7 +16,7 @@ Around the drawing:
 - **Over the drawing** are the name of what is picked or being drawn, what can be done with the floor, and how many windows there are.
 - **Under it** is what a click does now, and the length of what is picked or being drawn.
 
-Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Quantities (Q), Sun (4), Loads (O), Cloud (8), Code (C) and Fit (F). Quantities count what exists too.
+Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Daylight (.), Quantities (Q), Sun (4), Loads (O), Cloud (8), Code (C) and Fit (F). Quantities count what exists too.
 
 The floors of the tree are the levels that the file names. Where it names none, the heights less than 2 m apart make one floor, called by the height that has more pieces, and the height being drawn on is always there.
 
@@ -51,6 +51,17 @@ Shift and a click adds a piece to what is picked, or takes it out. Shift and a d
 Each of these is one step for undo. A piece that cannot be drawn exactly the way it was turned or mirrored is named under the drawing, to look at it. What an included file has is changed in that file. Tables on a sheet stay where they are.
 
 Measure (H) says how far apart two points are, and how much of that is across and how much is up. On the plan it holds on to what is drawn; in the 3D, a front or a section, to the corners and edges of the piece under the pointer. It writes nothing in the file: a dimension does.
+
+## Daylight
+
+The 3D is lit like a day outside: the sun with its shadows, the light that comes from every part of the sky, and materials that look like what they are. Corners, eaves and rooms get darker as they do in a building, and the cut at the plan (K) lets the day into the rooms. Daylight in Show, or a point, goes back to the drawn lines, and again to the day.
+
+- With a `place` in the file the light follows the hour of Sun (4), and evening light is low and warm.
+- The look comes from the name of the material: see `guide/materials.md`.
+- It is for Project, where land shows its own colour under this light. Land and Existing keep the drawn lines, and so does Project while it shows Loads, hours of sun or changes to approve.
+- The plan, the front, the section and the sheets are always drawn with lines.
+- After a change the light of the sky is counted again over a few frames, so it settles just after the piece does. Pictures wait for it.
+- `hemaform view FILE --pace 1600 1000` turns once around the building and says how long a frame takes on this computer. Under 16 ms it moves without a jump.
 
 ## A picture without the window
 
@@ -88,10 +99,10 @@ With the list open the building turns to a pale veil and only the difference has
 Click a line of the list, or a piece in any view, to go to it and read what it was and what it is, its warnings and what it takes; the arrows go from one to the next. "In the text" are the pieces, materials and settings that are written another way, and "What the project takes" the quantities that move. A plan shows only what is under its cut, and ground that was measured has no colour of its own: the list has them all.
 
 - **Approve all** takes the project as it is now: what comes later is compared with this.
-- **Reject this** puts one piece back as it was and leaves the rest. A door brings back the wall it stood on, and a new wall leaves with its doors. A piece of an included file goes back with that whole file, and the button says which. One that changed because its `piece` is written another way goes back only with everything, and so does what something else needs as it is now.
+- **Reject this** puts one piece back as it was and leaves the rest. A door brings back the wall it stood on, and a new wall leaves with its doors. A piece of an included file, or one that came out of it, goes back with that whole file, and the button says which. One that changed because its `piece` is written another way goes back only with everything, and so does what something else needs as it is now.
 - **Reject all** puts back everything that came from outside, and keeps what you drew.
 
-What you draw or change while something waits is yours: it counts as approved, also when it is a piece that the agent had changed. The one exception is what cannot be there without what waits, like a door in a new wall or a piece of a new kind: it waits with it, and is in the list. So is the code, when you write in it while other lines of it wait.
+What you draw or change while something waits is yours: it counts as approved, also when it is a piece that the agent had changed. The one exception is what cannot be there without what waits, like a door in a new wall, a piece of a new kind, or a wall that came out of an included file: it waits with it, and is in the list. So is the code, when you write in it while other lines of it wait.
 
 When an included file is deleted or broken while the project is open, the list says why, and Reject all writes it back as it was approved. A mistake in the main file is only shown in the bar: the project stays as it was until the file is mended. A project that is already broken when it is opened shows only why in the bar: once the file is mended, what changed since you approved is waiting.
 
