@@ -5,7 +5,7 @@
 `hemaform export FILE OUT.html` writes the whole project in one page that opens in the browser of a phone or a computer. It asks for nothing else: no program, no network, no other file. Its words are in Spanish or in English, as the browser is.
 
 - *3D* is the building with everything it is made of. One finger turns it, two move it and bring it closer, a tap says what a piece is, how big it is and what it takes, and two taps go to that place. With a mouse, the right button moves it and the wheel brings it closer. When it stops moving, the shadows and the light of the sky are drawn little by little.
-- The slider cuts the building at any height, and each `level` has a button that cuts it 1.1 m above, like a plan. What is cut is dark. The ground is cut too, so a basement shows. *Ground* hides it.
+- The slider cuts the building at any height, and each `level` has a button that cuts it 1.1 m above, like a plan. It says its name, as in [Levels and rooms](levels.md), or its height when the file has no `level` lines. What is cut is dark. The ground is cut too, so a basement shows. *Ground* hides it.
 - *Sheets* are the pages of the file, as they are printed, at any zoom. A file without pages has none here.
 - *Quantities* are the amounts of `hemaform check` and the sizes of `hemaform parts`. From there the CSV and the GLB are saved. It also names the pieces that could not be counted.
 
@@ -41,6 +41,6 @@ Each element is one line of text, to read, move or change like any other:
 - `shaped_window(at: ..., parts: [...])` is everything else, as the solids it is made of, one `hull` each. It moves with `at`, but to change its shape write a piece of your own and take this one away.
 - `opening_in_wall(...)` cuts what a door or a window opens in its wall. Move it together with the door.
 
-What was called `wall@north` when Hemaform wrote the IFC keeps that name. A building drawn thousands of kilometres from its zero is brought near, and `import` says how far it was: its survey needs the same shift.
+What was called `wall@north` when Hemaform wrote the IFC comes back as `shaped_wall@north`, since Hemaform writes the faces of what is built: the name is kept and the sizes are not. A building drawn thousands of kilometres from its zero is brought near, and `import` says how far it was: its survey needs the same shift.
 
 It brings what is built, not how: a wall of layers comes whole, in the material of its thickest layer. A window of several materials takes each from the colour or the style of its parts, and stays in a plain colour when the file does not say which is which: `import` counts those. Materials are measured in m³ until you say `by weight` or `by piece`. The slope of the flanges of a rolled section is left out. Rooms, grids, notes, terrain, reinforcement given only as data, and surfaces that do not close a solid stay out. Compare a volume or two with the program it came from before relying on it.
