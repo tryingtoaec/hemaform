@@ -27,7 +27,7 @@ It does not know what a detail has to show: add details and sheets after it, and
 
 ## The pieces of a sheet
 
-The file that `hemaform new` writes brings the pieces to make sheets with, and `hemaform sheets` adds to a file the ones that it is missing. If the file already has a piece called `plan` that is something else, the new one is called `sheet_plan`. They are pieces like the rest, so change them or write yours:
+The file that `hemaform new` writes brings the pieces to make sheets with, and `hemaform sheets` adds to a file the ones that it is missing. `include "drawings.hema"`, of the folder `pieces`, brings them to a file made with `all.hema`; `sizes` and `of` then say the wall you use, like `"brick_wall"`. If the file already has a piece called `plan` that is something else, the new one is called `sheet_plan`. They are pieces like the rest, so change them or write yours:
 
 ```
 paper(name: "A-01", title: "Plans", project: "House", date: "2026-08-11")
@@ -107,6 +107,8 @@ piece foot_detail(on_sheet = "A-05") {
 }
 ```
 
+A view `by 1` that shows nothing but the notes of its own piece is a diagram: they are drawn in millimetres of paper, and its title goes without a scale. `wiring_legend` and `one_line` of `pieces/wiring.hema` are two.
+
 Loose notes, those of other pieces, are cut where the box of the view ends, so make the box of a plan larger than them. A plan cut at 1200 does not show a window whose sill is higher.
 
 - `all("pile post")` is a list of the pieces of those kinds, and `all()` of everything that builds something, but the land. `all("wall", a, b)` are those in the box between two points: at one height, `(0, 0, 1200)` and `(8m, 6m, 1200)`, what a plan cuts there. `p.wide` reads a value of one. `low(p)` and `high(p)` are the corners of the box it fills, measured in the building, and `low(all())` of the box they all fill.
@@ -122,7 +124,7 @@ Loose notes, those of other pieces, are cut where the box of the view ends, so m
 - `amounts()`: material, amount. An amount is a text with its unit, like `2.052 m³`.
 - `parts()`: name, material, count, length, width, thickness, wall, round or not, metres, amount, how many are cut to shape. Metres and amount are texts with their unit; the sizes and counts are numbers.
 - `stock()`: `"length"`, `"sheet"` or `"unit"`, material, count, length, width, thickness, wall, round or not, metres, amount, how many are whole.
-- `flows("drain")`: what each pipe of drain carries, as `hemaform help pipes` says.
+- `flows("drain")`: what each pipe of drain carries, as `hemaform help pipes` says. `flows("circuit")` is the load table of `hemaform help wiring`.
 
 ```
 piece quantities(on_sheet = "S-01", at: point = (400, 380)) { table [["Material", "Amount"]] + amounts() as "Quantities" on on_sheet at at }
