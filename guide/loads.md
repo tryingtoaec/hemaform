@@ -40,11 +40,28 @@ A piece weighs what it is made of. When it draws one block while `detailed` is f
 Then it follows the load down: what each kind of piece hands to the next, from the roof to the ground, under the combination that weighs most. `hemaform loads FILE post@a1`, or `post` for all of them, says it for one piece: its members, what it takes and from which piece, what it hands on and to which.
 
 ```
-soil = 100
+soil = 100 grips 0.35
 ```
 
-A line like this outside the pieces says what the soil holds, in kN/m² (1 kg/cm² is 98): the number of its soil study, not one of Hemaform. With it, each solid that says `support` is judged as a footing, so say it of the one that touches the ground. It warns when it presses more than that, when it is pulled up with more than it weighs, and when it tips over because its load falls outside its base. Without the line the same table is written and nothing is judged.
+A line like this outside the pieces says what the soil holds, in kN/m² (1 kg/cm² is 98): and how much of what presses it holds it from sliding: the numbers of its soil study, not of Hemaform. `grips` can be left out, and then sliding is not judged. With it, each solid that says `support` is judged as a footing, so say it of the one that touches the ground. It warns when it presses more than that, when it is pulled up with more than it weighs, when it tips over because its load falls outside its base, and when what keeps it from tipping or from sliding is less than 1.5 or 1.25 times what moves it. Without the line the same table is written and nothing is judged.
 
-What comes down on a footing is what its supports take and its own weight. A push from the side turns it over the whole height down to its lowest point. Its base is its underside where it is flatter than 45 degrees and either reaches its lowest point or lies below `ground`, less the holes other pieces open through it, though not a hollow they leave under it; of two supports at one point, the lower one is on the ground. The pressure is the load over the part of the base that has it in its middle: in a rectangle, the length and the width less twice what the load is off, after Meyerhof (1953). In a base that is not the same turned around, like a triangle or an L, the whole base may take a share of it when that presses less. Give each pad a `support` of its own: several pads in one solid read as tipping before they do. It leaves out the earth on top and at the sides, sliding, settling and the steel of the concrete, and takes no margin on tipping and lifting: the engineer who signs decides those.
+What comes down on a footing is what its supports take and its own weight. A push from the side turns it over the whole height down to its lowest point. Its base is its underside where it is flatter than 45 degrees and either reaches its lowest point or lies below `ground`, less the holes other pieces open through it, though not a hollow they leave under it; of two supports at one point, the lower one is on the ground. The pressure is the load over the part of the base that has it in its middle: in a rectangle, the length and the width less twice what the load is off, after Meyerhof (1953). In a base that is not the same turned around, like a triangle or an L, the whole base may take a share of it when that presses less. Give each pad a `support` of its own: several pads in one solid read as tipping before they do. It leaves out the earth on top and at the sides, settling and the steel of the concrete: the engineer who signs decides those.
+
+The `tips` and `slides` of the table are how many times what keeps a footing in its place is what moves it, at the worst of all the combinations, so not always the one the row names. Articles 21 and 22 of Peru's E.020 ask for 1.5 against tipping and 1.25 against sliding, and article 20 lets only the dead load and anchors hold. So what holds is the weight of the footing and the dead load that stands on it. What tips it is the rest, with any push from the side, about the edge of its base that gives way first; an upward pull counts there too. What makes it slide is the whole push from the side, against `grips` times what holds less what is pulled up. Another norm may ask for more: section 1807.2.3 of the International Building Code asks a retaining wall for 1.5 on both. E.020 leaves the grip to the designer. Table 1806.2 of the same Code gives 0.35 for gravel and 0.25 for sand where there is no study.
+
+A wall that stands alone is judged when it says that it carries, that it stands and what pushes it. Without that neither `loads` nor `check` knows that it could fall:
+
+```
+piece yard_wall(a: point, b: point, tall = 2350, thick = 150, wide = 500, deep = 750, wind = 100) {
+    along a to b {
+        let (long, middle) = (length(b - a), length(b - a) / 2)
+        let wall = box(0, -thick / 2, 0, long, thick, tall)
+        add member(load(load(wall, (0, wind, 0), "wind"), (0, -wind, 0), "wind back"), (middle, 0, 0), (middle, 0, tall)) in brick
+        add support(box(0, -wide / 2, -deep, long, wide, deep), (middle, 0, 0)) in concrete
+    }
+}
+```
+
+With a brick that weighs 1800, a concrete that weighs 2300 and 100 kg/m² of wind it tips: what holds it is 0.83 times what turns it, and 4.08 on a strip 1500 wide and 400 deep.
 
 It is a first check, not a signed design. It takes 1.67 off the strength, off buckling between joints and off the whole giving way sideways, 1 in 240 for sag and 200 for slenderness, with steel in mind. The sag is measured from the straight line between the joints that hold a member, and 1 in 240 of that length is what Table 1604.3 of the International Building Code gives floors under dead and live load, with a cantilever counted as twice its length. Here it is the same for every member and every combination: a roof with no ceiling may be allowed more, and a floor under a brittle finish less, so the engineer has the last word. It is linear, loads every floor at once, and does not look at joints, earthquakes, reinforced concrete, or the twist of open sections like angles. For timber write the strength for loads that stay, not the one of the laboratory.
