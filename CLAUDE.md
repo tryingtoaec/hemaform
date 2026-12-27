@@ -62,6 +62,7 @@ Run what your change touches. `native/build.sh test` tests `app`. Following a vi
 - A new function brings its test, and its explanation in the page of `guide/` it belongs to, in the same pull request. `guide.md` stays short: it is what an agent reads first. A new page is a file in `guide/` and its row in the table of `guide.md`.
 - Commits read like the history: `fix(model): keep every piece when…`, with points that say why.
 - Start from `nube` and open the pull request against it.
+- Merge a pull request into `nube` with its title as the first line of the body of the merge commit, as GitHub does by itself. That line is the title of its commit in `main`: without it, `main` says only "Merge pull request #N".
 - Commits, pull requests and comments carry no co-author, no session link and no line about the tool that wrote them.
 - One task, one branch, one pull request that says what changes for whoever uses it, what was checked and what was not.
 - `main` takes only what is already in `nube`, once a whole commit of `nube` builds, passes every test, keeps its figures and was reviewed by someone who did not write it. One worker, named for it, copies it there. Nobody else pushes to `main`, and nobody forces it.
