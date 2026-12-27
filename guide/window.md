@@ -79,6 +79,8 @@ What a tool can do besides one piece at a time is over the drawing, after its ty
 - **Fill the wall** is for doors, windows and whatever stands on the foot of a wall. A click puts as many as fit, each as far from the next as from the ends, with half its width or more between them. It keeps clear of the corners, the walls that meet that one, its doors and windows, and its columns, and fills each stretch between them. With the pointer on the wall, type how many you want in each stretch, like `3`, and click or press Enter; they can then be closer. They are one step for undo.
 
 - **By the walls** is for slabs and roofs. Click inside a building and the slab takes the outer face of its walls, also in an L or a U, through doors and windows; a roof starts at the top of the walls. Click a courtyard after that and it is left open, up to its walls; a pitched roof, which cannot, says so. The walls have to close and be higher than 1.80 m. What it writes is a plain outline, to change as any other.
+- **A roof of one side**, like Slope roof, asks for one more click once its outline is closed, drawn by any of these ways: the side where the water runs off. An arrow shows it, and the roof is seen falling to the side nearest the pointer. It starts there at the top of the walls inside its outline, or at 2.60 m when they do not close.
+- **A brace** (Y in Structure), like Cross brace, takes the two feet of its bay, one click at the face of each column. It goes up to the top of the lower of the two, or to 2.60 m where nothing stands.
 
 ### Sizes and materials
 
@@ -89,7 +91,7 @@ The panel at the right says what is picked, or what the tool in hand is about to
 - The first sizes are in sight and "more sizes" opens the rest. A click on Yes makes it No, and the materials and the floor open a list, which the wheel rolls.
 - **Locked** (Ctrl+L) is for a piece you decided. The commands and the tools that an agent uses refuse to change it and say why, and so does the window, until Ctrl+L or No unlocks it. It is `locked: true` on the line of the piece, it goes for all that is picked at once, and a copy comes without it. Undo works as always. A piece of an included file is locked in that file, and locking one that a `for` places takes that `for` apart, as any change to it does.
 - **On it** are the doors, windows and whatever else stands on the piece: click one to pick it.
-- **Materials** (Q) is what the pieces picked take, or the whole project when nothing is. Copy leaves it ready to paste in a spreadsheet, and Parts opens the list of cuts, of that piece or of the whole project.
+- **Materials** (Q) is what the pieces picked take, or the whole project when nothing is. When they do not all fit, the wheel rolls them. Copy leaves it ready to paste in a spreadsheet, and Parts opens the list of cuts, of that piece or of the whole project.
 - Under them are the sheets where the piece is drawn. With nothing picked, the panel says how large the project is.
 - At its foot is what can be done with the piece: see inside it, set the size of a drawing on a sheet, delete it.
 
