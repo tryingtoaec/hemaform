@@ -8,7 +8,7 @@
      uint64_t now = mono_ns();
      pthread_mutex_lock(&s->mu);
      bool is_dead = atomic_load_explicit(&s->dead, memory_order_acquire);
-@@ -1795,6 +1796,13 @@ uint64_t blood_linux_post_next(uint64_t host, UiLinuxPostPass fn, void *ctx) {
+@@ -1795,6 +1796,29 @@ uint64_t blood_linux_post_next(uint64_t host, UiLinuxPostPass fn, void *ctx) {
      return s && s->gpu && ui_gpu_post_next(s->gpu, fn, ctx);
  }
  
@@ -19,9 +19,35 @@
 +    return 1u;
 +}
 +
++int32_t blood_linux_beside(uint64_t host) {
++    BORROW_SHELL(s, host);
++    if (!s) return -1;
++    s->beside = true;
++    if (s->kind == UI_SURFACE_WAYLAND) return wl_display_get_fd(s->wl_dpy);
++    return s->kind == UI_SURFACE_XCB ? xcb_get_file_descriptor(s->xcb) : -1;
++}
++
++uint64_t blood_linux_shown(uint64_t host) {
++    BORROW_SHELL(s, host);
++    if (!s || s->kind != UI_SURFACE_WAYLAND || !s->frame_cb) return s != NULL;
++    if (wayland_wait(s, 0, 0)) wayland_dispatch_pending(s);
++    else shell_die(s);
++    return !s->frame_cb;
++}
++
  uint64_t blood_linux_read_pixels(uint64_t host, uint8_t *dst, uint64_t dst_cap) {
      BORROW_SHELL(s, host);
      if (!s || !s->gpu) return 0uLL;
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -179,6 +179,7 @@ typedef struct LinuxShell {
+ #endif
+     struct wl_callback   *frame_cb;
+     bool                  frame_skipped;
++    bool                  beside;
+     bool                  configured;
+     int32_t               pending_w, pending_h;
+     bool                  pending_full;
 --- a/pkg/ui/linux/ui_linux.h
 +++ b/pkg/ui/linux/ui_linux.h
 @@ -205,6 +205,11 @@ typedef void (*UiLinuxPostPass)(void *ctx, void *device, void *encoder, void *ta
@@ -51,6 +77,24 @@
  }
  static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
  static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {
+@@ -1355,6 +1355,7 @@ UI_LINUX_INTERNAL void wayland_drop_frame(LinuxShell *s) {
+ // answering pings, so its frames are skipped until frame_done.
+ UI_LINUX_INTERNAL bool wayland_frame_ready(LinuxShell *s) {
+     if (atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return false;
++    if (s->beside) return !s->frame_cb;
+     uint64_t deadline = mono_ns() + WL_FRAME_WAIT_NS;
+     while (s->frame_cb && !s->frame_skipped) {
+         uint64_t now = mono_ns();
+@@ -1563,6 +1564,9 @@ UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, u
+         return 0uLL;
+     }
+     if (cs->owns_sel || cs->has_local) return wl_clip_copy_out(cs->buf, cs->len, out, cap);
++    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
++        if (g_wl_clip[i].owner && g_wl_clip[i].owns_sel) return wl_clip_copy_out(g_wl_clip[i].buf, g_wl_clip[i].len, out, cap);
++    }
+     if (out && cap > 0uLL && cs->pend && cs->pend_len > 0u) {
+         bool fresh = (mono_ns() - cs->pend_ns) <= WL_CLIP_PEND_TTL_NS;
+         uint64_t ret = fresh ? wl_clip_copy_out(cs->pend, cs->pend_len, out, cap) : 0uLL;
 --- a/pkg/ui/linux/wgpu_linux.c
 +++ b/pkg/ui/linux/wgpu_linux.c
 @@ -90,6 +90,8 @@ static void on_device_lost(WGPUDevice const *d, WGPUDeviceLostReason reason, WGP
@@ -106,7 +150,57 @@
  static bool is_device_lost(const UiGpu *g) {
      return g && g->device_lost && atomic_load_explicit(&g->device_lost->lost, memory_order_acquire);
  }
-@@ -1498,11 +1537,15 @@ uint64_t ui_gpu_render_scene(
+@@ -752,6 +791,31 @@ static void release_instance(void) {
+     pthread_mutex_unlock(&g_instance_mu);
+ }
+ 
++static struct { WGPUAdapter adapter; WGPUDevice device; DeviceLost *lost; uint32_t windows; } g_card;
++
++static bool join_card(UiGpu *g) {
++    if (g->headless || !g_card.device || atomic_load_explicit(&g_card.lost->lost, memory_order_acquire)) return false;
++    g->adapter = g_card.adapter;
++    g->device = g_card.device;
++    wgpuAdapterAddRef(g->adapter);
++    wgpuDeviceAddRef(g->device);
++    g->device_lost = device_lost_retain(g_card.lost);
++    g_card.windows++;
++    return true;
++}
++
++static void open_card(const UiGpu *g) {
++    if (g->headless) return;
++    g_card.adapter = g->adapter;
++    g_card.device = g->device;
++    g_card.lost = g->device_lost;
++    g_card.windows = 1u;
++}
++
++static void leave_card(const UiGpu *g) {
++    if (g->device && g->device == g_card.device && --g_card.windows == 0u) memset(&g_card, 0, sizeof(g_card));
++}
++
+ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
+     UiGpu *g = calloc(1, sizeof(UiGpu));
+     if (!g) return NULL;
+@@ -802,6 +866,8 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
+         }
+     }
+ 
++    if (join_card(g)) goto device;
++
+     WGPURequestAdapterOptions aopts = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
+     aopts.backendType = WGPUBackendType_Vulkan;
+     aopts.compatibleSurface = g->surface;
+@@ -870,6 +936,8 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
+     }
+     device_wait_release(dw);
+     if (!g->device) { ui_gpu_destroy(g); return NULL; }
++    open_card(g);
++device:
+     g->queue = wgpuDeviceGetQueue(g->device);
+ 
+     if (!g->headless) choose_surface_format(g, surf->kind);
+@@ -1498,11 +1566,15 @@ uint64_t ui_gpu_render_scene(
          return 0;
      }
  
@@ -123,6 +217,14 @@
      ca.storeOp = WGPUStoreOp_Store;
      ca.clearValue = (transparent || g->post_next) ? (WGPUColor){0}
          : g->theme_light
+@@ -2006,6 +2078,7 @@ void ui_gpu_destroy(UiGpu *g) {
+     if (g->frame_bgl) wgpuBindGroupLayoutRelease(g->frame_bgl);
+     if (g->shader) wgpuShaderModuleRelease(g->shader);
+     if (g->queue) wgpuQueueRelease(g->queue);
++    leave_card(g);
+     if (g->device) wgpuDeviceRelease(g->device);
+     if (g->adapter) wgpuAdapterRelease(g->adapter);
+     if (g->surface) wgpuSurfaceRelease(g->surface);
 --- a/pkg/ui/linux/x11_linux.c
 +++ b/pkg/ui/linux/x11_linux.c
 @@ -1345,13 +1345,13 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
@@ -141,6 +243,16 @@
                      push_point(s, EV_MOVE, x11_pointer_mods(s, ln->state), -1.0, -1.0);
                  }
              }
+@@ -1514,6 +1514,9 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
+     pump_x11(s);
+     if (s->dead || xcb_connection_has_error(s->xcb)) { shell_die(s); return 0uLL; }
+     if (cs->owns_sel) return x11_clip_copy_out(cs->buf, cs->len, out, cap);
++    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
++        if (g_x11_clip[i].owner && g_x11_clip[i].owns_sel) return x11_clip_copy_out(g_x11_clip[i].buf, g_x11_clip[i].len, out, cap);
++    }
+     if (out && cap > 0uLL && cs->pend && cs->pend_len > 0u) {
+         bool fresh = (mono_ns() - cs->pend_ns) <= X11_CLIP_PEND_TTL_NS;
+         uint64_t ret = fresh ? x11_clip_copy_out(cs->pend, cs->pend_len, out, cap) : 0uLL;
 --- a/pkg/ui/package.blood
 +++ b/pkg/ui/package.blood
 @@ -16,7 +16,6 @@ Package {
