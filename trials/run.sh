@@ -8,7 +8,7 @@ trap 'rm -rf "$work"' EXIT
 
 usage() {
     cat >&2 <<'END'
-trials/run.sh start TASK DIR    leaves in DIR what an agent gets: ask.md, guide.md, hemaform and the files of the task
+trials/run.sh start TASK DIR    leaves in DIR what an agent gets: ask.md, the guide, hemaform and the files of the task
                                 TASK is one of trials, or any folder with an ask.md
 trials/run.sh grade TASK DIR    says what is missing in DIR/project.hema
 trials/run.sh count DIR         says how many times the agent ran hemaform and how many ended wrong
@@ -58,7 +58,8 @@ case "${1:-}" in
         [ -d "$from" ] || from="$2"
         [ -f "$from/ask.md" ] || usage
         mkdir -p "$3/.program"
-        cp "$trials/../guide.md" "$3"
+        cp -r "$trials/../guide.md" "$trials/../guide" "$3"
+        cp -r "$trials/../guide.md" "$trials/../guide" "$trials/../pieces" "$3/.program"
         for program in "$hemaform" "$hemaform"-view; do [ ! -f "$program" ] || cp "$program" "$3/.program"; done
         cat > "$3/hemaform" <<'END'
 #!/bin/sh
