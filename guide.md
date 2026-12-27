@@ -10,7 +10,7 @@ piece wall(a: point, b: point, thick = 200, high = 2700, base = 0, finish = #f2e
 wall((0, 0), (4m, 0))
 ```
 
-A piece written this way appears on the shelf with an icon drawn from its own code. It is placed with the pointer, shows its sizes, joins, moves and undoes like any other.
+A piece written this way appears in the library of the window, or as a type of the tool that its name ends in, with a picture drawn from its own code. It is placed with the pointer, shows its sizes, joins, moves and undoes like any other.
 
 This page is enough to begin a building or to change one. Each topic has a page of its own, listed at the end: read the ones the work needs, and only then.
 
