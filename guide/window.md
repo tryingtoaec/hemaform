@@ -88,6 +88,18 @@ hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --cl
 - `from` places only the 3D view. The others always show the whole building.
 - A file that opens on Land, like `examples/platform`, gives the 3D of the land with `--keys 3`, its sheets with `7` and the survey map with `1`, `5` or `6`.
 
+## Problems and rooms
+
+`!` and a number in the bar say that something is to be mended. That, the key `!`, or Problems in Show, opens the list in the place of the tree. It says what `hemaform check` and `hemaform clashes` say of the pieces, and is made again when you stop editing.
+
+- **In the same place** are the pieces that clash, each pair with how deep one goes into the other. Click it: the building turns to a veil, one piece is orange and the other blue, and a red box is the room that both take. Click one of the two under it to take it and mend it.
+- **Warnings** say what is wrong with a piece: click to go to it and read the whole text. Falls, rooms without a way in and walls that stop short are there too, and need rooms to be looked at: see [walk](walk.md). In a building so big that looking takes long, they wait for you to press "Look for falls and ways in again" after a change.
+- A mistake in the text of a file comes first, in red.
+
+**Rooms** is the other tab: every room by floor, with its area, and the area of each floor and of all of them, those without a ceiling apart, as `hemaform rooms` tells them. Click one to see its outline, its height, what goes round it and its finishes; the 3D opens at that floor, to look inside, and is whole again when you close the list.
+
+The arrows go from one line to the next, and Esc lets go of it. For a picture, `--keys '!3'` has the list open beside the 3D, and `--keys '!3@206,61'` the rooms.
+
 ## Approving what someone else did
 
 While a project is open, Studio follows its file, and what an agent or another program writes there shows at once. It is also kept apart until you say yes: "5 to approve" appears in the bar, and that or `=` opens the list. What you draw yourself in the window is yours and does not wait.
