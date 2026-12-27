@@ -94,7 +94,7 @@ bench@porch((1m, -2m), long: 1700)
 | [levels](guide/levels.md) | name the floors, write the rooms with their areas, repeat something on each floor |
 | [files](guide/files.md) | split a project, or share pieces between several |
 | [materials](guide/materials.md) | define a material, count amounts, get the cut list |
-| [sheets](guide/sheets.md) | draw plans, sections, elevations, dimensions, hatching, tables and door schedules, and print them |
+| [sheets](guide/sheets.md) | draw plans, sections, elevations, dimensions, hatching, tables and door schedules, and print them, in English or in Spanish |
 | [norms](guide/norms.md) | check against the building code of a country |
 | [walk](guide/walk.md) | find rooms nobody can enter, edges and doors one can fall from, walls that stop short and railings left in the air |
 | [clashes](guide/clashes.md) | find what is in the same place, and leave out what is meant to be |
