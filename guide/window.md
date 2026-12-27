@@ -72,6 +72,15 @@ The small square with an arrow, at the top of the tree, at the top of the sizes 
 
 The next time the program starts, everything is in one window again. In a browser there is one page, so all of it stays there.
 
+### In Spanish or in English
+
+A project that says its `language` ([sheets](sheets.md)) is shown in it. Any other is shown as the computer speaks: in Spanish when `LC_ALL`, `LC_MESSAGES` or `LANG` starts with `es`, or when the browser is in Spanish, and in English if not. `LANG=en hemaform view FILE` opens it in English that once, and a picture made with `--picture` follows the same rule.
+
+- The names of kinds, sizes, materials and parts change too, and a piece of the library is found by either name, with its accents or without them. The file stays as it is: nothing in it is translated.
+- What the file calls a piece is shown as it is written. So is a kind, a size or a material whose name is not one of those of the ready pieces.
+- Three things stay in English: the warnings and the faults of the code, which are those of `hemaform check` and an agent reads too; what is told to the agent; and the window that follows a video, with its film.
+- `Hemaform Project` and `Hemaform Sizes`, the titles of the windows that are taken out, do not change, so the rules of the desktop still find them.
+
 ### Windows and what each shows
 
 The five small pictures over the drawing choose the windows: one, two side by side, two one over the other, a big one and two, or four. Drag the border between them to give one more room. Land keeps windows of its own, a plan and a 3D to begin with, and coming back to the project finds those that were there.
