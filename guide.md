@@ -318,7 +318,7 @@ It is a first check, not a signed design. It takes 1.67 off the strength, off bu
 - `concrete_beam` goes between the middles of two columns; `start` and `end` are how much of it is inside them, and only its bars go in there. The concrete of a beam and a slab is counted twice where they are drawn in the same place: give the beam the `top` of the underside of the slab.
 - `brick_wall(a, b, thick: 400, long: 400, tall: 100, joint: 20, finish: adobe)` is a wall of adobe. `coat: 0` leaves bricks bare.
 - `confined_wall` has a column at each end and one every `spacing` or less. Where another wall meets it halfway, choose the ends or the `spacing` so that a column falls there.
-- `concrete_column` and `confined_wall` send their bars down by `root` into what is under them. On an upper floor use `root: 0`, and `lap` in the column below.
+- `concrete_column` and `confined_wall` send their bars down by `root` into what is under them, and do not know how thick it is: for a column on a `pad_footing` 500 thick `root: 400`, and for a `confined_wall` over a `strip_footing` the height of its stem and 300 more. On an upper floor use `root: 0`, and `lap` in the column below.
 - An opening takes the bricks, studs and bars in its way and puts nothing round itself: lintels, trimmers and extra bars are other pieces.
 - Bars, stirrups and boards are drawn and counted inside: X shows them, `hemaform parts` lists them.
 - The steel in concrete is what is usual in small buildings, not a design. Its sizes are for an engineer to say.
