@@ -26,9 +26,26 @@ The drawings are at 1:50, or as near as the largest paper allows, and the paper 
 
 It does not know which details your building needs besides those: add them with `detail`, and more sheets, after it, and the names of the rooms with `room` or `label`. The set in the file does not follow the building by itself. A dimension, a list of materials or a mark does, but a new floor needs its line, and a height typed as a number its change. To make the set again, delete from the line `paper(name: "A-01"` to the end, and run `hemaform sheets` once more. It does nothing to a file that already has a sheet, so to draw your own set do not run it.
 
+## The data of the project and its revisions
+
+These lines, outside the pieces, go on every sheet that has a strip of titles, so nothing has to be repeated in each `paper`:
+
+```
+title "Project" as "Rojas house"
+title "Client" as "The Rojas family"
+title "Drawn by" as "G. A."
+revision "A" on "2026-08-11" as "For the client"
+revision "B" on "2026-08-20" as "The kitchen grows to the garden" of "A-01, A-03"
+```
+
+- `title LABEL as TEXT` adds a box to the strip, or takes the place of the one with that label, whatever the `paper` says. The label is any but `Title`, `Sheet` and `Scale`, which are of each sheet. Six or seven boxes read well on an A3.
+- `revision MARK on DATE as TEXT of SHEETS` is one delivery of the drawings. Each sheet shows the mark and the date of its last one, the line written last. Without `of` it is of all the sheets, and with it only of those named, with commas between them. `check` warns when one is not there.
+- `revision_table(on_sheet: "A-01", at: (20, 280))` lists them all, with what changes in each and in which sheets, and the set that `hemaform sheets` makes brings it when there are revisions. Inside a piece, `revisions()` is that list: `[mark, date, text, sheets]` for each one.
+- Only the lines of the file itself count, not those of a file it includes.
+
 ## Sheets in Spanish
 
-`language = "spanish"`, a line outside the pieces, writes the sheets in Spanish: the names of the drawings and their sheets, the strip of titles, the marks, the tables, and the names of materials, kinds and parts wherever they are written. Without it, or with `language = "english"`, they are in English. Only the line of the file itself counts, not that of a file it includes.
+`language = "spanish"`, a line outside the pieces, writes the sheets in Spanish: the names of the drawings and their sheets, the strip of titles, the marks, the tables, and the names of materials, kinds and parts wherever they are written. Without it, or with `language = "english"`, they are in English. Only the line of the file itself counts, not that of a file it includes. [The window](window.md) is shown in that language too.
 
 ```
 hema 1
@@ -64,6 +81,7 @@ elevation("right", on_sheet: "A-02")
 - `section(a, b)` looks to the left of the line from `a` to `b`, with `a` on the left of the paper, and sees 12 m that way, or `deep`. It takes in all the height that is built, or goes from `foot` to `head`. `heights` writes those levels on its left and what is between them.
 - `elevation(side)` shows the whole building from one side: `"front"` looks along y, `"right"` from the right of that, then `"back"` and `"left"`. It leaves out what is under `ground`. A section and an elevation draw the line of the `ground`, unless the file has the piece `land`: then they cut it.
 - `plan`, `section` and `elevation` take the scale of their sheet, or their own. They also take `only: "wall roof"` to draw those kinds alone, which leaves out pieces of notes too unless they are named, and `at: (x, y)` for the place on the sheet.
+- `elevation("front", shaded: "shadows")` puts in grey the shadows of eaves, canopies, recesses and whatever stands out. The light comes over the left shoulder at 45 degrees, not from the sun of the place, so a shadow is as high as the eave is deep. `section` takes it too, and in a view of your own it goes before `notes`: `view ... shaded "shadows"`, also from above, for the shadows of a building on its roofs and its yard. The shadows are flat areas on a layer called `shadows`, in the PDF and in the DXF. What is left out of the view throws no shadow, so take the eave in. The land gets none, and glass is taken as solid.
 
 - `detail((-300, 1m), (450, 1m), name: "Foot of the wall", on_sheet: "A-02", foot: -900, head: 500)` is a `section` at 1:10, or another `by`, that opens what it cuts and writes on its right the name, the material and the thickness of each part, from `cut_names`. Two that say the same share one name, and the thickness is that of the layer, also when the cut goes through it at an angle. It sees 600 mm past the cut. On a sheet of details, write `scale: 10` in its `paper`, so that its strip of titles says so. Give it `foot` and `head`, and begin it outside the wall, with the names on the side of the room. `only: "wall slab"` leaves the rest out, `inside: "wall"` opens those alone, and `heights` writes levels.
 - `overview(on_sheet: "A-01")` is the building from above its front right corner, or from where `toward` says. `sheet_list` and `quantities` are the tables of the first sheet, with `at` for their upper left corner.
@@ -121,11 +139,12 @@ The program knows none of these either: they are pieces of the library made with
 - `dimension(a, b, off: 500)` writes the length from `a` to `b` in metres. `off` is how far to the left of that line it is written, and a negative one puts it on the right. `places: 2` leaves two decimals. Along a slope it is the true length. An upright one is read looking along y, to the left of its line, and `swing: -90` turns it to be read looking along x.
 - `chain(at: [(0, 0), (1500, 0), (3000, 0)], off: 500)` is one dimension after another, measured along the line from the first point to the last.
 - `axis(a, b, name: "A")` ends in a bubble before `a`, `over` past both points.
+- `axis_grid(at, across: [6m, 6m, 4500], up: [5m, 5m])` is a whole grid of them. `at` is where the first two cross, and the lists are the gaps from there, to the right and up. The ones that go up are A, B, C, without I and O, and the others 1, 2, 3; `first_across` and `first_up` say where to start, with a letter or a number, like `first_across: "1", first_up: "A"`. `turn` turns it in degrees, and `both_ends: true` writes the names at the two ends.
 - `tag(at, text: "P1")` writes in a circle, with a line to what it names.
 - `label(at, text: "Pile")` points at `at` from `right` and `up` of it. With both at 0 it writes the text on the point.
 - `level(at, high: 620)` writes how high the point is, `+0.620`. In a section it goes inside `upright`.
 
-`size` is the height of the letters in millimetres of paper, 2.5 unless you say it and 5 in `axis`, so a dimension reads the same at 1:50 and at 1:10. `off`, `right` and `up` are in the building; multiply by `scale` to give them in paper. `reach` is the longest the side lines of a dimension go, also in paper.
+`size` is the height of the letters in millimetres of paper, 2.5 unless you say it and 5 in `axis` and `axis_grid`, so a dimension reads the same at 1:50 and at 1:10. `off`, `right` and `up` are in the building; multiply by `scale` to give them in paper. `reach` is the longest the side lines of a dimension go, also in paper.
 
 A dimension follows the pieces that have a point where it has one: move or stretch the wall and it says the new length. Dragging its own end only measures something else, and typing its length moves what it measures. Its ends are points, not a `face`: a wall of 200 drawn from `(0, 0)` to `(8m, 0)` has its faces 100 to each side of that line, so the clear width to the one in front, at 6m, is `dimension((2m, 100), (2m, 5900))`. To measure from the walls themselves, wherever they are, use `through`. In plan each floor shows its own notes, those with its `level`. A file without these pieces can have them by copying them from the one `hemaform new` writes.
 
