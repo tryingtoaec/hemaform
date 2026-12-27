@@ -159,4 +159,4 @@ A solid or a room cannot depend on any of these, except on `levels()` when they 
 - `section@s: Section A lies over Plan on S-01, near (120, 85) of its paper`, from the lower left corner.
 - A view that shows nothing, a page that does not exist, and two pages with one name.
 
-A text hides the lines under it, so a name wider than its room hides the walls, and that gives no warning: use smaller letters or two lines. `hemaform check FILE cut_mark` lists the pieces of a kind with what each one says, to find one that has no name in the file.
+A text hides the lines under it, so a name wider than its room hides the walls, and that gives no warning: use smaller letters or two lines. `hemaform check FILE label` lists the pieces of a kind with what each one says, to find one that has no name in the file; what a piece writes inside itself is in what that piece says. What a `plan` or a `section` writes, like a `cut_mark`, shows only on its sheet.

@@ -29,7 +29,7 @@ takes  glass 2.42 -> 1.87 m², 0.55 less
 Neither file has sheets: these are the ones that hemaform sheets would make.
 ```
 
-- `came` and `went` are the pieces that only one version has. `changed` ones have another value, written in their line or given by their piece when the line leaves it out. `affected` ones have the same values and still come out another way: a window went into that wall, its neighbour moved, the ground is another, or its piece is written another way. `moved` is how far the lowest corner of its box went.
+- `came` and `went` are the pieces that only one version has. `changed` ones have another value, written in their line or given by their piece when the line leaves it out. `affected` ones have the same values and still come out another way: a window went into that wall, its neighbour moved, the ground is another, or its piece is written another way. When no figure moves, it says which piece on it came, went or changed: `comes out another way, with window@two on it`. `moved` is how far the lowest corner of its box went.
 - `takes` at the end is what the whole building takes, only the materials that are not the same.
 - `warning` is one that was not there before, `still` one that was and now gives other figures, and `mended` one that is gone. `text` is a line that defines something and is written another way: a material, a piece, an `include`, a survey, the ground, the norms. A sheet is a piece like the others. The lines that place pieces, and a `let`, `for` or `if` outside a piece, show only by the pieces they change.
 - `sheet` is one that will not print the same, with the drawings and tables on it that are another. The section below says how they are compared.
