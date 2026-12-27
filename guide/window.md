@@ -43,7 +43,7 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
 - **Under it** is what a click does now, and the length of what is picked or being drawn.
 - **The panel** at the right has the sizes, the materials and the sheets. The next part tells it.
 
-Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C), Fit (F) and Walk through it (Shift+V). Quantities count what exists too.
+Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C), Fit (F) and Walk through it (Shift+V). Quantities count what exists too. In a small window the wheel rolls the menu.
 
 The floors of the tree are the levels that the file names. Where it names none, the heights less than 2 m apart make one floor, called by the height that has more pieces, and the height being drawn on is always there.
 
@@ -97,6 +97,22 @@ The small square with an arrow, at the top of the tree, at the top of the sizes 
 - For the rules of a desktop that tiles its windows, like niri, sway or Hyprland, they are called `Hemaform Project`, `Hemaform Sizes` and, for a drawing, what it shows, like `Hemaform 3D`. On Wayland their app ids are `hemaform-project`, `hemaform-sizes` and `hemaform-view`.
 
 The next time the program starts, everything is in one window again. In a browser there is one page, so all of it stays there.
+
+### Larger or smaller
+
+Ctrl and + makes the interface larger, Ctrl and - smaller, and Ctrl and 0 leaves it at 100 %. They are in Show too, and work while something is being written. It goes from 80 % to 175 % in steps, and text, icons, panels and drawings change together, also in the windows taken out. It adds to the scale that the screen already has.
+
+- The interface needs 720 x 480 to have room for its panels, so in a small window it does not grow past what fits. If the window is made smaller later, the interface shrinks until there is room again.
+- The size is kept for the next time, in `~/.local/share/hemaform/taste` on this computer and in the browser itself for a page. What cannot be read there is left out.
+- A picture made with `--picture` is always at 100 %.
+
+### Dark or light
+
+Dark, in Show, or `*`, makes the panels, the plan, the elevations and the section dark with light lines, and again light. It is kept as the size is, and the windows taken out change too.
+
+- The 3D stays as it is, because its light is that of the day, and so do the sheets, which are the white paper that is printed.
+- Land keeps its paper, and so does a plan while it shows hours of sun: their colours are read against a legend.
+- A picture is light whatever this computer keeps. `hemaform view FILE --picture OUT.png --keys '*1'` is the plan in dark.
 
 ### In Spanish or in English
 
@@ -227,6 +243,8 @@ hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --cl
 ## Problems and rooms
 
 `!` and a number in the bar say that something is to be mended. That, the key `!`, or Problems in Show, opens the list in the place of the tree. It says what `hemaform check` and `hemaform clashes` say, and is made again when you stop editing. Loads and sheets take longer, so they wait for you to press "Look at the loads too", which turns Loads on, and "Look at the sheets too", which draws them all once. Until then the count at the top says that they are apart: "Nothing to mend, loads and sheets apart".
+
+A warning that goes away by changing one size of its piece says it when you open it: "Height 88 cm → 1 m", with **Mend it like this** below, and a second way when there is one. They are the sizes that `hemaform check` says "would do", without those that would give the piece another warning, like a window that goes past the edge of its wall. A length carries what meets that end, as in the sizes. What it does to the pieces around is looked at right after. With two warnings or more, **See what can be mended at once** lists each piece with what would change, the nearest size for each, and only then offers to mend them all. Lengths are not in that list: they are mended one by one. Either way is one step of Undo. What is locked, or in an included file, is counted and left as it is, and a warning with no size to answer it offers nothing.
 
 - **In the same place** are the pieces that clash, each pair with how deep one goes into the other. Click it: the building turns to a veil, one piece is orange and the other blue, and a red box is the room that both take. Click one of the two under it to take it and mend it. The list is the same from every specialty, and both pieces show even where one of them is in grey or hidden. From Land, what is not of the land opens in Coordination.
 - **Warnings** say what is wrong with a piece: click to go to it and read the whole text. So are the pipes that run inside the structure, what was left in the air over the opening of another piece and what counts twice. Falls, rooms without a way in and walls that stop short are there too, and need rooms to be looked at: see [walk](walk.md). In a building so big that looking takes long, they wait for you to press "Look for falls and ways in again" after a change.
