@@ -1,0 +1,461 @@
+namespace app
+
+pub const DOME_WAYS: u64 = 256
+priv const DOME_ROW: u64 = 16
+const DOME_TILE: u64 = 256
+const DOME_SIDE: u64 = 4096
+priv const ROUND_FACES: u64 = 9
+priv const ROUND_TURN: f64 = 0.8
+priv const CAST_WHOLE: u64 = 1500
+priv const CAST_BREADTH: f64 = 60.0
+priv const DOME_PACE: u64 = 6000000
+priv const DOME_LEAST: u64 = 1
+priv const TAPS: u64 = 16
+priv const GOLDEN: f64 = 2.399963229728653
+priv const LOWEST: f64 = 0.03
+const FINISH_FROM: u32 = 200
+const GLASS_TONE: u32 = 190
+priv const LOOKS: [(str, u32); 42] = [
+    ("plaster", 1), ("drywall", 1), ("gypsum", 1), ("mortar", 1), ("grout", 1), ("brick", 2), ("bricks", 2), ("adobe", 2), ("block", 3), ("blocks", 3), ("concrete", 4), ("lean", 4), ("stone", 4),
+    ("timber", 5), ("wood", 5), ("plywood", 5), ("bamboo", 5), ("board", 5), ("boards", 5), ("plank", 5), ("planks", 5), ("siding", 5), ("steel", 8), ("structural", 8), ("metal", 8), ("iron", 8),
+    ("aluminium", 9), ("aluminum", 9), ("galvanized", 9), ("copper", 9), ("sheet", 10), ("sandwich", 10), ("roofing", 10), ("tile", 11), ("tiles", 11), ("clay", 12), ("ceramic", 13), ("porcelain", 13),
+    ("gravel", 14), ("soil", 14), ("excavation", 14), ("membrane", 14),
+]
+priv const WOOD: u32 = 5
+
+priv fn look_of(name: str) -> u32 {
+    for part in name.split("_") { for (word, look) in LOOKS { if part == word { return look } } }
+    0
+}
+
+priv fn grain_of(body: model.Body) -> u32 {
+    let best = v3(0.0, 0.0, 0.0)
+    for cell in body.cells {
+        for f in cell.faces {
+            for i in 0..f.sides() {
+                let step = cell.corner(f, (i + 1) % f.sides()).along(cell.corner(f, i), -1.0)
+                if step.dot(step) > best.dot(best) + 1.0 { best = step }
+            }
+        }
+    }
+    let (x, y, z) = (best.x.abs(), best.y.abs(), best.z.abs())
+    if z > x && z > y { 0 } else if x >= y { 1 } else { 2 }
+}
+
+fn finish_of(doc: model.Doc, body: model.Body) -> u32 {
+    if body.material == model.NO_MATERIAL { return 0 }
+    let name = doc.code.materials[body.material].name
+    if name.contains("glass") { return if body.color & 255 >= 51 && body.color & 255 < 140 { GLASS_TONE } else { 0 } }
+    let look = look_of(name)
+    if look == 0 { 0 } else if look == WOOD { FINISH_FROM + WOOD + grain_of(body) } else { FINISH_FROM + look }
+}
+
+fn finished(finish: u32, mut words: Vec<u32>, from: u64) {
+    if finish == 0 { return }
+    let at = from + model.VERTEX_WORDS - 1
+    while at < words.len() {
+        if finish == GLASS_TONE || words[at] >> 24 == 255 { words[at] = words[at] & 0xFFFFFF | finish << 24 }
+        at += model.VERTEX_WORDS
+    }
+}
+
+priv fn share_of(byte: u32) -> f64 { (byte.to_f64() - (if byte > 127 { 256.0 } else { 0.0 })) / 127.0 }
+
+priv fn way_of(word: u32) -> model.V3 {
+    let (x, y, z) = (word & 255, word >> 8 & 255, word >> 16 & 255)
+    v3(share_of(x), share_of(y), share_of(z))
+}
+
+priv fn word_of(n: model.V3, last: u32) -> u32 {
+    let word = last & 0xFF000000
+    for (i, v) in [(0u32, n.x), (8u32, n.y), (16u32, n.z)] { word |= ((v * 127.0).round().to_i64() + 256).to_u32() % 256 << i }
+    word
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Corner { x: u32, y: u32, z: u32 }
+
+priv fn corner_at(words: Vec<u32>, i: u64) -> Corner { Corner { x: words[i], y: words[i + 1], z: words[i + 2] } }
+
+fn rounded(body: model.Body, mut words: Vec<u32>, from: u64) {
+    if !body.cells.any({ c => c.faces.len() > ROUND_FACES }) { return }
+    let spots: Map<Corner, Vec<u32>> = Map.new()
+    let step = model.VERTEX_WORDS
+    for i in from / step..words.len() / step {
+        let spot = corner_at(words, i * step)
+        let ways = spots.remove(spot) ?? []
+        if !ways.contains(words[i * step + 3]) { ways.push(words[i * step + 3]) }
+        spots.insert(spot, move ways)
+    }
+    for i in from / step..words.len() / step {
+        let own = way_of(words[i * step + 3])
+        let ways = spots.get(corner_at(words, i * step)) ?? continue
+        if ways.len() < 2 { continue }
+        let sum = v3(0.0, 0.0, 0.0)
+        for w in ways { let n = way_of(w); if w >> 24 == words[i * step + 3] >> 24 && n.dot(own) > ROUND_TURN { sum = sum.along(n, 1.0) } }
+        words[i * step + 3] = word_of(sum.unit(), words[i * step + 3])
+    }
+}
+
+fn cast_of(doc: model.Doc, id: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let .Some(made) = doc.made_of(id) else { return out }
+    for body in made.solid.bodies {
+        if body.bar > 0.0 || body.color != 0 && body.color & 255 < 140 { continue }
+        let many = body.most_vertices(-1.0e9) > CAST_WHOLE
+        for cell in body.cells {
+            for f in cell.faces {
+                if many && (cell.breadth(f) < CAST_BREADTH || body.hides(cell, f)) { continue }
+                let first = cell.corner(f, 0)
+                let way = word_of(f.plane.normal, 0)
+                let foot = first.z
+                for i in 1..f.sides() { foot = std.f64.min(foot, cell.corner(f, i).z) }
+                let low = std.f32.to_bits((foot * 0.001).to_f32())
+                for i in 1..f.sides() - 1 {
+                    for p in [first, cell.corner(f, i), cell.corner(f, i + 1)] {
+                        for value in [p.x, p.y, p.z] { out.push(std.f32.to_bits((value * 0.001).to_f32())) }
+                        for word in [way, low, 0xFF000000] { out.push(word) }
+                    }
+                }
+            }
+        }
+    }
+    for land in made.solid.lands { if doc.surveyed(land.survey) is .Some(survey) { land.mesh(survey, id, mut out) } }
+    move out
+}
+
+priv fn model.Body.hides(b: model.Body, c: model.Cell, f: model.Face) -> bool {
+    let middle = v3(0.0, 0.0, 0.0)
+    for i in 0..f.sides() { middle = middle.along(c.corner(f, i), 1.0 / f.sides().to_f64()) }
+    let p = middle.along(f.plane.normal, 1.0)
+    b.cells.any({ o => p.x > o.low.x && p.y > o.low.y && p.z > o.low.z && p.x < o.high.x && p.y < o.high.y && p.z < o.high.z && o.faces.all({ g => g.plane.normal.dot(p) < g.plane.shift }) })
+}
+
+priv fn model.Cell.breadth(c: model.Cell, f: model.Face) -> f64 {
+    let (area, round) = (v3(0.0, 0.0, 0.0), 0.0f64)
+    let first = c.corner(f, 0)
+    for i in 0..f.sides() {
+        let (a, b) = (c.corner(f, i).along(first, -1.0), c.corner(f, (i + 1) % f.sides()).along(first, -1.0))
+        area = area.along(a.cross(b), 1.0)
+        round += b.along(a, -1.0).size()
+    }
+    area.size() * 2.0 / std.f64.max(round, 0.001)
+}
+
+struct Dome { block: u64, scene: u64, view: u64, words: Vec<u32> = [], stale: u64 = DOME_WAYS, next: u64 = 0, cut: f64 = 0.0, low: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 }, high: model.V3 = model.V3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+fn dome_way(i: u64) -> model.V3 {
+    let z = 1.0 - (i.to_f64() + 0.5) / DOME_WAYS.to_f64() * (1.0 - LOWEST)
+    let flat = (1.0 - z * z).sqrt()
+    let turn = i.to_f64() * GOLDEN
+    v3(flat * turn.cos(), flat * turn.sin(), z)
+}
+
+fn Dome.face(mut d: Dome, low: model.V3, high: model.V3, cut: f64) {
+    if cut == d.cut && low.x == d.low.x && low.y == d.low.y && low.z == d.low.z && high.x == d.high.x && high.y == d.high.y && high.z == d.high.z { return }
+    d.cut = cut
+    d.low = low
+    d.high = high
+    d.stale = DOME_WAYS
+}
+
+fn Dome.due(d: Dome, vertices: u64) -> u64 { std.num.min(d.stale, std.num.clamp(DOME_PACE / std.num.max(vertices, 1), DOME_LEAST, DOME_WAYS)) }
+
+fn Dome.turn_to(mut d: Dome, i: u64) {
+    let tile = Light.new(dome_way(i), 1.0, d.low, d.high).tile()
+    if d.words.is_empty() { d.words = Vec.filled(DOME_WAYS * tile.len(), 0u32) }
+    for k in 0..tile.len() { d.words[i * tile.len() + k] = tile[k] }
+}
+
+fn dome_spot(i: u64) -> (f64, f64) { ((i % DOME_ROW * DOME_TILE).to_f64(), (i / DOME_ROW * DOME_TILE).to_f64()) }
+
+fn daylight() -> str {
+    "
+@group(0) @binding(9) var atlas: texture_depth_2d;
+@group(0) @binding(10) var skies: texture_2d<f32>;
+
+const DOME_ROW = ${DOME_ROW}u;
+const DOME_TILE = ${DOME_TILE}.0;
+const WAYS = ${DOME_WAYS}u;
+const TAPS = ${TAPS}u;
+const PHASES = ${DOME_WAYS / TAPS}u;
+const GLASS = 31u;
+const SUN = vec3f(1.02, 0.95, 0.84);
+const DUSK = vec3f(1.0, 0.52, 0.24);
+const SKY = vec3f(0.42, 0.50, 0.62);
+const ZENITH = vec3f(0.20, 0.40, 0.76);
+const HORIZON = vec3f(0.72, 0.82, 0.92);
+const SITE = vec3f(0.50, 0.475, 0.43);
+
+fn lit_by(p: vec3f, t: Tile) -> vec3f {
+    let at = vec2f(dot(p, t.across.xyz), dot(p, cross(t.way.xyz, t.across.xyz)));
+    return vec3f((at - t.part.xy) / t.part.zw, 0.5 - (dot(p, t.way.xyz) - t.way.w) / t.across.w);
+}
+@vertex fn dome_vs(@builtin(instance_index) i: u32, @location(0) p: vec3f, @location(1) facing: vec4f, @location(2) id: u32, @location(3) color: vec4f) -> @builtin(position) vec4f {
+    return lowered(lit_by(kept(p), v.dome[i]), p, facing, id);
+}
+fn kept(p: vec3f) -> vec3f { return vec3f(p.xy, min(p.z, v.eye.w)); }
+fn lowered(c: vec3f, p: vec3f, facing: vec4f, id: u32) -> vec4f {
+    if (kind_of(facing.w, id) != LAND && bitcast<f32>(id) >= v.eye.w) { return NOWHERE; }
+    return vec4f(c.xy, select(c.z, -1.0, p.z > v.eye.w && abs(facing.z) > 0.5), 1.0);
+}
+@vertex fn cut_vs(@location(0) p: vec3f, @location(1) facing: vec4f, @location(2) id: u32, @location(3) color: vec4f) -> @builtin(position) vec4f {
+    return lowered(sunward(kept(p), v.whole), p, facing, id);
+}
+@vertex fn wipe_vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 1.0, 1.0);
+}
+
+fn open_to(p: vec3f, i: u32) -> f32 {
+    let c = lit_by(p, v.dome[i]);
+    if (any(abs(c.xy) >= vec2f(1.0))) { return 1.0; }
+    let spot = clamp(c.xy * vec2f(0.5, -0.5) + 0.5, vec2f(0.5 / DOME_TILE), vec2f(1.0 - 0.5 / DOME_TILE));
+    return textureSampleCompareLevel(atlas, compare, (vec2f(f32(i % DOME_ROW), f32(i / DOME_ROW)) + spot) / f32(DOME_ROW), min(c.z, 0.9999) - 0.01 / v.dome[i].across.w);
+}
+fn skylight(p: vec3f, n: vec3f, phase: u32) -> vec2f {
+    var sky = 0.0;
+    var open = 0.0;
+    for (var k = 0u; k < TAPS; k++) {
+        let i = k * PHASES + phase;
+        let t = v.dome[i];
+        let slope = dot(n, t.way.xyz);
+        let seen = open_to(p + n * select(0.6, max(t.part.z, t.part.w) * 3.2 / DOME_TILE + 0.01, slope > 0.0), i);
+        sky += max(slope, 0.0) * seen;
+        open += seen;
+    }
+    return vec2f(sky * 2.0, open) / f32(TAPS);
+}
+fn ray_at(px: vec2f) -> vec3f {
+    let ndc = px / v.frame.zw * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+    return v.ahead.xyz + v.right.xyz * (ndc.x / v.right.w) + v.up.xyz * (ndc.y / v.up.w);
+}
+fn phased(px: vec2i) -> u32 { return u32((px.x & 3) + (px.y & 3) * 4); }
+fn is_glass(h: Hit) -> bool { return h.finish == GLASS && h.kind == BODY; }
+fn solid_at(px: vec2i) -> Hit {
+    var h = hit(px, 0);
+    if (is_glass(h)) { h = hit(px, 1); }
+    return h;
+}
+@fragment fn sky_fs(@builtin(position) place: vec4f) -> @location(0) vec4f {
+    let px = vec2i(floor(place.xy));
+    let h = solid_at(px);
+    if (h.kind == 0u || h.kind == NOTE) { return vec4f(1.0, 1.0, 0.0, 0.0); }
+    let far = clamp(log2(h.far / NEAR) / 16.0, 0.0, 1.0) * 65535.0;
+    return vec4f(sqrt(skylight(h.at, h.normal, phased(px))), floor(far / 256.0) / 255.0, floor(far % 256.0) / 255.0);
+}
+fn gathered(h: Hit, px: vec2i) -> vec2f {
+    var sum = vec2f(0.0);
+    var held = 0.0;
+    let deep = dot(h.at - v.eye.xyz, h.normal);
+    for (var i = 0; i < 16; i++) {
+        let q = px + vec2i(i & 3, i >> 2u) - 1;
+        if (any(q < vec2i(0)) || any(q >= vec2i(v.frame.zw))) { continue; }
+        let s = textureLoad(skies, q, 0);
+        let far = NEAR * exp2((round(s.b * 255.0) * 256.0 + round(s.a * 255.0)) / 65535.0 * 16.0);
+        if (abs(dot(ray_at(vec2f(q) + 0.5) * far, h.normal) - deep) > foot(h.far) * 1.5 + 0.004) { continue; }
+        sum += s.rg * s.rg;
+        held += 1.0;
+    }
+    if (held < 0.5) { return skylight(h.at, h.normal, phased(px)); }
+    return sum / held;
+}
+
+struct Full { @builtin(position) place: vec4f, @location(0) @interpolate(flat) gain: f32 }
+@vertex fn real_vs(@builtin(vertex_index) i: u32) -> Full {
+    var open = 0.0;
+    for (var k = 0u; k < WAYS; k++) { open += open_to(v.eye.xyz, k); }
+    return Full(vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.0, 1.0), mix(7.5, 1.0, smoothstep(0.015, 0.36, open / f32(WAYS))));
+}
+
+fn toned(c: vec3f) -> vec3f {
+    let peak = max(c.r, max(c.g, c.b));
+    if (peak < 0.72) { return c; }
+    let shrunk = 1.0 - 0.0784 / (peak - 0.44);
+    let grey = 1.0 - 1.0 / (0.15 * (peak - shrunk) + 1.0);
+    return mix(c * shrunk / peak, vec3f(shrunk), grey);
+}
+
+fn dawn() -> f32 { return smoothstep(-0.12, 0.12, v.sun.z); }
+fn sunshine() -> vec3f { return mix(DUSK, SUN, smoothstep(0.0, 0.42, v.sun.z)); }
+fn heaven(d: vec3f) -> vec3f {
+    let glow = pow(max(dot(d, v.sun.xyz), 0.0), 6.0);
+    let tone = mix(HORIZON, ZENITH, pow(clamp(d.z, 0.0, 1.0), 0.6)) + sunshine() * glow * 0.22;
+    return tone * mix(0.04, 1.0, dawn());
+}
+fn around(d: vec3f) -> vec3f { return mix(SITE * mix(0.05, 0.9, dawn()), heaven(d), smoothstep(-0.04, 0.04, d.z)); }
+
+struct Skin { base: vec3f, normal: vec3f, rough: f32, shine: vec3f }
+
+fn dice(p: vec3f) -> f32 {
+    let q = vec3u(vec3i(floor(p + 0.5)));
+    var n = q.x * 1597334677u ^ q.y * 3812015801u ^ q.z * 2798796415u;
+    n = (n ^ (n >> 15u)) * 2246822519u;
+    return f32((n ^ (n >> 13u)) >> 8u) / 16777216.0;
+}
+fn cloudy(p: vec3f) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = mix(mix(dice(i), dice(i + vec3f(1.0, 0.0, 0.0)), u.x), mix(dice(i + vec3f(0.0, 1.0, 0.0)), dice(i + vec3f(1.0, 1.0, 0.0)), u.x), u.y);
+    let b = mix(mix(dice(i + vec3f(0.0, 0.0, 1.0)), dice(i + vec3f(1.0, 0.0, 1.0)), u.x), mix(dice(i + vec3f(0.0, 1.0, 1.0)), dice(i + vec3f(1.0)), u.x), u.y);
+    return mix(a, b, u.z) - 0.5;
+}
+fn fine(size: f32, wide: f32) -> f32 { return 1.0 - smoothstep(0.35, 1.1, wide / size); }
+fn grit(p: vec3f, size: f32, wide: f32) -> f32 {
+    let k = fine(size, wide);
+    if (k <= 0.0) { return 0.0; }
+    return cloudy(p / size) * k;
+}
+fn strip(x: f32, period: f32, thick: f32, wide: f32) -> f32 {
+    let w = max(wide, 0.0005);
+    let off = abs(fract(x / period - 0.5) - 0.5) * period;
+    let cover = min(thick / w, 1.0);
+    return mix(thick / period, clamp((thick * 0.5 - off) / w + 0.5, 0.0, 1.0) * cover, fine(period, wide));
+}
+
+fn coursed(own: vec3f, joint: vec3f, u: f32, w: f32, long: f32, tall: f32, gap: f32, wide: f32, vary: f32) -> vec4f {
+    let row = floor(w / tall);
+    let along = u + fract(row * 0.5) * long;
+    let near = fine(tall, wide);
+    let each = dice(vec3f(floor(along / long), row, 7.0)) - 0.5;
+    let seam = max(strip(w, tall, gap, wide), strip(along, long, gap, wide));
+    let face = own * (1.0 + each * vary * near + grit(vec3f(u, w, 3.0), 0.012, wide) * 0.14);
+    return vec4f(mix(face, joint, seam), seam);
+}
+
+fn skinned(h: Hit, own: vec3f, wide: f32) -> Skin {
+    var side = cross(vec3f(0.0, 0.0, 1.0), h.normal);
+    if (abs(h.normal.z) > 0.98) { side = vec3f(1.0, 0.0, 0.0); }
+    side = normalize(side);
+    let over = cross(h.normal, side);
+    let p = h.at;
+    let u = dot(p, side);
+    let w = dot(p, over);
+    let wash = grit(p, 0.9, wide) * 0.6 + grit(p, 0.23, wide) * 0.4;
+    let dull = vec3f(0.04);
+    switch (h.finish) {
+        case 1u: {
+            let grain = grit(p, 0.006, wide);
+            return Skin(own * (1.0 + wash * 0.10 + grain * 0.10), normalize(h.normal + (side * grain + over * grit(p.zxy, 0.006, wide)) * 0.22), 0.95, dull);
+        }
+        case 2u, 3u: {
+            let small = h.finish == 2u;
+            let c = coursed(own * (1.0 + wash * 0.16), mix(own, vec3f(0.55, 0.53, 0.49), 0.72), u, w, select(0.40, 0.25, small), select(0.20, 0.10, small), 0.012, wide, select(0.10, 0.34, small));
+            return Skin(c.rgb, h.normal, 0.93, dull);
+        }
+        case 4u: {
+            let pores = smoothstep(0.30, 0.44, grit(p, 0.018, wide));
+            return Skin(own * (1.0 + wash * 0.22 + grit(p, 0.05, wide) * 0.10 + grit(p, 0.007, wide) * 0.10) * (1.0 - pores * 0.22), normalize(h.normal + side * grit(p, 0.02, wide) * 0.10), 0.85, dull);
+        }
+        case 5u, 6u, 7u: {
+            let axis = select(select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), h.finish == 6u), vec3f(0.0, 0.0, 1.0), h.finish == 5u);
+            let q = p - axis * dot(p, axis) * 0.95;
+            let ring = cloudy(q / 0.055 + 9.0) * fine(0.055, wide);
+            let fibre = cloudy(q / 0.0035) * fine(0.006, wide);
+            let vein = pow(0.5 + 0.5 * sin((ring * 2.2 + dot(q, vec3f(1.0, 1.0, 0.7)) / 0.021) * 6.2831853), 3.0) * fine(0.021, wide);
+            let tone = (1.0 + ring * 0.42 + fibre * 0.24 + wash * 0.12) * mix(1.0, 0.74, vein * 0.55);
+            return Skin(own * vec3f(tone, tone * 0.985, tone * 0.955), h.normal, 0.62, dull);
+        }
+        case 8u: { return Skin(own * (1.0 + wash * 0.10), h.normal, 0.42, mix(dull, own, 0.45)); }
+        case 9u: { return Skin(own * 0.65 * (1.0 + grit(p, 0.15, wide) * 0.10), h.normal, 0.30, mix(vec3f(0.08), own, 0.75)); }
+        case 10u: {
+            let wave = cos(u / 0.10 * 6.2831853) * fine(0.10, wide);
+            return Skin(own * (1.0 + wash * 0.08), normalize(h.normal + side * wave * 0.42), 0.38, mix(dull, own, 0.35));
+        }
+        case 11u: {
+            let c = coursed(own * (1.0 + wash * 0.05), own * 0.62, u + floor(w / 0.60) * 0.30, w, 0.60, 0.60, 0.004, wide, 0.07);
+            return Skin(c.rgb, h.normal, mix(0.22, 0.9, c.a), dull);
+        }
+        case 12u: {
+            let c = coursed(own * (1.0 + wash * 0.26), own * 0.42, u, w, 0.22, 0.32, 0.014, wide, 0.34);
+            let roll = cos(u / 0.22 * 6.2831853) * fine(0.22, wide);
+            return Skin(c.rgb, normalize(h.normal + side * roll * 0.5), 0.88, dull);
+        }
+        case 13u: { return Skin(own, h.normal, 0.12, vec3f(0.05)); }
+        case 14u: { return Skin(own * (1.0 + wash * 0.30 + grit(p, 0.03, wide) * 0.42 + grit(p, 0.008, wide) * 0.30), normalize(h.normal + side * grit(p, 0.03, wide) * 0.5), 0.97, dull); }
+        default: { return Skin(own * (1.0 + wash * 0.05), h.normal, 0.80, dull); }
+    }
+}
+
+fn faced(cos_at: f32, shine: vec3f, rough: f32) -> vec3f { return shine + (max(vec3f(1.0 - rough), shine) - shine) * pow(1.0 - clamp(cos_at, 0.0, 1.0), 5.0); }
+
+fn real(h: Hit, px: vec2i) -> vec3f {
+    if (h.kind == NOTE) { return vec3f(0.03); }
+    let look = normalize(h.at - v.eye.xyz);
+    let chosen = h.id != 0u && h.id == v.picks.x;
+    let near = h.id != 0u && h.id == v.picks.y && (v.picks.w == 0u || h.part + 1u == v.picks.w);
+    if (h.kind == CUT) { return mix(pow(h.color, vec3f(2.2)), BLOOD, select(select(0.0, 0.45, near), 1.0, chosen)); }
+    let facing = clamp(dot(h.normal, -look), 0.08, 1.0);
+    let wide = foot(h.far) / sqrt(facing);
+    var skin = Skin(SITE, h.normal, 0.95, vec3f(0.04));
+    if (h.kind == GROUND) {
+        let p = h.at;
+        skin.base = SITE * (1.0 + grit(p, 2.7, wide) * 0.06 + grit(p, 0.35, wide) * 0.05 + grit(p, 0.02, wide) * 0.10) * (1.0 - h.line * 0.16 * (1.0 - v.inks.y));
+    } else if (h.kind >= LAND) { skin.base = pow(h.color, vec3f(2.2)) * (1.0 + grit(h.at, 1.9, wide) * 0.16 + grit(h.at, 0.16, wide) * 0.16 + grit(h.at, 0.03, wide) * 0.2) * (1.0 - h.line * 0.25); }
+    else { skin = skinned(h, pow(h.color, vec3f(2.2)), wide); }
+    let hot = select(select(0.0, select(0.14, 0.45, v.picks.w != 0u), near), 0.72, chosen);
+    skin.base = mix(skin.base, BLOOD, hot);
+    let sky = gathered(h, px);
+    let slope = max(dot(skin.normal, v.sun.xyz), 0.0);
+    let sun = lit(h.at, h.normal) * sunshine() * slope;
+    let day = mix(0.04, 1.0, dawn());
+    let back = SITE * (SUN * v.sun.z * v.around.z * 0.8 + SKY) * day * (1.0 - h.normal.z) * 0.5 * smoothstep(0.0, 0.5, sky.y);
+    let light = sun + SKY * day * sky.x + back + vec3f(0.135, 0.128, 0.118) * (0.22 + sqrt(sky.y)) * day;
+    let bounce = reflect(look, skin.normal);
+    let shine = faced(dot(skin.normal, -look), skin.shine, skin.rough);
+    let half_way = normalize(v.sun.xyz - look);
+    let tight = max(skin.rough * skin.rough, 0.02);
+    let spread = pow(max(dot(skin.normal, half_way), 0.0), 2.0) * (tight * tight - 1.0) + 1.0;
+    let glint = min(tight * tight / (3.14159 * spread * spread) * 0.25, 6.0);
+    let mirrored = mix(around(bounce), SKY * day, skin.rough) * mix(sky.y, 1.0, 0.1) * (1.0 - skin.rough * 0.7);
+    let color = skin.base * light + shine * (mirrored + sun * glint);
+    if (h.kind != GROUND) { return color; }
+    return mix(color, around(vec3f(look.xy, 0.0)) , smoothstep(1.0, 6.7, h.far / f32(v.cells.w)));
+}
+
+fn paned(behind: vec3f, h: Hit, gain: f32) -> vec3f {
+    let look = normalize(h.at - v.eye.xyz);
+    let n = select(h.normal, -h.normal, dot(h.normal, look) > 0.0);
+    let bounce = reflect(look, n);
+    let share = clamp(faced(dot(n, -look), vec3f(0.11), 0.0).r, 0.0, 1.0);
+    let tint = mix(vec3f(1.0), pow(h.color, vec3f(2.2)), 0.22);
+    let chosen = h.id != 0u && (h.id == v.picks.x || h.id == v.picks.y);
+    return mix(mix(behind * tint, around(bounce) * mix(1.0, 0.12, smoothstep(1.0, 5.0, gain)), share), BLOOD, select(0.0, 0.3, chosen));
+}
+
+fn joint(h: Hit, at: vec2i, s: i32) -> f32 {
+    if (h.kind != BODY || h.finish == 0u) { return 0.0; }
+    let o = hit(at, s);
+    if (o.kind != BODY || o.finish == 0u || !differs(h, o) || is_glass(o) || dot(o.normal, h.normal) < 0.95) { return 0.0; }
+    return 1.0 - smoothstep(0.004, 0.03, foot(h.far));
+}
+
+@fragment fn real_fs(in: Full) -> @location(0) vec4f {
+    let px = vec2i(floor(in.place.xy - v.frame.xy));
+    let look = normalize(ray_at(in.place.xy - v.frame.xy));
+    var plain = vec3f(0.0);
+    var whole = vec3f(0.0);
+    var count = 0.0;
+    var panes = 0.0;
+    var pane = Hit();
+    var last = Hit();
+    var tone = around(look);
+    for (var s = 0; s < 4; s++) {
+        let h = hit(px, s);
+        if (is_glass(h)) { pane = h; panes += 0.5; continue; }
+        if (count == 0.0 || differs(h, last) || h.kind != last.kind || any(h.normal != last.normal) || any(h.color != last.color)) {
+            tone = around(look);
+            if (h.kind != 0u) { tone = real(h, px); }
+        }
+        last = h;
+        let joined = tone * (1.0 - 0.42 * max(joint(h, px + vec2i(i32(v.picks.z), 0), s), joint(h, px + vec2i(0, i32(v.picks.z)), s)));
+        whole += joined;
+        plain += toned(joined * in.gain);
+        count += 1.0;
+    }
+    if (panes == 0.0) { return vec4f(plain / count, 1.0); }
+    let behind = select(around(look), whole / max(count, 1.0), count > 0.0);
+    return vec4f(mix(toned(behind * in.gain), toned(paned(behind, pane, in.gain) * in.gain), min(panes, 1.0)), 1.0);
+}
+"
+}
