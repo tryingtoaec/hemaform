@@ -196,6 +196,7 @@ Shift and a click adds a piece to what is picked, or takes it out. Shift and a d
   - Or click where to turn from, like the end of a wall, and then where that goes. It holds on to the ends and the middles of the other pieces, so a wall can be left looking exactly at a corner. Away from them it goes by whole degrees, and stops easily at every 15.
   - What is picked is seen turned before the last click. It works on a plan and in 3D, and the doors and windows of a wall go with it.
 - **Ctrl+C** and **Ctrl+V** place a copy where the next click goes, on the floor of the plan that is clicked. A door or a window alone needs a wall there. **Delete** removes them all.
+- **Ctrl+X** cuts: with Ctrl+V and a click the pieces themselves go there, to another floor too. Until then they stay in the file and are drawn faint where they were; Esc leaves them there. They keep their name and their line, the doors and windows of a wall go with it, and so does a dimension that measures only them. One that also measures something that stays does not move. A door alone goes to the wall that is clicked. Ctrl+V again places a copy.
 - When they are all of one kind, the sizes at the right are for all of them: one that says "varies" is not the same in each, and writing there makes it the same.
 
 Each of these is one step for undo. A piece that cannot be drawn exactly the way it was turned or mirrored is named under the drawing, to look at it. What an included file has is changed in that file. Tables on a sheet stay where they are.
@@ -279,7 +280,7 @@ Opening a project, looking at it and closing it writes nothing. When you change 
 
 ## Daylight
 
-The 3D is lit like a day outside: the sun with its shadows, the light that comes from every part of the sky, and materials that look like what they are. Corners, eaves and rooms get darker as they do in a building, and the cut at the plan (K) lets the day into the rooms. Daylight in Show, or a point, goes back to the drawn lines, and again to the day.
+The 3D is lit like a day outside: the sun with its shadows, the light that comes from every part of the sky, and materials that look like what they are. Corners, eaves and rooms get darker as they do in a building, and the cut at the plan (K) lets the day into the rooms. Daylight in Show, or a point, goes back to the drawn lines, and again to the day. With it on, an elevation draws the shadows of eaves, canopies and recesses too, with the light over the left shoulder at 45 degrees as on a sheet, so a shadow is as high as the eave is deep. Nothing is shaded under the ground.
 
 - With a `place` in the file the light follows the hour of Sun (4), and evening light is low and warm.
 - The look comes from the name of the material: see `guide/materials.md`.
