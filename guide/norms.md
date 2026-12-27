@@ -6,7 +6,7 @@ norms = "peru" for "house"
 
 With a line like this outside the pieces, `hemaform check` and the app also warn about what breaks the norms of that country. Each warning says the norm, the article, what it asks and what there is: `A.010 art. 23.2.c: stair riser at most 180 mm, and here it is 200 mm`. From the terminal it also says which size to change, and where it is measured when no size alone was found to mend it. A file without the line hears of no norm.
 
-Peru is the only country so far, with rules of A.010, A.020, A.120 and IS.010 of its building code, the RNE, and what `hemaform help pipes` tells of. The use is `"house"` for one family, `"apartments"` for two or more, `"hotel"`, `"office"`, `"shop"`, `"school"`, `"health"`, `"community"`, `"industry"`, `"recreation"` or `"transport"`. A file has one use.
+Peru is the only country so far, with rules of A.010, A.020, A.120 and IS.010 of its building code, the RNE, and what `hemaform help pipes` tells of, and those of its electrical code in `hemaform help wiring`. The use is `"house"` for one family, `"apartments"` for two or more, `"hotel"`, `"office"`, `"shop"`, `"school"`, `"health"`, `"community"`, `"industry"`, `"recreation"` or `"transport"`. A file has one use.
 
 - `hemaform norms` lists every rule with its article, the uses it is for, the words of the norm in Spanish and the link to its official text.
 - `hemaform norms FILE` says which rules of its use are met, which are broken, which are out of range, like the one for a drop of 11 m in a house of 3 m, and which found nothing to measure. `check` ends with the count, and names the measures that no rule asks for or that miss the one they need.

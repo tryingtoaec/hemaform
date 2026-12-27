@@ -10,7 +10,7 @@ A material is measured by `volume` unless it says `piece`, `area`, `length`, for
 
 A material can also say what a cubic metre of it weighs in kilograms, how stiff it is and at what stress it gives, both in N/mm²: `material timber = #c08a4e weighs 550 stiff 9000 strong 18`. `by weight 7850` already says the first.
 
-`hemaform parts FILE` is the cut list. It names every kind of part, how many there are of each size, and what to buy: metres of each section, sheets of each thickness and how many are whole, kilograms of each tube. Write each board, stud and sheet as its own solid, also inside a loop, and it is counted by itself:
+`hemaform parts FILE` is the cut list. It names every kind of part, how many there are of each size, and what to buy: metres of each section, sheets of each thickness and how many are whole, kilograms of each tube. What `use` counts comes last in what to buy, as `not drawn`. Write each board, stud and sheet as its own solid, also inside a loop, and it is counted by itself:
 
 ```
 material timber = #c08a4e

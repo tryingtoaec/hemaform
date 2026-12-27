@@ -1,0 +1,106 @@
+# Wiring: circuits, panels and their sheet
+
+Outlets, switches, lamps, a panel and the conduits between them, with their wires. The program follows each circuit from its points to its breaker: what it takes, what its wires and its breaker stand and how much voltage it loses on the way. `pieces/wiring.hema` has the pieces; copy that folder as `hemaform help pieces` says. A room with its lamp, its outlets and an air conditioner is this:
+
+```
+hema 1
+include "all.hema"
+norms = "peru" for "house"
+
+ground_slab([(0, 0), (5320, 0), (5320, 3520), (0, 3520)])
+brick_wall@front((0, 80), (5320, 80))
+brick_wall@right((5240, 160), (5240, 3360))
+brick_wall@back((5320, 3440), (0, 3440))
+brick_wall@left((80, 3360), (80, 160))
+solid_slab([(0, 0), (5320, 0), (5320, 3520), (0, 3520)], top: 2800, thick: 200)
+hinged_door(on: face(@front, 0, 1200, 0), wide: 1000, into: "entrance")
+
+energy_meter@meter((3000, 0), amps: 32)
+breaker_panel@panel((160, 1500), way: 0, circuits: ["C1", "C2", "C3"], amps: [16, 20, 20], main: 32, demand: 4300)
+earth_rod@rod((-900, 1500))
+lamp@lamp((2660, 1760, 2600), watts: 100)
+light_switch@switch((2000, 160), way: 90)
+outlet@one((5160, 800), circuit: "C2", way: 180)
+outlet@two((5160, 2700), circuit: "C2", way: 180)
+outlet@three((3500, 3360), circuit: "C2")
+outlet@cooler((1200, 3360), circuit: "C3", high: 2100, watts: 1800, mark: "AC", what: "outlet, 20 A")
+
+conduit@feed([(3000, 60, 1300), (115, 1420, 1450)], circuit: "feeder", by: -50, wide: 25, wire: 6)
+conduit@ground([(115, 1580, 1450), (-900, 1500, -250)], circuit: "earth", by: -250, wires: 0, wire: 10)
+conduit@lights([(115, 1460, 1450), (2660, 1760, 2625)], by: 2700)
+conduit@down([(2660, 1760, 2625), (2000, 135, 1200)], by: 2700, earth: false)
+conduit@outlets([(115, 1500, 1450), (3500, 3385, 400), (5185, 2700, 400), (5185, 800, 400)], circuit: "C2", by: -50, wire: 4)
+conduit@cooling([(115, 1540, 1450), (1200, 3385, 2100)], circuit: "C3", by: 2700, wire: 4)
+```
+
+- Every point is the middle of a box: 25 inside the wall for an outlet, a switch and a wall lamp, 25 over the ceiling for a lamp, 45 inside for a panel and 60 for a meter. `at` is on the face of the wall and `way` is where the piece looks. **Place the boxes first and run `hemaform flows FILE`: it lists each circuit with the point where it begins and those it has to reach**, to copy into `conduit`.
+- A `conduit` goes from point to point and carries one circuit. With `by` it goes at that height and comes up or down to each box: `by: 2700` in the slab of the ceiling, `by: -50` in that of the floor. Without it, it goes straight, as from one floor to another: `conduit([(115, 1500, 2700), (115, 1500, 5600)])`. It is joined where one of its ends is within 10 mm of a point or of another conduit; a branch in the middle has a `junction_box`, whose point is its middle.
+- `wires` are the live ones, 2 unless you say it, `wire` the section of all of them in mm² and `earth` adds the green one. Count those that come back from a switch: from a lamp to a switch of two lamps go 3, `wires: 3, earth: false`.
+- `breaker_panel` says its `circuits`, the `amps` of each one's breaker and `main`. Its conduits begin side by side, 40 apart: seen from the front, the feeder on the left, then the circuits in their turn and the earth. It draws a residual-current breaker of 30 mA for each three circuits. `circuit: "feeder"` is the conduit that brings the current from the `energy_meter`, and `"earth"` the one that goes to the `earth_rod`, with `wires: 0`.
+- `watts` is what a point takes. Say it in all the points of a circuit or in none: with one that does not say it, the circuit counts as four fifths of its breaker, which is what rule 050-102 of Peru asks where the load is not known.
+- `demand` is what the panel takes at once, in watts, since not everything is on together: work it out as the norm says. Rule 050-200 counts, for a dwelling, 2500 W in its first 90 m² and 1000 W for each 90 m² more, all the air conditioning, 6000 W for an electric cooker, and besides, whatever takes over 1500 W, with its share. The wires of that feeder stand 40 A or more. Here it is 2500 + 1800. Without `demand` the feeder carries the sum of its circuits.
+- A second panel hangs from the first: `breaker_panel@upper((160, 1500), way: 0, level: 2900, circuits: ["C4", "C5"], amps: [16, 20], feeder: "F2", name: "TD-2")`, with `"F2"` among the `circuits` of the first and a conduit of `circuit: "F2"` between them. A panel of three phases has `phases: 3`, and `three: ["C6"]` are its circuits of three phases, at `three_volts`, 380 or, where the company brings no neutral, 220. A feeder of three phases is taken as evenly loaded.
+- `hemaform check FILE` says what is loose, `no conduit of "circuit C2" comes to it: from (5185, 800, 400) it is 60 mm to conduit@outlets, at (5185, 860, 400)`, and `hemaform clashes FILE` where a conduit goes through a beam, a column or a pipe. It also names the walls and slabs with their boxes and conduits, since they make no hole there.
+
+## What hemaform flows writes
+
+```
+circuit C2                  mm       m     wires      W      A  lost %
+conduit@outlets             20   11.34     3 x 4   3520   16.0    1.31
+begins in breaker_panel@panel at (115, 1500, 1450), at 220 V with a breaker of 20 A, for 3520 W, counted by its breaker: not every point says its watts
+outlet@one at (5185, 800, 400): says no watts, 11.34 m of conduit to where it begins, 1.31 % lost
+```
+
+A line for each conduit, with its size, its metres, its wires with the earth, and the most that goes through it. What is lost counts from the meter. The load table comes at the end, with a line for each circuit. `points` leaves out the switches.
+
+`hemaform parts FILE` lists the conduit, its bends, the boxes and the wire of each section, `wire_2_5` the live ones and `earth_2_5` the green one. A wire is as long as its conduit from box to box, and 150 mm more at each end, those that rule 070-3002(4) wants free in a box: they are `not drawn`. What is cut and thrown away is not in it.
+
+## What is checked
+
+With `norms = "peru" for "house"`, or any other use, it is looked at by the electrical code of Peru, the CNE-U, to which EM.010 sends:
+
+| It looks at | As in |
+|---|---|
+| wires of 2.5 mm² or more, and 1.5 where they only go to switches | 030-002 |
+| the breaker is no larger than what its wires stand, two or three live in a conduit in a wall, with PVC at 70 °C and the air at 30 °C | 080-104, tables 2 (method B1) and 13 |
+| the amperes are 80 % at most of the least of the breaker and its wires; in the feeder of a dwelling, all of it | 050-104, 050-200(3) |
+| the voltage lost: 2.5 % in a circuit and 4 % from the meter to the last point | 050-102 |
+| how much of a conduit its wires fill: 40 % with three or more | 070-1014(4), tables 6, 8, 9 and 10 |
+| the handle of a breaker in a dwelling, 1700 high at most | 150-402(2) |
+| the rod of the earth, 16 thick, 2 m long and 2.5 m deep or more | 060-702(3) |
+
+The voltage lost is worked out with the resistance of copper of IEC 60228 at 70 °C, and without reactance, which counts little up to 25 mm². `hemaform norms` has the words of each article. Without the line of the norm the watts are added up, and no loss or limit is worked out.
+
+It is a first check, not a signed design: the engineer who signs goes over it. It does not look at where outlets have to be and how many, which loads need a circuit of their own, how many circuits and spares a panel has, whether `demand` is well worked out and its feeder stands 40 A, whether each circuit has its earth and the section of that one, air hotter than 30 °C, several circuits in one conduit, short circuits, how well the ground takes the earth, or how much light there is.
+
+## Its sheet
+
+EM.010, article 8, asks for the plans, the symbols, the one-line diagram and the load table. These draw them:
+
+```
+piece electric_sheet(name = "IE-01") {
+    page "A3" as name by 50
+    wiring_plan((0, 0), (5320, 3520), name: "Lights", circuits: ["C1", "C3"], on_sheet: name, at: (20, 180))
+    wiring_plan((-900, 0), (5320, 3520), name: "Outlets", circuits: ["C2", "feeder", "earth"], on_sheet: name, at: (150, 180))
+    wiring_legend(name, at: (300, 180))
+    one_line(on_sheet: name, at: (20, 100))
+    table [["Circuit", "Points", "Power", "Current", "Breaker", "Wires", "mm", "Long", "Lost"]] + flows("circuit") as "Load table" on name at (240, 140)
+}
+electric_sheet()
+```
+
+- `wiring_plan(a, b)` looks at one floor, `level`, with the walls, doors, windows and fixtures of `pieces/`, and only with what is in its `circuits`, so lights and outlets go apart. With none it draws them all. For pieces of your own, say in `of` the kinds that it draws under the circuits: `of: "wall door window"`. A conduit under the floor is dashed, and says its circuit, its wires with the earth, their mm² and its size; `label: false` leaves that out.
+- `wiring_legend` writes only the symbols that the project has. They are those of section 093 of the Norma DGE, RM 091-2002-EM/VME, and the letters beside a lamp and its switch are its `lights`.
+- `one_line(panel: "TD")` is the diagram of the panel with that `name`.
+- `flows("circuit")` gives a `table` the rows of the load table, and `flows("circuit C2")` those of its conduits: name, size, metres, wires, watts, amperes and what is lost.
+
+## A piece of yours
+
+```
+flow "circuit C1" at (0, -25, 400) units 1500
+flow "circuit C1" through [(0, 0, 2700), (3m, 0, 2700)] size 20 across 26.5 wires 3 wire 2.5
+flow "circuit C1" ends at (0, -45, 1450) volts 220 amps 20 phases 1
+flow "circuit feeder" at (40, -45, 1450) units 4300 for "circuit C1"
+```
+
+A flow whose name begins with `circuit` is electric. `units` are watts, and 0 is a switch; a point without them is one that does not say. `wires` counts the earth, and `wire` is the section of each. `ends` is where the breaker is, with its `volts`, its `amps` and its `phases`. `for` takes what the circuit that ends in the same piece carries, or its `units` when it says them, and hands on the voltage lost until there.
