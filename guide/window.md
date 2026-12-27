@@ -245,7 +245,7 @@ Measure (H) says how far apart two points are, and how much of that is across an
 Over the drawing it offers two more, that write nothing either. They hold on to the same points, in any view.
 
 - **Angle** (Shift+H) takes a point on one side, the corner and a point on the other side, and reads from 0 to 180 degrees. In a front it gives the slope of a roof.
-- **Area** goes round an outline, corner by corner, and ends on the first one or with Enter. It says its m² and how long it is around, and in the 3D it is the area along the slope, not the one seen from above. When its corners are more than 1 cm off one plane the line below says by how much: one of them is likely on something behind. An outline that crosses itself has no area. In the 3D, one click on a face gives the area of that face without its holes.
+- **Area** goes round an outline, corner by corner, and ends on the first one or with Enter. It says its m² and how long it is around, and in the 3D it is the area along the slope; a plan, a front or a section measure it flat, as they draw it. When its corners are more than 1 cm off one plane the line below says by how much: one of them is likely on something behind. An outline that crosses itself has no area. In the 3D, one click on a face gives the area of that face without its holes.
 
 Backspace takes the last point back, a click after the end starts again, and Esc stops.
 
