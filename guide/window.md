@@ -41,7 +41,7 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
   - Several become a group, each with its place and height, and what stands on a wall that is kept goes with it. A click places the group on the floor that is seen, and another click one more. Each piece of it can then be changed alone.
   - They are there for every project, and the first time one is placed its text is written in the file: the project opens anywhere, without your pieces. Where the project already has another piece called the same, yours comes under a second name, like `dining_set_table`. A material called the same is the one of the project.
   - Each is a `.hema` of its own in `~/.local/share/hemaform/pieces`, so one can be copied to another computer, with its name as it is. "Take out of My pieces", over the drawing while one is in hand, moves it to `old` in that folder, and so does keeping another under its name. The projects that have it keep it, and saying no to what an agent wrote leaves the ones you placed. A file there that cannot be read says so when the library opens. In a browser there are none.
-- **Over the drawing** are the name of what is picked or being drawn, what can be done with the floor, and how many windows there are.
+- **Over the drawing** are the name of what is picked or being drawn, what can be done with the floor, and how many windows there are. In a narrow window, More has what does not fit.
 - **Under it** is what a click does now, and the length of what is picked or being drawn.
 - **The panel** at the right has the sizes, the materials and the sheets. The next part tells it.
 
@@ -80,6 +80,8 @@ What a tool can do besides one piece at a time is over the drawing, after its ty
 - **Fill the wall** is for doors, windows and whatever stands on the foot of a wall. A click puts as many as fit, each as far from the next as from the ends, with half its width or more between them. It keeps clear of the corners, the walls that meet that one, its doors and windows, and its columns, and fills each stretch between them. With the pointer on the wall, type how many you want in each stretch, like `3`, and click or press Enter; they can then be closer. They are one step for undo.
 
 - **By the walls** is for slabs and roofs. Click inside a building and the slab takes the outer face of its walls, also in an L or a U, through doors and windows; a roof starts at the top of the walls. Click a courtyard after that and it is left open, up to its walls; a pitched roof, which cannot, says so. The walls have to close and be higher than 1.80 m. What it writes is a plain outline, to change as any other.
+- **A roof of one side**, like Slope roof, asks for one more click once its outline is closed, drawn by any of these ways: the side where the water runs off. An arrow shows it, and the roof is seen falling to the side nearest the pointer. It starts there at the top of the walls inside its outline, or at 2.60 m when they do not close.
+- **A brace** (Y in Structure), like Cross brace, takes the two feet of its bay, one click at the face of each column. It goes up to the top of the lower of the two, or to 2.60 m where nothing stands.
 
 ### Sizes and materials
 
@@ -90,7 +92,7 @@ The panel at the right says what is picked, or what the tool in hand is about to
 - The first sizes are in sight and "more sizes" opens the rest. A click on Yes makes it No, and the materials and the floor open a list, which the wheel rolls.
 - **Locked** (Ctrl+L) is for a piece you decided. The commands and the tools that an agent uses refuse to change it and say why, and so does the window, until Ctrl+L or No unlocks it. It is `locked: true` on the line of the piece, it goes for all that is picked at once, and a copy comes without it. Undo works as always. A piece of an included file is locked in that file, and locking one that a `for` places takes that `for` apart, as any change to it does.
 - **On it** are the doors, windows and whatever else stands on the piece: click one to pick it.
-- **Materials** (Q) is what the pieces picked take, or the whole project when nothing is. Copy leaves it ready to paste in a spreadsheet, and Parts opens the list of cuts, of that piece or of the whole project.
+- **Materials** (Q) is what the pieces picked take, or the whole project when nothing is. When they do not all fit, the wheel rolls them. Copy leaves it ready to paste in a spreadsheet, and Parts opens the list of cuts, of that piece or of the whole project.
 - Under them are the sheets where the piece is drawn. With nothing picked, the panel says how large the project is.
 - At its foot is what can be done with the piece: see inside it, set the size of a drawing on a sheet, delete it.
 
@@ -187,6 +189,7 @@ Shift and a click adds a piece to what is picked, or takes it out. Shift and a d
 
 - **Drag** one of them and they all go; with Ctrl they stay and a copy goes. The doors and windows of a wall go with it, and a door or a window alone, or its copy, goes to the wall under the pointer.
 - **Move** and **Copy** are exact: click the point to hold by, like a corner, and then where it goes, or type how far and press Enter. Copy goes on giving one more with each click until Esc.
+- **Repeat** leaves several at the same distance, in one of three ways. [The next part](#repeating-them) tells it.
 - **Turn**, **Mirror** and **Align** open a small menu. The turns of 45°, a quarter and a half, and Mirror, go around the middle of what is picked.
 - **Any angle** (Shift+T), in Turn: click the point to turn around, like a corner, or press Enter for the middle of what is picked.
   - Then type the degrees and press Enter: `30` is to the left, `-22.5` to the right.
@@ -196,6 +199,30 @@ Shift and a click adds a piece to what is picked, or takes it out. Shift and a d
 - When they are all of one kind, the sizes at the right are for all of them: one that says "varies" is not the same in each, and writing there makes it the same.
 
 Each of these is one step for undo. A piece that cannot be drawn exactly the way it was turned or mirrored is named under the drawing, to look at it. What an included file has is changed in that file. Tables on a sheet stay where they are.
+
+### Moving a wall
+
+A wall dragged sideways, in the plan or in 3D, stays straight and what is joined to it gets longer or shorter. So does one moved by typing the length of a wall that meets it. With it goes what was drawn to it:
+
+- The side of a slab, a roof or a room that lies along the wall, from its inner face to 1 m outside, so eaves and overhangs keep their size. It works on whatever is drawn by its outline, `edge`. A floor goes with the wall under it, and the boards or tiles laid between walls with those walls. A corner cut or rounded in less than 1 m keeps its shape.
+- A step, a terrace or a canopy that only touches the wall from outside, whole, with what stands on it. When another wall, a railing, a beam or a column holds it past its middle, it gets longer or shorter instead.
+- Furniture, kitchen and bathroom pieces that stand against it, on either side. A counter that ends on it gets longer. They are the ones that go to an IFC as furniture, sanitary or electric appliance.
+
+What stands on the walls, slabs and roofs that get longer or shorter stays where it was, and so do the `columns` of `confined_wall`. A door or a window that would be left out is pushed in up to the corner, one that no longer fits stays out with a warning, and a column that would be left out goes away.
+
+A side stays when the wall takes only part of it, when another wall or a railing is nearer to it, or when it would leave less than 50 mm of slab. So do the walls, beams and footings above and below, columns, pipes and conduits, the lot, and what is locked. A slab that counts places from its edge, like `over` of `ribbed_slab`, goes on counting them from the new one: look at them. Several pieces picked together move alone.
+
+### Repeating them
+
+Pick a piece, or several, and press Repeat over the drawing. How many go in all, with what was picked, is said there, and One more (+) and One fewer (-) change it. What will be placed is seen before the click, and what is typed is under the drawing. There is room for 200 at once.
+
+- **In a row**: click the point to hold by, like a corner, and then where the next one goes. The rest follow at that same distance. Windows and doors picked without their wall go along it, as many as fit whole.
+- **Around a point**: click the middle of the circle, like a table for its chairs. They share the whole turn. With Turn them too off, they all keep looking the same way.
+- **Along a line**: click where the line starts, beside what is picked, then each corner, and the last one again to finish, or the first one to close it. They are spread over all of it, from end to end. With Turn them too they follow the line at its corners. Windows and doors without their wall take from the line only how far it goes along the wall.
+
+Type how many go in all, an `x` and how far apart they are, and press Enter: `6x1200` is six, 1.20 m from one to the next. `6x` is only how many and `1200` only how far, which along a line places as many as fit. Around a point the second number is degrees, against the clock: `5x15`. Distances are read as in the rest of the window: under 50, or with a point, they are in metres.
+
+They all stay picked, so Repeat again makes a row of rows. Each one is a line of its own in the file, and can be changed alone.
 
 ### Cutting, lengthening and splitting
 
@@ -257,6 +284,7 @@ The 3D is lit like a day outside: the sun with its shadows, the light that comes
 - The look comes from the name of the material: see `guide/materials.md`.
 - The ground around and the hills far away are only a background, as the sky is: they are not the land of the project.
 - It is for Coordination and Architecture, where land shows its own colour under this light. The other places keep the drawn lines, and so do these while they show what exists being drawn, Loads, hours of sun, a clash or changes to approve.
+- A comma (,), or Weather in Show, goes from the clear sky to some clouds, overcast, rain, fog and snow, and back. Under an overcast sky there are no shadows; rain wets what has no roof over it and snow lies there. It is only for looking: nothing in the file, the loads or the hours of sun changes, and the drops and the flakes stand still. In a picture, `--keys 3,,,` is the 3D in the rain.
 - The plan, the front, the section and the sheets are always drawn with lines.
 - After a change the light of the sky is counted again over a few frames, so it settles just after the piece does. Pictures wait for it.
 - `hemaform view FILE --pace 1600 1000` turns once around the building and says how long a frame takes on this computer. Under 16 ms it moves without a jump.
