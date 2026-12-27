@@ -86,6 +86,16 @@ Loose notes, those of other pieces, are cut where the box of the view ends, so m
 piece quantities(on_sheet = "S-01", at: point = (400, 380)) { table [["Material", "Amount"]] + amounts() as "Quantities" on on_sheet at at }
 ```
 
+A schedule of doors or windows is a row for each one, from what `all` gives:
+
+```
+piece schedule(of = "door", on_sheet = "A-01", at: point = (30, 380)) {
+    let rows = [["Number", "Wide", "High"]]
+    for d in all(of) { rows = rows + [[count(rows), d.wide, d.high]] }
+    table rows as "Schedule of " + of + "s" on on_sheet at at
+}
+```
+
 A solid cannot depend on any of these.
 
 `hemaform export FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns of what cannot be read, as `hemaform check` does.
