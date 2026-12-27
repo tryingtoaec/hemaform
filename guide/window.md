@@ -16,7 +16,7 @@ Around the drawing:
 - **Over the drawing** are the name of what is picked or being drawn, what can be done with the floor, and how many windows there are.
 - **Under it** is what a click does now, and the length of what is picked or being drawn.
 
-Show has the same choices as a menu with their keys. Quantities count what exists too.
+Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Quantities (Q), Sun (4), Loads (O), Cloud (8), Code (C) and Fit (F). Quantities count what exists too.
 
 The floors of the tree are the levels that the file names. Where it names none, the heights less than 2 m apart make one floor, called by the height that has more pieces, and the height being drawn on is always there.
 
@@ -28,7 +28,7 @@ Copy this floor up repeats a floor on top of itself. On a land, Floor from the g
 
 The five small pictures over the drawing choose the windows: one, two side by side, two one over the other, a big one and two, or four. Drag the border between them to give one more room. Land always has one.
 
-What each window shows is chosen in it, whatever the others show. The two buttons in its corner say what it is (a plan, the 3D, an elevation, a section or a sheet) and which: the floor of a plan, the side of an elevation, the sheet, or whether the 3D is whole or cut at the floor. So two floors, the 3D and a sheet can be in sight at once. Each window keeps its own floor, its own camera and its own tabs: + adds one, x closes it. The window in hand has a red line on its tab. It is the last one clicked, and what is drawn on a plan goes to the floor of that plan.
+What each window shows is chosen in it, whatever the others show. The two buttons in its corner say what it is (a plan, the 3D, an elevation, a section or a sheet) and which: the floor of a plan, the side of an elevation, the sheet, or whether the 3D is whole or cut at the floor. So two floors, the 3D and a sheet can be in sight at once. Each window keeps its own floor, its own camera and its own tabs: + adds one, x closes it. The window in hand has a red line on its tab. It is the last one clicked, and what is drawn on a plan goes to the floor of that plan. A tool that only passes over another plan shows there how it would be, and nothing changes until the click.
 
 - A click on a view in the tree goes to the window that already has it. When none does, it opens where there is one like it: a floor in a window with a plan, a side in the one that has the 3D.
 - 1 leaves the plan alone and 3 the 3D; 2 brings all the windows back.
@@ -45,10 +45,10 @@ Shift and a click adds a piece to what is picked, or takes it out. Shift and a d
 - **Drag** one of them and they all go; with Ctrl they stay and a copy goes. The doors and windows of a wall go with it.
 - **Move** and **Copy** are exact: click the point to hold by, like a corner, and then where it goes, or type how far and press Enter. Copy goes on giving one more with each click until Esc.
 - **Turn**, **Mirror** and **Align** open a small menu. They turn and mirror around the middle of what is picked.
-- **Ctrl+C** and **Ctrl+V** place a copy where the next click goes, on the floor that is being drawn on. **Delete** removes them all.
+- **Ctrl+C** and **Ctrl+V** place a copy where the next click goes, on the floor of the plan that is clicked. A door or a window alone needs a wall there. **Delete** removes them all.
 - When they are all of one kind, the sizes at the right are for all of them: one that says "varies" is not the same in each, and writing there makes it the same.
 
-Each of these is one step for undo. A piece that cannot be drawn exactly the way it was turned or mirrored is named under the drawing, to look at it. What an included file has is changed in that file.
+Each of these is one step for undo. A piece that cannot be drawn exactly the way it was turned or mirrored is named under the drawing, to look at it. What an included file has is changed in that file. Tables on a sheet stay where they are.
 
 Measure (H) says how far apart two points are, and how much of that is across and how much is up. On the plan it holds on to what is drawn; in the 3D, a front or a section, to the corners and edges of the piece under the pointer. It writes nothing in the file: a dimension does.
 

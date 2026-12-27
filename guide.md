@@ -78,7 +78,7 @@ bench@porch((1m, -2m), long: 1700)
 - `hemaform set house.hema wall@south high=2.6m thick=150` changes a piece by its name in the file where it is written, and says what came of it. `set house.hema window sill=1m` changes all the windows. A piece with two ends is moved by giving both, `set house.hema wall@south 'a=(0, -1m)' 'b=(8m, -1m)'`; one alone makes it longer or turns it. When others are measured from it by a `let west = 3500`, `set house.hema west=3m` moves them all. `hemaform rename house.hema wall@south front` gives it another name, also where others stand on it. To take away or to add, edit the line in the file.
 - `hemaform check house.hema wall@south` says where it is and in which file. A project can be `house.hema` and the files it includes: check and export the whole, and edit each piece in its own.
 - What goes together is changed together, as a piece does not know what is around it. A thicker `slab` that keeps its `top` comes down into the walls under it: lower their `high`, and give the stair the new `floor`. A wider `stair` needs its railing moved. A wall moved takes its doors with it, since they stand on it, but not its neighbours: `set` names the ones it no longer touches.
-- Copy the folder before beginning, beside it and not inside, `cp -r . ../before`, and `hemaform compare ../before/house.hema house.hema` says all that changed, also what was not meant to.
+- Copy the folder before beginning, beside it and not inside, `cp -r . ../before`, and `hemaform compare ../before/house.hema house.hema` says all that changed, also what was not meant to, and which sheets print another way.
 - Finish when `check` says nothing new, `clashes` has no more than before, and the pictures look right.
 
 ## Topics
@@ -100,6 +100,7 @@ bench@porch((1m, -2m), long: 1700)
 | [pipes](guide/pipes.md) | draw drains, vents and water, and follow what flows: slopes, sizes, pressure and metres |
 | [wiring](guide/wiring.md) | draw lamps, outlets, panels and conduits, and work out loads, breakers, wires and voltage lost, with their sheet |
 | [loads](guide/loads.md) | see whether it stands, and what reaches the ground |
+| [sizes](guide/sizes.md) | begin with a size for a slab, a beam, a column or a footing, from its span and its load |
 | [ground](guide/ground.md) | use a survey, dig, fill, draw contours |
 | [compare](guide/compare.md) | see what changed between two versions |
 | [export](guide/export.md) | hand it over as a page for the phone, IFC, GLB or CSV, or bring an IFC in |
