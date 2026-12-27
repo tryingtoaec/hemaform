@@ -100,6 +100,20 @@ Each of these is one step for undo. A piece that cannot be drawn exactly the way
 
 Measure (H) says how far apart two points are, and how much of that is across and how much is up. On the plan it holds on to what is drawn; in the 3D, a front or a section, to the corners and edges of the piece under the pointer. It writes nothing in the file: a dimension does.
 
+## What it writes in the file
+
+Opening a project, looking at it and closing it writes nothing. When you change something, only that is written, and the rest of the file stays letter by letter: comments, empty lines, `let`, `for` and the order of the pieces.
+
+- A piece that changes keeps its line, and in it only the number that changed is another. One that you delete takes its line with it, with the comment at the end of that line.
+- A new piece goes after the last one of its kind, or at the end.
+- A piece without a name gets one the first time it changes, or when something is put on it.
+- A size written with a `let`, like `(length, 0)`, becomes a plain number when you change it, and a line says so: "wall@south no longer follows length". The `let` stays for the others.
+- What a `for` or an `if` places cannot change alone, and neither can what a `let` holds, like `let base = post((0, 0))`. **Not saved yet** opens at the bottom and says which line and how many pieces it has. **Save it** takes that `for` apart, with one line for each piece. Until you answer nothing is saved, not even what you change after that. **Go back to the file** leaves the building as the file has it, without all that was not saved, and a line says if Undo or Redo brings it back.
+- When a change cannot be written that way at all, the same card says that saving leaves one line for each piece, without the `let`, the `for` and the comments beside them. It is rare, like a `for` that counts with a `let` written below it.
+- Closing the window without an answer saves the change, and the file as it was before stays in the menu as "Open earlier", `for` included. When the file cannot be read or written at that moment, what you had is kept there instead. A browser cannot keep it, so the page asks before it closes.
+- Undo in the window brings back the file as it was, with its `for` and its `let`. So does Reject all, with what you drew in the meantime added to it.
+- What you write in the code goes to the same line of the file, also while it cannot be read yet, and what is placed around it stays where it was.
+
 ## Daylight
 
 The 3D is lit like a day outside: the sun with its shadows, the light that comes from every part of the sky, and materials that look like what they are. Corners, eaves and rooms get darker as they do in a building, and the cut at the plan (K) lets the day into the rooms. Daylight in Show, or a point, goes back to the drawn lines, and again to the day.
