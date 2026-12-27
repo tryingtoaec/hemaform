@@ -186,7 +186,11 @@ Shift and a click adds a piece to what is picked, or takes it out. Shift and a d
 
 - **Drag** one of them and they all go; with Ctrl they stay and a copy goes. The doors and windows of a wall go with it, and a door or a window alone, or its copy, goes to the wall under the pointer.
 - **Move** and **Copy** are exact: click the point to hold by, like a corner, and then where it goes, or type how far and press Enter. Copy goes on giving one more with each click until Esc.
-- **Turn**, **Mirror** and **Align** open a small menu. They turn and mirror around the middle of what is picked.
+- **Turn**, **Mirror** and **Align** open a small menu. The turns of 45°, a quarter and a half, and Mirror, go around the middle of what is picked.
+- **Any angle** (Shift+T), in Turn: click the point to turn around, like a corner, or press Enter for the middle of what is picked.
+  - Then type the degrees and press Enter: `30` is to the left, `-22.5` to the right.
+  - Or click where to turn from, like the end of a wall, and then where that goes. It holds on to the ends and the middles of the other pieces, so a wall can be left looking exactly at a corner. Away from them it goes by whole degrees, and stops easily at every 15.
+  - What is picked is seen turned before the last click. It works on a plan and in 3D, and the doors and windows of a wall go with it.
 - **Ctrl+C** and **Ctrl+V** place a copy where the next click goes, on the floor of the plan that is clicked. A door or a window alone needs a wall there. **Delete** removes them all.
 - When they are all of one kind, the sizes at the right are for all of them: one that says "varies" is not the same in each, and writing there makes it the same.
 
