@@ -69,22 +69,24 @@ It follows the method of equal static forces, chapter 4 of E.030 as RM 183-2026-
 
 ## When it does not judge
 
-Only a regular building of up to five storeys and 15 m gets numbers. In any other, or when something is missing, it says "It is not judged, neither well nor badly", why, and in which piece, and each reason is a warning too. That is not a building that fails: it is one that needs an engineer to work it out in another way. So it is when:
+Only a regular building of up to five storeys and 15 m gets numbers. In any other, or when something is missing, it says "It is not judged, neither well nor badly", and each reason is a warning that names its piece. Under them come the walls that are missing columns, if it got that far. That is not a building that fails: it is one that needs an engineer to work it out in another way. So it is when:
 
 - the norm gives no number: S5, S4 in zone 4, a hospital of class A1, and a school or a cinema on S3 or S4 in zone 4 with no measured period of its ground;
 - the plan has a corner cut in by more than a fifth both ways, holes over half of a floor, less than half of its width left somewhere, or is over four times as long as wide;
-- there are two buildings, with a joint between them: each goes in a file of its own;
-- a floor slopes, is in steps, is not of concrete, or rests on beams and columns and not on walls. A roof of light sheet on brick walls is not judged either;
+- there are two buildings with a joint between them, also when a wall crosses it: each goes in a file of its own;
+- a floor slopes, is in steps, is not of concrete, or rests on beams and columns, or on nothing that is drawn, and not on walls. A roof of light sheet on brick walls is not judged either;
 - an upper wall that takes over 10 % of the push has no wall under it, or is off its middle by over a quarter of its length;
-- a storey is much softer, weaker, heavier or shorter than its neighbour, or the building turns when it is pushed, by the numbers of tables 11 and 12 of E.030. A room on the roof of over a tenth of the floor counts as a storey. For the weak one, the walls of both storeys are taken alike, each with the moment of its own;
-- a wall is not square with the others, goes up through two floors in one solid, begins over 100 mm higher or lower than the others of its storey, or stands on something that does not go down to the ground; the first storey is under the ground or stands over it;
-- a wall that says `bearing` is 1800 mm high or more and no floor rests on it, or a wall of concrete goes from floor to floor;
-- a floor or a wall that bears does not say what it weighs, or a brick what it holds;
+- a storey is much softer, weaker, heavier or shorter than its neighbour, or the building turns when it is pushed, by the numbers of tables 11 and 12 of E.030. A room on the roof of over a tenth of the floor counts as a storey, and a smaller one as weight on it. For the weak one, the walls of both storeys are taken alike, each with the moment of its own, and where the plain numbers say otherwise it tells;
+- a wall is not square with the others, goes up through two floors in one solid, begins over 100 mm higher or lower than the others of its storey, or stands on something that does not go down to the ground; the first storey is under the ground or stands over it. A line like `ground = -150` says that its lowest walls go down to it, drawn footing or not;
+- a wall that says `bearing` is 1800 mm high or more and no floor rests on it, or any wall over the last floor is 2000 mm high or more;
+- there is a wall of concrete among those of brick, 600 mm long or more, like the box of a lift;
+- two walls are drawn in the same place, or the building is over 100 km away from 0, 0;
+- a floor or a wall that bears does not say what it weighs, or a brick what it holds, or it says it in kg/cm²;
 - a way has no wall of 1200 mm that goes from floor to floor.
 
 ## What it leaves out
 
-Whether its kind of brick may go in a wall that bears: where earthquakes are not the weakest, table 2 of E.070 allows none with big holes or tubes, and hand made ones up to two storeys. The bars of the columns and beams round each wall, and whether there are beams; what the push does to the footings and the soil; the bricks under a window, which make the walls beside it take more; walls pushed on their face, parapets, tanks and fences; the push up and down; the gap to the building next door; columns and posts that stand in the building; and an outer wall that takes less than 10 % and has no columns, which article 19.2 does not allow. A partition of brick that goes up to the floor and does not say `bearing` gets a warning, since article 30.5 of E.030 wants the building worked out with it and without it: say `bearing`, or draw the joint of 20 mm or more that keeps it apart.
+Whether its kind of brick may go in a wall that bears: where earthquakes are not the weakest, table 2 of E.070 allows none with big holes or tubes, and hand made ones up to two storeys. The bars of the columns and beams round each wall, and whether there are beams; what the push does to the footings and the soil; the bricks under a window, which make the walls beside it take more; walls pushed on their face, parapets, tanks and fences; the push up and down; the gap to the building next door; columns and posts that stand in the building; and an outer wall that takes less than 10 % and has no columns, which article 19.2 does not allow. A partition of brick, like `brick_wall`, that goes up to the floor and does not say `bearing` gets a warning, since article 30.5 of E.030 wants the building worked out with it and without it: draw `confined_wall`, which bears, or the joint of 20 mm or more that keeps it apart.
 
 P is missing what is not drawn or does not say its weight, and `loads` names the kinds of piece. Write as `dead` the water of a tank, all of it, and 80 % of what a storehouse keeps, by article 31. A load of any other name, like `"snow"`, stays out.
 
