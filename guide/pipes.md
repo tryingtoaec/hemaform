@@ -1,0 +1,107 @@
+# Pipes: drains, vents and water
+
+A piece can say that something flows through it, and the program follows it from where it is taken to where it ends: which pipe joins which, how much each one carries, whether a drain falls and with how much height the water comes. `drain`, `vent`, `water_pipe` and the fixtures of `pieces/` already say it. Copy that folder as `hemaform help pieces` says. A bath with its drains, its vents and its water is this:
+
+```
+hema 1
+include "all.hema"
+norms = "peru" for "house"
+
+ground_slab([(0, 0), (3400, 0), (3400, 3200), (0, 3200)])
+brick_wall((3400, 3100), (0, 3100), high: 2700)
+shower@shower((600, 3000))
+toilet@toilet((1300, 3000))
+basin@basin((2200, 3000))
+
+inspection_box@box((3800, 3135), way: 0, low: -380)
+drain@main([(1300, 2695, 0), (1300, 2970), (1465, 3135), (3400, 3135, -372)])
+drain@shower_drain([(600, 2550, 0), (1300, 2845, -349)], wide: 50, slope: 1.5, into: 100)
+drain@basin_drain([(2200, 3000, 500), (2200, 3135, -360)], wide: 40, slope: 1.5, into: 100, drop: 1)
+vent@main_vent([(1465, 3135, -353), (1465, 3135, 3m)])
+vent@basin_vent([(2200, 3135, 498), (2200, 3135, 3m)])
+
+water_meter@meter((3400, 3052, 300), way: 180, wide: 20, head: 12m)
+water_heater@heater((2900, 3000, 1500))
+water_pipe@cold([(3400, 3052, 300), (675, 3052, 300), (675, 3052, 1000), (675, 3000, 1000)], wide: 20)
+water_pipe@cold_toilet([(1150, 3052, 300), (1150, 3052, 200), (1150, 3000, 200)])
+water_pipe@cold_basin([(2300, 3052, 300), (2300, 3052, 550), (2300, 3000, 550)])
+water_pipe@cold_heater([(2980, 3052, 300), (2980, 3052, 1400), (2980, 2755, 1400), (2980, 2755, 1500)], label: false)
+water_pipe@hot([(2820, 2755, 1500), (2820, 2755, 1400), (2820, 3080, 1400), (2820, 3080, 400), (525, 3080, 400), (525, 3080, 1000), (525, 3000, 1000)], what: "hot water")
+water_pipe@hot_basin([(2100, 3080, 400), (2100, 3080, 550), (2100, 3000, 550)], what: "hot water")
+```
+
+- A pipe goes from point to point, with the height of its middle. In a `drain` only the first and the last points have one: it falls `slope`, in percent, all along to the last, and the height that is left goes down at the first. `drop: 1` makes it go down at the second, inside the wall, as in the one of the basin. One point over another is a stack. A drain with no height for its slope says how much it lacks.
+- A pipe is joined where one of its **ends** touches another, within 10 mm of its side: end each one on the line of the pipe it goes to. Two that only cross are not joined. The height of a drain at a point is the one of its end and its slope for what is left: the main one ends at -372, so 1200 before it is at -360. A drain that comes in lower than the one it joins is told. Where there is more than one end, what is taken goes to the nearest.
+- In a house with more floors the drains of each one end on a stack, `drain@stack([(1180, 2940, 2500), (1180, 2940, -383)])`, which goes down to the main drain, and a `vent` as wide as the stack goes on from its top to over the roof. Give `level` to the pipes of each floor and their heights count from it. Water comes down from a `water_tank` over the roof in one upright `water_pipe`, and each floor takes its own from that one. A pipe of `what: "mains water"` fills the tank.
+- Start with the fixtures and the box or the tank, and let `hemaform check` say the rest: `toilet@toilet: no pipe of "cold water" comes to it: from (1150, 3000, 200) it is 113 mm to water_pipe@cold, at (1150, 3052, 300)` gives the point where a pipe begins and the nearest one, and `this pipe of "drain" goes nowhere that ends, with 1 fixture on it: from (2200, 3135, -500) it is 140 mm to drain@main, at (2200, 3135, -360)` the point to write as its end. While nothing of one kind has a pipe, nothing is said of it, and `hemaform flows FILE` lists where it has to come.
+- `hemaform flows FILE` writes a line for each pipe: its size, its metres, how much it falls, the units it takes, the litres a second and the metres a second of its water, and the most it may take. Then what comes to each end, and how much height of water is left at each fixture. `hemaform flows FILE main` writes each stretch of that one, with the height of both ends.
+- What a fixture drains and takes is in units, those of annexes 6, 1 and 2 of IS.010 of Peru, and going along the pipes they add up. A water heater asks the cold water for what its hot one gives, and hands on its height of water without what the pipes took.
+- `hemaform clashes FILE` says where a pipe goes through a beam or a column. It also names the walls and slabs that pipes go through, since they make no hole there: leave those on site.
+
+## The points and the sizes
+
+Pipes begin at the points where a fixture says that it is connected, with `at` against the wall and seen from the front. `hemaform flows FILE` lists them all.
+
+| Fixture | Drain | Cold water | Hot water |
+|---|---|---|---|
+| `toilet` | 305 out of the wall, on the floor, 100 | 150 to the left, 200 high | |
+| `basin` | on the wall, 500 high, 40 | 100 to the right, 550 high | 100 to the left |
+| `shower` | under its middle, on the floor, 50 | 75 to the right, 1000 high | 75 to the left |
+| `bathtub` | under its middle, on the floor, 50 | 75 to the right, 150 over its edge | 75 to the left |
+| `worktop` with `sink` | on the wall, 500 high, 50 | 100 to the right, 550 high | 100 to the left |
+| `laundry_sink` | on the wall, 400 high, 40 | 75 to the right, 1100 high | 75 to the left, with `hot: true` |
+
+- `hot: false` is for a fixture with cold water alone, and `public: true` for one that anyone uses, which counts for more. A `floor_drain` begins `drop` under the floor, 200.
+- `wide` of a pipe is the size it is called by: 40, 50, 75, 100 or 150 for drains, 15, 20, 25, 32, 40 or 50 for water, and up to 25 for hot water. What it measures outside is that of PVC of NTP 399.003 and 399.002, and of CPVC. `into: 100` in a drain counts the wye where it joins one of 100, and elbows are counted alone. `label: false` leaves the name and the size out of the plan where it does not fit.
+- `inspection_box` has the pipe that leaves at `low`, to `way`, and lets others in at the back and the sides, 20 mm higher for each metre. The drains of the building end in it: say `last: false` in all but the last one, and go on with a `drain` from its front. `water_tank` gives water at `way` and is filled from the other side with a pipe of `what: "mains water"`, which begins in a `water_meter` with `feeds: "mains water"`.
+
+## A piece of yours
+
+To write one that takes, carries or ends something:
+
+```
+flow "drain" at (300, 0, 0) units 4 size 100
+flow "drain" through [(0, 0, -300), (3m, 0, -330)] size 100 bore 99.8 across 105
+flow "drain" ends at (3m, 0, -330)
+flow "cold water" at (80, 0, 0) for "hot water"
+flow "cold water" ends at (0, 0, 100) head 12m
+```
+
+The points are inside the piece, turned with `along` like its solids. `units` is what is taken there, and `size` the pipe that leaves it, so that none after it is narrower. `size` is the name of the pipe, 50 or 100, `bore` what it measures inside, for the speed of the water and the height it loses, and `across` what it measures outside, for the space between two that cross. `for` takes what another flow of the same piece gives out. `head` is the height of water at that end over the point, in millimetres: 0 in a tank that empties, and what the company that serves it assures in a meter. Without it no height is worked out. The name is yours. `"drain"` and `"rain"` have to fall, `"vent"` has to touch a drain, and what ends in `water` runs under pressure.
+
+## What is checked
+
+With `norms = "peru" for "house"`, or any other use, what it warns of is in IS.010, `hemaform norms` has the words of each article, and:
+
+| It looks at | As in |
+|---|---|
+| how much a drain falls: 1 %, or 1.5 % up to 75 mm | art. 6.2.c |
+| the units in a branch, in a stack and in a collector, which is what comes after a stack or, where there is none, a drain from where another comes into it. A drain that comes down with one fixture alone is a branch | annexes 8 and 9 |
+| how far a trap is from its vent, the metres that go down among them, and the size of the vent: 50 mm, and half its drain | art. 6.5.c and 6.5.k |
+| the size of an inspection box for its depth | art. 6.2.k |
+| the flow of the water, by Hunter for fixtures with a tank, and its speed | annex 3 and art. 2.3.f |
+| at least 2 m of water at each fixture, but not where a tank is filled, and at most 50 m standing still | art. 2.3.d and 2.3.c |
+| water over a buried drain that it crosses | art. 2.3.e |
+
+What is `existing: true` is followed and not judged, but for a drain that something new comes into (art. 6.2.h). `hemaform norms FILE` counts these too.
+
+The height that water loses in a pipe is worked out with Hazen and Williams, with the C of 150 that OS.050 gives to PVC, taken for CPVC too, along each pipe and not in its elbows, tees, valves, meter and heater: leave some to spare.
+
+It is a first check, not a signed design: the engineer who signs goes over it. It does not look at how much a tank has to hold and how wide the pipe that fills it is, pumps, rain and its gutters, fixtures with a flush valve, the least speed of 0.60 m/s, cleanouts, how far the boxes are from one another, how far water runs beside a drain, or how high and how near a window a vent ends. Cold and hot water of one fixture add up in a pipe that serves both, a little over what the norm counts.
+
+## Sheets
+
+A sheet of pipes is a `view` that names them with `of`. Their lines are seen through a slab over them, but not in a view with `notes "seen"`. In a plan, a pipe that `across` makes less than 1.5 mm wide on the paper is its line alone. In plan each one has its line, its size, its fall and an arrow; hot water has two dots between dashes, cold water one, and a vent none. The size of cold water is under its line and that of hot water over it. `name: "D1"` in a pipe is written before its size, to find on the plan what a table lists: `p.name` in a table made with `all("drain")`. A pipe is drawn whole on the plan of the floor where its longest flat stretch begins, and a stack is a ring: write one for each floor, end to end, for each plan to have its own. From a corner, `toward (-1, 1, -0.8)`, it is the drawing with all the pipes in the air. `flows("drain")` gives a `table` the same rows as `hemaform flows`: name, size and metres, then the fall in a drain, the units, the flow and the speed in a pipe with water, and the most.
+
+```
+piece pipe_sheet(name = "IS-01") {
+    let shown = "ground_slab brick_wall toilet basin shower "
+    page "A3" as name by 25
+    view box(-300, 1900, -700, 5m, 1800, 1900) toward (0, 0, -1) as "Drains" on name at (15, 190) of shown + "drain vent inspection_box"
+    view box(-300, 1900, -50, 5m, 1500, 1700) toward (0, 0, -1) as "Water" on name at (15, 100) of shown + "water_pipe water_heater water_meter valve"
+    view box(-300, 1900, -700, 5m, 1500, 4m) toward (-1, 1, -0.8) as "Pipes" on name at (225, 15) by 33 of "drain vent water_pipe water_heater water_meter valve"
+    table [["Drain", "mm", "Long", "Falls", "Units", "Most"]] + flows("drain") as "Drains" on name at (15, 80)
+    table [["Cold water", "mm", "Long", "Units", "Flow", "Speed", "Most"]] + flows("cold water") as "Cold water" on name at (120, 80)
+}
+pipe_sheet()
+```
