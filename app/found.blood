@@ -1,0 +1,349 @@
+namespace app
+
+priv const BLUE_TONE: u32 = 0x2F6FB5
+priv const ORANGE_TONE: u32 = 0xE39A1C
+priv const REST_NS: u64 = 400000000
+priv const NO_FOOT: f64 = 14.0
+priv const ROOM_ROUND: f64 = 1200.0
+priv const LEAST_BOX: f64 = 12.0
+priv const SEEN_SHORT: u64 = 34
+priv const PAIR_LONG: u64 = 28
+priv const LONG_WALK_NS: u64 = 700000000
+
+pub enum Finding { Open, Problems, Rooms, Again, Choose(str) }
+
+priv enum Shown { Nothing, Clash { a: u64, b: u64, low: model.V3, high: model.V3 }, Warning(u64), Room { id: u64, ring: Vec<model.V2>, floor: f64, high: f64 } }
+
+@derive(Eq)
+priv struct ToldAt { edition: u64 = NOT_YET, looked: u64 = NOT_YET, walked: u64 = NOT_YET, warnings: u64 = 0, loads: bool = false, trouble: str = "" }
+
+pub struct Found {
+    pub open: bool = false,
+    pub rooms: bool = false,
+    pub took: u64 = 0,
+    pub strolled: u64 = 0,
+    at: str = "",
+    lines: Vec<PanelLine> = [],
+    sum: str = "",
+    from: u64 = 0,
+    clashes: Vec<model.Clash> = [],
+    walks: Vec<(u64, str)> = [],
+    priv shown: Shown = .Nothing,
+    priv looked: u64 = NOT_YET,
+    priv walked: u64 = NOT_YET,
+    priv seen: u64 = NOT_YET,
+    priv since: u64 = 0,
+    priv told: ToldAt = ToldAt {},
+}
+
+fn State.troubles(s: State) -> u64 {
+    let (clashes, walks) = (s.found.open || s.found.looked == s.doc.edition, s.found.open || s.found.walked == s.doc.edition)
+    s.warnings.len() + (if clashes { s.found.clashes.len() } else { 0 }) + if walks { s.found.walks.len() } else { 0 }
+}
+
+fn State.found_area(s: State) -> Option<Area> { if s.found.open && !s.home.open { .Some(s.panel_area()) } else { .None } }
+
+fn State.roll_found(mut s: State, at: model.V2, by: f64) -> bool {
+    if !(s.found_area() is .Some(a) && a.holds(at)) { return false }
+    s.found.from = rolled_by(s.found.from, by, s.last_of(s.found.lines, NO_FOOT))
+    true
+}
+
+fn State.look_into(mut s: State, move asked: Finding) {
+    match move asked {
+        .Open => if s.found.open { s.close_found() } else { s.open_found(s.found.rooms) },
+        .Problems => s.open_found(false),
+        .Rooms => s.open_found(true),
+        .Again => s.found.walked = NOT_YET,
+        .Choose(mark) => s.choose_found(mark),
+    }
+}
+
+priv fn State.open_found(mut s: State, rooms: bool) {
+    s.close_review()
+    s.code = false
+    if s.found.rooms != rooms { s.let_go(); s.end_cut(); s.found.from = 0 }
+    let was = s.panel_wide()
+    s.found.open = true
+    s.found.rooms = rooms
+    s.found.told = ToldAt {}
+    if s.panel_wide() != was { s.fit() }
+}
+
+fn State.close_found(mut s: State) {
+    if !s.found.open { return }
+    s.let_go()
+    s.end_cut()
+    s.found.open = false
+    s.fit()
+}
+
+fn State.let_go(mut s: State) {
+    s.found.at = ""
+    s.found.shown = .Nothing
+    s.found.told = ToldAt {}
+    if !s.found.open || !s.tint.on { return }
+    s.tint = Tint {}
+    s.doc.repaint()
+}
+
+priv fn State.walks_late(s: State) -> bool { s.found.walked != NOT_YET && s.found.walked != s.doc.edition && s.found.strolled > LONG_WALK_NS }
+
+pub fn State.waits_to_look(s: State) -> bool { s.found.open && !s.home.open && !s.doc.trying() && (s.found.looked != s.doc.edition || s.found.walked != s.doc.edition && !s.walks_late()) }
+
+fn State.looks_over(mut s: State, now: u64) -> bool {
+    if !s.waits_to_look() || s.doc.busy || s.found.looked == s.doc.edition { return false }
+    if s.found.seen != s.doc.edition { s.found.seen = s.doc.edition; s.found.since = now; return false }
+    s.found.looked == NOT_YET || now - s.found.since > std.num.max(REST_NS, (s.found.took + s.found.strolled) * 2)
+}
+
+fn State.walks_over(s: State) -> bool { s.waits_to_look() && !s.doc.busy && s.found.looked == s.doc.edition }
+
+fn State.look_over(mut s: State) {
+    let pace = std.mem.replace(mut s.doc.pace, NOT_YET)
+    s.found.clashes = s.doc.clashes()
+    s.doc.pace = pace
+    s.found.looked = s.doc.edition
+    if s.found.shown is .Clash { .. } {
+        if s.found.clashes.find({ c => clash_mark(c) == s.found.at }) is .Some(c) { s.found.shown = shown_clash(c) } else { s.let_go(); s.told = "Those two no longer take the same room" }
+    }
+    s.study_found()
+}
+
+fn State.walk_over(mut s: State) {
+    let all = [w.clone() for w in s.doc.inlaid().warnings]
+    all.append_move(s.doc.walked())
+    all.append_move(s.doc.short_walls())
+    all.append_move(s.doc.left_in_air())
+    let pace = std.mem.replace(mut s.doc.pace, NOT_YET)
+    all.append_move(s.doc.counted_twice())
+    s.doc.pace = pace
+    s.found.walks = []
+    for w in all { if !s.found.walks.contains(w) { s.found.walks.push(w.clone()) } }
+    s.found.walked = s.doc.edition
+    s.study_found()
+}
+
+priv fn State.all_troubles(s: State) -> Vec<(u64, str)> {
+    let out = s.warnings.clone()
+    for w in s.found.walks { if !out.any({ known => known.0 == w.0 && known.1 == w.1 }) { out.push(w.clone()) } }
+    move out
+}
+
+priv fn clash_mark(c: model.Clash) -> str { "${c.a} ${c.b}" }
+
+priv fn warning_mark(w: (u64, str)) -> str { "${w.0}: ${w.1}" }
+
+priv fn room_mark(id: u64, nth: u64) -> str { "$id/$nth" }
+
+priv fn shown_clash(c: model.Clash) -> Shown { .Clash { a: c.a, b: c.b, low: c.low, high: c.high } }
+
+priv fn State.numbered_rooms(s: State) -> Vec<(str, u64, model.Room)> {
+    let out: Vec<(str, u64, model.Room)> = []
+    for (id, r) in s.doc.rooms() { out.push((room_mark(id, out.filter({ o => o.1 == id }).len()), id, r.clone())) }
+    move out
+}
+
+priv fn State.found_as(s: State, mark: str) -> Shown {
+    if s.found.rooms {
+        if s.numbered_rooms().find({ r => r.0 == mark }) is .Some(r) { return .Room { id: r.1, ring: r.2.edge.clone(), floor: r.2.floor, high: r.2.high } }
+        return .Nothing
+    }
+    if s.found.clashes.find({ c => clash_mark(c) == mark }) is .Some(c) { return shown_clash(c) }
+    if s.all_troubles().find({ w => warning_mark(w) == mark }) is .Some(w) { .Warning(w.0) } else { .Nothing }
+}
+
+priv fn State.choose_found(mut s: State, mark: str) {
+    let again = s.found.at == mark
+    s.let_go()
+    if again { s.choose([]); return }
+    s.found.at = mark.clone()
+    let shown = s.found_as(mark)
+    s.found.shown = shown.clone()
+    s.tell_found()
+    s.found.from = s.brought_in(s.found.lines, mark, s.found.from, NO_FOOT)
+    match shown {
+        .Nothing => {},
+        .Warning(id) => if s.doc.has(id) { s.show_piece(id) },
+        .Room { id, ring, floor, high } => {
+            s.show_piece(id)
+            s.stand_on(floor)
+            s.lend_cut()
+            let (low, top) = (ring[0], ring[0])
+            for p in ring { low = v2(std.f64.min(low.x, p.x), std.f64.min(low.y, p.y)); top = v2(std.f64.max(top.x, p.x), std.f64.max(top.y, p.y)) }
+            s.show_box(low.high(floor), top.high(floor + high))
+        },
+        .Clash { a, b, low, high } => {
+            s.to_model()
+            s.tool = ""
+            s.loads = false
+            s.choose([])
+            s.tint = Tint { on: true, tones: Map.new() }
+            s.tint.tones.insert(a, (ORANGE_TONE, false))
+            s.tint.tones.insert(b, (BLUE_TONE, false))
+            s.doc.repaint()
+            let levels = s.doc.levels()
+            if !levels.is_empty() { s.stand_on(levels[model.level_of(levels, low.z)].at) }
+            s.show_box(low.along(v3(1.0, 1.0, 0.5), -ROOM_ROUND), high.along(v3(1.0, 1.0, 0.5), ROOM_ROUND))
+        },
+    }
+}
+
+fn State.found_key(mut s: State, key: str) -> bool {
+    match key {
+        "arrowdown" => s.step_found(1),
+        "arrowup" => s.step_found(-1),
+        "escape" if s.found.at != "" && !s.gauging && s.tape == .Off && s.tool == "" && s.typing == "" && s.drawn.is_empty() && !s.hauling() => s.choose_found(s.found.at.clone()),
+        _ => return false,
+    }
+    true
+}
+
+priv fn State.step_found(mut s: State, by: i64) {
+    let marks = [l.mark.clone() for l in s.found.lines if l.kind == .Piece]
+    if marks.is_empty() { return }
+    let last = marks.len().to_i64() - 1
+    let at = if marks.find_index({ m => m == s.found.at }) is .Some(i) { std.num.clamp(i.to_i64() + by, 0, last) } else if by > 0 { 0 } else { last }
+    if marks[at.to_u64()] != s.found.at { s.choose_found(marks[at.to_u64()].clone()) }
+}
+
+fn State.study_found(mut s: State) {
+    if !s.found.open || s.doc.trying() { return }
+    let now = ToldAt { edition: s.doc.edition, looked: s.found.looked, walked: s.found.walked, warnings: s.warnings.len(), loads: s.loads, trouble: s.trouble() }
+    if now == s.found.told { return }
+    if s.found.at != "" && !(s.found.shown is .Clash { .. }) { s.found.shown = s.found_as(s.found.at); if s.found.shown is .Nothing { s.found.at = "" } }
+    s.found.told = move now
+    s.tell_found()
+}
+
+priv fn State.tell_found(mut s: State) {
+    let out: Vec<PanelLine> = []
+    if s.trouble() != "" { for line in wrapped(s.trouble()) { out.push(PanelLine { kind: .Warned, text: line.clone() }) } }
+    s.found.sum = if s.found.rooms { s.tell_rooms(mut out) } else { s.tell_problems(mut out) }
+    s.found.lines = move out
+    s.found.from = std.num.min(s.found.from, s.last_of(s.found.lines, NO_FOOT))
+}
+
+priv fn in_brief(text: str) -> str {
+    let at = text.find(": ") ?? 0
+    fitted(if text[0..at].contains("line ") { "${text[at + 2..text.len()]}" } else { text.clone() }, SEEN_SHORT)
+}
+
+priv fn pair_said(a: str, b: str) -> str {
+    if a.len() + b.len() <= PAIR_LONG { return "$a and $b" }
+    let half = PAIR_LONG / 2
+    "${fitted(a, std.num.max(half, PAIR_LONG - std.num.min(b.len(), PAIR_LONG)))} and ${fitted(b, std.num.max(half, PAIR_LONG - std.num.min(a.len(), PAIR_LONG)))}"
+}
+
+priv fn State.part_line(s: State, id: u64, part: str, tone: u32) -> PanelLine {
+    let file = s.doc.file_of(id)
+    PanelLine { kind: .Part, text: s.doc.called(id), more: if part != "" && part != s.doc.element(id).kind { part.clone() } else if file != "" { "in $file" } else { "" }, tone, msg: .Some(.Show(id)) }
+}
+
+priv fn State.unseen(s: State) -> str {
+    let why = if s.doc.count > 0 && s.doc.rooms().is_empty() { "No room is drawn" } else if !s.doc.walkable() { "The rooms add up to more than ${model.decimals(model.MOST_WALKED, 0)} m²" } else { return "" }
+    "$why, so falls, ways in and walls that stop short were not looked at."
+}
+
+priv fn State.unweighed(s: State) -> bool { !s.loads && [id for id in 1..=s.doc.last()].any({ id => s.doc.made_of(id) is .Some(made) && made.solid.bodies.any({ b => !b.work.is_empty() }) }) }
+
+priv fn State.tell_problems(s: State, mut out: Vec<PanelLine>) -> str {
+    let clashes = s.found.clashes
+    let warnings = s.all_troubles()
+    if !clashes.is_empty() { out.push(PanelLine { kind: .Head, text: "In the same place", more: "${clashes.len()}" }) }
+    for c in clashes {
+        let mark = clash_mark(c)
+        let on = mark == s.found.at
+        let across = c.high.along(c.low, -1.0)
+        out.push(PanelLine { kind: .Piece, text: pair_said(said_piece(s.doc, c.a), said_piece(s.doc, c.b)), more: if on { "" } else { "${std.f64.min(std.f64.min(across.x, across.y), across.z).round().to_i64()} mm deep" }, tone: MARK_RED, mark: mark.clone(), msg: .Some(.Find(.Choose(mark))) })
+        if !on { continue }
+        out.push(s.part_line(c.a, c.parts.0, ORANGE_TONE))
+        out.push(s.part_line(c.b, c.parts.1, BLUE_TONE))
+        out.push(PanelLine { kind: .Fact, text: "both take", more: "${in_mm(across)} mm" })
+        out.push(PanelLine { kind: .Fact, text: "from", more: "(${c.low.x.round().to_i64()}, ${c.low.y.round().to_i64()}, ${c.low.z.round().to_i64()})" })
+    }
+    if !warnings.is_empty() { out.push(PanelLine { kind: .Head, text: "Warnings", more: "${warnings.len()}" }) }
+    for w in warnings {
+        let mark = warning_mark(w)
+        let on = mark == s.found.at
+        out.push(PanelLine { kind: .Piece, text: if s.doc.has(w.0) { said_piece(s.doc, w.0) } else { "The project" }, more: if on { "" } else { in_brief(w.1) }, tone: ORANGE_TONE, mark: mark.clone(), msg: .Some(.Find(.Choose(mark))) })
+        if on { for line in wrapped(w.1) { out.push(PanelLine { kind: .Said, text: line.clone() }) } }
+    }
+    if s.found.looked == NOT_YET { return "Looking" }
+    let clean = out.is_empty()
+    let unseen = s.unseen()
+    if unseen != "" { for line in wrapped(unseen) { out.push(PanelLine { kind: .Said, text: line.clone() }) } }
+    if s.walks_late() { out.push(PanelLine { kind: .Doing, text: "Look for falls and ways in again", msg: .Some(.Find(.Again)) }) }
+    let unweighed = s.unweighed()
+    if unweighed { out.push(PanelLine { kind: .Doing, text: "Look at the loads too", msg: .Some(.Loads) }) }
+    if clean { return if s.found.walked == NOT_YET { "Looking for falls and ways in" } else if unweighed { "Nothing to mend, loads apart" } else { "Nothing to mend" } }
+    let said: Vec<str> = if s.trouble() != "" { ["1 fault"] } else { [] }
+    if !clashes.is_empty() { said.push(counted(clashes.len(), "clash", "clashes")) }
+    if !warnings.is_empty() { said.push(counted(warnings.len(), "warning", "warnings")) }
+    std.text.join(said, ", ")
+}
+
+priv fn floor_metres(n: f64) -> str { "${model.decimals(n, 2)} m²" }
+
+priv fn State.tell_rooms(s: State, mut out: Vec<PanelLine>) -> str {
+    let (levels, rooms) = (s.doc.levels(), s.numbered_rooms())
+    if rooms.is_empty() {
+        for line in wrapped("A room says what a space is for and measures it. Take Room from the tools, or press M, and click inside four walls.") { out.push(PanelLine { kind: .Said, text: line.clone() }) }
+        return "No room is drawn"
+    }
+    let (sum, open) = (0.0f64, 0.0f64)
+    for i in 0..levels.len() {
+        let here = rooms.filter({ r => model.level_of(levels, r.2.floor) == i })
+        if here.is_empty() { continue }
+        let floor: f64 = 0.0
+        for (_, _, r) in here { if r.covered() { floor += r.area() } else { open += r.area() } }
+        sum += floor
+        out.push(PanelLine { kind: .Head, text: levels[i].name.clone(), more: "${signed(levels[i].at)}, ${floor_metres(floor)}" })
+        for (mark, id, r) in here {
+            let on = mark == s.found.at
+            out.push(PanelLine { kind: .Piece, text: if r.name == "" { s.doc.called(id) } else { r.name.clone() }, more: floor_metres(r.area()), tone: ORANGE_TONE, mark: mark.clone(), msg: .Some(.Find(.Choose(mark.clone()))) })
+            if !on { continue }
+            out.push(PanelLine { kind: .Fact, text: "height", more: if r.covered() { "${model.decimals(r.high * 0.001, 3)} m" } else { "no ceiling" } })
+            out.push(PanelLine { kind: .Fact, text: "around", more: "${model.decimals(r.around() * 0.001, 2)} m" })
+            for (name, text) in r.says { if text != "" { put_fact(mut out, FactLine { name: std.text.ascii_lower_str(name), now: text.clone() }) } }
+            for w in s.warnings { if w.0 == id { for line in wrapped(w.1) { out.push(PanelLine { kind: .Warned, text: line.clone() }) } } }
+        }
+    }
+    "${counted(rooms.len(), "room", "rooms")}${if sum > 0.0 { ", ${floor_metres(sum)}" } else { "" }}${if open > 0.0 { ", ${floor_metres(open)} without a ceiling" } else { "" }}"
+}
+
+fn found_marks(s: State, e: Eye, mut c: ui.canvas.Ctx) {
+    if !s.found.open || s.on_land() { return }
+    match s.found.shown {
+        .Clash { low, high, .. } => box_lines(e, low, high, mut c),
+        .Room { id, ring, floor, .. } => if s.belongs(e, id) {
+            for i in 0..ring.len() { if e.shows(ring[i].high(floor)) is .Some(a) && e.shows(ring[(i + 1) % ring.len()].high(floor)) is .Some(b) { line(mut c, a, b, 2.25, red(1.0)) } }
+        },
+        _ => {},
+    }
+}
+
+priv fn box_lines(e: Eye, low: model.V3, high: model.V3, mut c: ui.canvas.Ctx) {
+    let at = [e.shows(v3(if i % 2 == 0 { low.x } else { high.x }, if i / 2 % 2 == 0 { low.y } else { high.y }, if i / 4 == 0 { low.z } else { high.z })) for i in 0u64..8]
+    let (from, to) = (v2(1.0e9, 1.0e9), v2(-1.0e9, -1.0e9))
+    for p in at { if p is .Some(q) { from = v2(std.f64.min(from.x, q.x), std.f64.min(from.y, q.y)); to = v2(std.f64.max(to.x, q.x), std.f64.max(to.y, q.y)) } else { return } }
+    if std.f64.max(to.x - from.x, to.y - from.y) < LEAST_BOX { dot(mut c, from.plus(to).times(0.5), 9.0, red(1.0), paper()); return }
+    for (i, k) in [(0u64, 1u64), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)] { if at[i] is .Some(a) && at[k] is .Some(b) { line(mut c, a, b, 2.0, red(1.0)) } }
+}
+
+fn found_panel(s: State, mut v: ui.View<Msg>) {
+    let ground = v.style(ui.Style { bg: .Some(paper()), blocks_input: true })
+    let wide = s.panel_wide() - PANEL_PAD * 2.0
+    v.col("sheet", ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: fixed(40.0), align: .Center, pad: ui.Insets { left: PANEL_PAD.to_f32(), right: 4.0 } }) { mut v =>
+            v.col("tabs", ui.Box { w: fixed(wide * 0.62), h: fixed(TABS) }) { mut v => two_tabs(mut v, [("Problems", !s.found.rooms, Msg.Find(.Problems)), ("Rooms", s.found.rooms, Msg.Find(.Rooms))], wide * 0.62) }
+            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            button(mut v, "Close", 0.62, false, .Find(.Open))
+        }
+        v.row("sum", ui.Box { w: .Fill, h: fixed(PANEL_HEAD - 40.0), align: .Center, pad: ui.Insets.xy(PANEL_PAD.to_f32(), 0.0) }) { mut v => v.text("text", s.found.sum, type_of(mut v, 12.0, ui.FACE_MEDIUM, ink(0.72))) }
+        let shows = s.lines_shown(NO_FOOT)
+        v.col("lines", ui.Box { w: .Fill, h: fixed(shows.to_f64() * PANEL_ROW) }) { mut v =>
+            for i in s.found.from..std.num.min(s.found.from + shows, s.found.lines.len()) { let l = s.found.lines[i]; panel_line(mut v, "line$i", l, l.mark == s.found.at && l.mark != "", wide.to_f32()) }
+        }
+    }
+}
