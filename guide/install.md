@@ -27,7 +27,7 @@ After that the unpacked folder can be deleted. Hemaform is in the menu, a double
 hemaform update
 ```
 
-It looks at the last version published in the repository of Hemaform. If that one is newer, it downloads it, compares it with its SHA-256 checksum, tries whether it starts and puts it in place of yours. If anything of that fails, yours stays. In the window it is New version (U), at the top of the list of projects.
+It looks at the last version published in the repository of Hemaform. If that one is newer, it downloads it, compares it with its SHA-256 checksum, tries whether it starts and puts it in place of yours. If anything of that fails, yours stays, unless it says that the new one is in place without its menu. In the window it is New version (U), at the top of the list of projects.
 
 - It looks only when you ask, and sends nothing of yours.
 - The checksum comes from the same place as the program: it finds a download that arrived broken, not a repository that someone took over.
