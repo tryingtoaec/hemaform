@@ -45,7 +45,7 @@ paper(name: "A-01", title: "Plans", project: "House")
 plan((0, 0), (8m, 6m), name: "Ground floor", on_sheet: "A-01", sizes: "wall")
 ```
 
-The walls are drawn by their middle, so the slabs go 100 further, out to their faces, and the walls below stop 200 under `up`, where the upper slab begins. `check` does not tell of a gap: look at a section.
+The walls are drawn by their middle, so the slabs go 100 further, out to their faces, and the walls below stop 200 under `up`, where the upper slab begins. With rooms drawn, `check` tells of a wall that stops short of the slab over it.
 
 ## What a line says
 
@@ -95,7 +95,7 @@ bench@porch((1m, -2m), long: 1700)
 | [materials](guide/materials.md) | define a material, count amounts, get the cut list |
 | [sheets](guide/sheets.md) | draw plans, sections, elevations, dimensions, hatching, tables and door schedules, and print them |
 | [norms](guide/norms.md) | check against the building code of a country |
-| [walk](guide/walk.md) | find rooms nobody can enter and edges one can fall off |
+| [walk](guide/walk.md) | find rooms nobody can enter, edges and doors one can fall from and walls that stop short |
 | [clashes](guide/clashes.md) | find what is in the same place, and leave out what is meant to be |
 | [pipes](guide/pipes.md) | draw drains, vents and water, and follow what flows: slopes, sizes, pressure and metres |
 | [wiring](guide/wiring.md) | draw lamps, outlets, panels and conduits, and work out loads, breakers, wires and voltage lost, with their sheet |
