@@ -115,6 +115,8 @@ What each window shows is chosen in it, whatever the others show. The two button
 - 1 leaves the plan alone and 3 the 3D; 2 brings all the windows back.
 - Front (5) is the elevation, and again the right, the back and the left.
 - Section (6) asks for a line on the plan and shows the building cut there, looking to the left of the line, as a `section` on paper does: what is cut is heavy and has the colour of its material. Drag the line to move the cut, its ends to turn it, and click its middle to look the other way. Two windows with a section have a line each.
+- The second button of a 3D says too how it is seen. **Perspective** is how an eye sees. **Walls upright** is perspective in which a wall does not lean, as photographs of buildings are taken: from high up, more than 40° down, they lean a little again. **Parallel** (Shift+P) draws what is the same size as large far away as near, without a vanishing point. **Axonometric** is parallel too, from a corner and with the three directions equally short: again, it goes to the next corner. All three can be drawn on, measured and cut at the plan. Walking keeps the walls upright, if they were, and is never parallel.
+- **Windows move together** (Shift+L), in Show, takes the others along when one is moved, brought closer or turned: a plan and the 3D over the same place, or two floors one beside the other. When it is turned on, the windows that show the same kind of drawing as the one in hand go to its place. Fit (F) still fits each one. Sheets stay where they are.
 - Sheets (7) puts a sheet alone, and Esc goes back. From the tree, or from the button of a window, the sheet stays beside the model. One window at a time shows sheets. A click on a drawing of the sheet opens that section or that floor.
 
 Pieces are picked and moved in these views too, with their height. The program tries the sizes, points and outlines of a piece to find which ones lift it, and changes those: `base` and `top` in one, `sill` in another. When none does, it writes `level`. Each size that moves an end up or down has a dot on that end, and a dot dragged close to a corner of another piece takes its exact place.
@@ -211,6 +213,7 @@ hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --cl
 - `--keys 6` cuts through the middle of everything along x, the land included, so a building in a corner of its land needs a cut of its own. `6@X,Y@X,Y` clicks both ends of another cut on the plan at the left of the window, and it looks to the left of that line. Look first at the same command without `--clean`: the clicks are the pixels of that picture, of the same size.
 - `--keys '1@X,Y'` is the plan of another floor: click its height in the list at the left, in the same way.
 - `from` places only the 3D view. The others always show the whole building.
+- `parallel` or `upright` in `--view` draws the 3D without a vanishing point, or in perspective with its walls upright, alone or with a `from`: `--view "parallel, from 225 35.26"` is the axonometric of one corner, and `--view "upright, from 6 3 1 18 60 2"` the street with no wall leaning.
 - A file that opens on Land, like `examples/platform`, gives the 3D of the land with `--keys 3`, its sheets with `7` and the survey map with `1`.
 
 ## Problems and rooms
