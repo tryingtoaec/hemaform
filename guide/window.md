@@ -24,3 +24,34 @@ ground = -620
 A line like this outside the pieces says how high the ground is when it was not measured; without it, it is at 0. A piece can read it as `ground`.
 
 With more than seventeen kinds of piece the shelf keeps twelve at hand, the last ones used and the ones there are most of. All (/) opens the rest in groups, and typing part of a name finds one.
+
+## Approving what someone else did
+
+While a project is open, Studio follows its file, and what an agent or another program writes there shows at once. It is also kept apart until you say yes: "5 to approve" appears in the bar, and that or `=` opens the list. What you draw yourself in the window is yours and does not wait.
+
+With the list open the building turns to a pale veil and only the difference has colour:
+
+- **Green** is new.
+- **Red** is gone. It is drawn where it was.
+- **Orange** is changed, with its old place in pale red.
+- **Pale orange** did not change in the text and came out different all the same, like a wall that lost its corner. It is listed as "Affected by them".
+
+Click a line of the list, or a piece in any view, to go to it and read what it was and what it is, its warnings and what it takes; the arrows go from one to the next. "In the text" are the pieces, materials and settings that are written another way, and "What the project takes" the quantities that move. A plan shows only what is under its cut, and ground that was measured has no colour of its own: the list has them all.
+
+- **Approve all** takes the project as it is now: what comes later is compared with this.
+- **Reject this** puts one piece back as it was and leaves the rest. A door brings back the wall it stood on, and a new wall leaves with its doors. A piece of an included file goes back with that whole file, and the button says which. One that changed because its `piece` is written another way goes back only with everything, and so does what something else needs as it is now.
+- **Reject all** puts back everything that came from outside, and keeps what you drew.
+
+What you draw or change while something waits is yours: it counts as approved, also when it is a piece that the agent had changed. The one exception is what cannot be there without what waits, like a door in a new wall or a piece of a new kind: it waits with it, and is in the list. So is the code, when you write in it while other lines of it wait.
+
+When an included file is missing or cannot be read, the list says why, and Reject all writes it back as it was approved. A mistake in the main file is only shown in the bar: the project stays as it was until the file is mended.
+
+Nothing is lost either way. Undo takes a rejection back, and the changes wait again. A version is also kept in `~/.local/share/hemaform/versions`, twenty for each project: what there was before each approval, and all that an agent had brought before the first rejection. The menu with the name of the file has them as "Open earlier" and "Open rejected", and opening one shows it as changes to approve. What is approved is remembered there too, so what an agent did while the window was closed is waiting when it opens. The first time a project is opened, what it holds counts as approved.
+
+In a browser the answers last while the page is open, there are no earlier versions, and included files cannot be put back, since a page cannot write them.
+
+`--against OLD.hema` at the end of `hemaform view FILE` opens the same list for any two files, and with `--picture` an agent can look at what it changed:
+
+```sh
+hemaform view house.hema --picture changes.png 1280 800 --keys 3 --against before.hema
+```
