@@ -103,7 +103,7 @@ bench@porch((1m, -2m), long: 1700)
 | [wiring](guide/wiring.md) | draw lamps, outlets, panels and conduits, and work out loads, breakers, wires and voltage lost, with their sheet |
 | [loads](guide/loads.md) | see whether it stands, and what reaches the ground |
 | [quake](guide/quake.md) | take a first look at what an earthquake does to a building of brick walls, by the norms of Peru |
-| [steel](guide/steel.md) | see whether the bars and stirrups of a concrete beam or column, or the bars of a ribbed slab or a footing, are enough for its load |
+| [steel](guide/steel.md) | see whether the bars and stirrups of a concrete beam or column, or the bars of a slab or a footing, are enough for its load |
 | [sizes](guide/sizes.md) | begin with a size for a slab, a beam, a column or a footing, from its span and its load |
 | [ground](guide/ground.md) | use a survey, dig, fill, draw contours |
 | [compare](guide/compare.md) | see what changed between two versions |
