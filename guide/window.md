@@ -25,6 +25,7 @@ The 3D is lit like a day outside: the sun with its shadows, the light that comes
 
 - With a `place` in the file the light follows the hour of Sun (4), and evening light is low and warm.
 - The look comes from the name of the material: see `guide/materials.md`.
+- The ground around and the hills far away are only a background, as the sky is: they are not the land of the project.
 - It is for Project, where land shows its own colour under this light. Land and Existing keep the drawn lines, and so does Project while it shows Loads, hours of sun or changes to approve.
 - The plan, the front, the section and the sheets are always drawn with lines.
 - After a change the light of the sky is counted again over a few frames, so it settles just after the piece does. Pictures wait for it.
@@ -32,7 +33,7 @@ The 3D is lit like a day outside: the sun with its shadows, the light that comes
 
 ## A picture without the window
 
-`--clean` at the end leaves the building alone in the picture, without bars, buttons, hints or the grid of the ground, and as large as it fits. In 3D it has no writing either: names of rooms, labels and marks stay in the plan and the section. These are the views of `examples/shed/shed.hema`; the numbers after `from` are places in that shed, so each building needs its own:
+`--clean` at the end leaves the building alone in the picture, without bars, buttons, hints or the grid of the ground, and as large as it fits. In 3D it has no writing either: names of rooms, labels and marks stay in the plan and the section, and in daylight the land has no height lines. These are the views of `examples/shed/shed.hema`; the numbers after `from` are places in that shed, so each building needs its own:
 
 ```sh
 hemaform view examples/shed/shed.hema --picture outside.png 1600 1000 --keys 3 --clean
