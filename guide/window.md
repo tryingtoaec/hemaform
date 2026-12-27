@@ -44,6 +44,8 @@ The floors of the tree are the levels that the file names. Where it names none, 
 
 The name of the file opens a menu with the last projects. Ctrl+O shows them all, with the day each was last written by the clock of this computer, and looks for others in the folders; Ctrl+N makes a new one. `hemaform view` alone starts there. In a browser a page is one file, so there is no list.
 
+The plan of an upper floor has the walls and columns of the floor under it in faint dashes, cut at the height of that floor's plan and open at its doors, to draw the new walls over them: what is drawn holds on to their corners and faces. The dashes go where a slab covers those walls and no wall of the floor stands on them. They are only in the plans of the window, never in a sheet, on the land or in a picture with `--clean`, and Floor below in Show puts them away.
+
 Copy this floor up repeats a floor on top of itself. On a land, Floor from the ground (9) makes the floor being drawn start at the height of the ground that is clicked.
 
 ### Sizes and materials
