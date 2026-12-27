@@ -66,6 +66,7 @@ Copy this floor up repeats a floor on top of itself. On a land, Floor from the g
 What a tool can do besides one piece at a time is over the drawing, after its types, and stays as it was left until it is clicked again.
 
 - **Rectangle** is for walls, beams, footings and railings, which come four at a time, and for whatever is drawn by its corners, like a slab, a roof or a room. Click a corner and then the opposite one, or type the size and press Enter: `10000x8000`, `60x40` and `10,5x8` are across and then up the plan, to the side where the pointer is. A number under 200, or with a point, is in metres. One alone, like `10000`, is only how wide it is, and `x8000` only how deep. The four walls are one step for undo. A pool (P) starts with it on: two corners draw it, and with it off any other shape, corner by corner.
+- **By its middle** is where a wall runs from the points that are clicked. Click it to draw by the **outer face** or the **inner face** instead: a lot or a room as it was measured, whatever the wall is thick. The program tells outside from inside by the way the walls go round. One wall alone does not say it, so by its outer face it goes to the left of the way it is drawn, and by its inner face to the right, and moves when a corner shows that it was the other way. Click a corner of a wall that was already there to go on along that face of it, or to end there: that wall is trimmed at the corner with the footing or the beam on the same ends, and stays on its side. A rectangle drawn like that is as large as it is typed, from face to face, and undo takes back the last wall without leaving the line.
 - **Fill the wall** is for doors, windows and whatever stands on the foot of a wall. A click puts as many as fit, each as far from the next as from the ends, with half its width or more between them. It keeps clear of the corners, the walls that meet that one, its doors and windows, and its columns, and fills each stretch between them. With the pointer on the wall, type how many you want in each stretch, like `3`, and click or press Enter; they can then be closer. They are one step for undo.
 
 ### Sizes and materials
@@ -130,6 +131,17 @@ Shift+V, or Walk through it over the drawing, stands you in the 3D with your eye
 - On the plan of the floor where you are, a red dot says where you stand and which way you look. While you walk, 3 leaves the 3D alone, 2 brings the other windows back, and a dot (.) changes the daylight. The letters of the tools do nothing. Taking a tool with a click, or another view, ends the walk.
 
 In a picture, `--keys '@X,Y V'` stands at the point of the plan that is clicked, `w` is one step ahead and `d` one to the right: `hemaform view examples/house/house.hema --picture OUT.png --keys '@520,560 Vwww' --clean`. X and Y are pixels of that picture without `--clean`.
+
+### Names, dimensions and marks
+
+On a plan and in the 3D, what a drawing says is dragged off what it covers, and what it names stays where it is.
+
+- **The name of a room** is dragged by its letters. Near the middle of the room it goes back to it. The room is moved with the walls round it: Shift and a drag draws a box over them all.
+- **A label or a tag** is dragged by its text, and the point of its arrow stays. Dragged by its line, all of it moves.
+- **A dimension** is dragged by its line, nearer to what it measures or farther from it. Its ends change what it measures.
+- **Dimensions and notes**, in Show, hides the dimensions, labels, tags, axes and whatever else is drawn and not built, like the outline of a lot, in every window until it is chosen again. They leave the tree meanwhile, and the names of the rooms stay. It writes nothing in the file, the sheets keep them all, and drawing a new one brings them back.
+
+Move, over the drawing, takes all of any of them somewhere else. What is dragged is written in the sizes `right` and `up` of the piece, or in `off` for a dimension. A piece of your own that writes a text and has sizes with those names is dragged the same way.
 
 ### Several pieces at once
 
