@@ -24,4 +24,4 @@ It ends with 0 when nothing is wrong in what it prints, 1 when something is, and
 
 With `HEMAFORM_AGENT` set to the command of an agent, both show a row to ask it for changes. `hemaform ask FILE TEXT` does the same from a script. `HEMAFORM_PAGES` is the folder of the page that `serve` opens. The agent reads this guide with `hemaform help`.
 
-`hemaform help TOPIC` prints a page of this guide and `hemaform help WORD` its lines about a word of the language, a piece or a command, first with how it is written: `hemaform help rod`, `hemaform help into`. It reads `guide.md` and the folder `guide` beside the program, or one folder up: take them along when the program moves.
+`hemaform help TOPIC` prints a page of this guide. `hemaform help WORD` prints how a function, a piece or a command is written, the first lines of the guide that speak of it and the topics with more: `hemaform help rod`, `hemaform help brick_wall`. It reads `guide.md` and the folders `guide` and `pieces` beside the program, or one folder up: take them along when the program moves.
