@@ -36,17 +36,5 @@ WGPU=$wgpu native/build.sh &
 blood build cli.main --release -o dist/hemaform
 wait $!
 
-cat > dist/ready.hema <<'END'
-hema 1
-material timber = #b5834a
-piece shed() {
-    for x in 0..4001 step 2000 {
-        for y in 0..3001 step 3000 { add box(x - 50, y - 50, 0, 100, 100, 2400) in timber }
-    }
-    add across([(-300, 2400), (4300, 2400), (2000, 3400)], -300, 3300) in timber
-}
-shed@ready()
-END
-dist/hemaform check dist/ready.hema
-dist/hemaform view dist/ready.hema --picture dist/ready.png --keys 3
+dist/hemaform view examples/shed/shed.hema --picture dist/ready.png --keys 3
 echo "ready: look at $PWD/dist/ready.png"
