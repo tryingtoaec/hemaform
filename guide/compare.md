@@ -15,7 +15,7 @@ went  window@w2  1200 x 70 x 1200 mm from (3900, -35, 900), on wall@north, glass
 changed  window@w1  wide 1200 -> 1800, size 1200 x 70 x 1200 -> 1800 x 70 x 1200 mm, moved (-300, 0, 0), glass 1.21 -> 1.87 m²
 affected  wall@north  plaster 13.86 -> 14.58 m²
 affected  wall@south  plaster 16.74 -> 15.17 m²
-sheet  A-01 General  changed Overview 1:25 -> 1:50, Quantities, strip of titles
+sheet  A-01 General  changed Overview, Quantities
 sheet  A-02 Floor plan and Roof plan  changed Floor plan
 sheet  A-03 Sections and elevations  changed Section A, Section B, Front elevation, Right elevation
 sheet  A-04 Elevations  changed Back elevation, Left elevation
@@ -46,8 +46,9 @@ hemaform compare before/house.hema house/house.hema changes.pdf
 
 A name that ends in `.pdf` after the two files says the same and writes there each sheet that changed: a page with the old one at the left and the new one at the right, at their size and scale. What is gone is marked in red on the old one, and what is new in green on the new one, so a door that moved has both. When no sheet changed it says so and writes nothing.
 
-- A line, a filling, a text or a row of a table counts when it is not in the same place of the building, or not the same. A drawing that only sits elsewhere on the paper because its view grew does not, unless its place is written with `at`.
-- A drawing with another scale or seen from another side has a frame round the whole of it, and so has one that came or went, or whose title names other sheets. The line says the scales, `Overview 1:25 -> 1:50`, and the `paper` when its size is another. The `strip of titles` is what goes at the bottom, like the date.
+- In a drawing, a line, a filling or a text counts when it is not the same or not in the same place of the building: a dimension that says the same and had to make room for another is marked too. A drawing without `at` that only sits elsewhere on the paper does not count.
+- In a table, the whole row is marked when one of its values is another. The `strip of titles` is what goes at the bottom, like the date.
+- What cannot be marked line by line has a frame round the whole of it: a drawing or a table that came or went or has another place on the paper, a drawing with another scale, seen from another side, with another north or named by other sheets, and a table with its rows in another order. The line says the scales, `Overview 1:25 -> 1:50`, and the `paper` when its size is another.
 - A sheet is the same one when it has the same name, or when it has another number and the same title, or the same drawings and tables: then the line says `was A-02`. Any other `came` or `went`.
-- When neither file has sheets, the ones that `hemaform sheets` would make are compared. Nothing is written in the files. That takes about 3 seconds for 5000 pieces, and a minute for 50,000; asking for a piece by its name does not wait for it.
+- When neither file has sheets, both are drawn on the ones that `hemaform sheets` would make for NEW, and nothing is written in the files. That takes about 3 seconds for 5000 pieces, and a minute for 50,000; asking for a piece by its name does not wait for it. When only NEW has them, all `came`.
 - In `--json`, each one of `sheets` has its `name`, its `title`, `is`, which is `came`, `went` or `changed`, and the lists `changed`, `came` and `went` with its drawings and tables. `before` is the number it had, and `was` and `now` the scales.
