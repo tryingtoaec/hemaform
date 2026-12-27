@@ -36,10 +36,10 @@ language = "spanish"
 include "all.hema"
 ```
 
-- What the program and the ready pieces write has its Spanish, and so do the usual names of floors, rooms and finishes: `room(…, name: "Kitchen", floor: "tile to 2.10 m")` prints "Cocina" and "cerámico a 2.10 m". A text is put in Spanish whole or stays as it is, so write the rest in Spanish yourself: `level workshop = 0 as "Taller"`, `note "Muro de quincha" at (2m, 3m)`.
+- What the program and the ready pieces write has its Spanish, and so do the usual names of floors, rooms and finishes: `room(…, name: "Kitchen", floor: "tile to 2.10 m")` prints "Cocina" and "cerámico a 2.10 m". Floors are counted as in Peru: "Ground floor" is "Primer piso", and in a file that has one "First floor" is "Segundo piso". A text with a word it does not know stays as it is, so write the rest in Spanish yourself: `level workshop = 0 as "Taller"`, `note "Muro de quincha" at (2m, 3m)`.
 - The names in the file stay in English and are the ones to use in it: `of: "brick_wall"`, `marks: [["A", "Section A"]]`, `said: [["concrete", "Curado con agua por 7 días"]]`. So the line can come or go at any time and the same sheets follow it. The tables of a set are as wide as their words, so with the line written before `hemaform sheets` makes the set, it leaves them the room they need.
 - Doors are marked P1, P2 and windows V1, V2, unless `tags`, `opening_tags` and `opening_table` say other letters than D and W.
-- The page that `hemaform export house.hema house.html` writes is in Spanish too, with its materials and parts. What `check`, `parts` and the other commands say, and the CSV, IFC and GLB files, keep the names of the file.
+- The page that `hemaform export house.hema house.html` writes is in Spanish too, with its materials and parts. What `check`, `parts`, `compare` and the other commands say, and the CSV, IFC and GLB files, keep the names of the file.
 
 ## The pieces of a sheet
 
