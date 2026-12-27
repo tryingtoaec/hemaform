@@ -124,7 +124,7 @@ The bar has four places, and Tab goes to the next one. Each shows only what it n
 
 Beside them are the views, and Show opens the rest with their keys: the inside of the pieces (X), a cut at the plan (K), Quantities (Q), Sun (4), Loads (O), Cloud (8), Code (C) and Fit (F). In a narrow window the views fold into a menu of their own. Quantities count what exists too.
 
-The name of the file opens a menu with the last projects. Ctrl+O shows them all, and looks for others in the folders; Ctrl+N makes a new one. Each says the day it was last written, by the clock of this computer. `hemaform view` alone starts there. In a browser a page is one file, so there is no list.
+The name of the file opens a menu with the last projects. Ctrl+O shows them all, with the day each was last written by the clock of this computer, and looks for others in the folders; Ctrl+N makes a new one. `hemaform view` alone starts there. In a browser a page is one file, so there is no list.
 
 On a land, From ground (9) makes the floor being drawn start at the height of the ground that is clicked.
 
