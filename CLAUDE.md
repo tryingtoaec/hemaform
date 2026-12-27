@@ -61,5 +61,7 @@ Run what your change touches. `native/build.sh test` tests `app`. Following a vi
 - Do not rename the marks inside saved files: `hema land 1`, `hema frame 1`, `hema take 3`, `hema map 1`, `hema part 1`, `hema stamps 1`, `hema ply 2`, `# hema sheet pairs`.
 - A new function brings its test, and its explanation in `guide.md` in the same pull request.
 - Commits read like the history: `fix(model): keep every piece when…`, with points that say why.
-- Start from the branch your task names and open the pull request against it; it is `main` when it names none.
-- One task, one branch, one pull request that says what changes for whoever uses it, what was checked and what was not. Never push to `main`.
+- Start from `nube` and open the pull request against it.
+- Commits, pull requests and comments carry no co-author, no session link and no line about the tool that wrote them.
+- One task, one branch, one pull request that says what changes for whoever uses it, what was checked and what was not.
+- `main` takes only what is already in `nube`, once a whole commit of `nube` builds, passes every test, keeps its figures and was reviewed by someone who did not write it. One worker, named for it, copies it there. Nobody else pushes to `main`, and nobody forces it.
