@@ -36,14 +36,41 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
 - **The library** (/) is the other tab of the tree, with a picture of every piece that is no tool: furniture, kitchen and bathroom, trees, people and cars, pipes, and the pieces that you or an agent wrote. The ready ones of the folder `pieces` are there from the start, and the tools offer theirs as types: a brick wall, a hinged door, a concrete column. The first time one is placed, its text and the materials it takes are written in the file, which goes on needing no other; one that was only looked at leaves nothing. In a browser there are only those of the project and the plain ones that every new project starts with. Drag one to the plan or to the 3D, or click it and then click where it goes. Pressing / also starts a search by name, which finds the types of the tools too; Enter takes the first one.
 - **Over the drawing** are the name of what is picked or being drawn, what can be done with the floor, and how many windows there are.
 - **Under it** is what a click does now, and the length of what is picked or being drawn.
+- **The panel** at the right has the sizes, the materials and the sheets. The next part tells it.
 
-Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Daylight (.), Quantities (Q), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C) and Fit (F). Quantities count what exists too.
+Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C) and Fit (F). Quantities count what exists too.
 
 The floors of the tree are the levels that the file names. Where it names none, the heights less than 2 m apart make one floor, called by the height that has more pieces, and the height being drawn on is always there.
 
 The name of the file opens a menu with the last projects. Ctrl+O shows them all, with the day each was last written by the clock of this computer, and looks for others in the folders; Ctrl+N makes a new one. `hemaform view` alone starts there. In a browser a page is one file, so there is no list.
 
 Copy this floor up repeats a floor on top of itself. On a land, Floor from the ground (9) makes the floor being drawn start at the height of the ground that is clicked.
+
+### Sizes and materials
+
+The panel at the right says what is picked, or what the tool in hand is about to draw, in words and with units: a wall is "Length 9.00 m", "Thickness 13 cm" and "Height 2.70 m". The program knows what each number measures by what the piece does with it, so the pieces that you or an agent wrote say metres, degrees or a percentage too, in whatever language their names are.
+
+- **Click a number and type another.** The piece changes while you type, and beside it is what was understood, like "= 15 cm". Tab goes to the next size and Enter ends. One without a unit takes the one that was shown: `3` over "2.70 m" is three metres, and `15` over "13 cm" is fifteen centimetres. Where that would be far from what it was, it is read in millimetres, centimetres or metres, whichever stays nearer: `150` over "13 cm" is 15 cm, `2850` over "2.70 m" is 2.85 m, and `1.2` over "90 cm" is 1.20 m. With its unit, as in `150 mm` or `1.5 m`, there is nothing to guess.
+- The first sizes are in sight and "more sizes" opens the rest. A click on Yes makes it No, and the materials and the floor open a list, which the wheel rolls.
+- **On it** are the doors, windows and whatever else stands on the piece: click one to pick it.
+- **Materials** (Q) is what the pieces picked take, or the whole project when nothing is. Copy leaves it ready to paste in a spreadsheet, and Parts opens the list of cuts, of that piece or of the whole project.
+- Under them are the sheets where the piece is drawn. With nothing picked, the panel says how large the project is.
+- At its foot is what can be done with the piece: see inside it, set the size of a drawing on a sheet, delete it.
+
+Ctrl+I, or Sizes in Show, folds the panel, and the drawing takes its place. Then, and in a window too narrow for it, the sizes of what is picked float over the drawing.
+
+### A panel or a drawing in its own window
+
+The small square with an arrow, at the top of the tree, at the top of the sizes and at the end of the tabs of each drawing, takes that part out to a window of its own, and the rest takes its place. Show has the two panels too. The library goes with the tree, because they are two tabs of one panel, and in a wide window it has more pieces in a row.
+
+- It is the same project: a piece picked in one window is picked in the others, and a size typed there changes the drawing at once. The keys work from any of them.
+- The same square puts it back, and so does closing its window, or Ctrl+B for the tree and Ctrl+I for the sizes.
+- A plan, the 3D, an elevation, a section or a sheet works the same out there: it is moved, picked, drawn on and changed in its own window, with its tabs and the two buttons of its corner. The tools and the sizes stay where they are. One drawing always stays beside the tools.
+- The five small pictures count every drawing, also those out: with four and two of them out, two share the first window. Land has its own drawings, and the windows that are out show them while it is open.
+- To place a piece of the library, click it and then click where it goes: it cannot be dragged from one window to another.
+- For the rules of a desktop that tiles its windows, like niri, sway or Hyprland, they are called `Hemaform Project`, `Hemaform Sizes` and, for a drawing, what it shows, like `Hemaform 3D`. On Wayland their app ids are `hemaform-project`, `hemaform-sizes` and `hemaform-view`.
+
+The next time the program starts, everything is in one window again. In a browser there is one page, so all of it stays there.
 
 ### Windows and what each shows
 
