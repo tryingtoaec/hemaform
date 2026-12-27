@@ -129,11 +129,11 @@ room@bed([(200, 200), (4900, 200), (4900, 4800), (200, 4800)], name: "Bedroom", 
 
 `level WORD = HEIGHT as "NAME"` outside the pieces names a floor of the building, by the height of its finished floor. The name in quotes is what drawings write, and without it the name is the word.
 
-- The word is a number wherever a number goes below that line, also inside the pieces: `level: upper`, `base: upper - 200`, `upper + 900`.
+- The word is a number in what is placed below that line, inside the pieces and in the levels over it: `level: upper`, `base: upper - 200`, `upper + 900`. `ground`, `north`, `soil` and `place` take their own numbers.
 - To raise a floor, change the height in its line: everything written with the word goes with it, and nothing else does. So write a level over the one below, `level roof = upper + 2800`, and a wall as high as its storey leaves, `high: upper - ground_floor - 200` under a slab of 200. A height typed as a number stays where it was, and `check` cannot tell that you did not want it there.
-- In Studio, a piece whose `level:` is exactly that of a floor is kept and saved with the word. Any other size or point written with it becomes a number there.
+- In Studio, a piece that you put on a floor is saved with its word, and one whose `level:` was typed as a number keeps the number. Any other size or point written with a word becomes a number there. When you take out the line of a level, or give it another word, what stood on it stays at its height.
 - The top of the last storey can be a level too, like `roof`, to write the walls under it. It is then one more storey, the one with `l[2] == 0`: leave it out where you want only the floors, `if l[2] > 0`.
-- With levels, the building has those and no others: they are the storeys of the IFC and what `levels()` lists. A slab at `level: 2850` belongs to the level at 2900, since a piece goes in the highest one that starts no more than 500 mm above it. Without any, each height that some piece has as its `level:` counts as one, called `Level 2900`.
+- With levels, the building has those and no others: they are the storeys of the IFC and what `levels()` lists. A slab at `level: 2850` belongs to the level at 2900, since a piece goes in the highest one that starts no more than 500 mm above it. Without any, each height that some piece has as its `level:`, and each one with the floor of a room, counts as one, called `Level 2900`.
 - Two levels cannot have the same height or name, and a level cannot be called like a material, a survey or a `let` outside the pieces.
 - `level(at, high: 620)`, the piece that writes a height, is another thing and stays as it was.
 
@@ -143,7 +143,7 @@ room@bed([(200, 200), (4900, 200), (4900, 4800), (200, 4800)], name: "Bedroom", 
 - Under a ceiling that slopes give the mean height, or the one the norm asks for. `high: 0` is for what has none, like a patio or a terrace: `hemaform rooms` adds those apart.
 - A room is on the level its floor is at, by the same 500 mm.
 - `hemaform rooms FILE` lists the levels and the rooms of each, with area, height and finishes, and says where a floor is not at the height of its level. `--json` adds the outline and the perimeter.
-- `hemaform check` warns when the walls round a room stand inside its outline, or more than 3 % of its area is under walls that cross it, when something covers it lower than its height, when a slab covers its floor, and when two rooms are in the same place. Columns in a corner, furniture and walls that end inside a room are no mistake, and their area is not taken off. An outline that falls short of its walls gives no warning.
+- `hemaform check` warns when a wall stands on the outline along most of one side, when three quarters of the room are lower than its height or have a slab over their floor, and when two rooms are in the same place. Columns, furniture, wardrobes and walls that end inside a room are no mistake, and their area is not taken off. An outline that falls short of its walls gives no warning.
 
 In a piece of your own, `room OUTLINE to HIGH as NAME from LOW with ROWS` makes one. `HIGH` and `from`, where its floor is, are measured from the `level` of the piece, and `ROWS` is a list of pairs like `[["Floor", "tile"], ["Walls", "paint"]]`; both can be left out. So a flat can bring its rooms with it:
 
