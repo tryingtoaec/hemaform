@@ -63,7 +63,7 @@ Sizes are millimetres; `2.7m` and `15cm` also work. Inside a piece placed on ano
 - `let`, `name = value`, `for i in 0..5 step 2 { }`, which stops before 5 (`0..3` is 0, 1 and 2), `if`, `else`, `and`, `or`, `not`, and any other piece by its name. An `if` can give a value: `let far = if tail > 0 { tail } else { high }`.
 - `move` and `turn` also take an outline, `inset` works on any shape, and `low(outline)` and `high(outline)` give its corners. A `ring` is a list of points, so `for p in edge` goes through it. `+` joins two lists, so a loop can draw an outline: `shape = shape + [(x, z)]`.
 - `min max abs floor ceil round sqrt sin cos tan length unit count`. Angles are degrees. A point has `.x .y .z`; a list is read with `[i]`.
-- `check CONDITION, "text"` warns when it is false. `guard SOLID, "text"` warns when an opening cuts into it. Text and numbers join with `+`, so a loop can name what it places: `pile((i * 3m, 0), name: "P" + i)`.
+- `check CONDITION, "text"` warns when it is false. `guard SOLID, "text"` warns when an opening cuts into it. `free SOLID` is room that has to stay empty: nothing is drawn, and `hemaform clashes` says what stands in it. Text and numbers join with `+`, so a loop can name what it places: `pile((i * 3m, 0), name: "P" + i)`.
 - `note [a, b, c]` draws a line through points and `note "text" at point` writes a text; `from point` starts it there and `to point` ends it there. Notes are seen and printed but take no material. `weight 0.35` after a line is the pen in millimetres of paper, 0.18 unless you say it, and stays the same at any zoom. `size 250` after a text is the height of its letters in the building, 125 unless you say it: 2.5 mm on paper at 1:50. A text has its middle at the point, and hides the lines under it. It runs along x, so `along` turns it; `move` and `turn` do not carry notes. `note circle(x, y, radius)` is a true circle, not a ring of short lines.
 - `scale` is how many times smaller the note is being drawn: 50 on the screen, and the scale of its view on paper. `size 2.5 * scale` is 2.5 mm on paper in every view.
 - `upright a to b { }` is `along` standing up: x runs towards `b`, y goes up and z comes out towards whoever sees `b` on the right. What is drawn flat for a plan is drawn the same way for a section.
@@ -344,7 +344,14 @@ The size is that of the box around what the two share, along x, y and z, and the
 - So two pieces of concrete that are poured together clash while one is drawn inside the other. End the beam at the face of its column, and a wall that meets the middle of another at its face.
 - What a piece draws only while `detailed` is true can go into others: the bars of a beam that end inside its column do not clash. Two pieces whose outsides meet are looked at with all their parts, so a pipe between the studs of a wall does not clash and one through a stud does.
 - It does not look at the ground, which `open SOLID from land` digs, at the solids of one piece among themselves, nor at two pieces that both have `existing: true`.
-- Only what is drawn is looked at. A piece that leaves no way to pass, or stands outside the plot, is not a clash.
+- Room that a piece needs empty is said with `free`, and what goes into it clashes with the `free room` of that piece. The usual `stair` keeps its headroom, `head` over every step and 600 mm before the first and past the last, so a slab that closes the way up is told even if it does not touch the stair. The usual `door` keeps 600 mm on each side. Two free rooms can be in the same place.
+- Without a `free` it only looks at what is drawn: write one where someone has to pass, open a drawer or read a meter. What has to stay inside a plot is the same thing the other way round, with the room outside it free:
+
+```
+piece plot(edge: ring) { free prism(inset(edge, -10m), -10m, 50m) - prism(edge, -10m, 50m) }
+
+plot@lot([(0, 0), (8m, 0), (8m, 20m), (0, 20m)])
+```
 
 `hemaform clashes FILE drain@d1` says only those of that piece, and `hemaform clashes FILE drain` those of every drain. Without a name it prints the 20 largest and how many more there are; `--json` gives them all, with `count`, and for each one its two `pieces`, its `size` and where it is `from`. When a project is in several files, ask about the one that includes them all.
 
