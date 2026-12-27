@@ -2,7 +2,7 @@
 
 Hemaform makes whole building projects out of text. An agent or a person writes a `.hema` file; the plans, the 3D, the sheets, the quantities and the checks come out of it. A window shows it all, lets you draw by hand on the same file, and keeps what an agent changed apart until you approve it.
 
-[**Gallery**](examples/README.md) · [**Manual**](guide.md) · [The window](guide/window.md) · [For agents without a terminal](guide/mcp.md) · [Filming the land](guide/camera.md) · [Point clouds and terrain](guide/scan.md) · [Watch the 35s demo](media/field.mp4)
+[**Gallery**](examples/README.md) · [**Manual**](guide.md) · [The window](guide/window.md) · [For agents without a terminal](guide/mcp.md) · [Filming the land](guide/camera.md) · [Point clouds and terrain](guide/scan.md) · [Land rebuilt from a video, 35 s](media/field.mp4)
 
 [![The window, with the plan and the 3D of a house of two floors side by side](assets/window.jpg)](guide/window.md)
 
@@ -24,7 +24,7 @@ No wall, door or window is built into the program. Each one is a piece written i
 - **Follows** [water and drains](guide/pipes.md) and [electricity](guide/wiring.md) through the building.
 - **Compares** [two versions](guide/compare.md) and shows what came, went and changed.
 - **Hands over** [IFC, GLB, CSV and one page for the phone](guide/export.md), and brings an IFC in.
-- **Measures the land** from a [film of the site](guide/camera.md), a survey or a [point cloud](guide/scan.md).
+- **Measures the land** from a [film of the site](guide/camera.md), a survey or a [point cloud](guide/scan.md). Filming and point clouds need programs that `setup.sh` does not build: see [Building Hemaform](guide/build.md).
 
 ## Start
 
@@ -39,6 +39,11 @@ The first command installs what is missing, [Blood](https://github.com/anomalyco
 
 ```sh
 dist/hemaform new house.hema
+```
+
+It has the usual pieces and nothing built. Put the three lines above at its end, and then:
+
+```sh
 dist/hemaform check house.hema
 dist/hemaform view house.hema
 ```
