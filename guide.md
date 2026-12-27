@@ -447,25 +447,25 @@ flow "cold water" at (80, 0, 0) for "hot water"
 flow "cold water" ends at (0, 0, 100) head 12m
 ```
 
-The points are inside the piece, turned with `along` like its solids. `units` is what is taken there, and `size` the pipe that leaves it, so that none after it is narrower. `size` is the name of the pipe, 50 or 100, `bore` what it measures inside, for the speed of the water, and `across` what it measures outside, for the space between two that cross. `for` takes what another flow of the same piece gives out. `head` is the height of water at that end over the point, in millimetres: 0 in a tank that empties, and what the company that serves it assures in a meter. Without it no height is worked out. The name is yours. `"drain"` and `"rain"` have to fall, `"vent"` has to touch a drain, and what ends in `water` runs under pressure.
+The points are inside the piece, turned with `along` like its solids. `units` is what is taken there, and `size` the pipe that leaves it, so that none after it is narrower. `size` is the name of the pipe, 50 or 100, `bore` what it measures inside, for the speed of the water and the height it loses, and `across` what it measures outside, for the space between two that cross. `for` takes what another flow of the same piece gives out. `head` is the height of water at that end over the point, in millimetres: 0 in a tank that empties, and what the company that serves it assures in a meter. Without it no height is worked out. The name is yours. `"drain"` and `"rain"` have to fall, `"vent"` has to touch a drain, and what ends in `water` runs under pressure.
 
 With `norms = "peru" for "house"`, or any other use, what it warns of is in IS.010, `hemaform norms` has the words of each article, and:
 
 | It looks at | As in |
 |---|---|
 | how much a drain falls: 1 %, or 1.5 % up to 75 mm | art. 6.2.c |
-| the units in a branch, in a stack and in a collector, which is what comes after a stack or, where there is none, a drain from where another comes into it | annexes 8 and 9 |
+| the units in a branch, in a stack and in a collector, which is what comes after a stack or, where there is none, a drain from where another comes into it. A drain that comes down with one fixture alone is a branch | annexes 8 and 9 |
 | how far a trap is from its vent, the metres that go down among them, and the size of the vent: 50 mm, and half its drain | art. 6.5.c and 6.5.k |
 | the size of an inspection box for its depth | art. 6.2.k |
 | the flow of the water, by Hunter for fixtures with a tank, and its speed | annex 3 and art. 2.3.f |
 | at least 2 m of water at each fixture, but not where a tank is filled, and at most 50 m standing still | art. 2.3.d and 2.3.c |
 | water over a buried drain that it crosses | art. 2.3.e |
 
-What is `existing: true` is followed and not judged. `hemaform norms FILE` counts these too.
+What is `existing: true` is followed and not judged, but for a drain that something new comes into (art. 6.2.h). `hemaform norms FILE` counts these too.
 
 The height that water loses in a pipe is worked out with Hazen and Williams, with the C of 150 that OS.050 gives to PVC, taken for CPVC too, along each pipe and not in its elbows, tees, valves, meter and heater: leave some to spare.
 
-A sheet of pipes is a `view` that names them with `of`. In plan each one has its line, its size, its fall and an arrow; hot water has two dots between dashes, cold water one, and a vent none. The size of cold water is under its line and that of hot water over it. `name: "D1"` in a pipe is written before its size, to find on the plan what a table lists: `p.name` in a table made with `all("drain")`. A pipe is drawn whole on the plan of the floor where its longest flat stretch begins, and a stack is a ring: write one for each floor, end to end, for each plan to have its own. From a corner, `toward (-1, 1, -0.8)`, it is the drawing with all the pipes in the air. `flows("drain")` gives a `table` the same rows as `hemaform flows`: name, size and metres, then the fall in a drain, the units, the flow and the speed in a pipe with water, and the most.
+A sheet of pipes is a `view` that names them with `of`: only then their lines are seen through the slab that hides them. In a plan, a pipe that `across` makes less than 1.5 mm wide on the paper is its line alone. In plan each one has its line, its size, its fall and an arrow; hot water has two dots between dashes, cold water one, and a vent none. The size of cold water is under its line and that of hot water over it. `name: "D1"` in a pipe is written before its size, to find on the plan what a table lists: `p.name` in a table made with `all("drain")`. A pipe is drawn whole on the plan of the floor where its longest flat stretch begins, and a stack is a ring: write one for each floor, end to end, for each plan to have its own. From a corner, `toward (-1, 1, -0.8)`, it is the drawing with all the pipes in the air. `flows("drain")` gives a `table` the same rows as `hemaform flows`: name, size and metres, then the fall in a drain, the units, the flow and the speed in a pipe with water, and the most.
 
 ```
 piece pipe_sheet(name = "IS-01") {
