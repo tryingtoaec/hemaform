@@ -323,15 +323,15 @@ A load or a push is `"live"` unless it ends with another name: `load(solid, (0, 
 A wall carries nothing on its own, but it weighs and the wind pushes it. This one stands on a beam, inside a frame, and gives both:
 
 ```
-piece panel_wall(a: point, b: point, base = 200, top = 2700, thick = 150, wind = 40) {
+piece panel_wall(a: point, b: point, base = 200, top = 2700, inset = 100, thick = 150, wind = 40) {
     along a to b {
-        let panel = box(100, -thick / 2, base, length(b - a) - 200, thick, top - base)
-        add load(load(panel, 0), (0, wind, 0), "wind") in brick as "wall"
+        let panel = box(inset, -thick / 2, base, length(b - a) - 2 * inset, thick, top - base)
+        add load(load(load(panel, 0), (0, wind, 0), "wind"), (0, -wind, 0), "wind back") in brick as "wall"
     }
 }
 ```
 
-`load(panel, 0)` is its weight, with a brick that says `weighs`. `(0, wind, 0)` is kg/m² across it, to the left going from `a` to `b`; place it again with `-wind`, or give it another name, for the other way. When members lie against its face, like rails or posts, they take all of it. When none does, its weight goes to the member under it and its wind to the nearest of those that touch its edges. So `base` is the top of the beam and `top` the underside of the next: a gap of more than 5 mm and it touches nothing. A wall on the ground needs no `load`, unless a frame has to hold its wind.
+`load(panel, 0)` is its weight, with a brick that says `weighs`. `(0, wind, 0)` is kg/m² across it, to the left going from `a` to `b`, and `"wind back"` is the same from the other side: two names, because they never blow together. When members lie against its face, like rails or posts, they take all of it. When none does, its weight goes to the member under it and its wind to the nearest of those that touch its edges. So `base` is the top of the beam, `top` the underside of the next, and `inset` half the width of the posts. With a gap of more than 5 mm it touches nothing, and if it goes into a post, the posts take its weight and the beam none: `hemaform loads FILE NAME` of the wall says who got it. A wall on the ground needs no `load`, unless a frame has to hold its wind.
 
 Members join where their solids touch, within 5 mm, and nowhere else: a tube drawn 30 mm short of the next is not joined to it, and warns when nothing else holds it. A piece that says none of this is not counted, and `hemaform loads` tells how many there are and what they weigh.
 
