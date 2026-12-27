@@ -12,7 +12,7 @@ gable_wall((80, 4m), (80, 0), base: 2600, coat: 15, fill: 180)
 gable_roof([(0, 0), (6m, 0), (6m, 4m), (0, 4m)], base: 2600)
 ```
 
-Change their sizes where they are placed. To change one inside, copy it into the project under another name. A file that already has a material or a piece of the same name, has to drop its own: from one that `hemaform new` started, take away its `material` lines.
+Change their sizes where they are placed. To change one inside, copy it into the project under another name. A file that already has a material or a piece of the same name, has to drop its own: from one that `hemaform new` started, take away its `material` lines and the pieces `room` and `room_at`.
 
 | File | Pieces |
 |---|---|
@@ -25,7 +25,7 @@ Change their sizes where they are placed. To change one inside, copy it into the
 | `fixtures.hema` | `toilet` `basin` `shower` `bathtub` `laundry_sink` `cabinet` `worktop` `fridge` `cooker` |
 | `pipes.hema` | `drain` `vent` `water_pipe` `floor_drain` `cleanout` `inspection_box` `water_meter` `water_tank` `water_heater` `valve`, told in `hemaform help pipes` |
 | `wiring.hema` | `conduit` `outlet` `light_switch` `lamp` `wall_lamp` `junction_box` `breaker_panel` `energy_meter` `earth_rod` `wiring_plan` `wiring_legend` `one_line`, told in `hemaform help wiring` |
-| `rooms.hema` | `room` `home` `light_well` |
+| `rooms.hema` | `room` `room_at` `home` `light_well` |
 | `furniture.hema` | `bed` `table` `chair` `desk` `sofa` `tree` `person` `car` |
 | `all.hema` | includes the ones above |
 | `drawings.hema` | `paper` `plan` `section` `elevation` `around` `through` `opening_tags` `rises` `cut_mark` `overview` `sheet_list` `opening_table` `room_table` `quantities` `dimension` `chain` `axis` `label` `tag` `level`: those of `hemaform help sheets`, for a file that did not start with `hemaform new`. It is not in `all.hema`: write `include "drawings.hema"` too |
