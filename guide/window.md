@@ -20,7 +20,7 @@ Draw what exists, in Show, writes what is drawn with `existing: true`, with the 
 
 Around the drawing:
 
-- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting and measuring (H); then what is drawn: room (M), wall (W), door (D), window (I), slab (S), roof (R), stair (T), railing (G), column (L), beam (B), footing (U), dimension (E) and text (A). It changes with the place:
+- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting, measuring (H) and push and pull (Shift+U); then what is drawn: room (M), wall (W), door (D), window (I), slab (S), roof (R), stair (T), railing (G), column (L), beam (B), footing (U), dimension (E) and text (A). It changes with the place:
 
 | Place | Tools |
 |---|---|
@@ -108,6 +108,22 @@ Shift and a click adds a piece to what is picked, or takes it out. Shift and a d
 Each of these is one step for undo. A piece that cannot be drawn exactly the way it was turned or mirrored is named under the drawing, to look at it. What an included file has is changed in that file. Tables on a sheet stay where they are.
 
 Measure (H) says how far apart two points are, and how much of that is across and how much is up. On the plan it holds on to what is drawn; in the 3D, a front or a section, to the corners and edges of the piece under the pointer. It writes nothing in the file: a dimension does.
+
+### Push and pull a face
+
+Push and pull (Shift+U) moves one face of a piece in the 3D. The face under the pointer lights up, and the line under the drawing says what it would change, in the words of the panel: "Height 2.70 m: drag it, or click and type how far".
+
+- **Drag** the face, or click it and click again where it goes, or click it, type how far and press Enter. `250` is 25 cm out and `-250` is 25 cm in; `1.2`, `1.2m` and `20cm` work too, and under 50 without a unit it is metres, as when drawing.
+- It goes in round steps, and holds on to a face of another piece that is level with it and to the corner under the pointer, so two walls end at the same height.
+- **The side of a wall** takes the wall along, with what meets it, and with Ctrl it changes the thickness. Its end changes the length, and its top the height of that wall alone. The doors stay where they are.
+- **The side of a slab, a roof or a room** moves between the two beside it. The sides, the top and the sill of a hole are those of its door or its window.
+- It stops before a size gets under 1 cm or a door is left out of its wall, and the line says so.
+- A second click in the same place repeats the last distance, for one face after another.
+- The right button turns the view meanwhile. Esc puts the face back, and once more leaves. Each face is one step for undo.
+
+The program moves each size, point and outline of the piece by a millimetre to find which one moves that face and leaves the most of the others still, so it works with the pieces that you or an agent wrote, whatever their names are. When nothing does, as in a piece without sizes or in the branches of a tree, it says so and changes nothing. A piece of an included file is changed in that file, and the line says which.
+
+In a picture a capital letter is that key with Shift: `--keys '3U@700,400--250'` clicks a face and types 250, where the two dashes only keep the number apart from the place.
 
 ## What it writes in the file
 
