@@ -6,7 +6,7 @@ material concrete = #b9b5aa90
 material steel = #4a5058 by weight 7850
 ```
 
-A material is measured by `volume` unless it says `piece`, `area`, `length`, for pipes and rails bought by the metre, or `weight` with its kilograms in a cubic metre. A colour has six digits; the last two of eight say how solid it is, and make it see-through. From `8c` up it is see-through only while someone looks inside its piece, so concrete shows its steel then and is solid the rest of the time. Glass goes under that, like `#9fc4d080`. Quantities come from the solids, after openings are taken out; each solid of an `add` is one piece, even when it is cut: two boxes joined with `+` in `by piece` bricks are 2 bricks. `use 0.02 of mortar` counts what is not drawn. It goes with the last solid added in the same piece, and an opening that takes a share of that solid takes the same share of the mortar: write it after the solid, since before any it stays whole. Where another piece keeps nothing of that solid, as in `row() * box(...)`, the mortar goes too. `use SOLID of excavation` measures a solid without drawing it. `a + b` puts two solids together and does not melt them into one, so what both fill is counted twice, in `use` and in `add`: write `a + (b - a)`. `check` warns when a `use` by volume or weight does it, and says how much; it does not look at the solids of an `add`.
+A material is measured by `volume` unless it says `piece`, `area`, `length`, for pipes and rails bought by the metre, or `weight` with its kilograms in a cubic metre. A colour has six digits; the last two of eight say how solid it is, and make it see-through. From `8c` up it is see-through only while someone looks inside its piece, so concrete shows its steel then and is solid the rest of the time. Glass goes under that, like `#9fc4d080`. Quantities come from the solids, after openings are taken out; each solid of an `add` is one piece, even when it is cut: two boxes joined with `+` in `by piece` bricks are 2 bricks. `use 0.02 of mortar` counts what is not drawn. It goes with the last solid added in the same piece, and an opening that takes a share of that solid takes the same share of the mortar: write it after the solid, since before any it stays whole. Where another piece keeps nothing of that solid, as in `row() * box(...)`, the mortar goes too. `use SOLID of excavation` measures a solid without drawing it. `a + b` puts two solids together and does not melt them into one, so what both fill is counted twice, in `use` and in `add`: write `a + (b - a)`. `check` warns when a piece does it by volume or weight, and says how much.
 
 A material can also say what a cubic metre of it weighs in kilograms, how stiff it is and at what stress it gives, both in N/mm²: `material timber = #c08a4e weighs 550 stiff 9000 strong 18`. `by weight 7850` already says the first.
 
@@ -30,7 +30,22 @@ piece light_wall(a: point, b: point, high = 2440, every = 610) {
      2  4000 x 100 x 50                 8.00 m    0.040 m³
 ```
 
-A size is length, width and thickness along the part itself, whichever way it lies; a fourth number is the wall of a tube, and a bent `rod` is as long as its line. Sizes a millimetre apart are one line. `cut to shape` means it is not a straight length: a slanted end, a notch, a hole. A solid with a colour and no material is not listed.
+A size is length, width and thickness along the part itself, whichever way it lies; a fourth number is the wall of a tube, and a `rod` through several points is as long as its line, with the size of its section; one that lost part of its section on the way says `cut to shape`. Sizes a millimetre apart are one line. `cut to shape` means it is not a straight length: a slanted end, a notch, a hole. A solid with a colour and no material is not listed.
+
+`amount(PIECES, MATERIAL)` is a number: what those pieces take of a material, `use` included, in the unit of the material, so it can be added. `all("footing")` gives the pieces of a kind, `all("footing beam")` those of two, and `[p]` is one. Like the three lists, it is counted only when a sheet is made: anywhere else it is 0, so do not divide by it without looking, and `use`, `check`, `measure`, `guard`, `free`, `flow`, `cut`, `open` and `page` are refused after it, also inside an `if` or a `for` that comes after it. A note or a table can depend on it, and the name of a view cannot.
+
+```
+piece concrete_list(on_sheet = "S-01", at: point = (400, 300)) {
+    let rows = [["Element", "Concrete, m³"]]
+    let sum = 0
+    for kind in ["footing", "beam", "slab"] {
+        let much = amount(all(kind), concrete)
+        rows = rows + [[kind, fixed(much, 2)]]
+        sum = sum + much
+    }
+    table rows + [["Total", fixed(sum, 2)]] as "Concrete by element" on on_sheet at at
+}
+```
 
 `hemaform export FILE OUT.csv` writes the same list for a spreadsheet, with one row for each size of part: part, material, count, length, width, thickness and wall in millimetres, round or not, how many are cut to shape, metres, amount and its unit. What `use` counts goes in rows called `not drawn`, so the amounts of a material add up to what `hemaform check` says. It is separated by commas, with a point for decimals.
 
