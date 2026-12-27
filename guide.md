@@ -378,6 +378,17 @@ A solid cannot depend on any of these.
 
 `hemaform export FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns when a view does not fit, when it lies over another, or when its page does not exist.
 
+### For other programs
+
+`hemaform export FILE OUT.ifc` writes the building as IFC4, the open format that Revit, ArchiCAD, BlenderBIM and the free viewers read. What goes in it is what is built, with its openings already cut and everything it is made of inside, in millimetres.
+
+- Each piece is one element, called like `wall@north`, with its colours, its materials and, under *Hemaform amounts*, what it takes to build. It carries `Existing` when it was written with `existing: true`.
+- The program knows no walls, so the last word of the name of a piece says its class: `wall` and `partition`, `slab` and `floor`, `roof`, `beam`, `girder`, `joist`, `rafter`, `purlin` and `lintel`, `column` and `post`, `door`, `window`, `stair` and `stairs`, `railing`, `pile`, `footing` and `foundation`. A `stud_wall` is a wall. Any other is an `IfcBuildingElementProxy`, which programs show just the same.
+- There is a storey for each `level`, and the ground goes in the site as a terrain. `place` gives the latitude, the longitude and the north.
+- An element keeps its identity from one export to the next while the name of the file and of the piece stay the same, so another program can tell what changed.
+
+Notes, sheets, loads, clouds and drawings to draw over do not go, and neither does a piece that draws nothing, even if it counts something with `use`. The shapes are finished surfaces: other programs measure and place them, but do not stretch them as their own walls.
+
 Sheets (7) shows the pages in the app as they will be printed, at any zoom. They follow the model as it changes. Pointing at something says what it is, a click goes to it in the model, in a section through the same place, and a piece that is picked says which sheets show it. S saves the PDF and D the DXF, the same files as `hemaform export`: beside the building in the window, as a download in the browser. A file without pages offers a first sheet. A page of the land comes from *Make its sheet* in Land.
 
 The letters of a sheet on the screen are the outlines of Liberation Sans, under the SIL Open Font License in `app/sans.license`.
