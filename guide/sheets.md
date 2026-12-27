@@ -28,7 +28,7 @@ It does not know which details your building needs besides those: add them with 
 
 ## Sheets in Spanish
 
-`language = "spanish"`, a line outside the pieces, writes the sheets in Spanish: the names of the drawings and their sheets, the strip of titles, the marks, the tables, and the names of materials, kinds and parts wherever they are written. Without it, or with `language = "english"`, they are in English. Only the line of the file itself counts, not that of a file it includes.
+`language = "spanish"`, a line outside the pieces, writes the sheets in Spanish: the names of the drawings and their sheets, the strip of titles, the marks, the tables, and the names of materials, kinds and parts wherever they are written. Without it, or with `language = "english"`, they are in English. Only the line of the file itself counts, not that of a file it includes. [The window](window.md) is shown in that language too.
 
 ```
 hema 1
