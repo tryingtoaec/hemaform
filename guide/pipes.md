@@ -54,7 +54,52 @@ Pipes begin at the points where a fixture says that it is connected, with `at` a
 
 - `hot: false` is for a fixture with cold water alone, and `public: true` for one that anyone uses, which counts for more. A `floor_drain` begins `drop` under the floor, 200.
 - `wide` of a pipe is the size it is called by: 40, 50, 75, 100 or 150 for drains, 15, 20, 25, 32, 40 or 50 for water, and up to 25 for hot water. What it measures outside is that of PVC of NTP 399.003 and 399.002, and of CPVC. `into: 100` in a drain counts the wye where it joins one of 100, and elbows are counted alone. `label: false` leaves the name and the size out of the plan where it does not fit. `outside: false` is for a `vent` that ends in another one, and opens it there.
-- `inspection_box` has the pipe that leaves at `low`, to `way`, and lets others in at the back and the sides, 20 mm higher for each metre. The drains of the building end in it: say `last: false` in all but the last one, and go on with a `drain` from its front. `water_tank` gives water at `way` and is filled from the other side with a pipe of `what: "mains water"`, which begins in a `water_meter` with `feeds: "mains water"`.
+- `inspection_box` has the pipe that leaves at `low`, to `way`, and lets others in at the back and the sides, 20 mm higher for each metre. The drains of the building end in it: say `last: false` in all but the last one, and go on with a `drain` from its front. `water_tank` gives water at `way` and is filled from the other side with a pipe of `what: "mains water"`, which begins in a `water_meter` with `feeds: "mains water"`, or in a pump.
+
+## A cistern, its pump and the tank on the roof
+
+Where the water of the street does not get up to the roof, or comes only some hours, it is kept in a cistern and a pump lifts it:
+
+```
+hema 1
+include "all.hema"
+norms = "peru" for "house"
+level ground = 0 as "Ground floor"
+level roof = 2700 as "Roof"
+ground_slab([(0, 0), (3400, 0), (3400, 3200), (0, 3200)])
+brick_wall((3400, 3100), (0, 3100), high: 2550)
+solid_slab([(0, 0), (3400, 0), (3400, 3200), (0, 3200)], top: 2700)
+basin@basin((2200, 3000), hot: false)
+
+water_meter@meter((7600, 1200, 300), way: 180, head: 12m, feeds: "mains water")
+water_pipe@fill([(7600, 1200, 300), (7300, 1200, 300), (7300, 1200, -350), (6900, 1200, -350)], what: "mains water")
+cistern@cistern((6000, 1200, 0), way: 180)
+pump@pump((4300, 1200, 0), way: 0, head: 12m)
+water_pipe@suction([(4550, 1200, 230), (5250, 1200, 230), (5250, 1200, -1900)], wide: 25, what: "mains water")
+water_pipe@lift([(4400, 1200, 400), (4400, 1200, 600), (4400, 2000, 600), (4400, 2000, 3950), (3050, 2000, 3950)], wide: 20, what: "mains water")
+valve@check_valve((4400, 1300, 600), way: 90, wide: 20, kind: "check")
+valve@shut_valve((4400, 1600, 600), way: 90, wide: 20)
+water_tank@tank((2500, 2000), way: 180, level: roof)
+water_pipe@down([(1950, 2000, 2800), (1700, 2000, 2800), (1700, 3250, 2800), (1700, 3250, 550), (2300, 3250, 550), (2300, 3000, 550)], wide: 20)
+```
+
+- `cistern` is a tank of concrete in the ground, with its steel, its hatch, its float valve and its foot valve. `at` is the middle of the top of its roof and `way` the side of its pump: the water of the street comes in on the other side. `wide`, `long` and `deep` are measured inside, and the plan says the litres it can give. `hemaform flows FILE` has the point where each pipe has to end, as in `cistern@cistern at (6900, 1200, -350)`. Its walls and its bars are the same for any size, a first look: who signs works them out.
+- The heights of its pipes and the size of its overflow are those of IS.010, art. 2.4.i to 2.4.m.
+- `pump` draws from `way`, 250 from its middle and 230 high, and gives upwards, 100 from its middle to the same side and 400 high. `head` is how high it lifts the water that is asked of it, as its maker says, and `power` is only written. When it does not get up to the tank `hemaform check` says how much it lacks. Nothing is taken off for what the water loses on the way to a tank: leave some to spare.
+- `pull` of a cistern is how high over the foot of its pipe a pump can draw the water, 5 m, and less in the mountains.
+- `kind: "check"` makes a `valve` a check valve, which lets the water go only to `way`. Art. 2.5.c asks for one right after the pump, with a gate valve, and for another in a pipe that draws from below: the foot valve of the cistern is that one.
+- A pump straight to the fixtures, with no tank over them, says `feeds: "cold water"`. A plastic tank on the ground can take the place of the cistern: `water_tank(..., gives: "mains water")`, high enough for its outlet to be over the inlet of the pump, and with a gate valve between the two.
+- What a day takes is not worked out, nor compared with the tanks. With a cistern, a pump and a tank, the cistern holds at least 3/4 of it and the tank 1/3 (art. 2.4.e). A cistern alone holds all of it, and 1000 l at least (art. 2.4.d).
+- These are not checked either: the valves, the cistern 1 m or more from the walls of the neighbours and from drains (art. 2.4.h), and the two pumps of any building but the house of one family (art. 2.5.d). The waterproof plaster inside the cistern (art. 2.4.g) is not drawn or counted.
+
+The overflow falls open, with 50 of air at least under its end (art. 2.4.l), so no `drain` goes from it. `hemaform flows` says where it leaves the cistern, in `overflow`. From there a `pipe_run`, which is a pipe that nothing is worked out for, takes it into a box over the pipe that leaves it, a `chase` opens the wall of the box and `pipe_mark` draws it on the plan. `flows` goes on saying that it has no pipe, and with a box in the file it asks for the drain of the basin:
+
+```
+inspection_box@spill_box((4600, 3600), way: 90, low: -700)
+pipe_run@spill([(4700, 1750, -500), (4600, 1750, -501), (4600, 3350, -517)])
+chase([(4600, 3100, -517), (4600, 3350, -517)], circle(35), through: ["inspection_box"])
+pipe_mark([(4700, 1750, -500), (4600, 1750, -501), (4600, 3350, -517)], text: "Ø50")
+```
 
 ## A piece of yours
 
@@ -88,7 +133,7 @@ What is `existing: true` is followed and not judged, but for a drain that someth
 
 The height that water loses in a pipe is worked out with Hazen and Williams, with the C of 150 that OS.050 gives to PVC, taken for CPVC too, along each pipe and not in its elbows, tees, valves, meter and heater: leave some to spare.
 
-It is a first check, not a signed design: the engineer who signs goes over it. It does not look at how much a tank has to hold and how wide the pipe that fills it is, pumps, rain and its gutters, fixtures with a flush valve, the least speed of 0.60 m/s, cleanouts, how far the boxes are from one another, how far water runs beside a drain, or how high and how near a window a vent ends. Cold and hot water of one fixture add up in a pipe that serves both, a little over what the norm counts.
+It is a first check, not a signed design: the engineer who signs goes over it. It does not look at how much a tank has to hold and how wide the pipe that fills it is, how much water a pump gives, rain and its gutters, fixtures with a flush valve, the least speed of 0.60 m/s, cleanouts, how far the boxes are from one another, how far water runs beside a drain, or how high and how near a window a vent ends. Cold and hot water of one fixture add up in a pipe that serves both, a little over what the norm counts.
 
 ## Inside the structure
 
