@@ -248,6 +248,7 @@ The 3D is lit like a day outside: the sun with its shadows, the light that comes
 - The look comes from the name of the material: see `guide/materials.md`.
 - The ground around and the hills far away are only a background, as the sky is: they are not the land of the project.
 - It is for Coordination and Architecture, where land shows its own colour under this light. The other places keep the drawn lines, and so do these while they show what exists being drawn, Loads, hours of sun, a clash or changes to approve.
+- A comma (,), or Weather in Show, goes from the clear sky to some clouds, overcast, rain, fog and snow, and back. Under an overcast sky there are no shadows; rain wets what has no roof over it and snow lies there. It is only for looking: nothing in the file, the loads or the hours of sun changes, and the drops and the flakes stand still. In a picture, `--keys 3,,,` is the 3D in the rain.
 - The plan, the front, the section and the sheets are always drawn with lines.
 - After a change the light of the sky is counted again over a few frames, so it settles just after the piece does. Pictures wait for it.
 - `hemaform view FILE --pace 1600 1000` turns once around the building and says how long a frame takes on this computer. Under 16 ms it moves without a jump.
