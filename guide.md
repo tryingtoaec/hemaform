@@ -89,10 +89,10 @@ bench@porch((1m, -2m), long: 1700)
 |---|---|
 | [language](guide/language.md) | write a piece: solids, notes, `along`, `check`, names |
 | [commands](guide/commands.md) | use `check`, `set`, `view`, `--json` and what they end with |
-| [pieces](guide/pieces.md) | place ready pieces: brick and stud walls, footings and other foundations, stairs, roofs, doors, furniture |
+| [pieces](guide/pieces.md) | place ready pieces: brick and stud walls, footings and other foundations, stairs, pitched and flat roofs, doors, furniture |
 | [files](guide/files.md) | split a project, or share pieces between several |
 | [materials](guide/materials.md) | define a material, count amounts, get the cut list |
-| [sheets](guide/sheets.md) | draw plans, sections, elevations, dimensions, tables and door schedules, and print them |
+| [sheets](guide/sheets.md) | draw plans, sections, elevations, dimensions, hatching, tables and door schedules, and print them |
 | [norms](guide/norms.md) | check against the building code of a country |
 | [clashes](guide/clashes.md) | find what is in the same place, and leave out what is meant to be |
 | [loads](guide/loads.md) | see whether it stands, and what reaches the ground |
