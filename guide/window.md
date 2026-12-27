@@ -97,7 +97,7 @@ Pieces are picked and moved in these views too, with their height. The program t
 
 ### Walking through it
 
-Shift+V, or Walk through it over the drawing, stands you in the 3D with your eyes 1.60 m above the floor. The same key, or Esc, brings back the view that was there. With the pointer over a plan you start at that place, on the floor of that plan. With the pointer on the land, or on a floor of a 3D that is cut, you start there. Otherwise you start outside, in front of what is built.
+Shift+V, or Walk through it over the drawing, stands you in the 3D with your eyes 1.60 m above the floor. The same key, or Esc, brings back the view that was there. With the pointer over a plan you start at that place, on the floor of that plan. With the pointer on the land, or on a floor of a 3D that is cut, you start there. Otherwise you start outside, in front of the side that the 3D was looking at.
 
 - **W A S D** or the arrows walk while they are held: W and S ahead and back, A and D to the sides. The left and right arrows turn. A tap is one step, of 0.30 m. With Shift it goes three times faster.
 - **Drag** to look around, up too. The wheel goes ahead and back. A click still picks a piece, to read its sizes.
