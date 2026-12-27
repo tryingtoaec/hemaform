@@ -10,6 +10,26 @@ A material is measured by `volume` unless it says `piece`, `area`, `length`, for
 
 A material can also say what a cubic metre of it weighs in kilograms, how stiff it is and at what stress it gives, both in N/mm²: `material timber = #c08a4e weighs 550 stiff 9000 strong 18`. `by weight 7850` already says the first.
 
+In the 3D of the window a material looks like what its name says. The name is read word by word between its `_`, and the first word of this list decides:
+
+| In the name | Looks like |
+|---|---|
+| `brick`, `bricks`, `adobe` | courses of 25 x 10 cm with their joints |
+| `block`, `blocks` | courses of 40 x 20 cm |
+| `concrete`, `lean`, `stone` | concrete with its pores |
+| `plaster`, `drywall`, `gypsum`, `mortar`, `grout` | a smooth wall |
+| `timber`, `wood`, `plywood`, `bamboo`, `board`, `boards`, `plank`, `planks`, `siding` | wood with its grain along the piece |
+| `steel`, `structural`, `metal`, `iron` | painted metal |
+| `aluminium`, `aluminum`, `galvanized`, `copper` | bare metal |
+| `sheet`, `sandwich`, `roofing` | corrugated sheet |
+| `tile`, `tiles` | tiles of 60 x 60 cm |
+| `clay` | roof tiles |
+| `ceramic`, `porcelain` | glazed and shiny |
+| `gravel`, `soil`, `excavation`, `membrane` | loose and rough |
+| anything with `glass` that is see-through | glass that mirrors the sky |
+
+So `red_brick` and `brick_18` are both brick, and any other name is plain. The colour is always the one of the material. The courses are only a look: they do not change where a brick is, nor any quantity.
+
 `hemaform parts FILE` is the cut list. It names every kind of part, how many there are of each size, and what to buy: metres of each section, sheets of each thickness and how many are whole, kilograms of each tube. Write each board, stud and sheet as its own solid, also inside a loop, and it is counted by itself:
 
 ```
