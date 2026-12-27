@@ -202,6 +202,13 @@ A click where the paper is bare picks the sheet, and its name, title, project, d
 
 Measure (H) says how far apart two points are, and how much of that is across and how much is up. On the plan it holds on to what is drawn; in the 3D, a front or a section, to the corners and edges of the piece under the pointer. It writes nothing in the file: a dimension does.
 
+Over the drawing it offers two more, that write nothing either. They hold on to the same points, in any view.
+
+- **Angle** (Shift+H) takes a point on one side, the corner and a point on the other side, and reads from 0 to 180 degrees. In a front it gives the slope of a roof.
+- **Area** goes round an outline, corner by corner, and ends on the first one or with Enter. It says its m² and how long it is around, and in the 3D it is the area along the slope, not the one seen from above. When its corners are more than 1 cm off one plane the line below says by how much: one of them is likely on something behind. An outline that crosses itself has no area. In the 3D, one click on a face gives the area of that face without its holes.
+
+Backspace takes the last point back, a click after the end starts again, and Esc stops.
+
 ### Push and pull a face
 
 Push and pull (Shift+U) moves one face of a piece in the 3D. The face under the pointer lights up, and the line under the drawing says what it would change, in the words of the panel: "Height 2.70 m: drag it, or click and type how far".
