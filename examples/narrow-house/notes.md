@@ -25,7 +25,7 @@ In the gallery: `narrow-house.pdf` (15 A1 sheets), `narrow-house.html` to open o
 ## How the amounts were made
 - Net, from the model. Bricks are counted one by one. Bars are also listed by 9 m bars to buy (S-04). Forms, wall tile and paint are worked out on Q-01. Waste, wiring and small pipes are not measured; Q-01 says what to add.
 - Aluminium is weighed at a mean of 800 kg/m³ over the outline, for hollow profiles.
-- A GLB made straight from the file carries every bar and brick. A copy with `if detailed` changed to `if false`, and `if not detailed` to `if true`, gives one of 13 MB with the pieces closed.
+- A GLB made straight from the file carries every bar and brick. A copy with `if detailed` changed to `if false`, and `if not detailed` to `if true`, gives one of 14 MB with the pieces closed.
 - Level names: Ground floor is the one at the street, 0.000; First floor +2.800; Roof +5.655.
 - The slab of the yard footings is poured in pits of at most 1.50 m; lap of 600 assumed, for the engineer to confirm.
 - Kitchen, stair, living and dining are one room for the norms, because the space is open; its windows serve all of it.
