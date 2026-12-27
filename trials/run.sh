@@ -65,9 +65,13 @@ grade() {
 
 sit() {
     name="$1" dir="$2/$1" ended=0
-    sh "$trials/run.sh" start "$name" "$dir"
+    sh "$trials/run.sh" start "$name" "$dir" || return 1
     began="$(date +%s)"
-    (cd "$dir" && exec timeout -k 10 "$longest" sh -c "$HEMAFORM_AGENT") < "$dir/ask.md" > "$2/$name.said" 2>&1 || ended=$?
+    (cd "$dir" && exec timeout -k 10 "$longest" sh -c "$HEMAFORM_AGENT") < "$dir/ask.md" > "$2/$name.said" 2>&1 &
+    sitting=$!
+    trap 'kill "$sitting"; exit 130' INT TERM
+    wait "$sitting" || ended=$?
+    trap - INT TERM
     took=$((($(date +%s) - began + 59) / 60))
     passed=0
     grade "$name" "$dir" > "$2/$name.missing" || passed=1
@@ -108,13 +112,14 @@ END
         awk '$1 != 0 { bad++ } END { print NR " runs, " bad + 0 " ended with a mistake or a warning" }' "$2/.program/runs" ;;
     exam)
         [ $# -ge 2 ] && [ -n "${HEMAFORM_AGENT:-}" ] || usage
-        mkdir -p "$2"
-        out="$(cd "$2" && pwd -P)" bad=0
-        [ -z "$(ls -A "$out")" ] || { echo "$2 is not empty" >&2; exit 2; }
-        case "$out/" in "$(cd "$trials/.." && pwd -P)"/*) echo "$2 is beside the answers: give a folder outside the repository" >&2; exit 2 ;; esac
+        [ -x "$hemaform" ] || { echo "there is no $hemaform: build it first" >&2; exit 2; }
+        [ -z "$(ls -A "$2" 2>/dev/null)" ] || { echo "$2 is not empty" >&2; exit 2; }
+        out="$(realpath -m "$2")" bad=0
+        case "$out/" in "$(realpath "$trials/..")"/*) echo "$2 is beside the answers: give a folder outside the repository" >&2; exit 2 ;; esac
         shift 2
         if [ $# -eq 0 ]; then for task in "$trials"/*/grade.hema; do set -- "$@" "$(basename "$(dirname "$task")")"; done; fi
-        for name in "$@"; do [ -f "$trials/$name/grade.hema" ] || usage; done
+        for name in "$@"; do case "$name" in */*) usage ;; esac; [ -f "$trials/$name/grade.hema" ] || usage; done
+        mkdir -p "$out"
         for name in "$@"; do sit "$name" "$out" || bad=1; done
         exit "$bad" ;;
     test)
@@ -129,6 +134,8 @@ END
         export ANSWER="$trials/done/shed.hema"
         HEMAFORM_AGENT='grep -q "timber shed" && ./hemaform help > /dev/null && cp "$ANSWER" project.hema' sh "$trials/run.sh" exam "$work/right" shed || bad=1
         ! HEMAFORM_AGENT='exit 3' sh "$trials/run.sh" exam "$work/wrong" shed slope || bad=1
+        ! HEMAFORM_AGENT=true sh "$trials/run.sh" exam "$work/again" shed shed || bad=1
+        [ "$(wc -l < "$work/again/table")" -eq 1 ] || bad=1
         grep -q '^slope  no project.hema .* 0 runs, the agent ended with 3$' "$work/wrong/table" || bad=1
         exit "$bad" ;;
     *) usage ;;
