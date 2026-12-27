@@ -190,10 +190,10 @@ Each of these is one step for undo. A piece that cannot be drawn exactly the way
 A wall dragged sideways, in the plan or in 3D, stays straight and what is joined to it gets longer or shorter. So does one moved by typing the length of a wall that meets it. With it goes what was drawn to it:
 
 - The side of a slab, a roof or a room that lies along the wall, from its inner face to 1 m outside, so eaves and overhangs keep their size. It works on whatever is drawn by its outline, `edge`. A floor goes with the wall under it, and the boards or tiles laid between walls with those walls. A corner cut or rounded in less than 1 m keeps its shape.
-- A step, a terrace or a canopy that only touches the wall from outside, whole. When it reaches another wall, a railing, a beam or a column on its far side, it gets longer or shorter instead.
+- A step, a terrace or a canopy that only touches the wall from outside, whole, with what stands on it. When another wall, a railing, a beam or a column holds it past its middle, it gets longer or shorter instead.
 - Furniture, kitchen and bathroom pieces that stand against it, on either side. A counter that ends on it gets longer. They are the ones that go to an IFC as furniture, sanitary or electric appliance.
 
-What stands on the walls, slabs and roofs that get longer or shorter stays where it was, and so do the `columns` of `confined_wall`. A door or a window that would be left out is pushed in up to the corner, and a column that would be left out goes away.
+What stands on the walls, slabs and roofs that get longer or shorter stays where it was, and so do the `columns` of `confined_wall`. A door or a window that would be left out is pushed in up to the corner, one that no longer fits stays out with a warning, and a column that would be left out goes away.
 
 A side stays when the wall takes only part of it, when another wall or a railing is nearer to it, or when it would leave less than 50 mm of slab. So do the walls, beams and footings above and below, columns, pipes and conduits, the lot, and what is locked. A slab that counts places from its edge, like `over` of `ribbed_slab`, goes on counting them from the new one: look at them. Several pieces picked together move alone.
 
