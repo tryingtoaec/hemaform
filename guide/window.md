@@ -34,6 +34,11 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
 - **The type** is chosen over the drawing once a tool is in hand: with Wall, each kind of wall that the project has, and after them the ready ones. The tool comes back to the last one used. A kind belongs to a tool by the last word of its name, as in `sliding_door`; in Structure only the walls that carry do, like `concrete_wall`.
 - **The tree** beside it has the views, the sheets and what is already placed, floor by floor and in families: rooms, walls, doors and windows, structure and so on, told apart by the last word of the name of the kind, as in `sliding_door`. In a specialty it has only the pieces of that one, and in Land it starts with where the ground comes from. Notes and tables have a place of their own at the end. A piece is called by its `name`, by what follows its `@`, or by its kind and length. A click opens a view or a sheet, or picks a piece and goes to it; a piece picked in the drawing is found in the tree too. Type at its top to find a view, a sheet or a piece by its name. Ctrl+B closes the tree and opens it again. The code (C) and the changes to approve take its place while they are open, and a window under 1080 wide shows only a list of the floors.
 - **The library** (/) is the other tab of the tree, with a picture of every piece that is no tool: furniture, kitchen and bathroom, trees, people and cars, pipes, and the pieces that you or an agent wrote. The ready ones of the folder `pieces` are there from the start, and the tools offer theirs as types: a brick wall, a hinged door, a concrete column. The first time one is placed, its text and the materials it takes are written in the file, which goes on needing no other; one that was only looked at leaves nothing. In a browser there are only those of the project and the plain ones that every new project starts with. Drag one to the plan or to the 3D, or click it and then click where it goes. Pressing / also starts a search by name, which finds the types of the tools too; Enter takes the first one.
+- **My pieces** is the first part of the library. Pick a piece, or several with Shift+click, press "Keep the picked piece" there, type a name and press Enter.
+  - One piece becomes a new kind, with the sizes it has now: a door kept as `blue_door` is placed as any other door, and its sizes can be changed. End its name with what it is, as in `blue_door`, and it goes with the doors in the tree.
+  - Several become a group, each with its place and height, and what stands on a wall that is kept goes with it. A click places the group on the floor that is seen, and another click one more. Each piece of it can then be changed alone.
+  - They are there for every project, and the first time one is placed its text is written in the file: the project opens anywhere, without your pieces. Where the project already has another piece called the same, yours comes under a second name, like `dining_set_table`. A material called the same is the one of the project.
+  - Each is a `.hema` of its own in `~/.local/share/hemaform/pieces`, so one can be copied to another computer, with its name as it is. "Take out of My pieces", over the drawing while one is in hand, moves it to `old` in that folder, and so does keeping another under its name. The projects that have it keep it. In a browser there are none.
 - **Over the drawing** are the name of what is picked or being drawn, what can be done with the floor, and how many windows there are.
 - **Under it** is what a click does now, and the length of what is picked or being drawn.
 - **The panel** at the right has the sizes, the materials and the sheets. The next part tells it.
@@ -43,6 +48,16 @@ Show is a menu with the rest of what can be looked at, each with its key: the in
 The floors of the tree are the levels that the file names. Where it names none, the heights less than 2 m apart make one floor, called by the height that has more pieces, and the height being drawn on is always there.
 
 The name of the file opens a menu with the last projects. Ctrl+O shows them all, with the day each was last written by the clock of this computer, and looks for others in the folders; Ctrl+N makes a new one. `hemaform view` alone starts there. In an [installed](install.md) program, New version (U) at its top looks for a newer one, checks it and installs it. In a browser a page is one file, so there is no list.
+
+### Exporting and importing
+
+The same menu, the one of the name of the file, has Export and Import.
+
+- **Export** writes the PDF or the DXF of the sheets, the IFC, the GLB, the HTML for the phone or the CSV, beside the project and with its name. `hemaform export` writes them, so they are the same files: a project without sheets gets the set made for it, and exporting again writes over the last one. An IFC or a DXF that another program made, or a drawing that lies under the project, is never written over: the file is then `house-2.ifc`. A card says where the file is, and what could not be counted or read. You can keep drawing while it is made.
+- **PNG, this view** saves the view in hand, with its camera and nothing around it, at twice the size it has in the window. It never writes over another: the next is `house-2.png`.
+- **Import IFC, DXF or DWG** shows the files of those kinds in the folders. An IFC becomes a project of its own beside it, `house-2.hema` for `house.ifc`, so that exporting it leaves the first alone, and the card says how many pieces came in and what did not. A drawing goes under the project that is open, as an `underlay`, and the card says what is not shown. It is copied beside the project when it is not there. A drawing made more than a kilometre from its zero comes with its lower left corner at (0, 0), and any other keeps its place, so that several of one site match.
+
+Open a file (Ctrl+O) opens these three too, each as a new project. A DWG needs `dwg2dxf`, as [Drawings to draw over](underlay.md) tells. In a browser the menu has none of this.
 
 Copy this floor up repeats a floor on top of itself. On a land, Floor from the ground (9) makes the floor being drawn start at the height of the ground that is clicked.
 
@@ -84,7 +99,7 @@ A project that says its `language` ([sheets](sheets.md)) is shown in it. Any oth
 
 - The names of kinds, sizes, materials and parts change too, and a piece of the library is found by either name, with its accents or without them. The file stays as it is: nothing in it is translated.
 - What the file calls a piece is shown as it is written. So is a kind, a size or a material whose name is not one of those of the ready pieces.
-- Three things stay in English: the warnings, the faults of the code and why a file could not be read, which are those of `hemaform check` and an agent reads too; what is told to the agent; and the window that follows a video, with its film.
+- Three things stay in English: the warnings, the faults of the code and why a file could not be read or what of it did not come in, which are those of `hemaform check` and an agent reads too; what is told to the agent; and the window that follows a video, with its film.
 - `Hemaform Project` and `Hemaform Sizes`, the titles of the windows that are taken out, do not change, so the rules of the desktop still find them.
 
 ### Windows and what each shows
