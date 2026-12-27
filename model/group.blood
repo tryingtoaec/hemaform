@@ -5,6 +5,8 @@ priv const ASKEW: f64 = 0.002
 priv const BETTER: f64 = 0.5
 priv const FAR_BETTER: f64 = 0.25
 priv const TWEAKS: u64 = 3
+priv const SAME_SPOT: f64 = 2.0
+priv const ELSEWHERE: V3 = V3 { x: 83000.0, y: 61000.0, z: 0.0 }
 
 @derive(Copy)
 pub struct Carry { pub from: V2, pub to: V2, pub turn: f64 = 0.0, pub flip: bool = false }
@@ -16,7 +18,7 @@ pub enum Edge { Left, Centre, Right, Bottom, Middle, Top }
 pub struct Carried { pub edit: Edit = Edit {}, pub kept: Vec<u64> = [] }
 
 @derive(Copy)
-priv struct Pose { count: f64, low: V3, high: V3, sum: V3, xx: f64, yy: f64, xy: f64 }
+priv struct Pose { count: f64, low: V3, high: V3, sum: V3, xx: f64, yy: f64, xy: f64, xz: f64, yz: f64 }
 
 @derive(std.Default)
 priv struct Recast { tweaks: Vec<Tweak> = [], kept: bool = false }
@@ -53,7 +55,7 @@ priv fn Made.thickest(made: Made) -> f64 {
 }
 
 priv fn pose_of(made: Made, bar: f64, to: |V3| -> V3) -> Pose {
-    let s = Pose { count: 0.0, low: V3 { x: 1.0e12, y: 1.0e12, z: 1.0e12 }, high: V3 { x: -1.0e12, y: -1.0e12, z: -1.0e12 }, sum: V3 { x: 0.0, y: 0.0, z: 0.0 }, xx: 0.0, yy: 0.0, xy: 0.0 }
+    let s = Pose { count: 0.0, low: V3 { x: 1.0e12, y: 1.0e12, z: 1.0e12 }, high: V3 { x: -1.0e12, y: -1.0e12, z: -1.0e12 }, sum: V3 { x: 0.0, y: 0.0, z: 0.0 }, xx: 0.0, yy: 0.0, xy: 0.0, xz: 0.0, yz: 0.0 }
     for body in made.solid.bodies { if body.bar == bar { for c in body.cells {
         for p in c.corners { s.add(to(p)) }
         for tool in c.cuts { for p in tool.corners { s.add(to(p)) } }
@@ -70,6 +72,8 @@ priv fn Pose.add(mut s: Pose, p: V3) {
     s.xx += p.x * p.x
     s.yy += p.y * p.y
     s.xy += p.x * p.y
+    s.xz += p.x * p.z
+    s.yz += p.y * p.z
 }
 
 priv fn Pose.apart(a: Pose, b: Pose) -> f64 {
@@ -87,6 +91,8 @@ priv fn Pose.off(a: Pose, b: Pose) -> f64 {
         (a.xx / a.count - mean.x * mean.x, b.xx / b.count - other.x * other.x),
         (a.yy / a.count - mean.y * mean.y, b.yy / b.count - other.y * other.y),
         (a.xy / a.count - mean.x * mean.y, b.xy / b.count - other.x * other.y),
+        (a.xz / a.count - mean.x * mean.z, b.xz / b.count - other.x * other.z),
+        (a.yz / a.count - mean.y * mean.z, b.yz / b.count - other.y * other.z),
     ] { off += (p - q).abs() / wide }
     off
 }
@@ -146,34 +152,69 @@ priv fn Doc.tweaked(d: Doc, e: Element, tweak: Tweak, by: Carry) -> Option<Eleme
 
 priv fn as_it_is(p: V3) -> V3 { p }
 
+priv fn far_off(p: V3) -> V3 { p.along(ELSEWHERE, 1.0) }
+
+priv fn Element.is_spot(e: Element, i: u64) -> bool { match e.values[i].value { .Point(_) => true, .List(items) => items.any({ item => item is .Point(_) }), _ => false } }
+
+priv fn Element.moved_but(e: Element, still: Vec<str>, to: |V3| -> V3) -> Element { Element { kind: e.kind.clone(), values: [Given { name: g.name.clone(), value: if still.contains(g.name) { g.value.clone() } else { g.value.moved(to) } } for g in e.values] } }
+
+priv fn Element.places(e: Element, still: Vec<str>) -> Vec<V2> { Element { kind: "", values: [Given { name: "", value: g.value.clone() } for g in e.values if !still.contains(g.name)] }.points() }
+
+priv fn Doc.not_places(d: Doc, e: Element, mut known: Map<str, Vec<str>>) -> Vec<str> {
+    let spots = [e.values[i].name.clone() for i in 0..e.values.len() if e.is_spot(i)]
+    let out: Vec<str> = []
+    if spots.len() < 2 { return out }
+    let key = "${e.kind} ${std.text.join(spots, " ")}"
+    if known.lookup(key) is .Some(still) { return still }
+    let now = as_if(d, 0, e, false)
+    if !now.stands_alone() { return out }
+    let goal = pose_of(now, 0.0, far_off)
+    let gone = as_if(d, 0, e.moved(far_off), false)
+    if gone.fault is .Some(_) { return out }
+    let off = pose_of(gone, 0.0, as_it_is).off(goal)
+    for name in spots {
+        if off <= FAITHFUL { break }
+        let tried = out.clone()
+        tried.push(name.clone())
+        let far = pose_of(as_if(d, 0, e.moved_but(tried, far_off), false), 0.0, as_it_is).off(goal)
+        if far < off * BETTER { off = far; out = move tried }
+    }
+    known.insert(move key, out.clone())
+    out
+}
+
 priv fn Doc.recast(d: Doc, id: u64, was: Element, start: Element, by: Carry, to: |V3| -> V3) -> Recast {
     let out = Recast {}
     let .Some(piece) = d.code.named(was.kind) else { return out }
+    let now = start.moved(as_it_is)
+    for detailed in [false, true] {
+        let goal = pose_of(as_if(d, id, was, detailed), 0.0, to)
+        let slack = by.slack(goal)
+        for _ in 0..TWEAKS {
+            let held = pose_of(as_if(d, id, now, detailed), 0.0, as_it_is)
+            let off = held.off(goal)
+            if off <= slack { break }
+            let fits = held.apart(goal) <= slack
+            let best: Option<(Tweak, Element)> = .None
+            let least = off
+            for tweak in piece.tweaks(by) {
+                let .Some(next) = d.tweaked(now, tweak, by) else { continue }
+                let pose = pose_of(as_if(d, id, next, detailed), 0.0, as_it_is)
+                let far = pose.off(goal)
+                let fit = pose.apart(goal) <= slack
+                if fits && !fit || fit == fits && (far >= least || far >= off * tweak.share()) { continue }
+                least = far
+                fits = fit
+                best = .Some((tweak.clone(), move next))
+            }
+            let .Some((tweak, next)) = best else { break }
+            out.tweaks.push(move tweak)
+            now = move next
+        }
+    }
     let old = as_if(d, id, was, true)
     let goal = pose_of(old, 0.0, to)
     let slack = by.slack(goal)
-    let now = start.moved(as_it_is)
-    for _ in 0..TWEAKS {
-        let held = pose_of(as_if(d, id, now, true), 0.0, as_it_is)
-        let off = held.off(goal)
-        if off <= slack { break }
-        let fits = held.apart(goal) <= slack
-        let best: Option<(Tweak, Element)> = .None
-        let least = off
-        for tweak in piece.tweaks(by) {
-            let .Some(next) = d.tweaked(now, tweak, by) else { continue }
-            let pose = pose_of(as_if(d, id, next, true), 0.0, as_it_is)
-            let far = pose.off(goal)
-            let fit = pose.apart(goal) <= slack
-            if fits && !fit || fit == fits && (far >= least || far >= off * tweak.share()) { continue }
-            least = far
-            fits = fit
-            best = .Some((tweak.clone(), move next))
-        }
-        let .Some((tweak, next)) = best else { break }
-        out.tweaks.push(move tweak)
-        now = move next
-    }
     let bar = old.thickest()
     if by.quarter() && bar > 0.0 {
         let bars = pose_of(old, bar, to)
@@ -209,29 +250,42 @@ priv fn Doc.unbuilt(d: Doc) -> Doc {
 
 priv fn Element.seated(e: Element, seat: Seat) -> Element { Element { kind: e.kind.clone(), values: [Given { name: g.name.clone(), value: if g.value is .Seat(_) { .Seat(seat) } else { g.value.clone() } } for g in e.values] } }
 
-priv fn reseated(sides: Vec<Side>, seat: Seat, at: V3, out: V3) -> Seat {
+priv fn reseated(sides: Vec<Side>, seat: Seat, was: Side, by: Carry) -> Seat {
+    let spot = was.at.along(was.run, seat.u)
+    let (at, out) = (by.out(spot.flat()).high(spot.z), by.faced(was.out.flat()).high(was.out.z))
+    if sides.get_cloned(seat.side) is .Some(same) && same.out.dot(out) > 0.999 && same.at.along(same.run, seat.u).along(at, -1.0).size() <= SAME_SPOT { return seat }
     let best: f64 = 1.0e12
     let found = seat
     for i in 0..sides.len() {
         let side = sides[i]
         let gone = at.along(side.at, -1.0)
-        if side.out.dot(out) < 0.999 || gone.dot(side.out).abs() >= best { continue }
-        best = gone.dot(side.out).abs()
+        let far = gone.dot(side.out).abs() + gone.z.abs()
+        if side.out.dot(out) < 0.999 || far + SAME_SPOT >= best { continue }
+        best = far
         let u = gone.dot(side.run)
         found = Seat { host: seat.host, side: i, u: if (u - seat.u).abs() < 1.0 { seat.u } else { (u * 10.0).round() * 0.1 }, v: seat.v }
     }
     found
 }
 
-priv fn Doc.place_of_seat(d: Doc, seat: Seat) -> Option<(V3, V3)> {
-    let .Some(made) = d.made_of(seat.host) else { return .None }
-    let .Some(side) = made.solid.sides.get_cloned(seat.side) else { return .None }
-    .Some((side.at.along(side.run, seat.u), side.out))
+fn Doc.side_of(d: Doc, seat: Seat) -> Option<Side> { if d.made_of(seat.host) is .Some(made) { made.solid.sides.get_cloned(seat.side) } else { .None } }
+
+priv fn Doc.rides(d: Doc, id: u64, ids: Vec<u64>) -> bool {
+    let at = id
+    for _ in 0..d.count {
+        let .Some(seat) = d.element(at).host() else { return false }
+        if ids.contains(seat.host) { return true }
+        at = seat.host
+    }
+    false
 }
 
-priv fn Doc.mirrored_guest(d: Doc, id: u64, e: Element, at: V3, out: V3, mut known: Map<str, Recast>) -> (Element, bool) {
+pub fn Doc.is_table(d: Doc, id: u64) -> bool { d.made_of(id) is .Some(made) && !made.tables.is_empty() && made.solid.bodies.is_empty() && made.views.is_empty() && made.pages.is_empty() }
+
+priv fn Doc.mirrored_guest(d: Doc, id: u64, e: Element, side: Side, seat: Seat, mut known: Map<str, Recast>) -> (Element, bool) {
     let by = Carry.across(V2 { x: 0.0, y: 0.0 }, true)
-    let x = V3 { x: 0.0, y: 0.0, z: 1.0 }.cross(out)
+    let at = side.at.along(side.run, seat.u)
+    let x = V3 { x: 0.0, y: 0.0, z: 1.0 }.cross(side.out)
     let key = "${e.kind} ${std.text.join(["${g.name}: ${g.value.written()}" for g in e.values if !(g.value is .Seat(_))], ", ")}"
     if !known.contains(key) { known.insert(key.clone(), d.recast(id, e, e, by, { p => p.along(x, -2.0 * p.along(at, -1.0).dot(x)) })) }
     let how = known.get_view(key) ?? return (e.moved(as_it_is), false)
@@ -262,25 +316,28 @@ pub fn Doc.carry(d: Doc, ids: Vec<u64>, by: Carry, copy: bool) -> Carried {
     let slides = by.slides()
     let bare = if slides { Doc {} } else { d.unbuilt() }
     let known: Map<str, Recast> = Map.new()
+    let still: Map<str, Vec<str>> = Map.new()
     let twins: Map<u64, u64> = Map.new()
     let next = d.fresh()
     let went: Vec<u64> = []
     let corners: Vec<(V2, f64)> = []
     for id in ids {
-        if !d.has(id) || twins.contains(id) || d.element(id).host() is .Some(_) || !copy && d.file_of(id) != "" { continue }
+        if !d.has(id) || twins.contains(id) || d.element(id).host() is .Some(_) || d.is_table(id) || !copy && d.file_of(id) != "" { continue }
         if !slides && (d.is_ground(id) || d.traced.contains(id)) { out.kept.push(id); continue }
         let e = d.element(id)
-        let now = e.moved({ p => by.put(p) })
+        let stays = d.not_places(e, mut still)
+        let places = e.places(stays)
+        let now = e.moved_but(stays, { p => by.put(p) })
         if !slides {
-            let first = if e.points().is_empty() { V2 { x: 0.0, y: 0.0 } } else { e.points()[0] }
-            let key = e.moved({ p => p.flat().less(first).high(p.z) }).written()
+            let first = if places.is_empty() { V2 { x: 0.0, y: 0.0 } } else { places[0] }
+            let key = e.moved_but(stays, { p => p.flat().less(first).high(p.z) }).written()
             if !known.contains(key) { known.insert(key.clone(), bare.recast(0, e, now, by, { p => by.out(p.flat()).high(p.z) })) }
             if known.get_view(key) is .Some(how) {
                 now = bare.recasted(now, how, by)
                 if how.kept && !d.is_note(id) { out.kept.push(id) }
             }
         }
-        if !d.is_note(id) { for p in e.points() { corners.push((p, d.level(id))) } }
+        if !d.is_note(id) { for p in places { corners.push((p, d.level(id))) } }
         let to = if copy { next } else { id }
         if copy { next += 1 }
         twins.insert(id, to)
@@ -298,10 +355,10 @@ pub fn Doc.carry(d: Doc, ids: Vec<u64>, by: Carry, copy: bool) -> Carried {
             let e = d.element(guest)
             let .Some(seat) = e.host() else { continue }
             let now = seat
-            if !slides && d.place_of_seat(seat) is .Some((at, side)) {
-                now = reseated(sides, seat, by.out(at.flat()).high(at.z), by.faced(side.flat()).high(side.z))
+            if !slides && d.side_of(seat) is .Some(side) {
+                now = reseated(sides, seat, side, by)
                 if by.flip {
-                    let (turned, kept) = d.mirrored_guest(guest, e, at, side, mut known)
+                    let (turned, kept) = d.mirrored_guest(guest, e, side, seat, mut known)
                     e = move turned
                     if kept { out.kept.push(guest) }
                 }
@@ -317,15 +374,16 @@ pub fn Doc.carry(d: Doc, ids: Vec<u64>, by: Carry, copy: bool) -> Carried {
         if !d.has(id) || twins.contains(id) || !copy && d.file_of(id) != "" || !slides && !by.flip { continue }
         let e = d.element(id)
         let .Some(seat) = e.host() else { continue }
-        let .Some((at, side)) = d.place_of_seat(seat) else { continue }
+        let rides = d.rides(id, ids)
+        if rides && !copy { continue }
+        let .Some(side) = d.side_of(seat) else { continue }
         let now = seat
         if slides {
+            if !rides { now.u = ((seat.u + by.to.less(by.from).dot(side.run.flat())) * 10.0).round() * 0.1 }
+        } else if !rides {
             let .Some(made) = d.made_of(seat.host) else { continue }
-            now.u = ((seat.u + by.to.less(by.from).dot(made.solid.sides[seat.side].run.flat())) * 10.0).round() * 0.1
-        } else {
-            let .Some(made) = d.made_of(seat.host) else { continue }
-            now = reseated(made.solid.sides, seat, by.out(at.flat()).high(at.z), by.faced(side.flat()).high(side.z))
-            let (turned, kept) = d.mirrored_guest(id, e, at, side, mut known)
+            now = reseated(made.solid.sides, seat, side, by)
+            let (turned, kept) = d.mirrored_guest(id, e, side, seat, mut known)
             e = move turned
             if kept { out.kept.push(id) }
         }
