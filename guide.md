@@ -149,12 +149,12 @@ With the list open the building turns to a pale veil and only the difference has
 - **Green** is new.
 - **Red** is gone. It is drawn where it was.
 - **Orange** is changed, with its old place in pale red.
-- **Pale orange** did not change in the text and came out different all the same, like a wall that lost its corner. It is listed as "Moved along with them".
+- **Pale orange** did not change in the text and came out different all the same, like a wall that lost its corner. It is listed as "Affected by them".
 
 Click a line of the list, or a piece in any view, to go to it and read what it was and what it is, its warnings and what it takes; the arrows go from one to the next. "In the text" are the pieces, materials and settings that are written another way, and "What the project takes" the quantities that move.
 
 - **Approve all** takes the project as it is now: what comes later is compared with this.
-- **Reject this** puts one piece back as it was and leaves the rest. A door brings back the wall it stood on, and a new wall leaves with its doors. A piece of an included file goes back with that whole file, and the button says which.
+- **Reject this** puts one piece back as it was and leaves the rest. A door brings back the wall it stood on, and a new wall leaves with its doors. A piece of an included file goes back with that whole file, and the button says which. One that changed because its `piece` is written another way goes back only with everything.
 - **Reject all** puts back everything that came from outside, and keeps what you drew.
 
 Nothing is lost either way. Undo takes a rejection back, and the changes wait again. The version left behind by each answer is also kept in `~/.local/share/hemaform/versions`, twenty for each project: the menu with the name of the file has them as "Open rejected" and "Open earlier", and opening one shows it as changes to approve. What was approved is remembered there too, so what an agent did while the window was closed is waiting when it opens. The first time a project is opened, what it holds counts as approved.
