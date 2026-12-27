@@ -391,6 +391,8 @@ Change their sizes where they are placed. To change one inside, copy it into the
 | `stairs.hema` | `straight_stair` `corner_stair` `return_stair` `open_stair` `spiral_stair` `concrete_ramp` `railing` `glass_railing` `flight` |
 | `roofs.hema` | `slope_roof` `gable_roof` `hip_roof` `vault_roof` `flat_roof` `truss` |
 | `openings.hema` | `hinged_door` `double_door` `sliding_door` `garage_door` `fixed_window` `sliding_window` `casement_window` `lintel` `framed_opening` `curtain_wall` `glass_screen` |
+| `fixtures.hema` | `toilet` `basin` `shower` `bathtub` `cabinet` `worktop` `fridge` `cooker` |
+| `furniture.hema` | `bed` `table` `chair` `sofa` `tree` `person` `car` |
 | `all.hema` | includes the others |
 
 - Walls go from `a` to `b` along their middle, stand from `base` up `high`, and meet in corners. Where one ends against the side of another, end it at that face and not at its middle.
@@ -399,8 +401,8 @@ Change their sizes where they are placed. To change one inside, copy it into the
 - `brick_wall(a, b, thick: 400, long: 400, tall: 100, joint: 20, finish: adobe)` is a wall of adobe. `coat: 0` leaves bricks bare.
 - `confined_wall` has a column at each end and one every `spacing` or less. Where another wall meets it halfway, choose the ends or the `spacing` so that a column falls there.
 - `concrete_column` and `confined_wall` send their bars down by `root` into what is under them, and do not know how thick it is: for a column on a `pad_footing` 500 thick `root: 400`, and for a `confined_wall` over a `strip_footing` the height of its stem and 300 more. On an upper floor use `root: 0`, and `lap` in the column below.
-- An opening takes the bricks, studs and bars in its way and puts nothing round itself. Place another piece on the same point: `lintel` in a wall of bricks or blocks, `framed_opening` in one of studs, both with the `wide` of the door or window. `high` of a `lintel` is its underside, so for a window it is `sill` and `high` together.
-- Doors take `into` as in [Norms](#norms). `swing` is how far open a leaf is drawn, and `left: false` puts the hinges of `hinged_door` on the other side. Stand a door on the face its leaf opens towards.
+- An opening takes the bricks, studs and bars in its way and puts nothing round itself. Place another piece on the same point: `lintel` in a wall of bricks or blocks, `framed_opening` in one of studs, both with the `wide` of the door or window. `high` of a `lintel` is its underside, so for a window it is `sill` and `high` together, and `coat` the plaster it leaves on each face: 0 in `block_wall`, `confined_wall` and bare bricks. `framed_opening` takes the `sill` and `high` of the window, `sill: 0` and `high: 2100` for a door, the height of the wall as `wall`, and as `out` what covers the studs: 26 on side 0 of a `stud_wall` and 12 on side 2.
+- Doors take `into` as in [Norms](#norms). `swing` is how far open a leaf is drawn, and `left: false` puts the hinges of `hinged_door` on the other side. The norms hear `wide`, the hole: a `sliding_door` of two leaves frees a little less than half of it. Stand a door on the face its leaf opens towards.
 - Windows have their `sill` at 1000, as the norm of Peru asks in dwellings. `fixed_window` does not measure it, since what does not open may go lower: its glass then has to be safety glass.
 
 ```
@@ -409,6 +411,9 @@ hinged_door(on: face(@front, 0, 1m, 0), wide: 1000, into: "entrance")
 lintel(on: face(@front, 0, 1m, 0), wide: 1000)
 sliding_window(on: face(@front, 0, 4m, 0), wide: 1500)
 lintel(on: face(@front, 0, 4m, 0), wide: 1500, high: 2200)
+stud_wall@side((8m, 0), (8m, 4m), high: 2600)
+hinged_door(on: face(@side, 0, 2m, 0))
+framed_opening(on: face(@side, 0, 2m, 0), wide: 900, sill: 0, high: 2100, wall: 2600)
 ```
 
 - A stair goes up from `a` towards `b` as long as it needs: `climb` is from floor to floor, `floor` the thickness of the slab it reaches, and it opens that slab where a head would touch it. `straight_stair` starts at the first step, `return_stair` ends beside where it began, and `corner_stair` and `return_stair` turn to the left unless `left: false`. One leaves `spiral_stair` outwards from its last step, whose tread the norms do not hear of. A stair puts no railing round the hole it opens: draw those with `railing`. `waist`, 150, is for short flights: a long one asks for more, and an engineer says how much.
@@ -417,6 +422,8 @@ lintel(on: face(@front, 0, 4m, 0), wide: 1500, high: 2200)
 - `way`, in degrees, is the direction of the ridge in `gable_roof` and the straight one in `vault_roof`. In `slope_roof` and `flat_roof` it is where the water goes. `hip_roof` has its ridge along the longer side, and `way` only says how the rectangle is turned.
 - `flat_roof` closes its low side with the parapet and leaves no outlet: open one there.
 - `base` of `truss` is the underside of its lower chord.
+- Fixtures and furniture have `at` in the middle of their back, on the floor, and `way` is where their front looks: 270, down in the plan, unless it says. `level` lifts them to another floor. `worktop` runs from `a` to `b` with the wall on its left. `cabinet` is also a wardrobe, `high: 2300, doors: 4, shelves: 3`, a shelf, `doors: 0`, or one that hangs, `bottom: 1450, plinth: 0, high: 700, deep: 330`.
+- `tree`, `person`, `car`, `sofa`, `fridge` and `cooker` are only colours: they are seen and take no material.
 - A roof does not say what it weighs to those who carry it: `hemaform loads` sees `truss`, `steel_beam`, `steel_column`, `timber_beam` and `timber_post`.
 - Bars, stirrups and boards are drawn and counted inside: X shows them, `hemaform parts` lists them.
 - The steel in concrete is what is usual in small buildings, not a design. Its sizes are for an engineer to say.
