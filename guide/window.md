@@ -20,12 +20,12 @@ Draw what exists, in Show, writes what is drawn with `existing: true`, with the 
 
 Around the drawing:
 
-- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting and measuring (H); then what is drawn: room (M), wall (W), door (D), window (I), slab (S), roof (R), stair (T), railing (G), column (L), beam (B), footing (U), dimension (E) and text (A). It changes with the place:
+- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting and measuring (H); then what is drawn: room (M), wall (W), door (D), window (I), slab (S), roof (R), stair (T), railing (G), column (L), beam (B), footing (U), axis (Z), dimension (E) and text (A). It changes with the place:
 
 | Place | Tools |
 |---|---|
-| Architecture | room (M), wall (W), door (D), window (I), slab (S), roof (R), stair (T), railing (G), furniture (N) |
-| Structure | column (L), beam (B), slab (S), wall (W), stair (T), footing (U), pile (P), truss (R), brace (Y), steel bars (N) |
+| Architecture | room (M), wall (W), door (D), window (I), slab (S), roof (R), stair (T), railing (G), furniture (N), axis (Z) |
+| Structure | column (L), beam (B), slab (S), wall (W), stair (T), footing (U), pile (P), truss (R), brace (Y), steel bars (N), axis (Z) |
 | Water | water pipe (P), drain (D), vent (N), valve (Y), water meter (M), tank (T), water heater (R), floor drain (U), inspection box (B), toilet (I), basin (L), shower (S), sink (W) |
 | Land | height (H), distance (D), profile (P), area (A), volume (V), platform (B), trench (N) |
 | Electricity | conduit (N), outlet (U), switch (S), lamp (L), junction box (B), breaker panel (P), energy meter (M), earth rod (G) |
@@ -57,6 +57,7 @@ What a tool can do besides one piece at a time is over the drawing, after its ty
 The panel at the right says what is picked, or what the tool in hand is about to draw, in words and with units: a wall is "Length 9.00 m", "Thickness 13 cm" and "Height 2.70 m". The program knows what each number measures by what the piece does with it, so the pieces that you or an agent wrote say metres, degrees or a percentage too, in whatever language their names are.
 
 - **Click a number and type another.** The piece changes while you type, and beside it is what was understood, like "= 15 cm". Tab goes to the next size and Enter ends. One without a unit takes the one that was shown: `3` over "2.70 m" is three metres, and `15` over "13 cm" is fifteen centimetres. Where that would be far from what it was, it is read in millimetres, centimetres or metres, whichever stays nearer: `150` over "13 cm" is 15 cm, `2850` over "2.70 m" is 2.85 m, and `1.2` over "90 cm" is 1.20 m. With its unit, as in `150 mm` or `1.5 m`, there is nothing to guess.
+- A list of numbers, like the gaps of a grid of axes, is one text: `3x6, 4.5` is three of 6 m and one of 4.5 m. Commas, semicolons or spaces go between them, a unit after them all is for all of them, like `3x60, 45 cm`, and each is read like any other size.
 - The first sizes are in sight and "more sizes" opens the rest. A click on Yes makes it No, and the materials and the floor open a list, which the wheel rolls.
 - **On it** are the doors, windows and whatever else stands on the piece: click one to pick it.
 - **Materials** (Q) is what the pieces picked take, or the whole project when nothing is. Copy leaves it ready to paste in a spreadsheet, and Parts opens the list of cuts, of that piece or of the whole project.
@@ -100,6 +101,15 @@ What each window shows is chosen in it, whatever the others show. The two button
 - Sheets (7) puts a sheet alone, and Esc goes back. From the tree, or from the button of a window, the sheet stays beside the model. One window at a time shows sheets. A click on a drawing of the sheet opens that section or that floor.
 
 Pieces are picked and moved in these views too, with their height. The program tries the sizes, points and outlines of a piece to find which ones lift it, and changes those: `base` and `top` in one, `sill` in another. When none does, it writes `level`. Each size that moves an end up or down has a dot on that end, and a dot dragged close to a corner of another piece takes its exact place.
+
+### Axes
+
+Axis (Z) draws one axis with two clicks. Over the drawing it changes to **Axis grid**, which one click places by the point where its first two axes cross.
+
+- An axis takes its name by itself: the next letter when it goes up the plan, the next number when it goes across, and the same sort as the axes beside it that run the same way. There is no I and no O, and AA comes after Z. One drawn between A and B is A'. Over an axis that is there, on any floor, it has the name of that one. Another name is written at the right, before the clicks or after. A copy gets a name of its own too.
+- The grid has its gaps at the right, *Across* and *Up*, typed like `3x6, 4.5`, how much it turns, and the names it starts from: with `1` in *First across* and `A` in *First up*, the numbers go across. *Both ends* writes them at the two ends.
+- What is drawn or moved holds on to the crossing of two axes first, then to the line of one, up to where the line ends. Walls go on from one crossing to the next, with or without a column there, and a wall that is dragged lies on an axis that runs its way. A corner of what is built counts too when it is nearer. An axis shows on the plan of its own floor and holds on all of them; Copy this floor up takes it to the next.
+- **Columns at crossings**, over the drawing when a grid or some axes that cross are picked, puts a column where there is none: the last one used, or the one the project has more of, with the sizes it would be drawn with. They are one step for undo.
 
 ### Several pieces at once
 
