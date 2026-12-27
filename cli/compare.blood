@@ -78,9 +78,8 @@ priv fn said_twice(t: model.Twin, placed: bool) -> str {
     let out: Vec<str> = [turned_to(v.name, v.was, v.now) for v in t.values]
     if t.says is .Some(v) { out.push(turned_to(v.name, v.was, v.now)) }
     if t.resized() { out.push("size ${wide_by(t.bulk_was.size)} -> ${wide_by(t.bulk_now.size)} mm") }
-    if t.moved() && placed { out.push("from ${spot(t.bulk_was.from)} -> ${spot(t.bulk_now.from)}") }
-    if t.moved() && !placed && t.values.is_empty() { out.push("moved ${spot(t.bulk_now.from.along(t.bulk_was.from, -1.0))}") }
-    if !t.values.is_empty() && !t.resized() && !t.moved() && t.bulk_now.size.x > 0.0 { out.push("same place and size") }
+    if t.moved() { out.push(if placed { "from ${spot(t.bulk_was.from)} -> ${spot(t.bulk_now.from)}" } else { "moved ${spot(t.bulk_now.from.along(t.bulk_was.from, -1.0))}" }) }
+    if !t.values.is_empty() && t.stays() && t.bulk_now.size.x > 0.0 { out.push("same place and size") }
     for s in t.takes { out.push(weighed_up(s)) }
     if out.is_empty() { "comes out another way" } else { std.text.join(out, ", ") }
 }
@@ -138,36 +137,55 @@ priv fn unlined(text: str) -> str {
 
 priv fn no_figures(text: str) -> str {
     let out = std.bytes.Bytes.new()
-    for b in std.bytes.of_str(text) { if b != '.' && (b < '0' || b > '9') { out.push_byte(b) } }
+    let in_name = false
+    for b in std.bytes.of_str(text) {
+        let digit = b >= '0' && b <= '9'
+        if !digit { in_name = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' }
+        if if digit { in_name } else { b != '.' } { out.push_byte(b) }
+    }
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
 priv struct Watched { came: Vec<Warned>, still: Vec<Warned>, went: Vec<Warned> }
 
+priv fn heard(d: model.Doc, all: Vec<(u64, str)>, renamed: Map<str, str>) -> Vec<(str, Warned)> {
+    let known: Set<str> = Set.new()
+    let out: Vec<(str, Warned)> = []
+    for w in all {
+        let name = named(d, w.0)
+        let key = "${renamed.lookup(name) ?? name} ${unlined(w.1)}"
+        if known.insert(key.clone()) { out.push((key, Warned { name, text: w.1.clone() })) }
+    }
+    move out
+}
+
+priv fn unmatched(all: Vec<(str, Warned)>, others: Vec<(str, Warned)>) -> Vec<(str, Warned)> {
+    let there: Set<str> = Set.new()
+    for w in others { there.insert(w.0.clone()) }
+    [(no_figures(w.0), w.1.clone()) for w in all if !there.contains(w.0)]
+}
+
 priv fn watched(was: model.Doc, before: Vec<(u64, str)>, now: model.Doc, after: Vec<(u64, str)>, twins: Vec<model.Twin>) -> Watched {
     let renamed: Map<str, str> = Map.new()
     for t in twins { if t.was != 0 && t.now != 0 { renamed.insert(named(was, t.was), named(now, t.now)) } }
-    let known: Set<str> = Set.new()
-    let near: Set<str> = Set.new()
-    for w in before {
-        let name = named(was, w.0)
-        let text = "${renamed.lookup(name) ?? name} ${unlined(w.1)}"
-        near.insert(no_figures(text))
-        known.insert(move text)
-    }
+    let old = heard(was, before, renamed)
+    let new = heard(now, after, Map.new())
+    let gone = unmatched(old, new)
+    let left: Map<str, u64> = Map.new()
+    for w in gone { left.insert(w.0.clone(), (left.lookup(w.0) ?? 0) + 1) }
     let out = Watched { came: [], still: [], went: [] }
-    let left: Set<str> = Set.new()
-    for w in after {
-        let name = named(now, w.0)
-        let text = "$name ${unlined(w.1)}"
-        left.insert(no_figures(text))
-        let was_near = near.contains(no_figures(text))
-        if !known.insert(move text) { continue }
-        if was_near { out.still.push(Warned { name, text: w.1.clone() }) } else { out.came.push(Warned { name, text: w.1.clone() }) }
+    for (key, w) in unmatched(new, old) {
+        let many = left.lookup(key) ?? 0
+        if many == 0 { out.came.push(w.clone()) } else { left.insert(key.clone(), many - 1); out.still.push(w.clone()) }
     }
-    for w in before { let name = named(was, w.0); if left.insert(no_figures("${renamed.lookup(name) ?? name} ${unlined(w.1)}")) { out.went.push(Warned { name, text: w.1.clone() }) } }
+    for (key, w) in gone {
+        let many = left.lookup(key) ?? 0
+        if many > 0 { left.insert(key.clone(), many - 1); out.went.push(w.clone()) }
+    }
     move out
 }
+
+priv fn keep_about(mut all: Vec<Warned>, asked: str, names: Set<str>) { all.retain({ w => names.contains(w.name) || w.name.starts_with("$asked@") }) }
 
 priv fn tally_line(found: model.Comparison, warnings: u64) -> str {
     let all = ["${[t.was for t in found.twins if t.fate == fate].len()} ${word_of(fate)}" for fate in FATES]
@@ -227,12 +245,18 @@ fn compared(files: [str], asked: str, json: bool) -> u8 needs { std.sys.Fs, std.
             let watch = watched(was, wrong_inside(mut was, move before), now, wrong_inside(mut now, move after), found.twins)
             if asked != "" {
                 found.twins.retain({ t => asked_for(was, t.was, asked) || asked_for(now, t.now, asked) })
-                found.same.retain({ id => asked_for(now, id, asked) })
+                found.same.retain({ s => asked_for(was, s.0, asked) || asked_for(now, s.1, asked) })
                 found.text.clear()
                 found.takes.clear()
-                watch.came.retain({ w => w.name == asked || w.name.starts_with("$asked@") })
-                watch.still.retain({ w => w.name == asked || w.name.starts_with("$asked@") })
-                watch.went.retain({ w => w.name == asked || w.name.starts_with("$asked@") })
+                let names: Set<str> = Set.new()
+                for t in found.twins {
+                    if t.was != 0 { names.insert(named(was, t.was)) }
+                    if t.now != 0 { names.insert(named(now, t.now)) }
+                }
+                for s in found.same { names.insert(named(was, s.0)); names.insert(named(now, s.1)) }
+                keep_about(mut watch.came, asked, names)
+                keep_about(mut watch.still, asked, names)
+                keep_about(mut watch.went, asked, names)
                 if found.twins.is_empty() && found.same.is_empty() { std.sys.Stdio.eprintln("there is no $asked in ${files[0]} or in ${files[1]}"); return 2 }
             }
             let differ = !found.twins.is_empty() || !found.text.is_empty() || !watch.came.is_empty() || !watch.still.is_empty() || !watch.went.is_empty()
