@@ -6,6 +6,8 @@ A piece can say that its solids carry load. Each of these gives back the same so
 - `support(solid, at)` is held by the ground at that point and cannot turn there. With `"pinned"` it holds the member by its middle line, and the member can bend there but not roll over.
 - `load(solid, 30)` rests on the members it touches, with its own weight and 30 kg on each square metre of its largest side. `load(solid, 0)` is only its weight. What lies between two members that run about the same way goes to both, the more to the nearer; the rest goes whole to the nearest. What hangs past the last one weighs on it with its lever, and lifts another further in, at least as far back as it hangs when there is one: a floor that goes 1 m past two beams 2 m apart gives the last one half as much again of what hangs, and takes that half off the other. So the floor has to be tied to the one it lifts. What goes past the end of a member, with nothing beyond to rest on, turns that end the same way. Under a stiff floor, joists closer than it hangs share it less evenly: the last one takes more than this says and the next can lift. There is no lever where no other member runs within 25 degrees of the last one, nor where a post holds the floor nearer than the beam: the last one takes more than this says, so judge what hangs by hand. Where another piece takes it out with `open` it carries and weighs nothing, and where some of its thickness stays it still carries all its load. A hole of another piece takes its weight from a `member` too, right where it is, but not its strength: the section is still the one drawn without the hole, so judge a beam with a big hole by hand. What fills the hole counts when it says that it carries, and not otherwise. A part that they open away whole weighs nothing and warns: take it out of the file, since it is still taken as if it held.
 - `push(solid, at, (100, 0, 0))` is a force of 100 kg on the member it touches, or on itself when it is one.
+- `bearing(solid)` is an upright wall that takes weight down along its whole length: see [Walls that bear](#walls-that-bear).
+- `spans(solid, 90)` says which way a floor carries, in degrees: what it holds goes only to what it crosses. Write it inside `load`, as in `load(spans(slab, 90), 200)`. Without it each point goes to the nearest support and to the one across from it, as in a slab with bars both ways.
 
 ```
 material timber = #c08a4e weighs 550 stiff 9000 strong 18
@@ -64,5 +66,37 @@ piece yard_wall(a: point, b: point, tall = 2350, thick = 150, wide = 500, deep =
 ```
 
 The brick has to say `stiff` and `strong` too. With one that weighs 1800, a concrete that weighs 2300 and 100 kg/m² of wind it tips: what holds it is 0.82 times what turns it, and 4.08 on a strip 1500 wide and 400 deep.
+
+## Walls that bear
+
+A house of walls has no members. Its walls say `bearing`, its floors `load` and its footings `support`, and the weight goes down from the roof to the ground:
+
+```
+soil = 100
+material brick = #b5614a weighs 1800 strong 6.4
+material concrete = #c9c6bc weighs 2400
+piece wall(a: point, b: point, base = 0, high = 2500, thick = 130) { along a to b { add bearing(box(0, -thick / 2, base, length(b - a), thick, high)) in brick } }
+piece slab(edge: ring, base = 2500, live = 200) { add load(prism(edge, base, base + 200), live) in concrete }
+piece strip(a: point, b: point) { along a to b { add support(box(0, -250, -500, length(b - a), 500, 500), (length(b - a) / 2, 0, -500)) in concrete } }
+wall@south((0, 0), (4m, 0))
+wall@north((0, 4m), (4m, 4m))
+slab@roof([(0, 0), (4m, 0), (4m, 4m), (0, 4m)])
+strip@under_south((0, 0), (4m, 0))
+strip@under_north((0, 4m), (4m, 4m))
+```
+
+Each wall takes half of the roof, 54.4 kN, and weighs 22.9 more: 76.3 kN on 4000 x 130 mm, 0.15 N/mm², where 0.89 is allowed. `confined_wall`, `lintel`, `strip_footing`, `solid_slab` and `ribbed_slab` of `pieces` already say it. Give the slabs `live`, what is taken for their use, and `laid`, what floors and partitions weigh on them, both in kg/m². Articles 6 and 7 of Peru's E.020 take 200 for a house and 100 for its flat roof.
+
+- What stands on a floor goes through it to the walls and members under it, and a wall that stands on a beam loads that beam. What a member leaves on a `support` written on top of a wall or a floor goes on down through it. Things touch when they are within 5 mm: a wall that stops 10 mm under a slab carries none of it.
+- Each wall is one straight solid of one thickness. One outline that turns, like an L or a whole room, is refused: write each side as its own solid, a pilaster as another, and take a niche out with `open`. A level beam holds the floor that touches it from under or from over, unless all it stands on, its own `support` or that of the members joined to it, is on that floor; a post over a floor only loads it. What comes back to a beam through a wall or a floor that it holds itself is not carried on: a warning says how much. A wall partly over nothing lands on what it does have under it, without a warning. What pushes a wall that bears, wind included, gives a warning and is not worked out.
+- Over a door or a window the weight goes to the wall at both sides, the more to the nearer. The table gives the worst stretch between holes of each wall: from where along it, how long, and what presses it, against what its material may take.
+- What it may take is article 19.1 of Peru's E.070: 0.2 f'm (1 - (h / 35t)²), and no more than 0.15 f'm, with all the live load. f'm is the `strong` of its material, in N/mm². `h` is how high the solid of the bricks is and `t` how thick, so write `bearing` on the bricks without their plaster. The columns poured against the bricks count as part of the length, as the article says, and a stretch that is only concrete is not judged.
+- It warns when a wall is over 25 times as high as it is thick. The same article asks for 20 in seismic zones 2 and 3.
+- Table 9 of E.070 gives f'm for bricks that nobody has tested: 3.4 for solid ones made by hand, 6.4 from a factory. The `brick` of `pieces` has 6.4: write yours.
+- A column or beam that is another solid of the same piece, in line with the bricks, is part of the wall. What another piece puts in a hole of it counts with `bearing(solid, "fill")`, as a lintel does, and alone it is nothing.
+
+**This is weight only.** The earthquake is not worked out, and in Peru it decides how much wall a house needs: article 19.2 and chapter 8 of E.070. Nor is the column of a wall that crosses, what a beam crushes where it lands, wind on the wall, the concrete of the footing or its steel.
+
+## What it leaves out
 
 It is a first check, not a signed design. It takes 1.67 off the strength, off buckling between joints and off the whole giving way sideways, 1 in 240 for sag and 200 for slenderness, with steel in mind. The sag is measured from the straight line between the joints that hold a member, and 1 in 240 of that length is what Table 1604.3 of the International Building Code gives floors under dead and live load, with a cantilever counted as twice its length. A member that ends in the air with others on its tip, like the arm of a canopy under its purlins, is a cantilever too: what it carries there does not hold it. That is not seen in an arm steeper than 53°, nor in one whose tip a beam ties to lighter neighbours that hold it up a little: look at the sag of those by hand. Here it is the same for every member and every combination: a roof with no ceiling may be allowed more, and a floor under a brittle finish less, so the engineer has the last word. It is linear, loads every floor at once, and does not look at joints, earthquakes, reinforced concrete, or the twist of open sections like angles. For timber write the strength for loads that stay, not the one of the laboratory.
