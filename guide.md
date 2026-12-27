@@ -512,7 +512,7 @@ The strength of the timber, the loads and the slopes of the banks are ordinary v
 
 ## From the terminal
 
-`hemaform` is one command with an action after it, and `hemaform --help` lists them. `check`, `norms`, `parts`, `loads`, `sun`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
+`hemaform` is one command with an action after it, and `hemaform --help` lists them. `check`, `compare`, `norms`, `parts`, `loads`, `sun`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
 
 `hemaform check FILE` reads a building and prints only what is wrong, how many pieces there are and what all of them take to build. A mistake in the text of the file is said with its line, and nothing else is.
 
@@ -525,6 +525,39 @@ It ends with 0 when nothing is wrong in what it prints, 1 when something is, and
 `hemaform view FILE` opens it in its own window instead, with no server or browser. `hemaform view FILE --picture OUT.png [WIDE TALL]` draws the same view to a picture without opening anything, so an agent can look at what it built. `--keys 3o` at the end presses those keys first: 3 for 3D, 5 for the front, 7 for the sheets, O for loads. `@420,300` among them clicks there, so `--keys 'p@300,400@700,380'` draws a profile. `hemaform view` alone, or `--home` before `--picture`, is the list of projects.
 
 With `HEMAFORM_AGENT` set to the command of an agent, both show a row to ask it for changes. `hemaform ask FILE TEXT` does the same from a script. `HEMAFORM_PAGES` is the folder with `guide.md`, a copy of this file for the agent to read.
+
+### Two versions of a project
+
+```sh
+cp -r house before
+hemaform compare before/house.hema house/house.hema
+```
+
+`hemaform compare OLD NEW` says what NEW changes in OLD, to read before approving what someone else did. Copy the whole folder before the work begins, since what a file includes and its survey are read beside each version. With git, `git worktree add ../before HEAD` puts the last commit in a folder of its own.
+
+```
+warning  door@back: it goes past the edge of what it stands on
+text  piece slab is written another way
+came  door@back  900 x 992 x 2100 mm, wood 0.068 m³, metal 1 u
+went  window@w2  1200 x 70 x 1200 mm, glass 1.21 m², metal 1 u
+changed  window@w1  wide 1200 -> 1800, size 1200 x 70 x 1200 -> 1800 x 70 x 1200 mm, glass 1.21 -> 1.87 m²
+affected  wall@north  plaster 13.86 -> 14.58 m²
+affected  wall@south  plaster 16.74 -> 15.17 m²
+
+1 came, 1 went, 1 changed, 2 affected, 3 the same
+takes  plaster 53.28 -> 52.43 m², 0.85 less
+takes  wood 0 -> 0.068 m³, 0.068 more
+takes  glass 2.42 -> 1.87 m², 0.55 less
+```
+
+- `came` and `went` are the pieces that only one version has. `changed` ones have another value, written in their line or given by their piece when the line leaves it out. `affected` ones have the same values and still come out another way: a window went into that wall, its neighbour moved, or its piece is written another way.
+- `takes` at the end is what the whole building takes, only the materials that move.
+- `warning` is one that was not there before, and `mended` one that no longer is. `text` is what changed outside the lines that place pieces: a material, a piece, the place, a file it includes.
+- Pieces that change in the same way share a line, and each word shows 20 lines at most. `hemaform compare OLD NEW wall` prints every wall that is not the same, one by one, and `wall@north` only that one.
+- Pieces are compared by name. One without a name in the file is followed while only one thing of its line changes, and otherwise shows as one that went and one that came, so name the pieces that will change. The order of the lines, spaces, comments and saving the file in Studio change nothing.
+- `--json` at the end writes `came`, `went`, `changed`, `affected`, `text`, `takes`, `warnings` and `mended` as lists, and `same` as a number. What changed has `was` and `now`. When a file cannot be read as a building it writes `file` and `mistake` instead.
+
+It ends with 0 when both are the same building, 1 when something changes, and 2 when a file cannot be read or no piece has that name.
 
 ### From phone to project
 
