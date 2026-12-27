@@ -92,7 +92,7 @@ It is a first check, not a signed design: the engineer who signs goes over it. I
 
 ## Inside the structure
 
-`hemaform check FILE` and `hemaform flows FILE` also measure the pipes and the conduits that run inside what holds the building up, `drain@bath: E.060 6.3.5(a): thickness of a slab, a wall or a beam against the outside of a pipe that runs in it at least 3 times, and near (2500, 3000, 2690) solid_slab@roof has 150 mm for 105: a pipe of 50 would do`:
+`hemaform check FILE` and `hemaform flows FILE` also measure the pipes and the conduits that run inside what holds the building up, `drain@bath: E.060 6.3.5(a): thickness of a slab, a wall or a beam against the outside of a pipe that runs in it at least 3 times, and near (2500, 3000, 2690) solid_slab@roof has 150 mm for 105: one of 50 outside would do`:
 
 | It looks at | As in |
 |---|---|
@@ -103,7 +103,7 @@ It is a first check, not a signed design: the engineer who signs goes over it. I
 | in the bricks of a `confined_wall`, conduits of 55 mm at most, upright, and no water, drain or vent | E.070 art. 2 |
 
 - Only what **runs** inside is measured: along a side of the piece that is more than three times its thickness, and for longer than that thickness. What goes through is not: a stack through a slab, a drain through a wall, a conduit up through a beam. The thickness is the one before the pipe opens its hole.
-- Article 6.3.5 lets wider and closer ones in where the structural engineer approves the plans. Until then take a wide drain under the slab or above it, and part two conduits as soon as they leave their box: two of 20, which measure 26.5, go 80 apart.
+- Article 6.3.5 lets wider and closer ones in where the structural engineer approves the plans. Until then take a wide drain under the slab or above it, and part two conduits as soon as they leave their box: two of 20, which measure 26.5, go 80 apart. Those of a `breaker_panel` go up 40 apart, so set it in a wall of bricks and not in a `concrete_wall`.
 - What is of `concrete` is a column, a beam, a slab or a wall by the name of its part, `as "slab"`, or by the name of the piece. Masonry is what a piece adds with `bearing(...)` in `brick`, `block` or `clay`. A `block_wall` does not say whether it bears, so its pipes are not measured: when it does, keep water and drains out of it.
 - It does not look at whether what runs in a slab lies between its two layers of bars, at the concrete that covers it (articles 6.3.9 and 6.3.10), at elbows and boxes, nor at two that cross.
 
