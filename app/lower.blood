@@ -6,20 +6,22 @@ priv const LOWER_LEAST: f64 = 5.0
 priv const OUTWARDS_BY: f64 = 2.0
 priv const LOW_SILL: f64 = 100.25
 priv const UNDER_CUT: f64 = 1.0
+priv const SAME_FLOOR: f64 = 500.0
 
 @derive(Copy, Eq)
-priv struct Lowered { edition: u64 = NOT_YET, turns: u64 = 0, stage: Stage = .Coordination, inside: bool = false, busy: bool = false }
+priv struct Lowered { edition: u64 = NOT_YET, turns: u64 = 0, stage: Stage = .Coordination, inside: bool = false, busy: bool = false, tinted: bool = false }
 
 pub struct Lower { pub off: bool = false, priv at: Lowered = Lowered {}, priv floors: Vec<(f64, f64)> = [], pub lines: Vec<(f64, model.V2, model.V2)> = [], priv sent: bool = true }
 
-priv struct Slab { ring: Vec<model.V2>, low: model.V2, high: model.V2, top: f64 }
+priv struct Slab { ring: Vec<model.V2>, low: model.V2, high: model.V2, foot: f64, top: f64 }
 
 priv struct Slabs { all: Vec<Slab>, spans: Vec<(u64, u64)> }
 
 fn State.floor_under(s: State, level: f64) -> Option<f64> {
     let found: Option<f64> = .None
     for l in s.tree.storeys { if l.at <= level - STOREY { found = .Some(l.at) } }
-    found
+    let under = found ?? return .None
+    if s.tree.storeys.any({ l => l.at >= under + STOREY && l.at <= level - SAME_FLOOR }) { .None } else { .Some(under) }
 }
 
 priv fn State.floors_seen(s: State) -> Vec<(f64, f64)> {
@@ -36,7 +38,7 @@ priv fn State.floors_seen(s: State) -> Vec<(f64, f64)> {
 fn State.study_lower(mut s: State) {
     if s.doc.trying() { return }
     let floors = s.floors_seen()
-    let now = if floors.is_empty() { Lowered {} } else { Lowered { edition: s.doc.edition, turns: s.veils.turns, stage: s.stage, inside: s.inside, busy: s.doc.busy } }
+    let now = if floors.is_empty() { Lowered {} } else { Lowered { edition: s.doc.edition, turns: s.veils.turns, stage: s.stage, inside: s.inside, busy: s.doc.busy, tinted: s.tint.on } }
     if now == s.lower.at && floors == s.lower.floors { return }
     s.lower.at = now
     let lines: Vec<(f64, model.V2, model.V2)> = []
@@ -47,63 +49,90 @@ fn State.study_lower(mut s: State) {
     s.lower.sent = false
 }
 
-priv fn slab_of(c: model.Cell, cut: f64, top: f64) -> Option<Slab> {
+priv fn slab_of(c: model.Cell, cut: f64) -> Option<Slab> {
     let ring = [p.flat() for p in c.section(cut) ?? return .None]
     let (low, high, turned) = (ring[0], ring[0], 0.0f64)
     for i in 0..ring.len() { low = low.lowest(ring[i]); high = high.highest(ring[i]); turned += ring[i].cross(ring[(i + 1) % ring.len()]) }
     if turned < 0.0 { ring.reverse() }
-    .Some(Slab { ring: move ring, low, high, top })
+    .Some(Slab { ring: move ring, low, high, foot: c.low.z, top: c.high.z })
 }
+
+priv fn model.Cell.midway(c: model.Cell) -> Option<Slab> { slab_of(c, (c.low.z + c.high.z) * 0.5) }
 
 priv fn State.is_upright(s: State, id: u64) -> bool { let family = s.family(id); family == WALLS || family == STRUCTURE }
 
-priv fn State.slabs(s: State, low: f64, high: f64, wanted: |u64| -> bool, cut: |model.Cell, f64, mut Vec<Slab>|) -> Slabs {
+priv fn State.slabs(s: State, low: f64, high: f64, wanted: |u64| -> bool, cut: |u64, model.Made, mut Vec<Slab>|) -> Slabs {
     let all: Vec<Slab> = []
     let spans: Vec<(u64, u64)> = Vec.filled(s.doc.last() + 1, (0u64, 0u64))
     for id in 1..=s.doc.last() {
         let .Some(made) = s.doc.made_of(id) else { continue }
         if made.low.z >= high || made.high.z <= low || !s.doc.has(id) || s.is_drawing(id) || !wanted(id) { continue }
         let first = all.len()
-        for body in made.solid.bodies { for c in body.cells { cut(c, made.high.z, mut all) } }
+        cut(id, made, mut all)
         spans[id] = (first, all.len())
     }
     Slabs { all, spans }
 }
 
-priv fn Slabs.near(s: Slabs, ids: Vec<u64>, by: Slab) -> Vec<u64> {
+priv fn Slabs.near(s: Slabs, ids: Vec<u64>, low: model.V2, high: model.V2) -> Vec<u64> {
     let out: Vec<u64> = []
-    for id in ids { for k in s.spans[id].0..s.spans[id].1 { if s.all[k].meets(by) { out.push(k) } } }
+    for id in ids { for k in s.spans[id].0..s.spans[id].1 { if s.all[k].touches(low, high) { out.push(k) } } }
     move out
+}
+
+priv fn slabs_through(made: model.Made, cuts: [f64], mut out: Vec<Slab>) {
+    for body in made.solid.bodies { for c in body.cells { for cut in cuts { if slab_of(c, cut) is .Some(slab) { out.push(move slab) } } } }
 }
 
 priv fn State.walls_under(s: State, level: f64, under: f64) -> Vec<(model.V2, model.V2)> {
     let (sawn, sill, eyes) = (under + model.CUT, level + LOW_SILL, level + model.CUT)
-    let below = s.slabs(sawn, sawn, { id => s.stops(id) && s.is_upright(id) }, { c, top, mut out => if slab_of(c, sawn, top) is .Some(slab) { out.push(move slab) } })
-    let here = s.slabs(sill, eyes, { id => s.stops(id) && s.is_upright(id) }, { c, top, mut out => for cut in [sill, eyes] { if slab_of(c, cut, top) is .Some(slab) { out.push(move slab) } } })
-    let floors = s.slabs(sawn, eyes, { id => s.veils.over(id) != .Gone }, { c, _, mut out => if c.low.z > sawn && c.high.z < eyes && slab_of(c, (c.low.z + c.high.z) * 0.5, c.high.z) is .Some(slab) { out.push(move slab) } })
+    let below = s.slabs(sawn, sawn, { id => s.stops(id) && s.is_upright(id) }, { _, made, mut out => slabs_through(made, [sawn], mut out) })
+    let here = s.slabs(sill, eyes, { id => s.stops(id) && s.is_upright(id) }, { _, made, mut out => slabs_through(made, [sill, eyes], mut out) })
+    let floors = s.slabs(sawn, eyes, { id => s.veils.over(id) != .Gone }, { _, made, mut out => for body in made.uncut() { for c in body.cells { if c.low.z > sawn && c.high.z < eyes && c.midway() is .Some(slab) { out.push(move slab) } } } })
+    let holes = s.slabs(sawn, eyes, { id => floors.spans[id].0 < floors.spans[id].1 }, { id, _, mut out => for c in s.doc.openings(id) { if c.midway() is .Some(slab) { out.push(move slab) } } })
     let out: Vec<(model.V2, model.V2)> = []
-    for i in 0..below.all.len() {
-        let own = below.all[i]
-        let ids = s.doc.within(own.low, own.high)
-        let (beside, over) = (below.near(ids, own), here.near(ids, own))
-        let covers = [k for k in floors.near(ids, own) if floors.all[k].top > own.top - 1.0]
-        for at in 0..own.ring.len() {
-            let (a, b) = (own.ring[at], own.ring[(at + 1) % own.ring.len()])
-            let long = b.less(a).size()
-            if long < LOWER_LEAST { continue }
-            let bare: Vec<(f64, f64)> = [(0.0, 1.0)]
-            for k in covers { if floors.all[k].holds(a, b, -OUTWARDS_BY) is .Some(span) { bare = left_of(bare, span) } }
-            let free: Vec<(f64, f64)> = [(0.0, 1.0)]
-            for span in bare { free = left_of(free, span) }
-            for k in beside { if k != i && below.all[k].holds(a, b, -OUTWARDS_BY) is .Some(span) { free = left_of(free, span) } }
-            for k in over { for off in [-OUTWARDS_BY, OUTWARDS_BY] { if here.all[k].holds(a, b, off) is .Some(span) { free = left_of(free, span) } } }
-            for (x, y) in free { if (y - x) * long >= LOWER_LEAST { out.push((a.along(b.less(a), x), a.along(b.less(a), y))) } }
+    for id in 1..below.spans.len() {
+        let (from, to) = below.spans[id]
+        if from == to { continue }
+        let .Some(made) = s.doc.made_of(id) else { continue }
+        let (low, high) = (made.low.flat(), made.high.flat())
+        let ids = s.doc.within(low, high)
+        let (walls, uppers) = (below.near(ids, low, high), here.near(ids, low, high))
+        let covers: Vec<(u64, Vec<u64>)> = []
+        for other in ids {
+            let open = holes.near([other], low, high)
+            for k in floors.near([other], low, high) {
+                let top = floors.all[k]
+                if top.top > made.high.z - 1.0 { covers.push((k, [h for h in open if holes.all[h].foot <= top.foot && holes.all[h].top >= top.top])) }
+            }
+        }
+        for i in from..to {
+            let own = below.all[i]
+            let beside = [k for k in walls if k != i && below.all[k].touches(own.low, own.high)]
+            let over = [k for k in uppers if here.all[k].touches(own.low, own.high)]
+            for at in 0..own.ring.len() {
+                let (a, b) = (own.ring[at], own.ring[(at + 1) % own.ring.len()])
+                let long = b.less(a).size()
+                if long < LOWER_LEAST { continue }
+                let free: Vec<(f64, f64)> = [(0.0, 1.0)]
+                for k in beside { if below.all[k].holds(a, b, -OUTWARDS_BY) is .Some(held) { free = left_of(free, held); if free.is_empty() { break } } }
+                for k in over { if free.is_empty() { break }; for off in [-OUTWARDS_BY, OUTWARDS_BY] { if here.all[k].holds(a, b, off) is .Some(held) { free = left_of(free, held) } } }
+                if free.is_empty() { continue }
+                let bare: Vec<(f64, f64)> = [(0.0, 1.0)]
+                for (k, open) in covers {
+                    let shut: Vec<(f64, f64)> = [floors.all[k].holds(a, b, -OUTWARDS_BY) ?? continue]
+                    for h in open { if holes.all[h].holds(a, b, -OUTWARDS_BY) is .Some(held) { shut = left_of(shut, held) } }
+                    for held in shut { bare = left_of(bare, held) }
+                }
+                for held in bare { free = left_of(free, held) }
+                for (x, y) in free { if (y - x) * long >= LOWER_LEAST { out.push((a.along(b.less(a), x), a.along(b.less(a), y))) } }
+            }
         }
     }
     move out
 }
 
-priv fn Slab.meets(a: Slab, b: Slab) -> bool { a.low.x <= b.high.x + OUTWARDS_BY && a.high.x >= b.low.x - OUTWARDS_BY && a.low.y <= b.high.y + OUTWARDS_BY && a.high.y >= b.low.y - OUTWARDS_BY }
+priv fn Slab.touches(a: Slab, low: model.V2, high: model.V2) -> bool { a.low.x <= high.x + OUTWARDS_BY && a.high.x >= low.x - OUTWARDS_BY && a.low.y <= high.y + OUTWARDS_BY && a.high.y >= low.y - OUTWARDS_BY }
 
 priv fn Slab.holds(o: Slab, a: model.V2, b: model.V2, off: f64) -> Option<(f64, f64)> {
     let way = b.less(a)
