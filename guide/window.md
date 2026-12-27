@@ -78,7 +78,7 @@ A project that says its `language` ([sheets](sheets.md)) is shown in it. Any oth
 
 - The names of kinds, sizes, materials and parts change too, and a piece of the library is found by either name, with its accents or without them. The file stays as it is: nothing in it is translated.
 - What the file calls a piece is shown as it is written. So is a kind, a size or a material whose name is not one of those of the ready pieces.
-- Three things stay in English: the warnings and the faults of the code, which are those of `hemaform check` and an agent reads too; what is told to the agent; and the window that follows a video, with its film.
+- Three things stay in English: the warnings, the faults of the code and why a file could not be read, which are those of `hemaform check` and an agent reads too; what is told to the agent; and the window that follows a video, with its film.
 - `Hemaform Project` and `Hemaform Sizes`, the titles of the windows that are taken out, do not change, so the rules of the desktop still find them.
 
 ### Windows and what each shows
