@@ -7,6 +7,7 @@ priv const MOSTLY_THERE: u32 = 0x03000000
 priv const HALF_THERE: u32 = 0x02000000
 priv const BARELY_THERE: u32 = 0x01000000
 priv const FILES_STAY: str = "The included files stay as they are: a browser cannot write them"
+priv const IN_USE: str = "Something else needs it as it is now. Reject all takes everything back"
 priv const INWARD: f64 = -0.001
 priv const OUTWARD: f64 = 0.0003
 
@@ -19,6 +20,8 @@ pub struct Lent { pub name: str, pub text: str, pub over: str }
 pub struct Earlier { pub name: str, pub rejected: bool, pub when: str }
 
 struct Told { fate: model.Fate, kind: str, was: str, now: str, file: str, rewritten: bool, at: u64 }
+
+priv struct Awaited { at: u64, id: u64, was: Option<model.Element> }
 
 pub struct Review {
     pub open: bool = false,
@@ -36,7 +39,8 @@ pub struct Review {
     lines: Vec<ReviewLine> = [],
     from: u64 = 0,
     priv approved: Version = Version { text: "", files: model.Files.of("") },
-    priv asked: Set<u64> = Set.new(),
+    priv asked: Map<u64, Vec<Awaited>> = Map.new(),
+    priv asked_at: u64 = 0,
     priv coded: bool = false,
     priv steps: u64 = 0,
     priv moved: Vec<u64> = [],
@@ -87,11 +91,41 @@ priv fn State.print_now(s: State, id: u64) -> u64 { s.print_at(id, s.doc.own(id)
 
 priv fn State.print_code(s: State) -> u64 { print_of("\n${std.text.trim_end(s.doc.source)}") }
 
+priv fn Review.over(r: Review, print: u64, at: u64) -> Option<model.Element> {
+    let (from, was) = (0u64, Option<model.Element>.None)
+    if r.asked.lookup(print) is .Some(all) { for a in all { if a.at <= at && a.at >= from { from = a.at; was = a.was.clone() } } }
+    move was
+}
+
+priv fn Review.ask_for(mut r: Review, print: u64, at: u64, id: u64, was: model.Element) {
+    let all = r.asked.lookup(print) ?? []
+    all.push(Awaited { at, id, was: .Some(was.clone()) })
+    r.asked.insert(print, move all)
+    r.asked_at = std.num.max(r.asked_at, at)
+}
+
+priv fn Review.settle(mut r: Review, print: u64, at: u64) {
+    let .Some(all) = r.asked.lookup(print) else { return }
+    all.push(Awaited { at, id: 0, was: .None })
+    r.asked.insert(print, move all)
+    r.asked_at = std.num.max(r.asked_at, at)
+}
+
+priv fn Review.cut_after(mut r: Review, at: u64) {
+    if r.asked_at <= at { return }
+    r.asked_at = at
+    let old = std.mem.replace(mut r.asked, Map.new())
+    for (print, all) in old.entries() {
+        let left = [a.clone() for a in all if a.at <= at]
+        if !left.is_empty() { r.asked.insert(print, move left) }
+    }
+}
+
 priv fn State.begin_approved(mut s: State) {
     if !(s.doc.fault is .None) { return }
     s.review.begun = true
     s.review.approved = s.version()
-    s.review.asked = Set.new()
+    s.review.asked = Map.new()
     s.review.turn += 1
     s.catch_up()
 }
@@ -99,7 +133,7 @@ priv fn State.begin_approved(mut s: State) {
 priv fn State.catch_up(mut s: State) {
     s.review.steps = s.doc.steps()
     s.review.revision = s.doc.revision
-    s.review.coded = s.review.asked.contains(s.print_code())
+    s.review.coded = s.review.over(s.print_code(), s.review.steps) is .Some(_)
     s.review.stale = true
 }
 
@@ -119,23 +153,29 @@ pub fn State.keep_up(mut s: State) {
 }
 
 priv fn State.take_as_own(mut s: State) {
+    let from = s.review.steps
     let mine: Set<u64> = Set.new()
-    let theirs: Set<u64> = Set.new()
-    for step in s.doc.edits_since(s.review.steps) {
-        for c in step.changes {
-            if step.source is .Some(_) && (theirs.contains(c.id) || s.review.asked.contains(s.print_at(c.id, c.element))) { mine.remove(c.id); theirs.insert(c.id) } else { theirs.remove(c.id); mine.insert(c.id) }
+    let theirs: Map<u64, model.Element> = Map.new()
+    s.review.cut_after(from)
+    let steps = s.doc.edits_since(from)
+    for i in 0..steps.len() {
+        for c in steps[i].changes {
+            let was: Option<model.Element> = .None
+            if steps[i].source is .Some(_) { was = if theirs.contains(c.id) { theirs.lookup(c.id) } else { s.review.over(s.print_at(c.id, c.element), from + i) } }
+            if was is .Some(e) { mine.remove(c.id); theirs.insert(c.id, e.clone()) } else { theirs.remove(c.id); mine.insert(c.id) }
         }
     }
-    for id in mine.items_view() { s.review.asked.remove(s.print_now(id)) }
-    for id in theirs.items_view() { s.review.asked.insert(s.print_now(id)) }
-    let _ = if s.review.coded { s.review.asked.insert(s.print_code()) } else { s.review.asked.remove(s.print_code()) }
+    for id in mine.items_view() { s.review.settle(s.print_now(id), s.doc.steps()) }
+    for (id, was) in theirs.entries() { s.review.ask_for(s.print_now(id), s.doc.steps(), id, was) }
+    if s.review.coded { s.review.ask_for(s.print_code(), s.doc.steps(), 0, model.Element.none()) } else { s.review.settle(s.print_code(), s.doc.steps()) }
 }
 
-fn State.ask(mut s: State, changed: Vec<u64>, coded: bool) {
+fn State.ask(mut s: State, changed: Vec<u64>, coded: bool, at: u64) {
     if !s.review.begun { s.begin_approved(); return }
+    if at > s.review.steps { s.review.cut_after(s.review.steps) }
     if s.approved_alone() is .Some(old) {
-        for id in changed { if s.doc.own(id).written() != old.own(id).written() { s.review.asked.insert(s.print_now(id)) } }
-        if coded && std.text.trim_end(old.source) != std.text.trim_end(s.doc.source) { s.review.asked.insert(s.print_code()) }
+        for id in changed { if s.doc.own(id).written() != old.own(id).written() { s.review.ask_for(s.print_now(id), at, id, old.own(id)) } }
+        if coded && std.text.trim_end(old.source) != std.text.trim_end(s.doc.source) { s.review.ask_for(s.print_code(), at, 0, model.Element.none()) }
     }
     s.catch_up()
     s.review.saved = false
@@ -150,15 +190,17 @@ priv fn State.approved_alone(s: State) -> Option<model.Doc> {
 priv fn State.approved_since(s: State) -> Option<Version> {
     let known = s.review.approved
     let files = s.widened(if s.review.coded { known.text } else { s.doc.source })
-    if s.doc.fault is .None && s.follows_approved() && !s.asks_now() { return .Some(Version { text: s.doc.save(), files: move files }) }
+    if s.doc.fault is .None && s.follows_approved() && s.asked_now().is_empty() { return .Some(Version { text: s.doc.save(), files: move files }) }
     let old = s.approved_alone()?
     if !s.review.coded && s.approved_on(old, s.doc.source, files) is .Some(next) { return .Some(next.clone()) }
     s.approved_on(old, old.source, known.files)
 }
 
-priv fn State.asks_now(s: State) -> bool {
-    if !s.review.asked.is_empty() { for id in 1..s.doc.fresh() { if s.review.asked.contains(s.print_now(id)) { return true } } }
-    false
+priv fn State.asked_now(s: State) -> Vec<(u64, u64, model.Element)> {
+    let out: Vec<(u64, u64, model.Element)> = []
+    if s.review.asked.is_empty() { return move out }
+    for id in 1..s.doc.fresh() { let print = s.print_now(id); if s.review.over(print, s.review.steps) is .Some(was) { out.push((id, print, was.clone())) } }
+    move out
 }
 
 priv fn State.widened(s: State, source: str) -> model.Files {
@@ -189,7 +231,8 @@ priv fn State.approved_on(s: State, old: model.Doc, source: str, files: model.Fi
 priv fn State.approved_piece(s: State, old: model.Doc, frame: model.Doc, id: u64, waits: Set<u64>, mut own: Set<u64>) -> model.Element {
     let (was, now) = (old.own(id), s.doc.own(id))
     if frame.file_of(id) != "" { return model.Element.none() }
-    if was.written() == now.written() || waits.contains(id) || s.review.asked.contains(s.print_now(id)) { return move was }
+    if s.review.over(s.print_now(id), s.review.steps) is .Some(before) { return move before }
+    if was.written() == now.written() || waits.contains(id) { return move was }
     if !now.gone() && frame.code.named(now.kind) is .None { return move was }
     own.insert(id)
     move now
@@ -200,7 +243,7 @@ priv fn State.loosened(s: State, old: model.Doc, frame: model.Doc, mut pieces: V
     for id in 1..=pieces.len() {
         let missing = pieces[id - 1].stands_on().filter({ on => !frame.has(on) && (on > pieces.len() || pieces[on - 1].gone()) })
         if own.contains(id) && missing.any({ on => s.doc.has(on) }) { own.remove(id); pieces[id - 1] = old.own(id); any = true }
-        else if !own.contains(id) && missing.any({ on => old.has(on) }) { pieces[id - 1] = model.Element.none(); any = true }
+        else if !own.contains(id) && !missing.is_empty() && pieces[id - 1].written() != s.doc.own(id).written() { pieces[id - 1] = model.Element.none(); any = true }
     }
     any
 }
@@ -215,9 +258,13 @@ priv fn mark_on(text: str, line: u32) -> str {
 fn State.hop(mut s: State, back: bool) {
     s.keep_up()
     let known = s.doc.fresh()
+    let waiting = s.asked_now()
     if back { s.doc.undo() } else { s.doc.redo() }
-    if s.doc.steps() < s.review.moved_at || s.review.moved_on && s.doc.steps() > s.review.moved_at { s.ask(s.review.moved.clone(), true) }
-    for id in known..s.doc.fresh() { s.review.asked.insert(s.print_now(id)); s.review.asked.insert(s.print_at(id, model.Element.none())) }
+    s.review.steps = s.doc.steps()
+    for (id, print, was) in waiting { if s.doc.file_of(id) != "" && s.print_now(id) == print && s.review.over(print, s.review.steps) is .None { s.review.ask_for(print, s.review.steps, id, was) } }
+    if s.doc.steps() < s.review.moved_at || s.review.moved_on && s.doc.steps() > s.review.moved_at { s.ask(s.review.moved.clone(), true, s.doc.steps()) }
+    let none = model.Element.none()
+    for id in known..s.doc.fresh() { for e in [none.clone(), s.doc.own(id)] { s.review.ask_for(s.print_at(id, e), 0, id, none) } }
     s.catch_up()
     s.review.fresh = true
     s.review.told = ""
@@ -231,9 +278,9 @@ pub fn State.since(mut s: State, move base: Version, against: str) {
     s.doc.meet(old)
     s.review.begun = true
     s.review.approved = move base
-    s.review.asked = Set.new()
+    s.review.asked = Map.new()
     s.review.turn += 1
-    s.ask([c.id for c in e.changes], true)
+    s.ask([c.id for c in e.changes], true, 0)
     if against == "" { return }
     s.open_review()
     s.review.against = against.clone()
@@ -252,7 +299,7 @@ pub fn State.propose(mut s: State, move version: Version) {
     s.doc.apply(move e)
     s.hand_files()
     s.check()
-    s.ask(changed, true)
+    s.ask(changed, true, s.doc.steps())
     s.open_review()
 }
 
@@ -373,6 +420,8 @@ priv fn State.accept(mut s: State) {
     }
     if !moved.is_empty() { s.review.moved.append_move(move moved); s.review.moved_at = s.doc.steps(); s.review.moved_on = true }
     s.review.asked.remove(s.print_code())
+    let before = std.mem.replace(mut s.review.asked, Map.new())
+    for (print, all) in before.entries() { s.review.asked.insert(print, [if a.was is .None { a.clone() } else { Awaited { was: .Some(s.doc.own(a.id)), ..a } } for a in all]) }
     let files = s.review.approved.files.clone()
     for name in s.doc.files.reached(s.doc.source) { if s.doc.files.has(name) { files.give(name, s.doc.files.text(name)) } }
     s.review.approved = Version { text: s.doc.save(), files: move files }
@@ -402,8 +451,9 @@ fn State.reject(mut s: State, mark: str) {
         let files = if e.files is .Some(held) { held.clone() } else { s.doc.files.clone() }
         let next = s.doc.twin(was.text, was.files) catch { model.Fault { .. } => { s.review.told = FILES_STAY.clone(); return } }
         next.apply(move e)
-        let .Some(back) = s.read_back(next, files) else { s.review.told = "Something else needs it as it is now. Reject all takes everything back"; return }
+        let .Some(back) = s.read_back(next, files) else { s.review.told = IN_USE.clone(); return }
         e = s.doc.toward(back)
+        if e.changes.is_empty() && e.source is .None { s.review.told = IN_USE.clone(); return }
     }
     s.keep_rejected()
     if mark == "" && !stay || e.files is .Some(_) { s.trade(old) }
@@ -411,7 +461,8 @@ fn State.reject(mut s: State, mark: str) {
     let changed = [c.id for c in e.changes]
     s.doc.apply(move e)
     s.hand_files()
-    for id in changed { s.review.asked.remove(s.print_now(id)) }
+    s.review.cut_after(s.review.steps)
+    for id in changed { s.review.settle(s.print_now(id), s.doc.steps()) }
     s.catch_up()
     s.review.fresh = true
     s.review.told = if stay { FILES_STAY.clone() } else { "Rejected. Undo brings it back" }
@@ -454,7 +505,7 @@ priv fn State.file_as_was(s: State, old: model.Doc, file: str) -> model.Edit {
 
 fn State.can_reject(s: State, t: Told) -> bool {
     if t.fate == .Affected || !t.rewritten { return false }
-    t.file == "" || s.home.can && s.review.old is .Some(old) && old.files.reached(old.source).contains(t.file)
+    t.file == "" || s.home.can && s.doc.files.reached(s.doc.source).contains(t.file) && s.review.old is .Some(old) && old.files.reached(old.source).contains(t.file)
 }
 
 priv fn State.trade(mut s: State, old: model.Doc) {
