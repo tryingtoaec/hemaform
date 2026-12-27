@@ -110,6 +110,7 @@ window(on: face(@north, 0, 1500, 0))
 - A mistake in an included file says which one: `walls.hema, line 12: ...`. `hemaform check FILE NAME` says which file a piece is in, `wall@north in walls.hema`.
 - What a file includes is changed in that file. Studio shows it, measures it and lets you stand things on it, but does not move it; when the included file changes, it does too. Name a piece, like `wall@north`, before something in another file stands on it.
 - `hema 1` and the `include` lines are kept as they are when Studio saves, and what is included is never copied in.
+- When you undo a deletion in Studio and an included file has taken that name since, the piece comes back under a new short name.
 
 ## Looking at it
 
