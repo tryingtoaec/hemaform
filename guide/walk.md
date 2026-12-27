@@ -30,7 +30,8 @@ When it is not sure it says nothing:
 
 - A window, whatever else hangs on a wall and a small thin piece do not close a room, and a gap of some 200 mm already counts as a way out. So a wall that ends a little short of the next one is not told.
 - A hole in the floor counts as a way up and down between two rooms, also without a ladder.
-- A door that opens on a drop is not told, as it can be the one of a lift.
+- A door that opens on a drop is not told, as it can be the one of a lift, and a narrow door in a house turned on the plan can hide the edge right behind it.
+- Ground floor with no room drawn over it counts as outside.
 - Of a project with more than some 25 000 m² of rooms it looks at the first ones only.
 
 Studio does not show these warnings.
