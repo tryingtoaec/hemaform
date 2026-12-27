@@ -19,7 +19,7 @@ To make or change a building only these parts of the guide are needed: The langu
 1. `hemaform new house.hema` writes a file with the usual pieces: `wall`, `slab`, `roof`, `stair`, `door`, `window`, `dimension`, `chain`, `axis`, `label`, `tag`, `level` and others. Read them, change them, delete what is not used, and write the materials and pieces that are missing: none exists unless the file has it.
 2. Place pieces under them, a few at a time, and run `hemaform check house.hema`. `hemaform check house.hema wall` gives the size and place of every wall, to compare with what was asked.
 3. `hemaform loads house.hema`, when something carries.
-4. Add sheets with `page` and `view`, and `hemaform export house.hema`. Look at the PDF as pictures, which any program can make (`pdftoppm -r 80 -png house.pdf sheet`): a text over another, a mark cut by the edge of its view or a window that the plan does not reach give no warning.
+4. Add sheets with `page` and `view`, and `hemaform export house.hema`. `hemaform check` warns of a text over another, a mark cut by the edge of its view and a view that does not fit, and says how much to move it. Look at the PDF as pictures too, which any program can make (`pdftoppm -r 80 -png house.pdf sheet`): a window that the plan does not reach gives no warning.
 
 ```
 wall@south((0, 0), (6m, 0))
@@ -533,7 +533,17 @@ piece quantities(on_sheet = "S-01", at: point = (400, 380)) { table [["Material"
 
 A solid cannot depend on any of these.
 
-`hemaform export FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns when a view does not fit, when it lies over another, or when its page does not exist.
+`hemaform export FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns of what cannot be read, as `hemaform check` does.
+
+### What cannot be read
+
+`hemaform check` and `hemaform export` warn of what is wrong on the sheets and name the piece to change:
+
+- `dimension@b: "2.40" is written over "0.10" of chain@a in Plan on S-01: move one of them 105 mm`. The millimetres are of the building: change `off`, `right`, `up` or the place of one of the two by that much. A text over the walls or the contour lines is no fault, since it hides what is under it.
+- `plan@p: Plan does not fit on S-01 at 1:50: 34 mm past the right edge, with "8.00" of chain@a. It takes 440 x 180 mm with its title, and there are 400 x 261. Try 1:75`. These millimetres are of paper. When there is room for it, move its `at` by what it goes past; when there is not, use a bigger sheet or another scale, or move the text it names closer.
+- `section@s: Section A lies over Plan on S-01, near (120, 85) of its paper`, from the lower left corner.
+- `axis@1: the mark "1" is cut by the lower edge of Plan on S-01: make its box larger`. A mark or a text that is all out of the box of a view is left out of it and is no fault.
+- A view that shows nothing, a page that does not exist, and two pages with one name.
 
 ### A page for the phone
 
@@ -592,7 +602,7 @@ The strength of the timber, the loads and the slopes of the banks are ordinary v
 
 `hemaform` is one command with an action after it, and `hemaform --help` lists them. `new`, `check`, `norms`, `parts`, `loads`, `sun`, `export`, `import` and `land` need only the file: no window, no graphics card and no network. `view` and `scan` are programs of their own, `hemaform-view` and `hemaform-scan`, that go beside it.
 
-`hemaform check FILE` reads a building and prints only what is wrong, how many pieces there are and what all of them take to build. Without a name it also draws the sheets, and warns of a view that does not fit or lies over another, as `export` does. A mistake in the text of the file is said with its line, and nothing else is.
+`hemaform check FILE` reads a building and prints only what is wrong, how many pieces there are and what all of them take to build. Without a name it also draws the sheets, and warns of what cannot be read on them, as `export` does. A mistake in the text of the file is said with its line, and nothing else is.
 
 - `hemaform check FILE wall@north` prints one piece: its size, the lowest corner of the box it fills, what its notes say, what is wrong with it and what it takes to build. `hemaform check FILE wall` prints the same for every wall.
 - `hemaform parts FILE` prints the cut list and what to buy.
