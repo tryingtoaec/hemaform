@@ -17,6 +17,7 @@ For a few pieces, or in a project that already has its own, `hemaform pieces hou
 
 - What the file or what it includes already has stays and is used: a door made of `wood` takes your `wood`, measured as you say. When you have another piece of the same name that lacks something, the ready one comes as `ready_plan`.
 - They are a copy, yours to change. Those of an included file are the same for all who include it.
+- A file that does not open because it places a piece it lacks takes it too, and the answer ends with what still stops it.
 - In a project of several files, write them in the one that the others include, like `base.hema`. When a file beside it includes it and would have two of the same name, nothing is changed.
 
 | File | Pieces |
