@@ -30,6 +30,7 @@ blood build cli.main --release -o dist/hemaform
 native/build.sh
 blood test model
 blood test model -k TEXT
+blood test cli
 native/build.sh test
 blood test scan --release --timeout 180
 blood test take
