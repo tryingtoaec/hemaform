@@ -31,10 +31,10 @@ if ! echo "$wgpu_sum  $wgpu" | sha256sum -c --status 2>/dev/null; then
 fi
 
 mkdir -p dist
+rm -f dist/ready.png
 blood pkg fetch
-WGPU=$wgpu native/build.sh &
+WGPU=$wgpu native/build.sh
 blood build cli.main --release -o dist/hemaform
-wait $!
 
 dist/hemaform view examples/shed/shed.hema --picture dist/ready.png --keys 3
 echo "ready: look at $PWD/dist/ready.png"

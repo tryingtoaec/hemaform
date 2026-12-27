@@ -46,7 +46,7 @@ Run what your change touches. `native/build.sh test` tests `app`. Following a vi
 | `model`, `cli` | make the project from the text: drawings, quantities, checks | windows, video, graphics card |
 | `app`, `web`, `native` | show, draw and approve | working things out on their own |
 
-- The parts talk only through files. `model` and `cli` depend on no other part.
+- The rows of the table talk only through files, but `app`, `web` and `native` also use `model` as a package. `model` and `cli` depend on no other row.
 - There is one command, `hemaform`, with actions. `hema` is only the extension of a file.
 - `studio/` is the old program, frozen, on Blood 0.0.20. Do not touch it, nor the CI.
 - Quantities, not prices. The load check is a first look that an engineer signs.
@@ -60,4 +60,5 @@ Run what your change touches. `native/build.sh test` tests `app`. Following a vi
 - Do not rename the marks inside saved files: `hema land 1`, `hema frame 1`, `hema take 3`, `hema map 1`, `hema part 1`, `hema stamps 1`, `hema ply 2`, `# hema sheet pairs`.
 - A new function brings its test, and its explanation in `guide.md` in the same pull request.
 - Commits read like the history: `fix(model): keep every piece when…`, with points that say why.
+- Start from the branch your task names and open the pull request against it; it is `main` when it names none.
 - One task, one branch, one pull request that says what changes for whoever uses it, what was checked and what was not. Never push to `main`.
