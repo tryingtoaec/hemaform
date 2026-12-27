@@ -28,7 +28,7 @@ room@bed([(200, 200), (4900, 200), (4900, 4800), (200, 4800)], name: "Bedroom", 
 hemaform repeat building.hema second third a_2_=a_3_ F-2=F-3
 ```
 
-It writes the floor of the level `second` again over it, on a new level `third` as high as that floor, in the files where its pieces are, and raises the levels over it. Take a floor that has another like it below and the roof over it, when there is one.
+It writes the floor of the level `second` again over it, on a new level `third` as high as that floor, in the files where its pieces are, and raises the levels over it. Take a floor that has another like it below and the roof over it, when there is one. Give it the file that includes all the others: one beside it that shares the levels and is not part of `FILE` is only named.
 
 - **What is copied**: every piece with `second` in its line, what stands on those, and what is on that floor by its heights with no level in its line, which gets `level: third - second`. A stair from the floor below whose line says `second` is copied one floor up, unless another goes up from there in the same place. A `let` of a height on that floor is copied when a copy uses it.
 - **What is not**: a wall, a column or a pipe that starts on a floor below, also when it says `second`. It is named, and so is what goes through the floor.
@@ -41,7 +41,8 @@ It writes the floor of the level `second` again over it, on a new level `third` 
 Then it says what is left, and that is by hand:
 
 - What goes through the floor and ends where it ended, like stacks, risers, feeders, rain pipes and ladders: make them longer. `check` says which pipe goes nowhere.
-- What was there and changed its size or its place, because its line measures from the level over `second` and does not say `second`: a column from the ground to the roof should, a wall of the floor below should not. Every piece is compared with what it was, so what changes is named.
+- What was there and is not the same now, because its line measures from the level over `second` and does not say `second`: a column from the ground to the roof should, a wall of the floor below should not. Every piece is compared with what it was by the box it fills, so look inside a rack or a stair that measures the height of a floor.
+- A height written down from the roof, like `let eave = roof - 300`: what uses it stays on the old floor and its copy goes to the new one. Take out the old gutter.
 - What the floor under a roof has and one under another floor does not, on the old floor and on the new one: the tops of walls, vents, a beam in place of a parapet. `hemaform clashes FILE` finds them, and the floor below is the one to copy from.
 - What a beam carries when its `dead` and `live` are numbers in its line, and the footings: `hemaform loads FILE` says which do not hold. It does not look at earthquakes.
 - The water: a tank one floor higher may need a pump. `check` says so.
