@@ -40,12 +40,19 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
   - One piece becomes a new kind, with the sizes it has now: a door kept as `blue_door` is placed as any other door, and its sizes can be changed. End its name with what it is, as in `blue_door`, and it goes with the doors in the tree.
   - Several become a group, each with its place and height, and what stands on a wall that is kept goes with it. A click places the group on the floor that is seen, and another click one more. Each piece of it can then be changed alone.
   - They are there for every project, and the first time one is placed its text is written in the file: the project opens anywhere, without your pieces. Where the project already has another piece called the same, yours comes under a second name, like `dining_set_table`. A material called the same is the one of the project.
-  - Each is a `.hema` of its own in `~/.local/share/hemaform/pieces`, so one can be copied to another computer, with its name as it is. "Take out of My pieces", over the drawing while one is in hand, moves it to `old` in that folder, and so does keeping another under its name. The projects that have it keep it. In a browser there are none.
+  - Each is a `.hema` of its own in `~/.local/share/hemaform/pieces`, so one can be copied to another computer, with its name as it is. "Take out of My pieces", over the drawing while one is in hand, moves it to `old` in that folder, and so does keeping another under its name. The projects that have it keep it, and saying no to what an agent wrote leaves the ones you placed. A file there that cannot be read says so when the library opens. In a browser there are none.
 - **Over the drawing** are the name of what is picked or being drawn, what can be done with the floor, and how many windows there are.
 - **Under it** is what a click does now, and the length of what is picked or being drawn.
 - **The panel** at the right has the sizes, the materials and the sheets. The next part tells it.
 
 Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C), Fit (F) and Walk through it (Shift+V). Quantities count what exists too. In a small window the wheel rolls the menu.
+
+### Finding a command, and the shortcuts
+
+- **Ctrl+K** opens a field over the drawing. Type part of a name, with its accents or without them, and what is called that comes in rows: tools, views, floors, sheets, what is in Show and in the menu of the project, what can be done with what is picked, and every piece of the library, by its name in either language. The arrows walk the rows, Enter does the one that is lit, and so does a click. Each row says its key, when it has one. Esc closes it, and what was half drawn is still there.
+- **?** opens the sheet of shortcuts: the keys of the place you are in, and what the mouse does. ?, Esc or a click outside closes it.
+
+Both are in Show too. What cannot be done now, like Paste with nothing copied, is left out of the rows.
 
 The floors of the tree are the levels that the file names. Where it names none, the heights less than 2 m apart make one floor, called by the height that has more pieces, and the height being drawn on is always there.
 
@@ -180,7 +187,11 @@ Shift and a click adds a piece to what is picked, or takes it out. Shift and a d
 
 - **Drag** one of them and they all go; with Ctrl they stay and a copy goes. The doors and windows of a wall go with it, and a door or a window alone, or its copy, goes to the wall under the pointer.
 - **Move** and **Copy** are exact: click the point to hold by, like a corner, and then where it goes, or type how far and press Enter. Copy goes on giving one more with each click until Esc.
-- **Turn**, **Mirror** and **Align** open a small menu. They turn and mirror around the middle of what is picked.
+- **Turn**, **Mirror** and **Align** open a small menu. The turns of 45°, a quarter and a half, and Mirror, go around the middle of what is picked.
+- **Any angle** (Shift+T), in Turn: click the point to turn around, like a corner, or press Enter for the middle of what is picked.
+  - Then type the degrees and press Enter: `30` is to the left, `-22.5` to the right.
+  - Or click where to turn from, like the end of a wall, and then where that goes. It holds on to the ends and the middles of the other pieces, so a wall can be left looking exactly at a corner. Away from them it goes by whole degrees, and stops easily at every 15.
+  - What is picked is seen turned before the last click. It works on a plan and in 3D, and the doors and windows of a wall go with it.
 - **Ctrl+C** and **Ctrl+V** place a copy where the next click goes, on the floor of the plan that is clicked. A door or a window alone needs a wall there. **Delete** removes them all.
 - When they are all of one kind, the sizes at the right are for all of them: one that says "varies" is not the same in each, and writing there makes it the same.
 
@@ -197,9 +208,13 @@ Doors, windows and the rest stay where they were, except what is on the very end
 
 ### Sheets
 
-With a sheet in sight, over the drawing are New sheet, Copy it, Delete it and Number them all. A new sheet goes after the last one, with the next number, and takes the paper, the scale and the strip of titles of the one in sight, without its title. A copy takes its drawings and its tables too. What is deleted takes its drawings with it, and the marks that other sheets had of its sections. Number them all counts each series from 1 in the order of the file: `A-01`, `A-02`, then `S-01`. The last two digits are the number, so `A-101` and `A-201` are two series, and a name without a number stays.
+With a sheet in sight, over the drawing are Add a drawing, New sheet, Copy it, Delete it and Number them all. A new sheet goes after the last one, with the next number, and takes the paper, the scale and the strip of titles of the one in sight, without its title. A copy takes its drawings and its tables too. What is deleted takes its drawings with it, and the marks that other sheets had of its sections. Number them all counts each series from 1 in the order of the file: `A-01`, `A-02`, then `S-01`. The last two digits are the number, so `A-101` and `A-201` are two series, and a name without a number stays.
 
-A click where the paper is bare picks the sheet, and its name, title, project, date, size and scale are at the right. When its name changes, its drawings follow it, and two sheets cannot have the same one. Delete takes it away, and Esc lets it go. A sheet of an included file is changed in that file, but a new one can be made like it in the file that is open. A sheet whose piece also builds something, or makes other sheets, is taken away in the code, and a name written inside a piece is changed there.
+A click where the paper is bare picks the sheet, and its name, title, project, date, size and scale are at the right. When its name changes, its drawings follow it, and two sheets cannot have the same one. Its paper, from A4 to A0, and its scale can also be chosen over the drawing. Delete takes it away, and Esc lets it go. A sheet of an included file is changed in that file, but a new one can be made like it in the file that is open. A sheet whose piece also builds something, or makes other sheets, is taken away in the code, and a name written inside a piece is changed there.
+
+Add a drawing lists what the project can show: the plan of each floor, the roof, the sections, the four sides, the details of a wall, the overview and the tables. Beside each one is the sheet that already has it. The drawings share the sheet with it, or it goes beside them where there is room, with a smaller scale if it does not fit, and a section leaves its mark on the plans. When the sheet is full it stays over the others, and the line below says so. The pieces that it needs go in the file if they were not there.
+
+A click on the title under a drawing, or anywhere on a table, picks it, and dragging it from there moves it. It holds on to the edges of the others, to line up with them. The others stay where they were, so moving one writes the place of all the ones that had none. Over the sheet are the Scale of the drawing, Take it off, and Share the sheet evenly, which forgets the places of the drawings and spreads them as at the start: the tables stay. A drawing with a lock stays where it is, and one that takes its place inside its piece is moved in the code.
 
 Measure (H) says how far apart two points are, and how much of that is across and how much is up. On the plan it holds on to what is drawn; in the 3D, a front or a section, to the corners and edges of the piece under the pointer. It writes nothing in the file: a dimension does.
 
