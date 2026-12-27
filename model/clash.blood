@@ -3,6 +3,7 @@ namespace model
 priv const SET_IN: f64 = 5.0
 priv const SET_IN_THIN: f64 = 0.4
 priv const CROWD: u64 = 16
+priv const MOST_CUTS: u64 = 50000
 priv const FREE_ROOM: u64 = 0xffffffff
 
 @derive(Copy)
@@ -54,20 +55,21 @@ priv fn halfway(bulks: Vec<Bulk>, some: Vec<u64>, axis: u64) -> f64 {
     if next < FARTHEST.x { next } else { least }
 }
 
-priv fn paired(bulks: Vec<Bulk>, some: Vec<u64>, low: V3, mut found: Vec<(u64, u64)>) {
+priv fn paired(bulks: Vec<Bulk>, some: Vec<u64>, low: V3, most: u64, mut found: Vec<(u64, u64)>) {
     if some.len() > CROWD {
         for axis in 0u64..3 {
             let at = halfway(bulks, some, axis)
             let left = [i for i in some if bulks[i].low.on(axis) < at]
             let right = [i for i in some if bulks[i].high.on(axis) > at]
             if left.is_empty() || right.len() == some.len() || (left.len() + right.len()) * 4 > some.len() * 5 { continue }
-            paired(bulks, left, low, mut found)
-            paired(bulks, right, low.moved_on(axis, at), mut found)
+            paired(bulks, left, low, most, mut found)
+            paired(bulks, right, low.moved_on(axis, at), most, mut found)
             return
         }
     }
     for i in 0..some.len() {
         for j in i + 1..some.len() {
+            if found.len() > most { return }
             let (p, q) = (bulks[some[i]], bulks[some[j]])
             if !p.shares_room(q) { continue }
             let from = p.low.highest(q.low)
@@ -104,6 +106,15 @@ fn Cell.least(c: Cell) -> f64 {
     least
 }
 
+fn Cell.slim(c: Cell, most: f64) -> bool {
+    let way = c.ways().edges[0]
+    for f in c.faces {
+        let (low, high) = c.shadow(f.plane.normal)
+        if std.f64.abs(f.plane.normal.dot(way)) < 0.5 && high - low > most { return false }
+    }
+    true
+}
+
 priv fn overlap_on(a: Cell, b: Cell, way: V3) -> f64 {
     let (p, q) = (a.shadow(way), b.shadow(way))
     std.f64.min(p.1 - q.0, q.1 - p.0)
@@ -130,6 +141,50 @@ priv fn Hit.joined(h: Hit, more: Hit) -> Hit {
     Hit { much: h.much + more.much, low: h.low.lowest(more.low), high: h.high.highest(more.high), ..first }
 }
 
+fn meeting_in(bodies: Vec<Body>, first: u64, end: u64) -> Vec<(u64, Vec<Cell>)> {
+    let some = [i for i in first..end if bodies[i].material != NO_MATERIAL && bodies[i].bar == 0.0 && !bodies[i].cells.is_empty()]
+    let out: Vec<(u64, Vec<Cell>)> = []
+    let bulks: Vec<Bulk> = []
+    for i in some {
+        let (low, high) = (bodies[i].cells[0].low, bodies[i].cells[0].high)
+        for c in bodies[i].cells { low = low.lowest(c.low); high = high.highest(c.high) }
+        bulks.push(Bulk { low, high, least: 0.0, id: i, body: 0, cell: 0 })
+    }
+    let pairs: Vec<(u64, u64)> = []
+    paired(bulks, [i for i in 0..bulks.len()], FARTHEST.times(-1.0), MOST_CUTS, mut pairs)
+    let taken = [pairs.len() > MOST_CUTS || bodies[i].cells.len() > 1 for i in some]
+    for (i, j) in pairs { if bodies[some[i]].material == bodies[some[j]].material { taken[i] = true; taken[j] = true } }
+    for i in 0..some.len() {
+        if !taken[i] { continue }
+        let of = bodies[some[i]].material
+        let at = out.find_index({ o => o.0 == of }) ?? out.len()
+        if at == out.len() { out.push((of, [])) }
+        out[at].1.append_move(settled(bodies[some[i]].cells.clone()))
+    }
+    move out
+}
+
+priv fn beside_it(a: Cell, b: Cell) -> bool { a.faces.any({ f => b.corners.all({ p => f.plane.over(p) > -0.01 }) }) }
+
+fn twice_in(cells: Vec<Cell>) -> (f64, bool) {
+    let bulks = [Bulk { low: cells[i].low, high: cells[i].high, least: 0.0, id: i, body: 0, cell: 0 } for i in 0..cells.len()]
+    let pairs: Vec<(u64, u64)> = []
+    paired(bulks, [i for i in 0..cells.len()], FARTHEST.times(-1.0), MOST_CUTS, mut pairs)
+    let left: Map<u64, Vec<Cell>> = Map.new()
+    let work: u64 = 0
+    for (i, j) in pairs {
+        if work > MOST_CUTS { break }
+        work += 1
+        if beside_it(cells[i], cells[j]) || beside_it(cells[j], cells[i]) { continue }
+        let rest = without(left.remove(j) ?? [cells[j].clone()], [cells[i].clone()])
+        work += rest.len() * cells[i].faces.len()
+        left.insert(j, move rest)
+    }
+    let sum: f64 = 0.0
+    for (j, rest) in left.entries() { sum += volume([cells[j].clone()]) - volume(rest) }
+    (sum, work <= MOST_CUTS)
+}
+
 priv fn hit_of(a: Cell, b: Cell, parts: (u64, u64)) -> Option<Hit> {
     let common = shared([a.clone()], [b.clone()])
     if common.is_empty() { return .None }
@@ -154,7 +209,7 @@ priv fn struck(d: Doc, held: Map<u64, Vec<Body>>, ids: Vec<u64>) -> Map<(u64, u6
         bulked(id, FREE_ROOM, d.made[id - 1].free, mut bulks)
     }
     let found: Vec<(u64, u64)> = []
-    paired(bulks, [i for i in 0..bulks.len()], FARTHEST.times(-1.0), mut found)
+    paired(bulks, [i for i in 0..bulks.len()], FARTHEST.times(-1.0), NO_BODY, mut found)
     let hits: Map<(u64, u64, u64), Hit> = Map.new()
     let known_ways: Map<u64, Ways> = Map.new()
     for (i, j) in found {
@@ -180,7 +235,7 @@ fn Doc.stands_already(d: Doc, id: u64) -> bool { d.value(id, EXISTING) is .Some(
 
 fn Doc.outside(d: Doc, id: u64) -> Vec<Body> {
     let made = d.made[id - 1]
-    if !made.opened { return made.solid.bodies.clone() }
+    if !made.opened && d.chases(id).is_empty() { return made.solid.bodies.clone() }
     let outside = if made.shell.is_empty() { made.solid.bodies.clone() } else { made.shell.clone() }
     carve(mut outside, d.openings(id))
     move outside
@@ -190,7 +245,7 @@ pub fn Doc.clashes(mut d: Doc) -> Vec<Clash> {
     d.settle()
     let all = [id for id in 1..=d.last() if d.has(id)]
     let held: Map<u64, Vec<Body>> = Map.new()
-    for id in all { if d.made[id - 1].opened { held.insert(id, d.outside(id)) } }
+    for id in all { if d.made[id - 1].opened || !d.chases(id).is_empty() { held.insert(id, d.outside(id)) } }
     let outer = struck(d, held, all)
     let near: Set<u64> = Set.new()
     for pair in outer.keys_view() { for id in [pair.0, pair.1] { let _ = near.insert(id) } }
@@ -204,7 +259,7 @@ pub fn Doc.clashes(mut d: Doc) -> Vec<Clash> {
     for pair in hits.keys_view() {
         let .Some(h) = hits.lookup(pair) else { continue }
         let told = [0u64, pair.0].any({ room => room < pair.2 && outer.contains((pair.0, pair.1, room)) && hits.contains((pair.0, pair.1, room)) })
-        if told || !outer.contains(pair) || d.stands_already(pair.0) && d.stands_already(pair.1) { continue }
+        if told || !outer.contains(pair) || d.stands_already(pair.0) && d.stands_already(pair.1) || pair.2 == 0 && d.joined_there(pair.0, pair.1, h.low, h.high) { continue }
         clashes.push(Clash { a: pair.0, b: pair.1, parts: (part_name(d, held, pair.0, h.parts.0), part_name(d, held, pair.1, h.parts.1)), low: h.low, high: h.high, much: h.much })
     }
     clashes.sort_by({ (a: Clash, b: Clash) -> Ordering => if a.much > b.much { Ordering.Less } else if a.much < b.much { Ordering.Greater } else { Ordering.Equal } })
