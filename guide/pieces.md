@@ -36,7 +36,7 @@ For a few pieces, or in a project that already has its own, `hemaform pieces hou
 | `rooms.hema` | `room` `room_at` `home` `light_well` |
 | `furniture.hema` | `bed` `table` `chair` `desk` `sofa` `tree` `person` `car` |
 | `all.hema` | includes the ones above |
-| `drawings.hema` | `paper` `plan` `section` `detail` `cut_names` `elevation` `around` `through` `opening_tags` `rises` `cut_mark` `overview` `sheet_list` `opening_table` `room_table` `description_table` `specification_table` `quantities` `dimension` `chain` `axis` `label` `tag` `level`: those of `hemaform help sheets`, for a file that did not start with `hemaform new`. It is not in `all.hema`: write `include "drawings.hema"` too |
+| `drawings.hema` | `paper` `plan` `section` `detail` `cut_names` `elevation` `around` `through` `opening_tags` `rises` `cut_mark` `overview` `sheet_list` `opening_table` `room_table` `description_table` `specification_table` `quantities` `dimension` `chain` `axis` `axis_grid` `label` `tag` `level`: those of `hemaform help sheets`, for a file that did not start with `hemaform new`. It is not in `all.hema`: write `include "drawings.hema"` too |
 
 - Walls go from `a` to `b` along their middle, stand from `base` up `high`, and meet in corners: start and end them half their thickness inside the outline of the house, 80 for a `brick_wall`. Where one ends against the side of another, end it at that face and not at its middle.
 - `top` is the upper face of a slab or a beam, `bottom` the underside of a footing. Both are heights, so what is under the ground is negative. The stem of a `strip_footing` goes up to 150: give its wall `base: 150`, or the footing `top: 0`, and end the `ground_slab` at the inner face of the stem.
