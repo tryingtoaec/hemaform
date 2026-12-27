@@ -3,14 +3,14 @@
 The bar has six places, and Tab goes to the next one. The project is the same in all of them: what changes is the tools at the left and what is seen clearly.
 
 - **Land** is the ground as a survey sheet: contours, slopes, profiles, areas and volumes. A file with land and nothing built on it opens there.
-- **Architecture**, **Structure**, **Water** and **Electricity** are the specialties. Each has the tools that draw its pieces, and shows its own pieces whole. The rest stays behind to draw against, solid and grey in Architecture and like a veil in the others, where a click goes through it to what is behind. A tool that asks for a wall still finds it.
+- **Architecture**, **Structure**, **Water** and **Electricity** are the specialties. Each has the tools that draw its pieces, and shows its own pieces whole. The rest stays behind to draw against: solid and grey in Architecture, and like a veil in the others, where a click goes through it to what is behind. A tool that asks for a wall still finds it.
 - **Coordination** shows everything in its colours. Any other file opens there.
 
 ### Specialties
 
 What says the specialty of a piece is told in [Exporting](export.md). Dimensions, labels and tables are of all of them.
 
-At the foot of the tree is the rest, with how many pieces each specialty has. A click on one hides it, and again shows it; each place of the bar remembers its own. Coordination has all of them there. In Structure and Water the ground starts hidden, because footings and drains are under it. What is hidden is not picked, but it still counts in the quantities, the checks and the sheets. Going to a hidden piece, from a warning or by its name, shows its specialty again.
+At the foot of the tree is the rest, with how many pieces each specialty has. A click on one hides it, and again shows it; each place of the bar remembers its own. Coordination has all of them there. In Structure and Water the ground starts hidden, because footings and drains are under it. A window under 1080 wide has no tree, and there they are in Show. What is hidden is not picked, and nothing drawn holds on to it, but it still counts in the quantities, the checks and the sheets. Going to a hidden piece, from a warning or by its name, shows its specialty again, and so does drawing one.
 
 In a picture, each tab goes to the next place: `hemaform view FILE --picture OUT.png --keys $'\t\t\t3'` is the structure in 3D.
 
