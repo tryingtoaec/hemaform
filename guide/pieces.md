@@ -22,7 +22,7 @@ Change their sizes where they are placed. To change one inside, copy it into the
 | `roofs.hema` | `slope_roof` `gable_roof` `hip_roof` `vault_roof` `flat_roof` `skylight` `scupper` `truss` |
 | `openings.hema` | `hinged_door` `double_door` `sliding_door` `garage_door` `fixed_window` `sliding_window` `casement_window` `lintel` `framed_opening` `curtain_wall` `glass_screen` |
 | `fixtures.hema` | `toilet` `basin` `shower` `bathtub` `laundry_sink` `cabinet` `worktop` `fridge` `cooker` |
-| `pipes.hema` | `drain` `vent` `water_pipe` `floor_drain` `cleanout` `inspection_box` `water_meter` `water_tank` `water_heater` `valve`, told in `hemaform help pipes` |
+| `pipes.hema` | `drain` `vent` `water_pipe` `chase` `floor_drain` `cleanout` `inspection_box` `water_meter` `water_tank` `water_heater` `valve`, told in `hemaform help pipes` |
 | `wiring.hema` | `conduit` `outlet` `light_switch` `lamp` `wall_lamp` `junction_box` `breaker_panel` `energy_meter` `earth_rod` `wiring_plan` `wiring_legend` `one_line`, told in `hemaform help wiring` |
 | `rooms.hema` | `room` `home` `light_well` |
 | `furniture.hema` | `bed` `table` `chair` `desk` `sofa` `tree` `person` `car` |
