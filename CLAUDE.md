@@ -37,7 +37,7 @@ blood test take
 trials/run.sh test
 ```
 
-`trials/` has the tasks that measure whether an agent finishes a project with only the guide: `start` leaves a folder ready for one, `grade` says what is missing in it and `count` how many times it ran the program and how many ended wrong. `test` grades answers already right, so run it after a change of the language, the checks or the guide.
+`trials/` has the tasks that measure whether an agent finishes a project with only the guide: `start` leaves a folder ready for one, `grade` says what it finds missing in it, by its pieces, amounts and words, and leaves how the sheets look to who opens them, and `count` how many times it ran the program and how many ended wrong. `test` grades answers already right, so run it after a change of the language, the checks or the guide.
 
 Run what your change touches. `native/build.sh test` tests `app`. Following a video, placing cameras and making clouds with `hemaform scan` need a real graphics card and recordings: say in the pull request that they were not tried.
 

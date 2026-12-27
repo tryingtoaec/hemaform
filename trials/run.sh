@@ -32,14 +32,19 @@ grade() {
         while read -r line; do case "$line" in warning*|line*|mistake*) miss "a file with nothing wrong: $line" ;; esac; done < "$work/said"
         [ "$missed" -gt 0 ] || miss "a file with nothing wrong"
     fi
-    cp "$dir"/*.xyz "$work" 2>/dev/null || true
-    cat "$file" "$task/grade.hema" > "$work/graded.hema"
-    "$hemaform" check "$work/graded.hema" grade > "$work/said" || true
+    graded="$(mktemp -d -p "$work")"
+    for made in "$dir"/*; do case "$made" in */guide|*/guide.md|*/hemaform) ;; *) cp -r "$made" "$graded" ;; esac; done
+    { cat "$file"; echo; cat "$task/grade.hema"; } > "$graded/project.hema"
+    "$hemaform" check "$graded/project.hema" grade > "$work/said" || true
     while read -r line; do case "$line" in warning*|line*) miss "${line#warning  }" ;; esac; done < "$work/said"
-    pages="$("$hemaform" export "$file" "$work" 2>/dev/null)" || miss "sheets with nothing wrong: $(echo "$pages" | grep '^warning' | head -n 3)"
+    pages="$("$hemaform" export "$file" "$graded" 2>/dev/null)" || miss "sheets with nothing wrong: $(echo "$pages" | grep '^warning' | head -n 3)"
     while read -r what a b c d; do
         case "$what" in
-            loads) "$hemaform" loads "$file" > "$work/said" 2>&1 || miss "members that stand: $(tail -n 1 "$work/said")" ;;
+            loads)
+                "$hemaform" loads "$file" > "$work/said" 2>&1 || miss "members that stand: $(tail -n 1 "$work/said")"
+                grep -m 1 ' dead' "$work/said" | grep -q "$a" || miss "a $a load on them" ;;
+            writes) cat "$dir"/*.hema | grep -qwE "$a $b" || miss "$a $b in the text" ;;
+            prints) grep -aqiE "$a" "$graded/project.dxf" || miss "$a on the sheets" ;;
             pages) n="$(echo "$pages" | grep -c ' x .* mm$' || true)"; [ "$n" -ge "$a" ] || miss "$a sheets, not $n" ;;
             views) n="$(echo "$pages" | grep -c ' lines, ' || true)"; [ "$n" -ge "$a" ] || miss "$a views, not $n" ;;
             takes) n="$(amount "$file" "$a" "$b")"; awk "BEGIN { exit !($n >= $c && $n <= $d) }" || miss "$b of $a between $c and $d, not $n" ;;
@@ -54,6 +59,7 @@ grade() {
 case "${1:-}" in
     start)
         [ $# -eq 3 ] || usage
+        [ -z "$(ls -A "$3" 2>/dev/null)" ] || { echo "$3 is not empty" >&2; exit 2; }
         from="$trials/$2" given='*'
         [ -d "$from" ] || { from="$2" given='*.xyz'; }
         [ -f "$from/ask.md" ] || usage
@@ -73,7 +79,7 @@ END
         cp "$from/ask.md" "$3"
         for file in "$from"/$given; do case "$file" in */grade.hema|*/want) ;; *) [ ! -f "$file" ] || cp "$file" "$3" ;; esac; done ;;
     grade)
-        [ $# -eq 3 ] && [ -d "$trials/$2" ] || usage
+        [ $# -eq 3 ] && [ -f "$trials/$2/grade.hema" ] || usage
         grade "$2" "$3" ;;
     count)
         [ $# -eq 2 ] && [ -f "$2/.program/runs" ] || usage
@@ -83,7 +89,7 @@ END
         for answer in "$trials"/done/*.hema; do
             name="$(basename "$answer" .hema)"
             mkdir -p "$work/$name"
-            "$0" start "$name" "$work/$name"
+            sh "$trials/run.sh" start "$name" "$work/$name"
             cp "$answer" "$work/$name/project.hema"
             grade "$name" "$work/$name" || bad=1
         done
