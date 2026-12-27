@@ -314,9 +314,9 @@ With a line like this outside the pieces, `hemaform check` and the app also warn
 Peru is the only country so far, with rules of A.010, A.020 and A.120 of its building code, the RNE. The use is `"house"` for one family, `"apartments"`, `"hotel"`, `"office"`, `"shop"`, `"school"`, `"health"`, `"community"`, `"industry"`, `"recreation"` or `"transport"`. A file has one use.
 
 - `hemaform norms` lists every rule with its article, the uses it is for, the words of the norm in Spanish and the link to its official text.
-- `hemaform norms FILE` says which rules of its use are met, which are broken and which found nothing to measure.
+- `hemaform norms FILE` says which rules of its use are met, which are broken, which do not apply and which found nothing to measure. The last line of `check` counts them, the last two together as not applied.
 
-A rule only sees what a piece says it measures. In the library `stair`, `door` and `window` already do. In a piece of yours, name the measure as `hemaform norms` writes it:
+A rule only sees what a piece says it measures. In the library `stair`, `door` and `window` do. A file keeps its own copy of those pieces: one made before has to get the `measure` lines, by copying the pieces from a new file. In a piece of yours, name the measure as `hemaform norms` writes it:
 
 ```
 piece ramp(a: point, b: point, wide = 1200, rise = 300) {
@@ -330,9 +330,13 @@ piece ramp(a: point, b: point, wide = 1200, rise = 300) {
 
 - Lengths are in millimetres and slopes in percent. A name no rule asks for is not a mistake; `hemaform norms FILE` lists it at the end.
 - Some rules hold only with another measure, like the height of a guard with its `guard drop`, how far one would fall. Write that one before, in the same piece. Without it the rule is not applied, and `hemaform norms FILE` says so.
-- `door` takes `into`, what it leads to: `"entrance"`, `"building"`, `"room"` for bedrooms, living rooms and kitchens, `"bath"` or `"accessible bath"`. Without it only its height is looked at. `window` takes `guarded: true` when its glass below one metre is fixed or has a rail.
-- A stair is taken as open on one side. When it goes between two walls, its piece should also measure `"stair width between walls"`.
-- What has `existing: true` is not looked at.
+- `door` takes `into`, what it is for: `"entrance"` is the door of a dwelling, `"building"` the main door of any other building, also of one with apartments. `"room"` is for bedrooms, living rooms and kitchens, `"bath"` and `"accessible bath"` for those, and `"shared inner"` for the inner doors apartments share. Without it only its height is looked at. A certified fire door may be lower than the rule: take its `measure "door height"` line out.
+- `window` takes `guarded: true` when its glass below one metre is fixed or has a rail. Its sill counts from the foot of the wall: `on.up` is how high on its face a piece was placed.
+- A stair in a dwelling is taken as open on one side, or as two flights with no wall between. A single flight between two walls should also measure `"stair width between walls"`.
+- In `"apartments"` what the neighbours share has names of its own, like `"shared stair width between walls"` and `"shared ramp slope"`. `"outside stair width between walls"` is for the one that only serves two dwellings.
+- A ramp rises and runs from one landing to the next. One that rises more than 720 mm in one go has no slope in A.120, so split it.
+- Do not measure a `guard` where the norm asks for none, as in a loading dock or a curtain wall.
+- What has `existing: true` is not looked at, also inside another piece.
 
 These are some rules and not the whole norm: `0 broken` does not mean that a project complies, and who signs it answers for the rest. The plan of the town, fire, exits and the sizes of rooms are not looked at.
 
