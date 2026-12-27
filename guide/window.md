@@ -45,6 +45,13 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
 
 Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C), Fit (F) and Walk through it (Shift+V). Quantities count what exists too. In a small window the wheel rolls the menu.
 
+### Finding a command, and the shortcuts
+
+- **Ctrl+K** opens a field over the drawing. Type part of a name, with its accents or without them, and what is called that comes in rows: tools, views, floors, sheets, what is in Show and in the menu of the project, what can be done with what is picked, and every piece of the library, by its name in either language. The arrows walk the rows, Enter does the one that is lit, and so does a click. Each row says the key that does the same. Esc closes it.
+- **?** opens the sheet of shortcuts: the keys of the place you are in, and what the mouse does. ?, Esc or a click outside closes it.
+
+Both are in Show too. What cannot be done now, like Paste with nothing copied, is left out of the rows.
+
 The floors of the tree are the levels that the file names. Where it names none, the heights less than 2 m apart make one floor, called by the height that has more pieces, and the height being drawn on is always there.
 
 The name of the file opens a menu with the last projects. Ctrl+O shows them all, with the day each was last written by the clock of this computer, and looks for others in the folders; Ctrl+N makes a new one. Save as (Ctrl+Shift+S) writes a copy with another name or in another folder, and goes on in it: the first stays as it is. In another folder it takes along the files the project uses, like those it includes, its land and its drawings; in the same one, both share them. It never writes over a file. `hemaform view` alone starts there. In an [installed](install.md) program, New version (U) at its top looks for a newer one, checks it and installs it. In a browser a page is one file, so there is no list.
