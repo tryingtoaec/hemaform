@@ -1,0 +1,332 @@
+namespace model
+
+priv const JOINT: f64 = 5.3
+priv const STANDS: f64 = 0.95
+priv const STRAYED: f64 = 60.0
+priv const GROWN: f64 = 0.5
+priv const LOW_WALL: f64 = 0.5
+priv const COINCIDENT: f64 = 0.01
+priv const SAME_LINE: f64 = 1.0
+priv const REACHES: [f64; 3] = [4000.0, 15000.0, 60000.0]
+priv const SEARCHED: f64 = 15000.0
+priv const SPREADS: [f64; 13] = [25.0, 50.0, 100.0, 150.0, 200.0, 300.0, 400.0, 500.0, 650.0, 800.0, 1000.0, 1250.0, 1600.0]
+
+priv struct Footprint { id: u64, ring: Vec<V2> }
+
+priv struct Swollen { corners: Vec<V2>, low: V2, high: V2 }
+
+@derive(Copy)
+priv struct Stretch { from: V2, to: V2, print: u64, side: Option<u64> }
+
+priv struct Tall { id: u64, low: V3, high: V3, cells: Vec<Cell> }
+
+priv fn slice_at(tall: f64) -> f64 { if tall > 0.0 { std.f64.min(EYES, tall * 0.5) } else { EYES * 0.5 } }
+
+priv fn Doc.footprints(d: Doc, low: V2, high: V2, floor: f64, tall: f64, share: f64) -> Vec<Footprint> {
+    let top = floor + if tall > 0.0 { tall } else { EYES }
+    let cut = floor + slice_at(tall)
+    let near: Vec<Tall> = []
+    for id in d.within(low, high) {
+        let made = d.made[id - 1]
+        if d.element(id).host() is .Some(_) || d.is_ground(id) || made.high.z <= floor || made.low.z >= top { continue }
+        let cells: Vec<Cell> = []
+        for body in made.uncut() { for c in body.cells { if c.high.z > floor && c.low.z < top { cells.push(c.clone()) } } }
+        if !cells.is_empty() { near.push(Tall { id, low: made.low, high: made.high, cells }) }
+    }
+    near.sort_by({ (a: Tall, b: Tall) -> Ordering => a.id.cmp(b.id) })
+    let out: Vec<Footprint> = []
+    for held in near {
+        let beside = [i for i in 0..near.len() if near[i].low.x <= held.high.x && near[i].high.x >= held.low.x && near[i].low.y <= held.high.y && near[i].high.y >= held.low.y]
+        for c in held.cells {
+            let .Some(met) = c.section(cut) else { continue }
+            let ring = [p.flat() for p in met]
+            if area(ring) < 0.0 { ring.reverse() }
+            let at = V2 { x: 0.0, y: 0.0 }
+            for p in ring { at = at.along(p, 1.0 / ring.len().to_f64()) }
+            let bare = bare_at(near, beside, at, floor, top)
+            for p in ring { bare += bare_at(near, beside, at.plus(p).times(0.5), floor, top) }
+            if bare <= (top - floor) * (1.0 - share) * (ring.len() + 1).to_f64() { out.push(Footprint { id: held.id, ring }) }
+        }
+    }
+    move out
+}
+
+priv fn bare_at(near: Vec<Tall>, beside: Vec<u64>, p: V2, floor: f64, top: f64) -> f64 {
+    let free: Vec<(f64, f64)> = [(floor, top)]
+    for i in beside {
+        let held = near[i]
+        if p.x < held.low.x || p.x > held.high.x || p.y < held.low.y || p.y > held.high.y { continue }
+        for c in held.cells {
+            if p.x < c.low.x || p.x > c.high.x || p.y < c.low.y || p.y > c.high.y { continue }
+            if c.struck(p.high(0.0), V3 { x: 0.0, y: 0.0, z: 1.0 }) is .Some(span) { take_out(mut free, span.0, span.1, 0.0) }
+        }
+    }
+    let sum: f64 = 0.0
+    for gap in free { sum += gap.1 - gap.0 }
+    sum
+}
+
+priv fn swollen(prints: Vec<Footprint>, by: f64) -> Vec<Swollen> {
+    let out: Vec<Swollen> = []
+    for f in prints {
+        let n = f.ring.len()
+        let corners: Vec<V2> = []
+        for i in 0..n {
+            let u = f.ring[i].less(f.ring[(i + n - 1) % n]).unit()
+            let v = f.ring[(i + 1) % n].less(f.ring[i]).unit()
+            let (from, to) = (u.left().times(-1.0), v.left().times(-1.0))
+            let way = from.plus(to).unit()
+            let turn = u.dot(way)
+            let t = if turn > 0.000001 { by * (1.0 - from.dot(way)) / turn } else { 0.0 }
+            corners.push(f.ring[i].along(from, by).along(u, t))
+            corners.push(f.ring[i].along(to, by).along(v, -t))
+        }
+        let (low, high) = extent_of(corners)
+        out.push(Swollen { corners, low, high })
+    }
+    move out
+}
+
+priv fn Swollen.covers(s: Swollen, a: V2, b: V2, first: bool) -> Option<(f64, f64)> {
+    if std.f64.max(a.x, b.x) < s.low.x || std.f64.min(a.x, b.x) > s.high.x || std.f64.max(a.y, b.y) < s.low.y || std.f64.min(a.y, b.y) > s.high.y { return .None }
+    let (enter, leave) = (0.0f64, 1.0f64)
+    let n = s.corners.len()
+    for i in 0..n {
+        let p = s.corners[i]
+        let run = s.corners[(i + 1) % n].less(p)
+        if run.size() < 0.000001 { continue }
+        let out = run.unit().left().times(-1.0)
+        let (one, other) = (a.less(p).dot(out), b.less(p).dot(out))
+        if one.abs() < COINCIDENT && other.abs() < COINCIDENT {
+            if first && b.less(a).dot(run) > 0.0 { continue }
+            return .None
+        }
+        if one >= 0.0 && other >= 0.0 { return .None }
+        if one <= 0.0 && other <= 0.0 { continue }
+        let t = one / (one - other)
+        if one < other { leave = std.f64.min(leave, t) } else { enter = std.f64.max(enter, t) }
+        if enter >= leave { return .None }
+    }
+    .Some((enter, leave))
+}
+
+priv fn Swollen.has(s: Swollen, p: V2) -> bool { p.x > s.low.x && p.x < s.high.x && p.y > s.low.y && p.y < s.high.y && in_outline(s.corners, p) }
+
+priv fn stretches(all: Vec<Swollen>) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    for i in 0..all.len() {
+        let near = [k for k in 0..all.len() if k != i && all[k].low.x <= all[i].high.x && all[k].high.x >= all[i].low.x && all[k].low.y <= all[i].high.y && all[k].high.y >= all[i].low.y]
+        let n = all[i].corners.len()
+        for side in 0..n {
+            let (a, b) = (all[i].corners[side], all[i].corners[(side + 1) % n])
+            let long = b.less(a).size()
+            if long < 0.000001 { continue }
+            let free: Vec<(f64, f64)> = [(0.0, 1.0)]
+            for k in near { if all[k].covers(a, b, k < i) is .Some(span) { take_out(mut free, span.0, span.1, 0.0) } }
+            for (from, to) in free {
+                if (to - from) * long < 0.001 { continue }
+                out.push(Stretch { from: a.along(b.less(a), from), to: a.along(b.less(a), to), print: i, side: if side % 2 == 1 { .Some(side / 2) } else { .None } })
+            }
+        }
+    }
+    out.sort_by({ (a: Stretch, b: Stretch) -> Ordering => if a.from.x < b.from.x { Ordering.Less } else if a.from.x > b.from.x { Ordering.Greater } else { Ordering.Equal } })
+    move out
+}
+
+priv fn first_from(all: Vec<Stretch>, x: f64) -> u64 {
+    let (low, high) = (0u64, all.len())
+    while low < high {
+        let half = (low + high) / 2
+        if all[half].from.x < x { low = half + 1 } else { high = half }
+    }
+    low
+}
+
+priv fn circuit(all: Vec<Stretch>, p: V2) -> Vec<Stretch> {
+    let hits: Vec<(f64, f64, u64)> = []
+    for i in 0..all.len() {
+        let (a, b) = (all[i].from, all[i].to)
+        if (a.y > p.y) == (b.y > p.y) { continue }
+        let x = a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y)
+        if x > p.x { hits.push((x, 0.0, i)) }
+    }
+    hits.sort_by(in_order)
+    let used: Vec<bool> = [false for _ in all]
+    for hit in hits {
+        if used[hit.2] { continue }
+        let path: Vec<Stretch> = []
+        let at = hit.2
+        while !used[at] {
+            used[at] = true
+            path.push(all[at])
+            let best: f64 = 0.1
+            let end = path[path.len() - 1].to
+            for k in first_from(all, end.x - best)..all.len() {
+                let gap = all[k].from.less(end)
+                if gap.x > best { break }
+                if gap.x.abs() < best && gap.y.abs() < best && (!used[k] || k == hit.2) { best = std.f64.max(gap.x.abs(), gap.y.abs()); at = k }
+            }
+        }
+        if at != hit.2 || path.len() < 3 { return [] }
+        if in_outline([s.from for s in path], p) { return path }
+    }
+    []
+}
+
+priv fn inner_faces(prints: Vec<Footprint>, path: Vec<Stretch>) -> Vec<V2> {
+    let faces: Vec<(V2, V2, V2)> = []
+    for s in path {
+        let .Some(side) = s.side else { continue }
+        let ring = prints[s.print].ring
+        let a = ring[side]
+        let way = ring[(side + 1) % ring.len()].less(a).unit()
+        let last = faces.len()
+        if last > 0 && in_line(faces[last - 1], (a, way, s.to)) { faces[last - 1].2 = s.to } else { faces.push((a, way, s.to)) }
+    }
+    if faces.len() > 1 && in_line(faces[faces.len() - 1], faces[0]) { faces.truncate(faces.len() - 1) }
+    let out: Vec<V2> = []
+    for i in 0..faces.len() {
+        let (a, u, at) = faces[i]
+        let (b, v, _) = faces[(i + 1) % faces.len()]
+        if meet(a, u, b, v) is .Some(t) && a.along(u, t).less(at).size() < JOINT * 20.0 { out.push(a.along(u, t)); continue }
+        for (from, way) in [(a, u), (b, v)] { out.push(from.along(way, at.less(from).dot(way))) }
+    }
+    let kept: Vec<V2> = []
+    for p in out { if kept.is_empty() || p.less(kept[kept.len() - 1]).size() > 0.5 { kept.push(p) } }
+    while kept.len() > 1 && kept[0].less(kept[kept.len() - 1]).size() <= 0.5 { kept.truncate(kept.len() - 1) }
+    kept.reverse()
+    move kept
+}
+
+priv fn in_line(a: (V2, V2, V2), b: (V2, V2, V2)) -> bool { a.1.dot(b.1) > 0.99999 && b.0.less(a.0).cross(a.1).abs() < SAME_LINE && b.2.less(a.0).cross(a.1).abs() < SAME_LINE + JOINT }
+
+priv fn closed_round(prints: Vec<Footprint>, by: f64, p: V2, low: V2, high: V2) -> Vec<Stretch> {
+    let all = swollen(prints, by)
+    if all.any({ s => s.has(p) }) { return [] }
+    let path = circuit(stretches(all), p)
+    if path.any({ s => s.from.x < low.x || s.from.x > high.x || s.from.y < low.y || s.from.y > high.y }) { return [] }
+    path
+}
+
+priv fn gap_to(ring: Vec<V2>, p: V2) -> f64 {
+    let least: f64 = 1.0e12
+    for i in 0..ring.len() { least = std.f64.min(least, p.gap(ring[i], ring[(i + 1) % ring.len()])) }
+    least
+}
+
+priv fn outside_of(ring: Vec<V2>, a: V2, b: V2) -> bool {
+    for k in 0..12 {
+        let p = a.along(b.less(a), (k.to_f64() + 0.5) / 12.0)
+        if in_outline(ring, p) || gap_to(ring, p) < STRAYED { return false }
+    }
+    true
+}
+
+priv fn left_out(prints: Vec<Footprint>, path: Vec<Stretch>, edge: Vec<V2>) -> bool {
+    let along: Vec<u64> = []
+    let away: Vec<Stretch> = []
+    for s in path { if outside_of(edge, s.from, s.to) { away.push(s) } else { along.push(prints[s.print].id) } }
+    away.any({ s => !along.contains(prints[s.print].id) && s.to.less(s.from).size() >= NARROW })
+}
+
+priv fn Doc.divides(d: Doc, prints: Vec<Footprint>, walls: Vec<Cell>, r: Room) -> bool {
+    let up = r.floor + slice_at(r.high)
+    let ids: Vec<u64> = []
+    for f in prints { if !ids.contains(f.id) { ids.push(f.id) } }
+    let slice = prism(r.edge, up, up + THIN, Frame.world())
+    let left: f64 = 0.0
+    for id in ids { for body in d.outside(id) { left += meeting(body.cells, slice) } }
+    left > meeting(walls, prism(r.edge, 0.0, THIN, Frame.world())) * 0.5
+}
+
+fn Doc.strayed(d: Doc, rooms: Vec<(u64, Room)>, at: u64) -> Option<f64> {
+    let r = rooms[at].1
+    let (low, high) = extent_of(r.edge)
+    let middle = middle_in(r.edge)
+    for wider in [V2 { x: 100.0, y: 100.0 }, high.less(low).times(2.0)] {
+        let (from, to) = (low.less(wider), high.plus(wider))
+        let prints = d.footprints(from, to, r.floor, r.high, STANDS)
+        let spots: Vec<V2> = [middle]
+        for p in r.edge { spots.push(middle.plus(p).times(0.5)) }
+        let .Some(p) = spots.find({ p => in_outline(r.edge, p) && !prints.any({ f => in_outline(f.ring, p) }) }) else { return .None }
+        let path = closed_round(prints, JOINT, p, from, to)
+        if path.is_empty() { continue }
+        let ring = inner_faces(prints, path)
+        if ring.len() < 3 || area(ring).abs() < TOGETHER || ring.all({ q => gap_to(r.edge, q) < STRAYED }) && r.edge.all({ q => gap_to(ring, q) < STRAYED }) { return .None }
+        let shorter = [i for i in 0..r.edge.len()].any({ i => let next = r.edge[(i + 1) % r.edge.len()]; next.less(r.edge[i]).size() >= NARROW && outside_of(ring, r.edge[i], next) })
+        let open = [k for k in 0..rooms.len()].any({ k => k != at && (rooms[k].1.floor - r.floor).abs() < SUNK && in_outline(ring, middle_in(rooms[k].1.edge)) })
+        let longer = !open && left_out(prints, path, r.edge)
+        if !shorter && !longer { return .None }
+        let walls: Vec<Cell> = []
+        for f in prints { walls.append_move(prism(f.ring, 0.0, THIN, Frame.world())) }
+        let said = without(prism(r.edge, 0.0, THIN, Frame.world()), walls)
+        let found = without(prism(ring, 0.0, THIN, Frame.world()), walls)
+        let both = volume(shared(said, found))
+        let (less, more) = ((volume(said) - both) / THIN, (volume(found) - both) / THIN)
+        let cut_off = shorter && less > TOGETHER && d.divides(prints, walls, r)
+        let grown = longer && more > TOGETHER && more < area(r.edge).abs() * GROWN
+        return if cut_off || grown { .Some(area(ring).abs() * 0.000001) } else { .None }
+    }
+    .None
+}
+
+priv fn nearest_spot(a: Vec<V2>, b: Vec<V2>) -> (V2, V2) {
+    let best = (a[0], b[0])
+    for p in a {
+        for i in 0..b.len() {
+            let span = b[(i + 1) % b.len()].less(b[i])
+            let q = b[i].along(span, std.num.clamp(p.less(b[i]).dot(span) / span.dot(span).max(0.000001), 0.0, 1.0))
+            if p.less(q).size() < best.0.less(best.1).size() - 0.001 { best = (p, q) }
+        }
+    }
+    best
+}
+
+priv fn Doc.leak(d: Doc, prints: Vec<Footprint>, p: V2, seen: |V2| -> str) -> str {
+    let tight = swollen(prints, JOINT)
+    for by in SPREADS {
+        let wide_by = swollen(prints, by)
+        if wide_by.any({ s => s.has(p) }) { return "" }
+        let path = [s for s in circuit(stretches(wide_by), p) if s.side is .Some(_)]
+        let widest: f64 = JOINT * 2.0
+        let said = ""
+        for i in 0..path.len() {
+            let (a, b) = (path[i].print, path[(i + 1) % path.len()].print)
+            if a == b { continue }
+            let ends = nearest_spot(prints[a].ring, prints[b].ring)
+            let others = nearest_spot(prints[b].ring, prints[a].ring)
+            let (from, to) = if ends.0.less(ends.1).size() < others.0.less(others.1).size() { ends } else { others }
+            let wide = from.less(to).size()
+            let mid = from.plus(to).times(0.5)
+            if wide <= widest || tight.any({ s => s.has(mid) }) { continue }
+            widest = wide
+            said = "there is a gap of ${decimals(wide, 0)} at ${seen(mid)}, between ${d.called(prints[a].id)} and ${d.called(prints[b].id)}"
+        }
+        if said != "" { return said }
+    }
+    ""
+}
+
+fn Doc.enclosed(d: Doc, at: V3, tall: f64, line: u32, seen: |V2| -> str) -> Vec<V2> fails { Fault } {
+    let p = at.flat()
+    for reach in REACHES {
+        let low = V2 { x: p.x - reach, y: p.y - reach }
+        let high = V2 { x: p.x + reach, y: p.y + reach }
+        let prints = d.footprints(low, high, at.z, tall, STANDS)
+        for f in prints { if in_outline(f.ring, p) { fail Fault { line, text: "${seen(p)} is inside ${d.called(f.id)}: give a point of the floor of the room" } } }
+        let path = closed_round(prints, JOINT, p, low, high)
+        let ring = inner_faces(prints, path)
+        if tangled(ring) { ring = inner_faces(prints, closed_round(prints, JOINT * 0.1, p, low, high)) }
+        if ring.len() < 3 { continue }
+        if area(ring).abs() < TOGETHER { fail Fault { line, text: "${seen(p)} is inside ${d.called(prints[path[0].print].id)}: give a point of the floor of the room" } }
+        return ring
+    }
+    let low = V2 { x: p.x - SEARCHED, y: p.y - SEARCHED }
+    let high = V2 { x: p.x + SEARCHED, y: p.y + SEARCHED }
+    let prints = d.footprints(low, high, at.z, tall, STANDS)
+    let lower = d.footprints(low, high, at.z, tall, LOW_WALL)
+    let short: Vec<u64> = []
+    for s in circuit(stretches(swollen(lower, JOINT)), p) { let id = lower[s.print].id; if !short.contains(id) && !prints.any({ f => f.id == id }) { short.push(id) } }
+    let why = if !short.is_empty() { "${d.some_of(short)} ${if short.len() == 1 { "does" } else { "do" }} not go from the floor to the ceiling, ${decimals(tall, 0)} over it" } else { d.leak(prints, p, seen) }
+    fail Fault { line, text: "the walls round ${seen(p)} do not close: ${if why == "" { "it is open for more than 3 m on some side, or no wall goes there from the floor to the ceiling" } else { why }}" }
+}
