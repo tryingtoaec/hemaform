@@ -130,6 +130,17 @@ Shift+V, or Walk through it over the drawing, stands you in the 3D with your eye
 
 In a picture, `--keys '@X,Y V'` stands at the point of the plan that is clicked, `w` is one step ahead and `d` one to the right: `hemaform view examples/house/house.hema --picture OUT.png --keys '@520,560 Vwww' --clean`. X and Y are pixels of that picture without `--clean`.
 
+### Names, dimensions and marks
+
+On a plan and in the 3D, what a drawing says is dragged off what it covers, and what it names stays where it is.
+
+- **The name of a room** is dragged by its letters. Near the middle of the room it goes back to it. The room is moved with the walls round it: Shift and a drag draws a box over them all.
+- **A label or a tag** is dragged by its text, and the point of its arrow stays. Dragged by its line, all of it moves.
+- **A dimension** is dragged by its line, nearer to what it measures or farther from it. Its ends change what it measures.
+- **Dimensions and notes**, in Show, hides the dimensions, labels, tags, axes and whatever else is drawn and not built, like the outline of a lot, in every window until it is chosen again. They leave the tree meanwhile, and the names of the rooms stay. It writes nothing in the file, the sheets keep them all, and drawing a new one brings them back.
+
+Move, over the drawing, takes all of any of them somewhere else. What is dragged is written in the sizes `right` and `up` of the piece, or in `off` for a dimension. A piece of your own that writes a text and has sizes with those names is dragged the same way.
+
 ### Several pieces at once
 
 Shift and a click adds a piece to what is picked, or takes it out. Shift and a drag draws a box over the drawing: to the right it takes what is whole inside, to the left everything that it touches. All like this, over the drawing, takes every piece of that kind on the same floor, and Ctrl+A the whole floor. In a specialty the box and Ctrl+A take only its own pieces. In the 3D the box works too, and Shift with the right button moves the view.
