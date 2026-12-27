@@ -1,6 +1,6 @@
 # Hemaform
 
-A program for building projects written as text (`.hema`), and an app to look at them and approve them. Written in Blood. `guide.md` is the manual of the language and of every action.
+A program for building projects written as text (`.hema`), and an app to look at them and approve them. Written in Blood. `guide.md` is the start of the manual, and each topic has its page in `guide/`: `dist/hemaform help` lists them.
 
 ## Start
 
@@ -59,7 +59,7 @@ Run what your change touches. `native/build.sh test` tests `app`. Following a vi
 - `priv` names are unique in the whole package.
 - A `.hema` of today opens the same and gives the same figures. A figure that moves without meaning to is a bug.
 - Do not rename the marks inside saved files: `hema land 1`, `hema frame 1`, `hema take 3`, `hema map 1`, `hema part 1`, `hema stamps 1`, `hema ply 2`, `# hema sheet pairs`.
-- A new function brings its test, and its explanation in `guide.md` in the same pull request.
+- A new function brings its test, and its explanation in the page of `guide/` it belongs to, in the same pull request. `guide.md` stays short: it is what an agent reads first. A new page is a file in `guide/` and its row in the table of `guide.md`.
 - Commits read like the history: `fix(model): keep every piece when…`, with points that say why.
 - Start from `nube` and open the pull request against it.
 - Merge a pull request into `nube` with its title as the first line of the body of the merge commit, as GitHub does by itself. That line is the title of its commit in `main`: without it, `main` says only "Merge pull request #N".
