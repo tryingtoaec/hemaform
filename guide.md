@@ -101,6 +101,7 @@ bench@porch((1m, -2m), long: 1700)
 | [pipes](guide/pipes.md) | draw drains, vents and water, and follow what flows: slopes, sizes, pressure and metres |
 | [wiring](guide/wiring.md) | draw lamps, outlets, panels and conduits, and work out loads, breakers, wires and voltage lost, with their sheet |
 | [loads](guide/loads.md) | see whether it stands, and what reaches the ground |
+| [steel](guide/steel.md) | see whether the bars and stirrups of a concrete beam are enough for its load |
 | [sizes](guide/sizes.md) | begin with a size for a slab, a beam, a column or a footing, from its span and its load |
 | [ground](guide/ground.md) | use a survey, dig, fill, draw contours |
 | [compare](guide/compare.md) | see what changed between two versions |
