@@ -68,6 +68,29 @@ A line like this outside the pieces says which version of the language a file is
 - A file with a higher number than `hemaform` knows is not opened, and the mistake says to update it. Studio does not write over such a file.
 - A lower number opens the same while `hemaform` still reads that version. When it no longer does, the mistake says so, and this section will say what to change in the file.
 
+### Several files
+
+```
+hema 1
+
+include "base.hema"
+include "walls.hema"
+
+window(on: face(@north, 0, 1500, 0))
+```
+
+`include` outside the pieces reads another `.hema` as if it were written there: its materials, its pieces, what it places and its survey. That is how a big project is split, and how several projects share the same pieces.
+
+- The file has to be in the same folder. An included file can include others, and each one is read once however many ask for it.
+- To split a project, put the materials and pieces in one file, `base.hema`, and begin each of the others with `include "base.hema"`. Each part then opens and is checked by itself, and a file that includes them all is the whole project: `hemaform check`, `parts`, `loads` and `export` on that one count everything. A part alone can warn that nothing holds it, or that a window has lost what it was placed on, when that is in another file: check the whole before mending it.
+- To share pieces between projects of one folder, include the same file in each. A change in it reaches all of them.
+- A material goes above what starts with it, so its `include` does too.
+- An included file does not see a `let` written outside the pieces of the file that includes it.
+- Names are shared. `@north` can be in another file, and one name in two files is a mistake that says both places. Two pieces or two materials called the same are a mistake too: to have your own version of a shared piece, give it another name.
+- A mistake in an included file says which one: `walls.hema, line 12: ...`. `hemaform check FILE NAME` says which file a piece is in, `wall@north in walls.hema`.
+- What a file includes is changed in that file. Studio shows it, measures it and lets you stand things on it, but does not move it; when the included file changes, it does too. Name a piece, like `wall@north`, before something in another file stands on it.
+- `hema 1` and the `include` lines are kept as they are when Studio saves, and what is included is never copied in.
+
 ## Looking at it
 
 The bar has four places, and Tab goes to the next one. Each shows only what it needs.
@@ -303,6 +326,25 @@ Members join where their solids touch, within 5 mm, and nowhere else: a tube dra
 
 It is a first check, not a signed design. It takes 1.67 off the strength, off buckling between joints and off the whole giving way sideways, 1 in 240 for sag and 200 for slenderness, with steel in mind. It is linear, loads every floor at once, and does not look at joints, soil, earthquakes, reinforced concrete, or the twist of open sections like angles. For timber write the strength for loads that stay, not the one of the laboratory.
 
+## Shared pieces
+
+`pieces/` has pieces ready to use, each built of what a builder buys: bricks, bars, studs, boards. Change their sizes where they are placed, or copy one under another name and change its text.
+
+| File | Pieces |
+|---|---|
+| `materials.hema` | the materials all the others use |
+| `structure.hema` | `concrete_column` `round_column` `concrete_beam` `rebar_cage` `pad_footing` `strip_footing` `pile` `solid_slab` `ribbed_slab` `ground_slab` `retaining_wall` `steel_beam` `steel_column` `timber_post` `timber_beam` `joist_floor` |
+| `walls.hema` | `brick_wall` `confined_wall` `block_wall` `stud_wall` `partition` `concrete_wall` `sandwich_wall` |
+
+- Walls go from `a` to `b` along their middle, stand from `base` up `high`, and meet in corners. Where one ends against the side of another, end it at that face and not at its middle.
+- `top` is the upper face of a slab or a beam, `bottom` the underside of a footing. Both are heights, so what is under the ground is negative.
+- `concrete_beam` goes between the middles of two columns; `start` and `end` are how much of it is inside them, and only its bars go in there. The concrete of a beam and a slab is counted twice where they are drawn in the same place: give the beam the `top` of the underside of the slab.
+- `brick_wall(a, b, thick: 400, long: 400, tall: 100, joint: 20, finish: adobe)` is a wall of adobe. `coat: 0` leaves bricks bare.
+- `confined_wall` has a column at each end and one every `spacing` or less. Where another wall meets it halfway, choose the ends or the `spacing` so that a column falls there.
+- `concrete_column` and `confined_wall` send their bars down by `root` into what is under them, and do not know how thick it is: for a column on a `pad_footing` 500 thick `root: 400`, and for a `confined_wall` over a `strip_footing` the height of its stem and 300 more. On an upper floor use `root: 0`, and `lap` in the column below.
+- An opening takes the bricks, studs and bars in its way and puts nothing round itself: lintels, trimmers and extra bars are other pieces.
+- Bars, stirrups and boards are drawn and counted inside: X shows them, `hemaform parts` lists them.
+- The steel in concrete is what is usual in small buildings, not a design. Its sizes are for an engineer to say.
 ## Norms
 
 ```
