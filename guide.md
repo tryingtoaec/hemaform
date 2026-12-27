@@ -618,7 +618,7 @@ A view cuts what is written outside its box, so make the box of a plan larger th
 - `all("pile post")` is a list of the pieces of those kinds. `p.wide` reads a value of one, and `low(p)` and `high(p)` are the corners of the box it fills, measured in the building.
 - `sort(points, (1, 0))` puts points in order along a direction and leaves one of those at the same place.
 - `levels()` is the list of levels from the lowest up, each one `[name, height, height to the next]`, with 0 to the next in the last. `for l in levels() { view box(-1m, -1m, l[1] - 500, 11m, 8m, 1700) toward (0, 0, -1) as l[0] on name }` is a plan of each, cut 1.2 m over its floor. When the levels have names it can also build, as in [Levels and rooms](#levels-and-rooms), also outside the pieces.
-- `rooms()` is the list of rooms, those of the lowest level first, each one `[name, level, area in m², height, perimeter, outline, finishes]`. The finishes are pairs like `["Floor", "tile"]`: those of the `room` of the usual pieces are the floor, the walls and the ceiling, so `r[6][0][1]` is what the floor is of.
+- `rooms()` is the list of rooms, those of the lowest level first, each one `[name, level, area in m², height, perimeter, outline, finishes]`. The finishes are pairs like `["Floor", "tile"]`, and there are none when the room says none.
 - `page_of("Section A")` is the name of the sheet that view is on, and `frame_of("Section A")` its four corners in the building, from the lower left one and round. A mark made with them cannot point to the wrong sheet: it moves with the section, and a name that does not exist is a warning. The title of the view says on which other sheets it is marked.
 
 ```
@@ -651,7 +651,13 @@ piece room_table(on_sheet = "S-01", at: point = (400, 380)) {
     let rows = [["Room", "Level", "m²", "Height", "Floor", "Walls", "Ceiling"]]
     for r in rooms() {
         let high = if r[3] > 0 { fixed(r[3] / 1000, 2) } else { "open" }
-        rows = rows + [[r[0], r[1], fixed(r[2], 2), high, r[6][0][1], r[6][1][1], r[6][2][1]]]
+        let row = [r[0], r[1], fixed(r[2], 2), high]
+        for what in ["Floor", "Walls", "Ceiling"] {
+            let said = ""
+            for f in r[6] { if f[0] == what { said = f[1] } }
+            row = row + [said]
+        }
+        rows = rows + [row]
     }
     table rows as "Rooms" on on_sheet at at
 }
