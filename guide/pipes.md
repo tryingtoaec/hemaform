@@ -83,13 +83,22 @@ water_tank@tank((2500, 2000), way: 180, level: roof)
 water_pipe@down([(1950, 2000, 2800), (1700, 2000, 2800), (1700, 3250, 2800), (1700, 3250, 550), (2300, 3250, 550), (2300, 3000, 550)], wide: 20)
 ```
 
-- `cistern` is a tank of concrete in the ground, with its steel, its hatch and its float valve. `at` is the middle of the top of its roof and `way` the side of its pump: the water of the street comes in on the other side, 100 inside the wall, and the pipe of the pump goes down through the roof, 250 from the wall. `wide`, `long` and `deep` are measured inside, and the plan says the litres it can give. `hemaform flows FILE` has the point where each pipe has to end, as in `cistern@cistern at (6900, 1200, -350)`.
-- The heights of its pipes and the size of its overflow are those of IS.010, art. 2.4.i to 2.4.m. The overflow leaves beside the pipe of the pump. Lead it to a box where it falls open, 50 over the water of the box at least (art. 2.4.l).
-- `pump` draws from `way`, 250 from its middle and 230 high, and gives upwards, 100 from its middle and 400 high. `head` is how high it lifts the water that is asked of it, as its maker says, and `power` is only written. When it does not get up to the tank `hemaform check` says how much it lacks. Nothing is taken off for what the water loses on the way to a tank: leave some to spare.
+- `cistern` is a tank of concrete in the ground, with its steel, its hatch, its float valve and its foot valve. `at` is the middle of the top of its roof and `way` the side of its pump: the water of the street comes in on the other side. `wide`, `long` and `deep` are measured inside, and the plan says the litres it can give. `hemaform flows FILE` has the point where each pipe has to end, as in `cistern@cistern at (6900, 1200, -350)`. Its walls and its bars are the same for any size, a first look: who signs works them out.
+- The heights of its pipes and the size of its overflow are those of IS.010, art. 2.4.i to 2.4.m.
+- `pump` draws from `way`, 250 from its middle and 230 high, and gives upwards, 100 from its middle to the same side and 400 high. `head` is how high it lifts the water that is asked of it, as its maker says, and `power` is only written. When it does not get up to the tank `hemaform check` says how much it lacks. Nothing is taken off for what the water loses on the way to a tank: leave some to spare.
 - `pull` of a cistern is how high over the foot of its pipe a pump can draw the water, 5 m, and less in the mountains.
 - `kind: "check"` makes a `valve` a check valve, which lets the water go only to `way`. Art. 2.5.c asks for one right after the pump, with a gate valve, and for another in a pipe that draws from below: the foot valve of the cistern is that one.
-- A pump straight to the fixtures, with no tank over them, says `feeds: "cold water"`. A plastic tank on the ground can take the place of the cistern: `water_tank(..., gives: "mains water")`, high enough for its outlet to be over the inlet of the pump.
-- With a cistern, a pump and a tank, the cistern holds at least 3/4 of what the building takes in a day and the tank 1/3 (art. 2.4.e). The cistern stands 1 m or more from the walls of the neighbours and from drains (art. 2.4.h), and there are two pumps, except in the house of one family (art. 2.5.d). None of these is checked, and the waterproof plaster inside the cistern (art. 2.4.g) is not drawn or counted.
+- A pump straight to the fixtures, with no tank over them, says `feeds: "cold water"`. A plastic tank on the ground can take the place of the cistern: `water_tank(..., gives: "mains water")`, high enough for its outlet to be over the inlet of the pump, and with a gate valve between the two.
+- What a day takes is not worked out, nor compared with the tanks. With a cistern, a pump and a tank, the cistern holds at least 3/4 of it and the tank 1/3 (art. 2.4.e). A cistern alone holds all of it, and 1000 l at least (art. 2.4.d).
+- These are not checked either: the valves, the cistern 1 m or more from the walls of the neighbours and from drains (art. 2.4.h), and the two pumps of any building but the house of one family (art. 2.5.d). The waterproof plaster inside the cistern (art. 2.4.g) is not drawn or counted.
+
+The overflow falls open, with 50 of air at least under its end (art. 2.4.l), so no `drain` goes from it. `hemaform flows` says where it leaves the cistern, in `overflow`. From there a `pipe_run`, which is a pipe that nothing is worked out for, takes it into a box over the pipe that leaves it, and a `chase` opens the wall of the box:
+
+```
+inspection_box@spill_box((4600, 3600), way: 90, low: -700)
+pipe_run@spill([(4700, 1750, -500), (4600, 1750, -501), (4600, 3350, -517)])
+chase([(4600, 3100, -517), (4600, 3350, -517)], circle(35), through: ["inspection_box"])
+```
 
 ## A piece of yours
 
