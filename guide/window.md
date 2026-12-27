@@ -154,6 +154,16 @@ Shift and a click adds a piece to what is picked, or takes it out. Shift and a d
 
 Each of these is one step for undo. A piece that cannot be drawn exactly the way it was turned or mirrored is named under the drawing, to look at it. What an included file has is changed in that file. Tables on a sheet stay where they are.
 
+### Moving a wall
+
+A wall dragged sideways, in the plan or in 3D, stays straight and what is joined to it gets longer or shorter. So does one moved by typing the length of a wall that meets it. With it goes what was drawn to it:
+
+- The side of a slab, a roof or a room that lies along the wall, from its inner face to 1 m outside, so eaves and overhangs keep their size. It works on whatever is drawn by its outline, `edge`. A floor goes with the wall under it, and the boards or tiles laid between walls with those walls.
+- Furniture, kitchen and bathroom pieces that stand against it, on either side. A counter that ends on it gets longer. They are the ones that go to an IFC as furniture, sanitary or electric appliance.
+- Doors and windows of the walls that get longer or shorter stay where they were, and one that would be left out is pushed in.
+
+A side stays when the wall takes only part of it, or when another wall or a railing is nearer to it. So do the walls, beams and footings above and below, columns, pipes and conduits, and what is locked. A slab that counts places from its edge, like `over` of `ribbed_slab`, goes on counting them from the new one: look at them. Several pieces picked together move alone.
+
 ### Cutting, lengthening and splitting
 
 These two are icons of the strip, under Measure, and work on walls, beams and whatever else goes from one point to another, in the plan and in 3D. Before each click the drawing shows how it comes out. They go on until Esc, and each click is one step for undo.
