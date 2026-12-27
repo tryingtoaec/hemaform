@@ -1,0 +1,363 @@
+namespace model
+
+priv const FAR_AWAY: f64 = 1000000.0
+priv const NO_COLOR: u32 = 0xD0D0D0FF
+priv const PREFIXES: [(str, f64); 7] = [("MILLI", 0.001), ("CENTI", 0.01), ("DECI", 0.1), ("DECA", 10.0), ("HECTO", 100.0), ("KILO", 1000.0), ("MICRO", 0.000001)]
+priv const NOT_BUILT: [str; 11] = ["IFCSPACE", "IFCANNOTATION", "IFCGRID", "IFCVIRTUALELEMENT", "IFCOPENINGELEMENT", "IFCOPENINGSTANDARDCASE", "IFCGEOGRAPHICELEMENT", "IFCSITE", "IFCBUILDING", "IFCBUILDINGSTOREY", "IFCSPATIALZONE"]
+priv const PLAIN_NAMES: [(str, str); 10] = [
+    ("wallstandardcase", "wall"), ("wallelementedcase", "wall"), ("slabstandardcase", "slab"), ("beamstandardcase", "beam"), ("columnstandardcase", "column"),
+    ("member", "bar"), ("memberstandardcase", "bar"), ("buildingelementproxy", "element"), ("curtainwall", "curtain_wall"), ("furnishingelement", "furniture"),
+]
+priv const TAKEN_WORDS: [str; 40] = [
+    "edge", "high", "base", "finish", "name", "corners", "thick", "at", "parts", "level", "existing", "detailed", "scale", "ground", "true", "false", "let", "for", "in", "if",
+    "else", "and", "or", "not", "piece", "material", "add", "cut", "open", "use", "note", "check", "guard", "along", "upright", "view", "page", "table", "part", "body",
+]
+
+priv const NOT_A_PIECE: [str; 29] = [
+    "for", "let", "if", "else", "in", "step", "and", "or", "not", "true", "false", "piece", "material", "add", "cut", "open", "use", "check", "guard", "note", "along", "view", "page", "existing",
+    "upright", "prism", "plate", "hull", "move",
+]
+
+pub struct Brought { pub text: str = "", pub said: str = "" }
+
+priv struct Links { hosts: Vec<(u64, u64)> = [], over: Map<u64, u64> = Map.new(), storey: Map<u64, u64> = Map.new(), fills: Map<u64, u64> = Map.new(), made_of: Map<u64, u64> = Map.new(), kinds: Map<u64, u64> = Map.new(), built: Vec<u64> = [] }
+
+priv struct Paints { names: Vec<str> = [], keys: Map<str, str> = Map.new(), lines: Vec<str> = [], tints: Map<u64, u32> = Map.new() }
+
+priv struct Writer { file: Ifc, links: Links, paints: Paints = Paints {}, pieces: Vec<str> = [], known: Set<str> = Set.new(), rows: Vec<(f64, str)> = [], tags: Set<str> = Set.new(), count: Vec<(str, u64)> = [], cutters: Map<u64, Vec<Cell>> = Map.new(), unsure: u64 = 0 }
+
+priv fn Ifc.metre_of(f: Ifc, id: u64) -> f64 {
+    let r = f.file.record(id)
+    if r.name == "IFCSIUNIT" {
+        for (word, by) in PREFIXES { if r.word(2) == word { return by } }
+        return 1.0
+    }
+    let by = f.file.record(r.ref(3))
+    let of = f.file.record(by.ref(1))
+    let base = if of.name == "IFCSIUNIT" { f.metre_of(by.ref(1)) } else { 1.0 }
+    if by.number(0) > 0.0 { by.number(0) * base } else { 1.0 }
+}
+
+priv fn Ifc.units(mut f: Ifc) {
+    f.unit = 1000.0
+    for all in f.file.all("IFCUNITASSIGNMENT") {
+        for id in f.file.record(all).refs(0) {
+            let what = f.file.record(id).word(1)
+            if what == "LENGTHUNIT" { f.unit = f.metre_of(id) * 1000.0 }
+            if what == "PLANEANGLEUNIT" { f.angle = f.metre_of(id) }
+        }
+    }
+}
+
+priv fn Ifc.tint(f: Ifc, id: u64, deep: u64) -> Option<Tint> {
+    let r = f.file.record(id)
+    if deep > 6 { return .None }
+    let inside = match r.name {
+        "IFCSTYLEDITEM" => r.refs(1),
+        "IFCPRESENTATIONSTYLEASSIGNMENT" => r.refs(0),
+        "IFCSURFACESTYLE" => r.refs(2),
+        "IFCMATERIALDEFINITIONREPRESENTATION" => r.refs(2),
+        "IFCSTYLEDREPRESENTATION" => r.refs(3),
+        "IFCSURFACESTYLERENDERING" | "IFCSURFACESTYLESHADING" => {
+            let c = f.file.record(r.ref(0))
+            let out: u32 = 0
+            for at in [1u64, 2, 3] { out = out << 8 | (std.f64.clamp(c.number(at), 0.0, 1.0) * 255.0).round().to_u64().to_u32() }
+            return .Some(Tint { color: out << 8 | ((1.0 - std.f64.clamp(r.number(1), 0.0, 1.0)) * 255.0).round().to_u64().to_u32(), style: 0 })
+        },
+        _ => return .None,
+    }
+    if r.name == "IFCSTYLEDITEM" && inside.is_empty() && r.ref(1) != 0 { inside = [r.ref(1)] }
+    for next in inside { if f.tint(next, deep + 1) is .Some(c) { return .Some(if r.name == "IFCSURFACESTYLE" { Tint { style: id, ..c } } else { c }) } }
+    .None
+}
+
+priv fn links_of(f: StepFile) -> Links {
+    let l = Links {}
+    for id in f.all("IFCRELVOIDSELEMENT") { let r = f.record(id); l.hosts.push((r.ref(4), r.ref(5))) }
+    for id in f.all("IFCRELASSOCIATESMATERIAL") { let r = f.record(id); for of in r.refs(4) { l.made_of.insert(of, r.ref(5)) } }
+    for id in f.all("IFCRELDEFINESBYTYPE") { let r = f.record(id); for of in r.refs(4) { l.kinds.insert(of, r.ref(5)) } }
+    for id in f.all("IFCRELCONTAINEDINSPATIALSTRUCTURE") { let r = f.record(id); for of in r.refs(4) { l.storey.insert(of, r.ref(5)) } }
+    for kind in ["IFCRELAGGREGATES", "IFCRELNESTS"] { for id in f.all(kind) { let r = f.record(id); for of in r.refs(5) { l.over.insert(of, r.ref(4)) } } }
+    let voids: Map<u64, u64> = Map.new()
+    for (host, hole) in l.hosts { voids.insert(hole, host) }
+    for id in f.all("IFCRELFILLSELEMENT") { let r = f.record(id); if voids.lookup(r.ref(4)) is .Some(host) { l.fills.insert(r.ref(5), host) } }
+    for held in f.held { for id in held {
+        let r = f.record(id)
+        if r.items.len() < 7 { break }
+        if voids.lookup(id) is .None && f.record(r.ref(6)).name == "IFCPRODUCTDEFINITIONSHAPE" { l.built.push(id) }
+    } }
+    l.built.sort()
+    move l
+}
+
+priv fn Links.storey_for(l: Links, f: StepFile, id: u64) -> u64 {
+    let at = id
+    for _ in 0u64..20 {
+        if l.storey.lookup(at) is .Some(found) { return found }
+        if f.record(at).name == "IFCBUILDINGSTOREY" { return at }
+        at = l.over.lookup(at) ?? l.fills.lookup(at) ?? return 0
+    }
+    0
+}
+
+priv fn a_word(text: str) -> str {
+    let out: Vec<u8> = []
+    let gap = false
+    for i in 0..text.len() {
+        let b = std.text.ascii_lower(text.byte(i))
+        if b < 128 && !is_digit(b) && !(b >= 'a' && b <= 'z') { gap = true; continue }
+        if gap && !out.is_empty() { out.push('_') }
+        gap = false
+        out.push(b)
+    }
+    let word = std.text.from_utf8_slice(out.view_of()) ?? ""
+    if word == "" { "stuff" } else if is_digit(word.byte(0)) { "m_$word" } else { word }
+}
+
+priv fn Paints.finish(mut p: Paints, name: str, color: u32) -> str {
+    if name == "" { return hex(color) }
+    let key = "$name|$color"
+    if p.keys.lookup(key) is .Some(known) { return known }
+    let word = a_word(name)
+    if TAKEN_WORDS.any({ t => t == word }) { word.push("_material") }
+    let own = word.clone()
+    let next: u64 = 2
+    while p.names.contains(own) { own = "${word}_$next"; next += 1 }
+    p.names.push(own.clone())
+    p.lines.push("material $own = ${hex(color)}")
+    p.keys.insert(key, own.clone())
+    own
+}
+
+priv fn Ifc.materials(f: Ifc, id: u64, deep: u64) -> Vec<(str, u64)> {
+    let r = f.file.record(id)
+    if deep > 5 { return [] }
+    let many = match r.name {
+        "IFCMATERIAL" => return [(r.text(0), id)],
+        "IFCMATERIALLAYERSETUSAGE" | "IFCMATERIALPROFILESETUSAGE" => return f.materials(r.ref(0), deep + 1),
+        "IFCMATERIALLAYER" => return f.materials(r.ref(0), deep + 1),
+        "IFCMATERIALPROFILE" | "IFCMATERIALCONSTITUENT" => return f.materials(r.ref(2), deep + 1),
+        "IFCMATERIALLAYERSET" => {
+            let best: u64 = 0
+            let wide: f64 = -1.0
+            for layer in r.refs(0) { let n = f.file.record(layer).number(1); if n > wide { wide = n; best = layer } }
+            return f.materials(best, deep + 1)
+        },
+        "IFCMATERIALPROFILESET" | "IFCMATERIALCONSTITUENTSET" => r.refs(2),
+        "IFCMATERIALLIST" => r.refs(0),
+        _ => return [],
+    }
+    let out: Vec<(str, u64)> = []
+    for next in many { out.append_move(f.materials(next, deep + 1)) }
+    move out
+}
+
+priv fn Ifc.body(mut f: Ifc, r: Record) -> Vec<Shape> {
+    let out: Vec<Shape> = []
+    if r.ref(6) == 0 { return out }
+    let frame = f.place(r.ref(5))
+    let found: Vec<u64> = []
+    for id in f.file.record(r.ref(6)).refs(2) {
+        let kind = f.file.record(id)
+        if kind.text(1) == "Body" { found = kind.refs(3); break }
+        if found.is_empty() && ["SweptSolid", "Brep", "Clipping", "Tessellation", "MappedRepresentation", "SurfaceModel", "CSG", "SolidModel"].any({ t => t == kind.text(2) }) { found = kind.refs(3) }
+    }
+    for item in found { f.solids(item, frame, .None, 0, mut out) }
+    if !out.all({ s => s.near() }) { f.miss("a piece too far away to be real"); return [] }
+    out.retain({ s => !s.ring.is_empty() || !s.cells.is_empty() })
+    move out
+}
+
+priv fn mm(n: f64) -> str { trimmed_number(n) }
+
+priv fn spot(p: V3) -> str { if p.z.abs() < 0.0005 { "(${mm(p.x)}, ${mm(p.y)})" } else { "(${mm(p.x)}, ${mm(p.y)}, ${mm(p.z)})" } }
+
+priv fn spots_said(points: Vec<V3>, from: V3) -> str { "[${std.text.join([spot(p.along(from, -1.0)) for p in points], ", ")}]" }
+
+priv fn sayable(move cells: Vec<Cell>) -> Vec<Cell> {
+    let i: u64 = 0
+    while i < cells.len() {
+        if cells[i].corners.len() <= HULL_POINTS { i += 1; continue }
+        let size = cells[i].high.along(cells[i].low, -1.0)
+        let normal = V3 { x: if size.x >= size.y && size.x >= size.z { 1.0 } else { 0.0 }, y: if size.y > size.x && size.y >= size.z { 1.0 } else { 0.0 }, z: if size.z > size.x && size.z > size.y { 1.0 } else { 0.0 } }
+        let by = Plane { normal, shift: normal.dot(cells[i].low.along(size, 0.5)) }
+        let whole: Vec<Cell> = [cells.swap_remove(i) ?? return []]
+        cells.append_move(kept_under(whole.clone(), by))
+        cells.append_move(kept_under(move whole, by.flipped()))
+    }
+    cells.retain({ c => hull_of([V3 { x: thousandth(p.x), y: thousandth(p.y), z: thousandth(p.z) } for p in c.corners]) is .Some(_) })
+    move cells
+}
+
+priv fn thousandth(n: f64) -> f64 { (n * 1000.0).round() * 0.001 }
+
+priv fn between_quotes(text: str) -> str { "\"${text.replace("\"", "'").replace("\n", " ").replace("\r", " ")}\"" }
+
+priv fn Writer.define(mut w: Writer, name: str, text: str) { if w.known.insert(name.clone()) { w.pieces.push(text.clone()) } }
+
+priv fn own_name(name: str) -> Option<(str, str)> {
+    let at = name.find("@") ?? return .None
+    let (kind, tag) = ("${name[0..at]}", "${name[at + 1..name.len()]}")
+    if kind == "" || tag == "" || is_digit(kind.byte(0)) || NOT_A_PIECE.any({ w => w == kind }) { return .None }
+    for text in [kind.clone(), tag.clone()] { for i in 0..text.len() { if !wordy(text.byte(i)) && !is_digit(text.byte(i)) { return .None } } }
+    .Some((kind, tag))
+}
+
+priv fn Writer.kind_of(w: Writer, r: Record) -> str {
+    let plain = plain_kind(r.name)
+    for (from, to) in PLAIN_NAMES { if plain == from { return to.clone() } }
+    plain
+}
+
+priv fn Writer.stuff(mut w: Writer, all: Vec<(str, u64)>, tint: Option<Tint>) -> (str, u64) {
+    if all.is_empty() { return ("", 0) }
+    let .Some(t) = tint else { return all[0].clone() }
+    if all.len() == 1 { return all[0].clone() }
+    let style = w.file.file.record(t.style).text(0)
+    for m in all { if m.0 == style { return m.clone() } }
+    let fits = [m.clone() for m in all if w.paints.tints.lookup(m.1) == .Some(t.color)]
+    if fits.len() == 1 { return fits[0].clone() }
+    w.unsure += 1
+    ("", 0)
+}
+
+priv fn Writer.finishes(mut w: Writer, id: u64, shapes: Vec<Shape>) -> Vec<str> {
+    let of = w.links.made_of.lookup(id) ?? w.links.made_of.lookup(w.links.kinds.lookup(id) ?? 0) ?? 0
+    let all = w.file.materials(of, 0)
+    let out: Vec<str> = []
+    for s in shapes {
+        let (name, from) = w.stuff(all, s.color)
+        out.push(w.paints.finish(name, if s.color is .Some(c) { c.color } else { w.paints.tints.lookup(from) ?? NO_COLOR }))
+    }
+    move out
+}
+
+priv fn Writer.element(mut w: Writer, id: u64) {
+    let r = w.file.file.record(id)
+    if NOT_BUILT.any({ t => t == r.name }) { if r.name == "IFCGEOGRAPHICELEMENT" || r.name == "IFCSITE" { w.file.miss("ground, which goes in a survey with hemaform land") }; return }
+    let shapes = w.file.body(r)
+    if shapes.is_empty() { return }
+    let storey = w.links.storey_for(w.file.file, id)
+    let level = if storey == 0 { 0.0 } else { w.file.place(w.file.file.record(storey).ref(5)).at.z }
+    let down = V3 { x: 0.0, y: 0.0, z: level }
+    let kind = w.kind_of(r)
+    let tag = ""
+    let said = r.text(2)
+    if own_name(said) is .Some((own, mark)) && w.tags.insert(mark.clone()) { kind = own; tag = "@$mark"; said = "" }
+    let finish = w.finishes(id, shapes)
+    let end = "${if said == "" { "" } else { ", name: ${between_quotes(said)}" }}${if mm(level) == "0" { "" } else { ", level: ${mm(level)}" }})"
+    let name = kind.clone()
+    let hosts: Vec<u64> = [id]
+    while hosts.len() < 20 && w.links.over.lookup(hosts[hosts.len() - 1]) is .Some(more) { hosts.push(more) }
+    let holes = [pair.1 for pair in w.links.hosts if hosts.contains(pair.0)]
+    let around = if shapes[0].ring.is_empty() { NOWHERE_BY } else { around_of(shapes[0].ring) }
+    let way = around.unit()
+    let by = shapes[0].by
+    let long = way.dot(by)
+    if shapes.len() == 1 && !shapes[0].ring.is_empty() && by.along(way, -long).size() < 0.1 {
+        let ring = shapes[0].ring
+        if way.z.abs() > 0.9999999 {
+            w.define(name, "piece $name(edge: ring, high = 2700, base = 0, finish: material = #d0d0d0, name = \"\") { add prism(edge, base, base + high) in finish }")
+            w.rows.push((level, "$name$tag(edge: ${spots_said([p.flat().high(0.0) for p in ring], NOWHERE_BY)}, high: ${mm(by.z.abs())}, base: ${mm(std.f64.min(ring[0].z, ring[0].z + by.z) - level)}, finish: ${finish[0]}$end"))
+        } else {
+            name = "tilted_$kind"
+            w.define(name, "piece $name(corners: ring, thick = 100, finish: material = #d0d0d0, name = \"\") { add plate(corners, thick) in finish as \"$kind\" }")
+            w.rows.push((level, "$name$tag(corners: ${spots_said(ring, down)}, thick: ${mm(long)}, finish: ${finish[0]}$end"))
+        }
+    } else {
+        name = "shaped_$kind"
+        w.define(name, "piece $name(at: point, parts: ring = [], name = \"\") {\n    for part in parts {\n        let solids = []\n        for corners in part[1] { solids = solids + [move(hull(corners), at)] }\n        add solids in part[0] as \"$kind\"\n    }\n}")
+        let settled = [sayable(s.settle()) for s in shapes]
+        let at = V3 { x: 1.0e12, y: 1.0e12, z: 1.0e12 }
+        for cells in settled { for c in cells { at = at.lowest(c.low) } }
+        at = V3 { x: at.x.round(), y: at.y.round(), z: at.z.round() }
+        let parts = ["[${finish[i]}, [${std.text.join([spots_said(c.corners, at) for c in settled[i]], ", ")}]]" for i in 0..settled.len() if !settled[i].is_empty()]
+        if parts.is_empty() { w.file.miss("a piece with nothing solid in it"); return }
+        w.rows.push((level, "$name$tag(at: ${spot(at.along(down, -1.0))}, parts: [${std.text.join(parts, ", ")}]$end"))
+    }
+    let known = w.count.find_index({ c => c.0 == kind })
+    if known is .Some(i) { w.count[i].1 += 1 } else { w.count.push((kind.clone(), 1)) }
+    if holes.is_empty() { return }
+    let host: Vec<Cell> = []
+    for s in shapes { host.append_move(s.settle()) }
+    for hole in holes { w.opening(hole, name, host, level) }
+}
+
+priv fn Writer.opening(mut w: Writer, id: u64, host: str, held: Vec<Cell>, level: f64) {
+    let cells: Vec<Cell> = []
+    if !w.cutters.contains(id) {
+        let made = w.file.body(w.file.file.record(id))
+        let own: Vec<Cell> = []
+        for s in made { own.append_move(s.settle()) }
+        w.cutters.insert(id, move own)
+    }
+    cells = shared(held, w.cutters.lookup(id) ?? [])
+    cells = sayable(move cells)
+    if cells.is_empty() { return }
+    let name = "opening_in_$host"
+    w.define(name, "piece $name(at: point, parts: ring = []) { for part in parts { open move(hull(part), at) from $host } }")
+    let at = cells[0].low
+    for c in cells { at = at.lowest(c.low) }
+    at = V3 { x: at.x.round(), y: at.y.round(), z: at.z.round() }
+    w.rows.push((level, "$name(at: ${spot(V3 { z: at.z - level, ..at })}, parts: [${std.text.join([spots_said(c.corners, at) for c in cells], ", ")}]${if mm(level) == "0" { "" } else { ", level: ${mm(level)}" }})"))
+}
+
+priv fn degrees_in(items: Vec<Item>) -> f64 {
+    let n = numbers_in(items)
+    (n.get_cloned(0) ?? 0.0) + (n.get_cloned(1) ?? 0.0) / 60.0 + (n.get_cloned(2) ?? 0.0) / 3600.0 + (n.get_cloned(3) ?? 0.0) / 3600000000.0
+}
+
+priv fn Ifc.on_earth(f: Ifc) -> str {
+    let north: f64 = 0.0
+    for id in f.file.all("IFCGEOMETRICREPRESENTATIONCONTEXT") {
+        let way = f.file.record(id).ref(5)
+        if way != 0 && north == 0.0 { let d = f.direction(way, Frame.world().y); north = angle_of(V3 { x: d.y, y: -d.x, z: 0.0 }) / DEGREE; if north > 180.0 { north -= 360.0 } }
+    }
+    let turn = if north.abs() < 0.001 { "" } else { " north ${fine_number(north)}" }
+    for id in f.file.all("IFCSITE") {
+        let r = f.file.record(id)
+        if !r.list(9).is_empty() && !r.list(10).is_empty() { return "place = (${fine_number(degrees_in(r.list(9)))}, ${fine_number(degrees_in(r.list(10)))})$turn\n" }
+    }
+    if turn == "" { "" } else { "north =${turn[6..turn.len()]}\n" }
+}
+
+priv fn far_said(at: V3) -> str { "its zero was far away: (0, 0) here is ${spot(at)} there, in millimetres\n" }
+
+pub fn from_ifc(move bytes: Vec<u8>) -> Brought fails { Fault } {
+    let file = StepFile.read(move bytes)?
+    let links = links_of(file)
+    let f = Ifc { file: move file }
+    f.units()
+    for id in f.file.all("IFCSTYLEDITEM") { let of = f.file.record(id).ref(0); if of != 0 && f.tint(id, 0) is .Some(c) { f.colors.insert(of, c) } }
+    let paints = Paints {}
+    for id in f.file.all("IFCMATERIALDEFINITIONREPRESENTATION") { if f.tint(id, 0) is .Some(c) { paints.tints.insert(f.file.record(id).ref(3), c.color) } }
+    let moved = ""
+    for id in f.file.all("IFCBUILDING") {
+        let at = f.place(f.file.record(id).ref(5)).at
+        if moved == "" && at.flat().size() > FAR_AWAY { f.base = V3 { z: 0.0, ..at }; moved = far_said(f.base) }
+    }
+    for id in links.built {
+        if moved != "" { break }
+        if NOT_BUILT.any({ t => t == f.file.record(id).name }) { continue }
+        let first = f.body(f.file.record(id))
+        if first.is_empty() { continue }
+        let at = if first[0].ring.is_empty() { first[0].cells[0].low } else { first[0].ring[0] }
+        if at.flat().size() < FAR_AWAY { break }
+        f.base = V3 { x: at.x.round(), y: at.y.round(), z: 0.0 }
+        moved = far_said(f.base)
+    }
+    f.missed.clear()
+    let earth = f.on_earth()
+    let spaces = f.file.all("IFCSPACE").len()
+    let w = Writer { file: move f, links: move links, paints: move paints }
+    for id in w.links.built.clone() { w.element(id) }
+    if w.rows.is_empty() { fail Fault { line: 0, text: "there is nothing built in this IFC that can be brought${std.text.join([", ${m.1} times ${m.0}" for m in w.file.missed], "")}" } }
+    w.rows.sort_by({ (a: (f64, str), b: (f64, str)) -> Ordering => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } })
+    let said = "${w.file.file.schema}: ${std.text.join(["${c.1} ${c.0}" for c in w.count], ", ")}\n$moved"
+    if spaces > 0 { said.push("not brought: $spaces rooms\n") }
+    if w.unsure > 0 { said.push("in a plain colour: ${w.unsure} parts, as it is not clear which of their materials they are made of\n") }
+    for m in w.file.missed { said.push("not brought: ${m.1} times ${m.0}\n") }
+    let materials = if w.paints.lines.is_empty() { "" } else { "${std.text.join(w.paints.lines, "\n")}\n\n" }
+    let text = "hema $NEWEST\n\n$earth$materials${std.text.join(w.pieces, "\n\n")}\n\n${std.text.join([row.1.clone() for row in w.rows], "\n")}\n"
+    Brought { text, said }
+}
