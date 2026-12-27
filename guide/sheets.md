@@ -27,7 +27,7 @@ It does not know what a detail has to show: add details and sheets after it, and
 
 ## The pieces of a sheet
 
-The file that `hemaform new` writes brings the pieces to make sheets with, and `hemaform sheets` adds to a file the ones that it is missing. `include "drawings.hema"`, of the folder `pieces`, brings them to a file made with `all.hema`; `sizes` and `of` then say the wall you use, like `"brick_wall"`. If the file already has a piece called `plan` that is something else, the new one is called `sheet_plan`. They are pieces like the rest, so change them or write yours:
+The file that `hemaform new` writes brings the pieces to make sheets with, and `hemaform sheets` adds to a file the ones that it is missing. `include "drawings.hema"`, of the folder `pieces`, brings them to a file made with `all.hema`, and `hemaform pieces house.hema paper plan section` writes only those in any other; `sizes` and `of` then say the wall you use, like `"brick_wall"`. If the file already has a piece called `plan` that is something else, the new one is called `sheet_plan`. They are pieces like the rest, so change them or write yours:
 
 ```
 paper(name: "A-01", title: "Plans", project: "House", date: "2026-08-11")

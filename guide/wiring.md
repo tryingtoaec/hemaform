@@ -70,10 +70,10 @@ With `norms = "peru" for "house"`, or any other use, it is looked at by the elec
 | It looks at | As in |
 |---|---|
 | wires of 2.5 mm² or more, and 1.5 where they only go to switches | 030-002 |
-| the breaker is no larger than what its wires stand, two or three live in a conduit in a wall, with PVC at 70 °C and the air at 30 °C | 080-104, tables 2 (method B1) and 13 |
+| the breaker is no larger than what its wires stand, or than the next size of table 13, 25 A for the 24 A of 2.5 mm², which the rule allows where no breaker of the exact value is sold. They are two or three live wires in a conduit in a wall, with PVC at 70 °C and the air at 30 °C | 080-104, tables 2 (method B1) and 13 |
 | the amperes are 80 % at most of the least of the breaker and its wires, and of `main` in a panel; in the feeder of a dwelling, all of it | 050-104, 050-200(3), 050-202(2) |
 | the voltage lost: 2.5 % in a circuit and 4 % from the meter to the last point | 050-102 |
-| how much of a conduit its wires fill: 40 % with three or more | 070-1014, tables 6, 8, 9 and 10 |
+| how many wires of type TW go in a conduit, with the earth: 6 of 2.5 mm² in one of 15 mm and 10 in one of 20. Of 1.5 mm², which table 6 does not have, as many as fill 40 % of it | 070-1014(5) and table 6; 070-1014(4) and tables 8, 9 and 10 |
 | the handle of a breaker in a dwelling, 1700 high at most | 150-402(2) |
 | the rod of the earth, 16 thick when it is steel clad in copper and 13 with `copper: true`, all of copper, 2 m long and 2.5 m deep or more | 060-702(3) |
 

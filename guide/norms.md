@@ -10,7 +10,7 @@ Peru is the only country so far, with rules of A.010, A.020, A.120, A.130 and IS
 
 - `hemaform norms` lists every rule with its article, the uses it is for, the words of the norm in Spanish and the link to its official text.
 - `hemaform norms FILE` says which rules of its use are met, which are broken, which are out of range, like the one for a drop of 11 m in a house of 3 m, and which found nothing to measure. `check` ends with the count, and names the measures that no rule asks for or that miss the one they need.
-- A thing that is missing gives no warning: without a railing, the rules of guards are only not measured. Read what `hemaform norms FILE` could not measure before you call a project done.
+- A thing that is missing breaks no rule: without a railing, the rules of guards are only not measured. With rooms drawn, `check` does say where one can fall and which room has no door: `hemaform help walk`. Read what `hemaform norms FILE` could not measure before you call a project done.
 
 A rule only sees what a piece says it measures. In the library `stair`, `door`, `window` and `room` do. A file keeps its own copy of those pieces: one made before has to get the `measure` lines, by copying the pieces from a new file. In a piece of yours, name the measure as `hemaform norms` writes it:
 
