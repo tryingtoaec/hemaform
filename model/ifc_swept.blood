@@ -1,0 +1,498 @@
+namespace model
+
+priv const TRACK_SLACK: f64 = 10.0
+priv const RING_SPILL: f64 = 0.003
+priv const ENDS_UNCLEAR: str = "a cut at the ends of a curve that is not clear"
+priv const NO_SIZE: str = "a shape with nothing solid in it"
+
+priv fn tet_size(a: V3, b: V3, c: V3, d: V3) -> f64 { b.along(a, -1.0).cross(c.along(a, -1.0)).dot(d.along(a, -1.0)) / 6.0 }
+
+priv fn four_flat(a: V3, b: V3, c: V3, d: V3) -> bool {
+    let across = c.along(a, -1.0).cross(d.along(b, -1.0))
+    across.size() < 0.01 || across.unit().dot(b.along(a, -1.0)).abs() < 0.02
+}
+
+priv fn ranked_by(p: V2) -> f64 { p.x + p.y * 0.618 }
+
+priv fn lofted(from: Vec<Vec<V2>>, to: Vec<Vec<V2>>, stations: Vec<(Frame, f64)>, fine: bool) -> Option<Vec<Cell>> {
+    let out: Vec<Cell> = []
+    let (sum, all) = (0.0f64, 0.0f64)
+    for part in 0..from.len() {
+        let ring = from[part]
+        let n = ring.len()
+        for s in 1..stations.len() {
+            let under = [stations[s - 1].0.out(ring[k].along(to[part][k].along(ring[k], -1.0), stations[s - 1].1).high(0.0)) for k in 0..n]
+            let over = [stations[s].0.out(ring[k].along(to[part][k].along(ring[k], -1.0), stations[s].1).high(0.0)) for k in 0..n]
+            let smooth = !fine && [k for k in 0..n].all({ k => four_flat(under[k], under[(k + 1) % n], over[(k + 1) % n], over[k]) })
+            for k in 2..n {
+                let t = [0u64, k - 1, k]
+                t.sort_by({ (a: u64, b: u64) -> Ordering => if ranked_by(ring[a]) < ranked_by(ring[b]) { Ordering.Less } else { Ordering.Greater } })
+                let (a, b, c) = (t[0], t[1], t[2])
+                let side: f64 = if ring[b].along(ring[a], -1.0).cross(ring[c].along(ring[a], -1.0)) < 0.0 { -1.0 } else { 1.0 }
+                for (way, tet) in [(side, [under[a], under[b], under[c], over[c]]), (-side, [under[a], under[b], over[b], over[c]]), (side, [under[a], over[a], over[b], over[c]])] {
+                    let size = way * tet_size(tet[0], tet[1], tet[2], tet[3])
+                    sum += size
+                    all += size.abs()
+                    if !smooth && hull_of(tet.to_vec()) is .Some(cell) { out.push(move cell) }
+                }
+            }
+            if !smooth { continue }
+            under.append_move(move over)
+            if hull_of(under) is .Some(cell) { out.push(move cell) }
+        }
+    }
+    if all - sum.abs() > all * 0.001 { return .None }
+    if !fine && volume(out) > all * 1.01 { return lofted(from, to, stations, true) }
+    .Some(move out)
+}
+
+priv fn loft_pair(from: Vec<V2>, to: Vec<V2>, stations: Vec<(Frame, f64)>) -> Option<Vec<Cell>> {
+    if from.len() != to.len() { return .None }
+    let (ring, end) = (from.clone(), to.clone())
+    if area(ring) < 0.0 { ring.reverse(); end.reverse() }
+    let parts = convex_parts(ring.clone())
+    let ends: Vec<Vec<V2>> = []
+    for part in parts { ends.push([end[[k for k in 0..ring.len()].find({ k => touching_at(ring[k], p) }) ?? 0] for p in part]) }
+    lofted(parts, ends, stations, false)
+}
+
+priv fn narrowed(from: Profile, to: Profile, stations: Vec<(Frame, f64)>) -> Option<Vec<Cell>> {
+    if from.holes.len() != to.holes.len() { return .None }
+    let cells = loft_pair(from.ring, to.ring, stations) ?? return .None
+    for i in 0..from.holes.len() { cells = without(move cells, loft_pair(from.holes[i], to.holes[i], stations) ?? return .None) }
+    .Some(move cells)
+}
+
+priv fn Ifc.along_path(mut f: Ifc, from: Profile, to: Option<Profile>, stations: Vec<(Frame, f64)>) -> Vec<Cell> {
+    if to is .Some(end) {
+        if narrowed(from, end, stations) is .Some(cells) { return cells }
+        f.miss("a section that ends in one of another kind")
+        return []
+    }
+    let parts = flat_parts(from.ring, from.holes)
+    if lofted(parts, parts, stations, false) is .Some(cells) { return cells }
+    f.miss("a section too wide for the curve it follows")
+    []
+}
+
+priv fn Ifc.swept_shapes(mut f: Ifc, section: u64, end: u64, stations: Vec<(Frame, f64)>, color: Option<Tint>, mut out: Vec<Shape>) {
+    let from = f.sections(section)
+    let to = if end == 0 { [] } else { f.sections(end) }
+    if end != 0 && to.len() != from.len() { f.miss("a section that ends in one of another kind"); return }
+    for i in 0..from.len() {
+        if from[i].ring.len() < 3 { continue }
+        out.push(Shape { cells: f.along_path(from[i], if end == 0 { .None } else { .Some(to[i].clone()) }, stations), color })
+    }
+}
+
+fn Ifc.tapered(mut f: Ifc, r: Record, frame: Frame, color: Option<Tint>, mut out: Vec<Shape>) {
+    let place = frame.within(f.axes(r.ref(1)))
+    let far = Frame { at: place.at.along(place.turned(f.direction(r.ref(2), Frame.world().z)), r.number(3) * f.unit), ..place }
+    f.swept_shapes(r.ref(0), r.ref(4), [(place, 0.0), (far, 1.0)], color, mut out)
+}
+
+fn Ifc.revolved(mut f: Ifc, r: Record, frame: Frame, color: Option<Tint>, mut out: Vec<Shape>) {
+    let axis = f.file.record(r.ref(2))
+    let at = f.point(axis.ref(0))
+    let way = f.direction(axis.ref(1), Frame.world().z)
+    if at.z.abs() > 0.01 || way.z.abs() > 0.0001 { f.miss("a section turned round an axis out of its plane"); return }
+    let aside = V3 { x: way.y, y: -way.x, z: 0.0 }
+    let (low, high) = (0.0f64, 0.0f64)
+    for s in f.sections(r.ref(0)) { for p in s.ring { let far = p.high(0.0).along(at, -1.0).dot(aside); low = std.f64.min(low, far); high = std.f64.max(high, far) } }
+    let slack = std.f64.max((high - low) * RING_SPILL, 0.01)
+    if low < -slack && high > slack { f.miss("a section that crosses the axis it turns round"); return }
+    let spill = -low
+    if low < -slack { aside = aside.times(-1.0); spill = high }
+    let fit = 1.0 - spill / std.f64.max(high - low, 1.0)
+    let angle = std.f64.clamp(r.number(3) * f.angle, -WHOLE_TURN, WHOLE_TURN)
+    if angle.abs() < 0.0001 { f.miss(NO_SIZE); return }
+    let steps = std.f64.max((angle.abs() / ROUND_STEP - 0.001).ceil(), 2.0)
+    let step = angle / steps
+    let swell = step / step.sin()
+    let whole = angle.abs() > WHOLE_TURN - 0.0001
+    let place = frame.within(f.axes(r.ref(1)))
+    let stations: Vec<(Frame, f64)> = []
+    for i in 0..=steps.to_u64() {
+        let turn = step * i.to_f64()
+        let wide = if whole { swell.sqrt() } else if i == 0 || i == steps.to_u64() { 1.0 } else { steps * swell / (1.0 + (1.0 + (steps - 2.0) * steps * swell).sqrt()) }
+        let out_to = aside.times(turn.cos() * wide * fit).along(way.cross(aside), turn.sin() * wide * fit)
+        let (x, y) = (way.times(way.x).along(out_to, aside.x), way.times(way.y).along(out_to, aside.y))
+        stations.push((place.within(Frame { at: at.along(out_to, spill).along(x, -at.x).along(y, -at.y), x, y, z: way.cross(out_to) }), i.to_f64() / steps))
+    }
+    f.swept_shapes(r.ref(0), r.ref(4), stations, color, mut out)
+}
+
+priv fn Ifc.operated(f: Ifc, id: u64) -> Frame {
+    let r = f.file.record(id)
+    let world = Frame.world()
+    if r.name == "" { return Frame { x: world.x.times(-1.0), ..world } }
+    let up = f.direction(r.ref(1), world.y)
+    let x = f.direction(r.ref(0), V3 { x: up.y, y: -up.x, z: 0.0 })
+    let y = V3 { x: -x.y, y: x.x, z: 0.0 }
+    if up.dot(y) < 0.0 { y = y.times(-1.0) }
+    let grow = if r.number(3) > 0.0 { r.number(3) } else { 1.0 }
+    let tall = if r.name.ends_with("NONUNIFORM") && r.number(4) > 0.0 { r.number(4) } else { grow }
+    Frame { at: f.point(r.ref(2)), x: x.times(grow), y: y.times(tall), z: world.z }
+}
+
+priv fn Profile.moved_by(p: Profile, by: Frame) -> Profile {
+    let out = Profile { ring: by.flat_out(p.ring), holes: [by.flat_out(hole) for hole in p.holes], apart: p.apart }
+    if by.x.cross(by.y).z < 0.0 { out.ring.reverse(); for hole in mut out.holes { hole.reverse() } }
+    move out
+}
+
+priv fn beside_line(line: Vec<V2>, by: f64) -> Vec<V2> {
+    let n = line.len()
+    if n < 2 { return line.clone() }
+    let round = n > 2 && touching_at(line[0], line[n - 1])
+    let out: Vec<V2> = []
+    for i in 0..n {
+        let before = if i > 0 { line[i].along(line[i - 1], -1.0).unit() } else if round { line[0].along(line[n - 2], -1.0).unit() } else { line[1].along(line[0], -1.0).unit() }
+        let after = if i + 1 < n { line[i + 1].along(line[i], -1.0).unit() } else if round { line[1].along(line[0], -1.0).unit() } else { before }
+        let half = before.along(after, 1.0).unit()
+        out.push(line[i].along(half.left(), by / std.f64.max(half.dot(after), 0.1)))
+    }
+    move out
+}
+
+priv fn Ifc.centre_line(mut f: Ifc, r: Record) -> Vec<Profile> {
+    let line: Vec<V2> = []
+    for p in f.curve(r.ref(2)) { if line.is_empty() || !touching_at(line[line.len() - 1], p.flat()) { line.push(p.flat()) } }
+    if line.len() < 2 { return [] }
+    let half = r.number(3) * f.unit * 0.5
+    let (left, right) = (beside_line(line, half), beside_line(line, -half))
+    if line.len() > 2 && touching_at(line[0], line[line.len() - 1]) { left.truncate(line.len() - 1); right.truncate(line.len() - 1); return [if area(left).abs() > area(right).abs() { Profile { ring: move left, holes: [move right] } } else { Profile { ring: move right, holes: [move left] } }] }
+    left.reverse()
+    right.append_move(move left)
+    [Profile { ring: move right }]
+}
+
+fn Ifc.sections(mut f: Ifc, id: u64) -> Vec<Profile> {
+    if !f.enter(id, "a section") { return [] }
+    let r = f.file.record(id)
+    let out: Vec<Profile> = []
+    match r.name {
+        "IFCCOMPOSITEPROFILEDEF" => for part in r.refs(2) { out.append_move(f.sections(part)) },
+        "IFCDERIVEDPROFILEDEF" | "IFCMIRROREDPROFILEDEF" => { let by = f.operated(if r.name == "IFCMIRROREDPROFILEDEF" { 0 } else { r.ref(3) }); out = [p.moved_by(by) for p in f.sections(r.ref(2))] },
+        "IFCCENTERLINEPROFILEDEF" => out = f.centre_line(r),
+        _ => out.push(f.profile(id)),
+    }
+    f.leave(id)
+    move out
+}
+
+fn formed_ring(r: Record, unit: f64) -> Vec<V2> {
+    let n = [r.number(at) * unit for at in 0u64..11]
+    match r.name {
+        "IFCCSHAPEPROFILEDEF" => {
+            let (x, y, t, lip, round) = (n[4] * 0.5, n[3] * 0.5, n[5], n[6], n[7])
+            let ring = flat_ring([(-x, -y), (x, -y), (x, lip - y), (x - t, lip - y), (x - t, t - y), (t - x, t - y), (t - x, y - t), (x - t, y - t), (x - t, y - lip), (x, y - lip), (x, y), (-x, y)])
+            if round > 0.0 { softened(softened(ring, [4, 5, 6, 7], round), [0, 1, 26, 27], round + t) } else { ring }
+        },
+        "IFCZSHAPEPROFILEDEF" => {
+            let (y, web, edge) = (n[3] * 0.5, n[5] * 0.5, n[3] * 0.5 - n[6])
+            let x = n[4] - web
+            softened(flat_ring([(-web, -y), (x, -y), (x, -edge), (web, -edge), (web, y), (-x, y), (-x, edge), (-web, edge)]), [3, 7], n[7])
+        },
+        "IFCASYMMETRICISHAPEPROFILEDEF" => {
+            let (low, y, web, top) = (n[3] * 0.5, n[4] * 0.5, n[5] * 0.5, n[8] * 0.5)
+            let (under, over) = (n[6] - y, y - (if n[9] > 0.0 { n[9] } else { n[6] }))
+            let ring = flat_ring([(-low, -y), (low, -y), (low, under), (web, under), (web, over), (top, over), (top, y), (-top, y), (-top, over), (-web, over), (-web, under), (-low, under)])
+            softened(softened(ring, [4, 9], n[10]), if n[10] > 0.0 { [3, 18] } else { [3, 10] }, n[7])
+        },
+        "IFCTRAPEZIUMPROFILEDEF" => { let (x, y) = (n[3] * 0.5, n[5] * 0.5); flat_ring([(-x, -y), (x, -y), (n[6] + n[4] - x, y), (n[6] - x, y)]) },
+        _ => [],
+    }
+}
+
+fn pointed(r: Record, unit: f64) -> Vec<V3> {
+    let n = [r.number(at) * unit for at in 0u64..4]
+    let points: Vec<V3> = []
+    match r.name {
+        "IFCRIGHTCIRCULARCONE" => { points = [p.high(0.0) for p in round_ring(24, n[2])]; points.push(V3 { x: 0.0, y: 0.0, z: n[1] }) },
+        "IFCRECTANGULARPYRAMID" => { points = [p.high(0.0) for p in flat_ring([(0.0, 0.0), (n[1], 0.0), (n[1], n[2]), (0.0, n[2])])]; points.push(V3 { x: n[1] * 0.5, y: n[2] * 0.5, z: n[3] }) },
+        "IFCSPHERE" => {
+            for up in 0u64..=12 {
+                let turn = up.to_f64() * ROUND_STEP
+                for p in round_ring(24, n[1] * turn.sin()) { points.push(p.high(-n[1] * turn.cos())) }
+            }
+            let .Some(ball) = hull_of(points) else { return [] }
+            let grow = std.f64.cbrt(n[1] * n[1] * n[1] * WHOLE_TURN * 2.0 / 3.0 / volume([ball]))
+            points = [p.times(grow) for p in points]
+        },
+        _ => {},
+    }
+    move points
+}
+
+priv fn Ifc.told(f: Ifc) -> u64 { f.missed.fold(0u64, { sum, m => sum + m.1 }) }
+
+fn Ifc.closed_curve(mut f: Ifc, id: u64) -> Vec<V3> {
+    let told = f.told()
+    let line = f.curve(id)
+    if f.told() > told { return [] }
+    let kind = f.file.record(id).name
+    if !line.is_empty() && (kind == "IFCCIRCLE" || kind == "IFCELLIPSE") { line.push(line[0]) }
+    move line
+}
+
+priv fn Ifc.steps_along(mut f: Ifc, id: u64) -> Option<f64> {
+    let r = f.file.record(id)
+    if r.name == "IFCPOLYLINE" { return .Some(r.refs(0).len().to_f64() - 1.0) }
+    if r.name == "IFCINDEXEDPOLYCURVE" { return if f.file.says(id, "IFCARCINDEX") { .None } else { .Some(f.curve(id).len().to_f64() - 1.0) } }
+    if r.name == "IFCCIRCLE" || r.name == "IFCELLIPSE" { return .Some(WHOLE_TURN / f.angle) }
+    if r.name == "IFCCOMPOSITECURVE" {
+        let sum: f64 = 0.0
+        for part in r.refs(0) { if part != id { sum += f.steps_along(f.file.record(part).ref(2)) ?? return .None } }
+        return .Some(sum)
+    }
+    let base = f.file.record(r.ref(0))
+    let line = if r.name == "IFCTRIMMEDCURVE" { f.curve(id) } else { [] }
+    if line.len() < 2 { return .None }
+    let long = line[1].along(line[0], -1.0).size()
+    if base.name == "IFCLINE" { return .Some(long / (f.file.record(base.ref(1)).number(1) * f.unit)) }
+    if base.name != "IFCCIRCLE" { return .None }
+    let turn = WHOLE_TURN * 0.5 - 2.0 * std.f64.clamp(long * 0.5 / (base.number(1) * f.unit), 0.0, 1.0).acos()
+    .Some((line.len() - 1).to_f64() * turn / f.angle)
+}
+
+priv fn flat_long(line: Vec<V3>) -> f64 {
+    let long: f64 = 0.0
+    for i in 1..line.len() { long += line[i].flat().along(line[i - 1].flat(), -1.0).size() }
+    long
+}
+
+priv fn cut_line(line: Vec<V3>, from: f64, to: f64, flat: bool) -> Vec<V3> {
+    let out: Vec<V3> = []
+    let gone: f64 = 0.0
+    for i in 1..line.len() {
+        let way = line[i].along(line[i - 1], -1.0)
+        let long = if flat { way.flat().size() } else { way.size() }
+        if long > 0.0 && gone + long > from && gone < to {
+            if out.is_empty() { out.push(line[i - 1].along(way, std.f64.max(from - gone, 0.0) / long)) }
+            out.push(line[i - 1].along(way, std.f64.min(to - gone, long) / long))
+        }
+        gone += long
+    }
+    move out
+}
+
+priv fn Ifc.cut_curve(mut f: Ifc, id: u64, from: f64, to: f64) -> Vec<V3> {
+    let r = f.file.record(id)
+    let out: Vec<V3> = []
+    if r.name != "IFCCOMPOSITECURVE" {
+        let line = f.closed_curve(id)
+        let steps = (line.len() - 1).to_f64() / (f.steps_along(id) ?? return out)
+        let (first, last) = (from * steps, to * steps)
+        for i in 1..line.len() {
+            let at = (i - 1).to_f64()
+            if at + 1.0 <= first + 0.000001 || at >= last - 0.000001 { continue }
+            let way = line[i].along(line[i - 1], -1.0)
+            if out.is_empty() { out.push(line[i - 1].along(way, std.f64.max(first - at, 0.0))) }
+            out.push(line[i - 1].along(way, std.f64.min(last - at, 1.0)))
+        }
+        return out
+    }
+    let gone: f64 = 0.0
+    for part in r.refs(0) {
+        let s = f.file.record(part)
+        let long = f.steps_along(s.ref(2)) ?? return []
+        let (first, last) = (std.f64.max(from - gone, 0.0), std.f64.min(to - gone, long))
+        gone += long
+        if last - first < 0.000001 { continue }
+        let back = s.word(1) == "F"
+        let line = f.cut_curve(s.ref(2), if back { long - last } else { first }, if back { long - first } else { last })
+        if back { line.reverse() }
+        for p in line { if out.is_empty() || out[out.len() - 1].along(p, -1.0).size() > 0.01 { out.push(p) } }
+    }
+    move out
+}
+
+priv fn Ifc.directrix(mut f: Ifc, r: Record, on: u64, first: u64) -> Option<Vec<V3>> {
+    let line = f.closed_curve(r.ref(on))
+    let (from, to) = (r.number(first), r.number(first + 1))
+    if line.len() < 2 || from == 0.0 && to == 0.0 { return .Some(move line) }
+    if f.file.says(r.id, "IFCLENGTHMEASURE") {
+        return .Some(cut_line(line, from * f.unit, if to == 0.0 { std.f64.MAX } else { to * f.unit }, f.file.record(r.ref(on)).name == "IFCGRADIENTCURVE"))
+    }
+    let long = f.steps_along(r.ref(on)) ?? return if from == 0.0 { if to != 1.0 { f.miss(ENDS_UNCLEAR) }; .Some(move line) } else { .None }
+    if to == 0.0 { to = long }
+    if from < 0.001 && to > long * 0.999 { return .Some(move line) }
+    if from < 0.0 || to <= from || to > long * 1.001 || from == 0.0 && to == 1.0 { return .None }
+    .Some(f.cut_curve(r.ref(on), from, to))
+}
+
+priv fn bends_only(line: Vec<V3>) -> Vec<V3> {
+    let out: Vec<V3> = []
+    for p in line {
+        if !out.is_empty() && out[out.len() - 1].along(p, -1.0).size() < 0.01 { continue }
+        let n = out.len()
+        if n > 1 && out[n - 1].along(out[n - 2], -1.0).unit().dot(p.along(out[n - 1], -1.0).unit()) > 0.9999999 { out.truncate(n - 1) }
+        out.push(p)
+    }
+    move out
+}
+
+priv fn tip_way(near: V3, next: V3) -> V3 {
+    let (a, b) = (near.unit(), next.unit())
+    if a.dot(b) < 0.965 || (near.size() - next.size()).abs() > near.size() * 0.01 { return a }
+    let middle = a.along(b, 1.0).unit()
+    a.times(2.0 * middle.dot(a)).along(middle, -1.0)
+}
+
+priv fn stretched(v: V3, to: V3, lean: f64) -> V3 { v.along(to, v.dot(to) * (1.0 / lean - 1.0)) }
+
+priv fn path_frames(line: Vec<V3>, toward: V3, across: bool) -> Option<Vec<Frame>> {
+    let n = line.len()
+    if n < 2 { return .None }
+    let ways = [line[i].along(line[i - 1], -1.0) for i in 1..n]
+    let round = n > 3 && line[0].along(line[n - 1], -1.0).size() < 0.01
+    let out: Vec<Frame> = []
+    for i in 0..n {
+        let way = ways[std.num.min(i, n - 2)].unit()
+        let ahead = if i > 0 && i < n - 1 { ways[i - 1].unit().along(way, 1.0).unit() } else if round { ways[n - 2].unit().along(ways[0].unit(), 1.0).unit() } else if n < 3 { way } else if i == 0 { tip_way(ways[0], ways[1]) } else { tip_way(ways[n - 2], ways[n - 3]) }
+        let lean = ahead.dot(way)
+        let side = if across { ahead.cross(toward) } else { toward }
+        side = side.along(ahead, -side.dot(ahead))
+        if lean < 0.1 || side.size() < 0.001 { return .None }
+        let x = side.unit()
+        let bend = way.along(ahead, -lean)
+        let mitre = if bend.size() < 0.000001 { NOWHERE_BY } else { bend.unit() }
+        out.push(Frame { at: line[i], x: stretched(x, mitre, lean), y: stretched(ahead.cross(x), mitre, lean), z: ahead })
+    }
+    .Some(move out)
+}
+
+fn Ifc.following(mut f: Ifc, r: Record, frame: Frame, color: Option<Tint>, mut out: Vec<Shape>) {
+    let place = frame.within(f.axes(r.ref(1)))
+    let toward = Frame.world().z
+    let across = false
+    if r.name == "IFCFIXEDREFERENCESWEPTAREASOLID" { toward = f.direction(r.ref(5), toward) } else {
+        let face = f.file.record(r.ref(5))
+        match face.name {
+            "IFCPLANE" => toward = f.axes(face.ref(0)).z,
+            "IFCSURFACEOFLINEAREXTRUSION" => { toward = f.axes(face.ref(1)).turned(f.direction(face.ref(2), toward)); across = true },
+            _ => { f.miss("a section that follows a surface of kind ${plain_kind(face.name)}"); return },
+        }
+    }
+    let told = f.told()
+    let .Some(line) = f.directrix(r, 2, 3) else { f.miss("a section that follows a part of a curve that is not clear"); return }
+    if line.len() < 2 { if f.told() == told { f.miss("a section that follows a curve with no length") }; return }
+    if across {
+        let face = f.file.record(r.ref(5))
+        let own = f.axes(face.ref(1))
+        let drawn = f.file.record(face.ref(0))
+        let base = if drawn.name.starts_with("IFCARBITRARY") { [own.out(p) for p in f.curve(drawn.ref(2))] } else { [own.out(p.high(0.0)) for p in f.profile(face.ref(0)).ring] }
+        if !drawn.name.starts_with("IFCARBITRARY") && !base.is_empty() { base.push(base[0]) }
+        let way = line[1].along(line[0], -1.0)
+        if nearest_on(base, line[0].along(way, 0.25)) > nearest_on(base, line[0].along(way, 0.75)) { toward = toward.times(-1.0) }
+    }
+    let .Some(stations) = path_frames(bends_only(line), toward, across) else { f.miss("a section that follows a curve too sharp for it"); return }
+    f.swept_shapes(r.ref(0), 0, [(place.within(s), 0.0) for s in stations], color, mut out)
+}
+
+fn Ifc.pipe_line(mut f: Ifc, r: Record) -> Vec<V3> {
+    let line = f.directrix(r, 0, 3) ?? { if r.number(3) != 0.0 || r.number(4) != 1.0 { f.miss(ENDS_UNCLEAR) }; f.closed_curve(r.ref(0)) }
+    let radius = r.number(5) * f.unit
+    if r.name != "IFCSWEPTDISKSOLIDPOLYGONAL" || radius <= 0.0 { return line }
+    let out: Vec<V3> = []
+    for i in 0..line.len() {
+        if i == 0 || i + 1 == line.len() { out.push(line[i]); continue }
+        let (back, on) = (line[i - 1].along(line[i], -1.0), line[i + 1].along(line[i], -1.0))
+        let (a, b) = (back.unit(), on.unit())
+        let middle = a.along(b, 1.0)
+        let half = middle.unit().dot(a)
+        let sine = (1.0 - half * half).sqrt()
+        let long = radius * half / std.f64.max(sine, 0.000001)
+        if middle.size() < 0.0001 || long > back.size() || long > on.size() { out.push(line[i]); continue }
+        for p in arc_through(line[i].along(a, long), line[i].along(middle.unit(), radius / sine - radius), line[i].along(b, long)) { out.push(p) }
+    }
+    move out
+}
+
+priv fn turn_after(gone: f64, bend: f64, start: f64, grows: f64) -> f64 { (bend + start) * gone + grows * gone * gone * 0.5 }
+
+fn Ifc.track(mut f: Ifc, s: Record) -> Vec<V3> {
+    let place = f.axes(s.ref(1))
+    let (from, long) = (s.number(2) * f.unit, s.number(3) * f.unit)
+    let base = f.file.record(s.ref(4))
+    let far = base.number(1) * f.unit
+    let turns: (f64, f64) = match base.name {
+        "IFCLINE" => (0.0, 0.0),
+        "IFCCIRCLE" => (1.0 / far, 0.0),
+        "IFCCLOTHOID" => (0.0, far / (far * far * far).abs()),
+        _ => { f.miss("a curve of kind ${plain_kind(base.name)}"); return [] },
+    }
+    let (bend, grows) = turns
+    let size = long.abs()
+    let sharpest = bend + grows.abs() * std.f64.max(from.abs(), (from + long).abs())
+    if !(sharpest < 1.0) || f.file.says(s.id, "IFCPARAMETERVALUE") { f.miss("a piece of a track with no clear radius or length"); return [] }
+    let steps = std.f64.clamp(std.f64.max(size * (sharpest / (8.0 * TRACK_SLACK)).sqrt(), size * sharpest / ROUND_STEP).ceil(), 1.0, MOST_POINTS.to_f64())
+    let side: f64 = if long < 0.0 { -1.0 } else { 1.0 }
+    let at = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    let out: Vec<V3> = [place.at]
+    let turned: f64 = 0.0
+    for i in 1..=steps.to_u64() {
+        let gone = size * i.to_f64() / steps
+        let turn = turn_after(gone, side * bend, side * grows * from, grows)
+        let half = (turn - turned) * 0.5
+        let mean = (turned + turn + 4.0 * turn_after(gone - size * 0.5 / steps, side * bend, side * grows * from, grows)) / 6.0
+        let step = size / steps * (if half.abs() < 0.000001 { 1.0 } else { half.sin() / half })
+        at = at.along(V3 { x: mean.cos(), y: mean.sin(), z: 0.0 }, step)
+        out.push(place.out(at))
+        turned = turn
+    }
+    move out
+}
+
+fn Ifc.graded(mut f: Ifc, r: Record) -> Vec<V3> {
+    let line = f.closed_curve(r.ref(2))
+    let rise: Vec<V3> = []
+    for id in r.refs(0) { for p in f.track(f.file.record(id)) { if rise.is_empty() || p.x > rise[rise.len() - 1].x + 0.01 { rise.push(p) } } }
+    if line.len() < 2 || rise.len() < 2 { return [] }
+    let out: Vec<V3> = []
+    let gone: f64 = 0.0
+    let next: u64 = 0
+    for i in 0..line.len() {
+        let way = line[i].flat().along(line[std.num.max(i, 1) - 1].flat(), -1.0)
+        let long = way.size()
+        while next < rise.len() && rise[next].x < gone + long - 0.01 {
+            if rise[next].x > gone + 0.01 { out.push(line[i].flat().along(way, (rise[next].x - gone) / long - 1.0).high(rise[next].y)) }
+            next += 1
+        }
+        gone += long
+        let k = std.num.min(std.num.max(next, 1), rise.len() - 1)
+        let part = std.f64.clamp((gone - rise[k - 1].x) / (rise[k].x - rise[k - 1].x), 0.0, 1.0)
+        out.push(line[i].flat().high(rise[k - 1].y + (rise[k].y - rise[k - 1].y) * part))
+    }
+    move out
+}
+
+fn Ifc.sectioned(mut f: Ifc, r: Record, frame: Frame, color: Option<Tint>, mut out: Vec<Shape>) {
+    let line = f.closed_curve(r.ref(0))
+    if line.len() < 2 { return }
+    let (sections, places) = (r.refs(1), r.refs(2))
+    let ends: Vec<f64> = []
+    for id in places {
+        let p = f.file.record(id)
+        let spot = f.file.record(p.ref(0))
+        if spot.name != "IFCPOINTBYDISTANCEEXPRESSION" || p.ref(1) != 0 || p.ref(2) != 0 || [1u64, 2, 3].any({ at => spot.number(at) != 0.0 }) || !f.file.says(spot.id, "IFCLENGTHMEASURE") { f.miss("sections set aside from the curve they follow"); return }
+        ends.push(spot.number(0) * f.unit)
+    }
+    if ends.len() < 2 || sections.len() != ends.len() { f.miss("sections without a place each on the curve they follow"); return }
+    for i in 1..ends.len() {
+        let part = bends_only(cut_line(line, ends[i - 1], ends[i], true))
+        let .Some(frames) = path_frames([p.flat().high(0.0) for p in part], Frame.world().z, false) else { f.miss("a section that follows a curve too sharp for it"); return }
+        let whole = flat_long(part)
+        let stations = [(frame.within(Frame { at: part[k], x: frames[k].y.times(-1.0), y: frames[k].x, z: frames[k].z }), flat_long(part[0..k + 1].to_vec()) / whole) for k in 0..part.len()]
+        f.swept_shapes(sections[i - 1], if sections[i] == sections[i - 1] { 0 } else { sections[i] }, stations, color, mut out)
+    }
+}
+
+fn Ifc.spined(mut f: Ifc, r: Record, frame: Frame, color: Option<Tint>, mut out: Vec<Shape>) {
+    let sections = r.refs(1)
+    let places = [f.axes(id) for id in r.refs(2)]
+    if places.len() < 2 || sections.len() != places.len() { f.miss("sections without a place each on the curve they follow"); return }
+    for p in bends_only(f.closed_curve(r.ref(0))) { if !places.any({ s => s.at.along(p, -1.0).size() < 1.0 }) { f.miss("sections on a curve that bends between them"); return } }
+    for i in 1..places.len() { f.swept_shapes(sections[i - 1], if sections[i] == sections[i - 1] { 0 } else { sections[i] }, [(frame.within(places[i - 1]), 0.0), (frame.within(places[i]), 1.0)], color, mut out) }
+}
