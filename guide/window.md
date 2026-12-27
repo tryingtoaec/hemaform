@@ -79,6 +79,7 @@ What a tool can do besides one piece at a time is over the drawing, after its ty
 - **Fill the wall** is for doors, windows and whatever stands on the foot of a wall. A click puts as many as fit, each as far from the next as from the ends, with half its width or more between them. It keeps clear of the corners, the walls that meet that one, its doors and windows, and its columns, and fills each stretch between them. With the pointer on the wall, type how many you want in each stretch, like `3`, and click or press Enter; they can then be closer. They are one step for undo.
 
 - **By the walls** is for slabs and roofs. Click inside a building and the slab takes the outer face of its walls, also in an L or a U, through doors and windows; a roof starts at the top of the walls. Click a courtyard after that and it is left open, up to its walls; a pitched roof, which cannot, says so. The walls have to close and be higher than 1.80 m. What it writes is a plain outline, to change as any other.
+- **A roof of one side**, like Slope roof, asks for one more click once its outline is closed, drawn by any of these ways: the side where the water runs off. An arrow shows it, and the roof is seen falling to the side nearest the pointer. It starts there at the top of the walls inside its outline, or at 2.60 m when they do not close.
 
 ### Sizes and materials
 
