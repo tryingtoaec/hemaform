@@ -46,7 +46,7 @@ Run what your change touches. `native/build.sh test` tests `app`. Following a vi
 | `model`, `cli` | make the project from the text: drawings, quantities, checks | windows, video, graphics card |
 | `app`, `web`, `native` | show, draw and approve | working things out on their own |
 
-- The rows of the table talk only through files, but `app`, `web` and `native` also use `model` as a package. `model` and `cli` depend on no other row.
+- What one program leaves for another goes in a file. `model` and `cli` depend on no other row; `scan`, `app`, `web` and `native` use `model` as a package.
 - There is one command, `hemaform`, with actions. `hema` is only the extension of a file.
 - `studio/` is the old program, frozen, on Blood 0.0.20. Do not touch it, nor the CI.
 - Quantities, not prices. The load check is a first look that an engineer signs.
