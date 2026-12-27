@@ -50,11 +50,11 @@ Copy this floor up repeats a floor on top of itself. On a land, Floor from the g
 
 The panel at the right says what is picked, or what the tool in hand is about to draw, in words and with units: a wall is "Length 9.00 m", "Thickness 13 cm" and "Height 2.70 m". The program knows what each number measures by what the piece does with it, so the pieces that you or an agent wrote say metres, degrees or a percentage too, in whatever language their names are.
 
-- **Click a number to change it.** One without a unit takes the one that was shown: `3` over "2.70 m" is three metres, and `15` over "13 cm" is fifteen centimetres. `150 mm`, `0.15 m` and `2,7` are understood too, and so are the millimetres of the file: `2850` over "2.70 m" is 2.85 m. The piece changes while you type.
-- The first sizes are in sight and "more sizes" opens the rest. A click on Yes makes it No, and the materials and the floor open a list.
+- **Click a number and type another.** The piece changes while you type, and beside it is what was understood, like "= 15 cm". Tab goes to the next size and Enter ends. One without a unit takes the one that was shown: `3` over "2.70 m" is three metres, and `15` over "13 cm" is fifteen centimetres. Where that would be far from what it was, it is read in millimetres, centimetres or metres, whichever stays nearer: `150` over "13 cm" is 15 cm, `2850` over "2.70 m" is 2.85 m, and `1.2` over "90 cm" is 1.20 m. With its unit, as in `150 mm` or `1.5 m`, there is nothing to guess.
+- The first sizes are in sight and "more sizes" opens the rest. A click on Yes makes it No, and the materials and the floor open a list, which the wheel rolls.
 - **On it** are the doors, windows and whatever else stands on the piece: click one to pick it.
-- **Materials** (Q) is what the pieces picked take, or the whole project when nothing is. Parts opens the list piece by piece, and Copy leaves it ready to paste in a spreadsheet.
-- With nothing picked it also says how large the project is and has its sheets.
+- **Materials** (Q) is what the pieces picked take, or the whole project when nothing is. Copy leaves it ready to paste in a spreadsheet, and Parts opens the list of cuts, of that piece or of the whole project.
+- Under them are the sheets where the piece is drawn. With nothing picked, the panel says how large the project is.
 - At its foot is what can be done with the piece: see inside it, set the size of a drawing on a sheet, delete it.
 
 Ctrl+I, or Sizes in Show, folds the panel, and the drawing takes its place. Then, and in a window too narrow for it, the sizes of what is picked float over the drawing.

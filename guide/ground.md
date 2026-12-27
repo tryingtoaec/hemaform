@@ -79,7 +79,7 @@ The tools at the left are pieces too. Each measure is a line of the file, so it 
 | Area (A) | `area(edge)` | its size level and along the ground |
 | Volume (V) | `volume(edge, high)` | how much to dig and to fill to leave it level at `high`, with the doubt of both |
 
-Two more tools change the ground: Platform (B) asks for the corners and starts at the level where as much is dug as filled, and Trench (N) for its two ends. They draw the kinds of the project that end in those words, like a `terrace` or a `ditch`, or bring the plain ones the first time. The profile then shows the ground as it will be left, with what is dug in red and what is filled in blue over the ground as it was.
+Two more tools change the ground: Platform (B) asks for the corners and starts at the level where as much is dug as filled, which the panel calls "evens out" until you type a height, and Trench (N) for its two ends. They draw the kinds of the project that end in those words, like a `terrace` or a `ditch`, or bring the plain ones the first time. The profile then shows the ground as it will be left, with what is dug in red and what is filled in blue over the ground as it was.
 
 A volume starts at the same level. It only measures: `platform` is the piece that digs. A profile is broken where there is no ground, and pointing along it (J folds it away) marks the place on the plan. Where it is drawn taller than it is, it says how many times.
 
