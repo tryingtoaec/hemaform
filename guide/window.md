@@ -28,12 +28,6 @@ Plan, 3D, or both side by side. Front (5) looks at the building from the front, 
 
 Pieces are picked and moved in these views too, with their height. The program tries the sizes, points and outlines of a piece to find which ones lift it, and changes those: `base` and `top` in one, `sill` in another. When none does, it writes `level`. Each size that moves an end up or down has a dot on that end, and a dot dragged close to a corner of another piece takes its exact place.
 
-```
-ground = -620
-```
-
-A line like this outside the pieces says how high the ground is when it was not measured; without it, it is at 0. A piece can read it as `ground`.
-
 ### Several pieces at once
 
 Shift and a click adds a piece to what is picked, or takes it out. Shift and a drag draws a box over the drawing: to the right it takes what is whole inside, to the left everything that it touches. All like this, over the drawing, takes every piece of that kind on the same floor, and Ctrl+A the whole floor. In the 3D the box works too, and Shift with the right button moves the view.
