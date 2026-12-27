@@ -27,7 +27,7 @@ piece ramp(a: point, b: point, wide = 1200, rise = 300) {
 A railing is a piece of yours too. `guard drop` goes first, because the others need it:
 
 ```
-piece railing(a: point, b: point, high = 1020, gap = 100, drop = 3m) {
+piece balcony_railing(a: point, b: point, high = 1020, gap = 100, drop = 3m) {
     let long = length(b - a)
     let n = ceil(long / (gap + 20))
     measure "guard drop" = drop
