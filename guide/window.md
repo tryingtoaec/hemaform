@@ -7,11 +7,20 @@ The bar has four places, and Tab goes to the next one. Each shows only what it n
 - **Project** is for what will be built. What exists is grey in it, and the cloud is put away.
 - **Sheets** are the drawings to print.
 
-Beside them are the views, and Show opens the rest with their keys: the inside of the pieces (X), a cut at the plan (K), Quantities (Q), Sun (4), Loads (O), Cloud (8), Code (C) and Fit (F). In a narrow window the views fold into a menu of their own. Quantities count what exists too.
+Around the drawing:
+
+- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking, deleting, a section (6) and fitting in the window (F); then what is seen: the inside of the pieces (X), a cut at the plan (K), the sun (4), loads (O) and quantities (Q); and then the pieces, drawn from their own code and kept together by the file that defines them. It changes with the place: Land has its measuring tools, and Sheets turns pages and saves them.
+- **The tree** beside it has the views, the sheets and the pieces of each floor. A click opens a view or a sheet, or picks a piece and goes to it; a piece picked in the drawing is found in the tree too. Type at its top to find a view, a sheet or a piece by its name. Ctrl+B closes the tree and opens it again. The code (C) and the changes to approve take its place while they are open, and a window under 1080 wide shows only a list of the floors.
+- **Over the drawing** are the name of what is picked or being drawn, what can be done with the floor, and the views.
+- **Under it** is what a click does now, and the length of what is picked or being drawn.
+
+Show has the same choices as a menu with their keys. Quantities count what exists too.
+
+The floors of the tree are the levels that the file names. Where it names none, the heights less than 2 m apart make one floor, called by the height that has more pieces, and the height being drawn on is always there.
 
 The name of the file opens a menu with the last projects. Ctrl+O shows them all, with the day each was last written by the clock of this computer, and looks for others in the folders; Ctrl+N makes a new one. `hemaform view` alone starts there. In a browser a page is one file, so there is no list.
 
-On a land, From ground (9) makes the floor being drawn start at the height of the ground that is clicked.
+Copy this floor up repeats a floor on top of itself. On a land, Floor from the ground (9) makes the floor being drawn start at the height of the ground that is clicked.
 
 Plan, 3D, or both side by side. Front (5) looks at the building from the front, and again from the right, the back and the left. Section (6) asks for a line on the plan and shows the building cut there, looking to the left of the line, as a `section` on paper does: what is cut is heavy and has the colour of its material. Drag the line to move the cut, its ends to turn it, and click its middle to look the other way.
 
@@ -23,7 +32,7 @@ ground = -620
 
 A line like this outside the pieces says how high the ground is when it was not measured; without it, it is at 0. A piece can read it as `ground`.
 
-With more than seventeen kinds of piece the shelf keeps twelve at hand, the last ones used and the ones there are most of. All (/) opens the rest in groups, and typing part of a name finds one.
+When there are more kinds of piece than fit, the strip keeps the last ones used and the ones there are most of. The plus at its end (/) opens them all in groups, and typing part of a name finds one.
 
 ## Approving what someone else did
 
