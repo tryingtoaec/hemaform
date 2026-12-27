@@ -125,11 +125,11 @@ hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --cl
 
 ## Problems and rooms
 
-`!` and a number in the bar say that something is to be mended. That, the key `!`, or Problems in Show, opens the list in the place of the tree. It says what `hemaform check` and `hemaform clashes` say of the pieces, and is made again when you stop editing. Loads take longer, so they wait for you to press "Look at the loads too", which turns Loads on; what does not fit on a sheet is said in Sheets.
+`!` and a number in the bar say that something is to be mended. That, the key `!`, or Problems in Show, opens the list in the place of the tree. It says what `hemaform check` and `hemaform clashes` say, and is made again when you stop editing. Loads and sheets take longer, so they wait for you to press "Look at the loads too", which turns Loads on, and "Look at the sheets too", which draws them all once. Until then the count at the top says that they are apart: "Nothing to mend, loads and sheets apart".
 
 - **In the same place** are the pieces that clash, each pair with how deep one goes into the other. Click it: the building turns to a veil, one piece is orange and the other blue, and a red box is the room that both take. Click one of the two under it to take it and mend it. The list is the same from every specialty, and both pieces show even where one of them is in grey or hidden. From Land, what is not of the land opens in Coordination.
 - **Warnings** say what is wrong with a piece: click to go to it and read the whole text. So are the pipes that run inside the structure, what was left in the air over the opening of another piece and what counts twice. Falls, rooms without a way in and walls that stop short are there too, and need rooms to be looked at: see [walk](walk.md). In a building so big that looking takes long, they wait for you to press "Look for falls and ways in again" after a change.
-- A mistake in the text of a file comes first, in red.
+- A mistake in the text of a file comes first, in red. A line that does nothing where it is written is a warning of the project.
 
 **Rooms** is the other tab: every room by floor, with its area, and the area of each floor and of all of them, those without a ceiling apart, as `hemaform rooms` tells them. Click one to see its outline, its height, what goes round it and its finishes; the 3D opens at that floor, to look inside, and is whole again when you close the list.
 
