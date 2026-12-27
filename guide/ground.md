@@ -1,5 +1,7 @@
 # The ground: surveys, earthworks and the land on a sheet
 
+When nobody measured it, `ground = -150`, a line outside the pieces, says how high it is: here, 150 under the floor. Without it the ground is at 0. A piece can read it as `ground`.
+
 ```
 survey site = "plot.xyz" from (512300m, 8664100m, 3250m) every 500
 material soil = #8a7a5c
