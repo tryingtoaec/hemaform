@@ -16,6 +16,7 @@ A line like `add`, `page` or `note` outside a piece draws nothing, and gives a w
   - A piece without a name gets one in the file, the one `check` calls it by. What is placed inside a `for`, an `if` or a `let` is changed by hand, and it says on which line.
   - When a value does not fit, nothing is written. It ends with 0 when the change is written, even if it brings warnings.
 - `hemaform rename FILE door@study office` gives a piece another name, in its line and wherever the file and what it includes say `@study`. A name inside a comment or a text stays. A piece without a name gets its first one, and one that others call by its short name gets that name written when the change would give it another. When a file beside `FILE` that includes any of the files to change says either name, or includes one that does, nothing is changed: it says from which file to do it, or that it goes by hand when no file includes them all. It ends with 0 when the name is changed.
+- `hemaform pieces FILE NAME...` writes ready pieces at the end of the file, with what they use: [Pieces](pieces.md).
 - `hemaform clashes FILE` prints which pieces are in the same place. `check` only says how many clashes there are.
 - `hemaform rooms FILE` prints the levels and the rooms of each, with area and height: [Levels and rooms](levels.md).
 - `hemaform parts FILE` prints the cut list, what to buy and, at the end, all that the building takes, counting what is not drawn, like the mortar of a wall.
