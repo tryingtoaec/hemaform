@@ -9,7 +9,9 @@ trap 'rm -rf "$work"' EXIT
 usage() {
     cat >&2 <<'END'
 trials/run.sh start TASK DIR    leaves in DIR what an agent gets: ask.md, guide.md, hemaform and the files of the task
+                                TASK is one of trials, or any folder with an ask.md
 trials/run.sh grade TASK DIR    says what is missing in DIR/project.hema
+trials/run.sh count DIR         says how many times the agent ran hemaform and how many ended wrong
 trials/run.sh test              grades the answers of trials/done, which have nothing missing
 END
     exit 2
@@ -51,13 +53,29 @@ grade() {
 
 case "${1:-}" in
     start)
-        [ $# -eq 3 ] && [ -d "$trials/$2" ] || usage
-        mkdir -p "$3"
-        cp "$hemaform" "$trials/../guide.md" "$3"
-        for file in "$trials/$2"/*; do case "$file" in */grade.hema|*/want) ;; *) cp "$file" "$3" ;; esac; done ;;
+        [ $# -eq 3 ] || usage
+        from="$trials/$2"
+        [ -d "$from" ] || from="$2"
+        [ -f "$from/ask.md" ] || usage
+        mkdir -p "$3/.program"
+        cp "$trials/../guide.md" "$3"
+        for program in "$hemaform" "$hemaform"-view; do [ ! -f "$program" ] || cp "$program" "$3/.program"; done
+        cat > "$3/hemaform" <<'END'
+#!/bin/sh
+here="$(cd "$(dirname "$0")" && pwd)"
+code=0
+"$here/.program/hemaform" "$@" || code=$?
+echo "$code $*" >> "$here/.program/runs"
+exit "$code"
+END
+        chmod +x "$3/hemaform"
+        for file in "$from"/*; do case "$file" in */grade.hema|*/want) ;; *) cp "$file" "$3" ;; esac; done ;;
     grade)
         [ $# -eq 3 ] && [ -d "$trials/$2" ] || usage
         grade "$2" "$3" ;;
+    count)
+        [ $# -eq 2 ] && [ -f "$2/.program/runs" ] || usage
+        awk '$1 != 0 { bad++ } END { print NR " runs, " bad + 0 " ended with a mistake or a warning" }' "$2/.program/runs" ;;
     test)
         bad=0
         for answer in "$trials"/done/*.hema; do
