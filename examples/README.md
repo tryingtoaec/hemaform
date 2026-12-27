@@ -8,7 +8,7 @@ A project enters the gallery when `hemaform check` gives no warning and an archi
 
 [![The house from the street](house/house.jpg)](house/house.pdf)
 
-Living and dining room, kitchen and bath with laundry on the ground floor; three bedrooms and a bath on the first; a flat roof with its water tank. The walls are brick held by concrete columns. It has footings, slabs, stair, doors, windows, furniture, cold and hot water, drains and vents: 235 pieces with no clash between them.
+Living and dining room, kitchen and bath with laundry on the ground floor; three bedrooms and a bath on the first; a flat roof with its water tank. The walls are brick held by concrete columns. It has footings, slabs, stair, doors, windows, furniture, cold and hot water, drains and vents: 236 pieces with no clash between them.
 
 | Ground floor | First floor |
 |---|---|
@@ -20,8 +20,9 @@ Living and dining room, kitchen and bath with laundry on the ground floor; three
 
 [![Sheet A-01, with the plans of both floors](house/sheet.jpg)](house/house.pdf)
 
-- What it takes: 8,733 bricks, 43.8 m³ of concrete, 2,325 kg of steel in bars, 13.6 m³ of mortar, and the rest by name with `hemaform check`.
+- What it takes: 8,735 bricks, 43.9 m³ of concrete, 2,343 kg of steel in bars, 13.6 m³ of mortar, and the rest by name with `hemaform check`.
 - To read here: [its nine sheets in PDF](house/house.pdf), [the house](house/house.hema), [what it prints](house/sheets.hema) and [its own drawings](house/drawings.hema).
+- Its weight goes from the roof through every wall to the footings with `hemaform loads`, and every wall is enough for it. Earthquakes are not worked out.
 - Not in it yet: electricity.
 
 ```sh
