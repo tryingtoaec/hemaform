@@ -18,7 +18,7 @@ This page is enough to begin a building or to change one. Each topic has a page 
 
 1. `hemaform new house.hema` writes a file with the usual pieces and nothing built: `wall`, `slab`, `roof`, `stair`, `door`, `window`, `dimension`, `paper`, `plan`, `section` and others. `grep '^piece' house.hema` shows what each one takes. Change them, delete what is not used, and write the materials and pieces that are missing: none exists unless the file has it. More of them, ready to use, are in the folder `pieces` beside this guide: `hemaform help pieces`.
 2. Place pieces under them, a few at a time, and run `hemaform check house.hema`: it says what is wrong, which size to change, and what the building takes. `hemaform check house.hema wall` gives the size and place of every wall, to compare with what was asked.
-3. `hemaform clashes house.hema` says which pieces are in the same place, like a pipe through a beam or a wall across a stair. `check` only counts them.
+3. `hemaform clashes house.hema` says which pieces are in the same place, like a pipe through a beam or a wall across a stair. `check` only counts them. `hemaform rooms house.hema` lists the floors and the rooms, with their areas.
 4. `hemaform loads house.hema`, when something carries.
 5. Add sheets with `paper`, `plan`, `section` and `elevation`, and `hemaform export house.hema`. `check` warns of a text over another, a mark cut by the edge of its view and a view that does not fit, and says how much to move it.
 6. Look at it: `hemaform view house.hema --picture house.png --keys 3` draws it in 3D, `1` in plan, `6` in section and `7` its sheets. Look at the PDF as pictures too, which any program can make (`pdftoppm -r 80 -png house.pdf sheet`): a window that the plan does not reach or a name wider than its room give no warning.
@@ -53,7 +53,7 @@ The walls are drawn by their middle, so the slabs go 100 further, out to their f
 - Values go in the order the piece asks for them or by name: `wall((0, 0), (8m, 0), high: 3m)`. What has a starting value can be left out.
 - `wall@south(...)` gives it a name that others can stand on. A name is one for the whole project, whatever the kind: a door and a wall cannot both be `@south`.
 - `face(@south, 0, 1200, 0)` is a place on another piece: its side, how far along and how high. Side 0 of a wall is on your right going from `a` to `b`, and side 2 on your left; both are measured from `a`. Doors and windows have their middle that far along.
-- `level: 2900` puts any piece that stands on the ground that much higher.
+- `level: 2900` puts any piece that stands on the ground that much higher. `level upper = 2900 as "First floor"`, outside the pieces, gives that height a name to write in its place, `level: upper`, and in the drawings. `room` gives a room its name, area and height: `hemaform help levels`.
 - `let up = 2900`, `for i in 0..5 { wall((i * 3m, 0), (i * 3m, 4m)) }`, which stops before 5, and `if` work outside the pieces too. `//` starts a comment.
 - A `slab` hangs from its `top`, and the walls stand on it with `level`. A `stair` begins at `a` and goes towards `b`, as far as its steps take to climb `climb` and not up to `b`, and opens the slab it arrives at. `hemaform check house.hema stair` says where it ends.
 
@@ -90,6 +90,7 @@ bench@porch((1m, -2m), long: 1700)
 | [language](guide/language.md) | write a piece: solids, notes, `along`, `check`, names |
 | [commands](guide/commands.md) | use `check`, `set`, `view`, `--json` and what they end with |
 | [pieces](guide/pieces.md) | place ready pieces: brick and stud walls, footings and other foundations, stairs, pitched and flat roofs, doors, furniture |
+| [levels](guide/levels.md) | name the floors, write the rooms with their areas, repeat something on each floor |
 | [files](guide/files.md) | split a project, or share pieces between several |
 | [materials](guide/materials.md) | define a material, count amounts, get the cut list |
 | [sheets](guide/sheets.md) | draw plans, sections, elevations, dimensions, hatching, tables and door schedules, and print them |

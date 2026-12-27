@@ -74,6 +74,8 @@ Loose notes, those of other pieces, are cut where the box of the view ends, so m
 - `all("pile post")` is a list of the pieces of those kinds, and `all()` of everything that builds something, but the land. `all("wall", a, b)` are those in the box between two points: at one height, `(0, 0, 1200)` and `(8m, 6m, 1200)`, what a plan cuts there. `p.wide` reads a value of one. `low(p)` and `high(p)` are the corners of the box it fills, measured in the building, and `low(all())` of the box they all fill.
 - `crossed("wall", a, b)` is a list of the points where the line from `a` to `b` goes into those kinds of piece or out of them, in order, and `""` is any kind. An opening counts as out, and two pieces side by side as one. Give the points a height to pass above the sill: `(0, 0, 1200)`. The line sees whole the pieces where it starts and where it ends. `crossed("wall", a, b, 1500)` looks from the line to its left, as far as that, and gives the edges of what it sees: the openings of a wall that stands behind columns. It does not look through an opening.
 - `sort(points, (1, 0))` puts points in order along a direction and leaves one of those at the same place.
+- `levels()` is the list of levels from the lowest up, each one `[name, height, height to the next]`, with 0 to the next in the last. When the levels have names it goes outside the pieces too, and can build. `for l in levels() { plan((0, 0), (8m, 5m), name: l[0], on_sheet: "A-01", level: l[1]) }` is a plan of each floor.
+- `rooms()` is the list of rooms, those of the lowest level first, each one `[name, level, area in m², height, perimeter, outline, finishes]`. The finishes are pairs like `["Floor", "tile"]`, and there are none when the room says none.
 - `page_of("Section A")` is the name of the sheet that view is on, and `frame_of("Section A")` its four corners in the building, from the lower left one and round. A mark made with them cannot point to the wrong sheet: it moves with the section, and a name that does not exist is a warning. The title of the view says on which other sheets it is marked.
 
 `table ROWS as TITLE on PAGE at PLACE size 2.5` writes a list of rows, each one a list of texts and numbers. The first row is the head, `at` is the upper left corner, and what does not fit under it goes on beside it. Columns are as wide as they need. Four lists come from the building, the first three with the same figures as `hemaform parts`:
@@ -97,7 +99,24 @@ piece schedule(of = "door", on_sheet = "A-01", at: point = (30, 380)) {
 }
 ```
 
-A solid cannot depend on any of these.
+```
+piece room_table(on_sheet = "S-01", at: point = (400, 380)) {
+    let rows = [["Room", "Level", "m²", "Height", "Floor", "Walls", "Ceiling"]]
+    for r in rooms() {
+        let high = if r[3] > 0 { fixed(r[3] / 1000, 2) } else { "open" }
+        let row = [r[0], r[1], fixed(r[2], 2), high]
+        for what in ["Floor", "Walls", "Ceiling"] {
+            let said = ""
+            for f in r[6] { if f[0] == what { said = f[1] } }
+            row = row + [said]
+        }
+        rows = rows + [row]
+    }
+    table rows as "Rooms" on on_sheet at at
+}
+```
+
+A solid or a room cannot depend on any of these, except on `levels()` when they have names.
 
 `hemaform export FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns of what cannot be read, as `hemaform check` does.
 
