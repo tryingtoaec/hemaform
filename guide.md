@@ -435,11 +435,11 @@ A solid cannot depend on any of these.
 `hemaform export FILE OUT.html` writes the whole project in one page that opens in the browser of a phone or a computer. It asks for nothing else: no program, no network, no other file. Its words are in Spanish or in English, as the browser is.
 
 - *3D* is the building with everything it is made of. One finger turns it, two move it and bring it closer, a tap says what a piece is, how big it is and what it takes, and two taps go to that place. With a mouse, the right button moves it and the wheel brings it closer. When it stops moving, the shadows and the light of the sky are drawn little by little.
-- The slider cuts the building at any height, and each `level` has a button that cuts it 1.1 m above, like a plan. What is cut is dark. *Ground* hides the ground, to see what is under it.
+- The slider cuts the building at any height, and each `level` has a button that cuts it 1.1 m above, like a plan. What is cut is dark. The ground is cut too, so a basement shows. *Ground* hides it.
 - *Sheets* are the pages of the file, as they are printed, at any zoom. A file without pages has none here.
-- *Quantities* are the amounts of `hemaform check` and the sizes of `hemaform parts`. From there the CSV and the GLB are saved.
+- *Quantities* are the amounts of `hemaform check` and the sizes of `hemaform parts`. From there the CSV and the GLB are saved. It also names the pieces that could not be counted.
 
-A building whose GLB would pass 40 MB is shown with its pieces closed, as `detailed` false draws them, so that a phone can hold it. Its quantities are the same.
+A building whose GLB would pass 40 MB is shown with its pieces closed, as `detailed` false draws them, so that a phone can hold it, and the GLB saved from it is that one. Its quantities are the same.
 
 In 3D a material that is more than 55 % solid is shown as if it were all solid. It needs a browser of 2023 or later. An iPhone shows a file from the Files app without running it: open it from a link, or in a browser.
 
