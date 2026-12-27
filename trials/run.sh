@@ -9,7 +9,7 @@ trap 'rm -rf "$work"' EXIT
 usage() {
     cat >&2 <<'END'
 trials/run.sh start TASK DIR    leaves in DIR what an agent gets: ask.md, the guide, hemaform and the files of the task
-                                TASK is one of trials, or any folder with an ask.md
+                                TASK is one of trials, or a folder of examples: of that one, only ask.md and the survey
 trials/run.sh grade TASK DIR    says what is missing in DIR/project.hema
 trials/run.sh count DIR         says how many times the agent ran hemaform and how many ended wrong
 trials/run.sh test              grades the answers of trials/done, which have nothing missing
@@ -54,8 +54,8 @@ grade() {
 case "${1:-}" in
     start)
         [ $# -eq 3 ] || usage
-        from="$trials/$2"
-        [ -d "$from" ] || from="$2"
+        from="$trials/$2" given='*'
+        [ -d "$from" ] || { from="$2" given='*.xyz'; }
         [ -f "$from/ask.md" ] || usage
         mkdir -p "$3/.program"
         cp -r "$trials/../guide.md" "$trials/../guide" "$3"
@@ -70,7 +70,8 @@ echo "$code $*" >> "$here/.program/runs"
 exit "$code"
 END
         chmod +x "$3/hemaform"
-        for file in "$from"/*; do case "$file" in */grade.hema|*/want) ;; *) cp "$file" "$3" ;; esac; done ;;
+        cp "$from/ask.md" "$3"
+        for file in "$from"/$given; do case "$file" in */grade.hema|*/want) ;; *) [ ! -f "$file" ] || cp "$file" "$3" ;; esac; done ;;
     grade)
         [ $# -eq 3 ] && [ -d "$trials/$2" ] || usage
         grade "$2" "$3" ;;
