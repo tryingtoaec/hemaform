@@ -6,6 +6,7 @@ pub struct Link {
     pub stamp: str = "",
     pub lost: bool = false,
     priv known: Option<str> = .None,
+    priv meant: str = "",
     priv checked: u64 = NEVER,
     priv sending: str = "",
     priv waiting: Option<str> = .None,
@@ -30,13 +31,15 @@ pub fn State.heard(mut s: State, stamp: str, file: str, text: str) {
 priv fn State.take_in(mut s: State, stamp: str, file: str, text: str) {
     if s.link.files.wanted(text) is .Some(name) { s.outside = "Reading $name"; return }
     let read = try s.joined(text)
-    let e = match move read {
-        .Ok(edit) => { s.supplied(mut edit); move edit },
+    let (e, meant) = match move read {
+        .Ok((edit, theirs)) => { s.supplied(mut edit); (move edit, move theirs) },
         .Err(fault) => { s.outside = "${if fault.file == "" { file } else { fault.file }}, line ${fault.line}: ${fault.text}"; return },
     }
     s.outside = ""
+    s.doc.idle = if (try model.Code.read(text, s.link.files)) is .Ok(code) { code.idle() } else { [] }
     s.link.waiting = .None
     s.link.sure = s.link.files.clone()
+    s.link.meant = move meant
     if std.mem.replace(mut s.link.known, .Some(text.clone())) is .None { s.begin(move e); return }
     if e.changes.is_empty() && e.source is .None { return }
     s.rest()
@@ -67,14 +70,25 @@ priv fn State.begin(mut s: State, move e: model.Edit) {
     s.fit()
 }
 
-priv fn State.joined(s: State, text: str) -> model.Edit fails { model.Fault } {
-    let .Some(base) = s.link.known else { return s.doc.toward(s.doc.twin(text, s.link.files)?) }
-    if (try s.doc.twin(base, s.link.sure)) is .Ok(before) { return s.doc.merge(before, before.twin(text, s.link.files)?) }
+priv fn State.joined(s: State, text: str) -> (model.Edit, str) fails { model.Fault } {
+    let .Some(base) = s.link.known else {
+        let theirs = s.doc.twin(text, s.link.files)?
+        return (s.doc.toward(theirs), theirs.save())
+    }
+    if (try s.doc.twin(base, s.link.sure)) is .Ok(before) {
+        let theirs = before.twin(text, s.link.files)?
+        let e = s.doc.merge(before, theirs)
+        if text == base && !e.changes.is_empty() {
+            let same = before.same_words(theirs, text)?
+            e.changes.retain({ c => [c.id, same.lookup(c.id) ?? c.id].all({ id => s.doc.own(id).written() == before.own(id).written() }) })
+        }
+        return (move e, theirs.save())
+    }
     let theirs = s.doc.twin(text, s.link.files)?
     let e = s.doc.toward(theirs)
-    if s.doc.save() != base { e.changes.retain({ c => !c.element.gone() }) }
+    if s.told_now() != s.link.meant { e.changes.retain({ c => !c.element.gone() }) }
     s.doc.keep_heights(theirs, mut e)
-    move e
+    (move e, theirs.save())
 }
 
 fn State.parts(s: State) -> Vec<str> {
@@ -104,41 +118,68 @@ fn State.hear_parts(mut s: State) {
         news = true
     }
     if news && s.link.waiting is .Some(text) { s.heard(s.link.stamp.clone(), s.file.clone(), text.clone()); return }
-    if s.doc.fault is .None && s.link.tried != NEVER { s.link.tried = NEVER; s.link.sure = s.doc.files.clone() }
+    if s.doc.fault is .None && s.link.tried != NEVER { s.link.tried = NEVER; s.trust(s.doc.files.clone()) }
     if s.link.waiting is .Some(_) || s.doc.trying() || s.doc.follows(s.link.files) && (s.doc.fault is .None || s.link.tried == s.doc.revision) { return }
     s.link.tried = s.doc.revision
     s.keep_up()
     s.doc.bring(s.link.files)
-    if s.doc.fault is .None { s.link.sure = s.link.files.clone() }
+    if s.doc.fault is .None {
+        if s.link.known is .Some(known) && s.moved_by_parts(known) {
+            let lost = s.link.lost
+            s.heard(s.link.stamp.clone(), s.file.clone(), known.clone())
+            s.link.lost = lost
+            return
+        }
+        s.trust(s.link.files.clone())
+    }
     if s.link.known is .Some(_) { s.review.arrivals += 1; s.ask([], false, s.doc.steps()) }
     s.check()
 }
 
+priv fn State.moved_by_parts(s: State, known: str) -> bool { match try s.joined(known) { .Ok((e, _)) => !e.changes.is_empty(), .Err(_) => s.told_now() == s.link.meant } }
+
+priv fn State.trust(mut s: State, move files: model.Files) {
+    if s.link.known is .Some(known) { if (try s.doc.twin(known, files)) is .Ok(d) { s.link.meant = d.save() } else { return } }
+    s.link.sure = move files
+}
+
 fn State.hand_files(mut s: State) {
+    let sure = s.link.sure.clone()
+    let any = false
     for name in s.watched() {
         let (here, there) = (s.doc.files.text(name), s.link.files.text(name))
         if here == there && s.link.files.has(name) || !s.doc.files.has(name) || !s.review.trades(name, here, there) { continue }
         s.review.outbox.push(Lent { name: name.clone(), text: here.clone(), over: there.clone() })
         s.link.files.give(name, here)
+        sure.give(name, here)
+        any = true
     }
-    s.link.sure = s.link.files.clone()
+    if any { s.trust(move sure) }
 }
 
 pub fn State.joined_all(s: State) -> bool { s.link.waiting is .None }
 
-pub fn State.unsaved(s: State) -> bool { s.outside == "" && !s.link.lost && s.doc.revision != s.link.checked }
+priv fn State.parts_at_fault(s: State) -> bool { s.link.waiting is .Some(text) && s.link.known is .Some(known) && text == known }
+
+pub fn State.unsaved(s: State) -> bool { (s.outside == "" || s.parts_at_fault()) && !s.link.lost && s.doc.revision != s.link.checked }
+
+priv fn State.told_now(s: State) -> str { s.without_held(s.doc.save()) }
 
 pub fn State.to_save(mut s: State) -> Option<str> {
     if !s.unsaved() { return .None }
     s.link.checked = s.doc.revision
-    let text = s.without_held(s.doc.save())
-    if s.link.known is .Some(known) && known == text { return .None }
+    let text = s.told_now()
+    if s.link.known is .Some(_) && s.link.meant == text { return .None }
     s.link.sending = text.clone()
     .Some(move text)
 }
 
 pub fn State.saved(mut s: State, stamp: str) {
-    s.link.known = .Some(std.mem.take(mut s.link.sending))
+    let mended = s.parts_at_fault()
+    s.link.meant = std.mem.take(mut s.link.sending)
+    s.link.known = .Some(s.link.meant.clone())
+    if mended { s.link.waiting = .None; s.outside = ""; s.trust(s.link.files.clone()) }
+    s.doc.idle = []
     s.link.stamp = stamp.clone()
 }
 
