@@ -1,0 +1,72 @@
+#!/bin/sh
+set -eu
+
+trials="$(cd "$(dirname "$0")" && pwd)"
+hemaform="${HEMAFORM:-$trials/../dist/hemaform}"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+usage() {
+    cat >&2 <<'END'
+trials/run.sh start TASK DIR    leaves in DIR what an agent gets: ask.md, guide.md, hemaform and the files of the task
+trials/run.sh grade TASK DIR    says what is missing in DIR/project.hema
+trials/run.sh test              grades the answers of trials/done, which have nothing missing
+END
+    exit 2
+}
+
+miss() { echo "missing  $1"; missed=$((missed + 1)); }
+
+amount() {
+    if [ "$2" = all ]; then "$hemaform" check "$1" --json; else "$hemaform" check "$1" "$2" --json; fi |
+        grep -o "\"material\":\"$3\",\"amount\":[0-9.]*" | awk -F: '{ sum += $3 } END { print sum + 0 }'
+}
+
+grade() {
+    task="$trials/$1" dir="$2" missed=0
+    file="$dir/project.hema"
+    if [ ! -f "$file" ]; then echo "missing  project.hema"; return 1; fi
+    if ! "$hemaform" check "$file" > "$work/said"; then
+        while read -r line; do case "$line" in warning*|line*|mistake*) miss "a file with nothing wrong: $line" ;; esac; done < "$work/said"
+        [ "$missed" -gt 0 ] || miss "a file with nothing wrong"
+    fi
+    cp "$dir"/*.xyz "$work" 2>/dev/null || true
+    cat "$file" "$task/grade.hema" > "$work/graded.hema"
+    "$hemaform" check "$work/graded.hema" grade > "$work/said" || true
+    while read -r line; do case "$line" in warning*|line*) miss "${line#warning  }" ;; esac; done < "$work/said"
+    pages="$("$hemaform" export "$file" "$work" 2>/dev/null)" || miss "sheets with nothing wrong: $(echo "$pages" | grep '^warning' | head -n 3)"
+    while read -r what a b c d; do
+        case "$what" in
+            loads) "$hemaform" loads "$file" > "$work/said" 2>&1 || miss "members that stand: $(tail -n 1 "$work/said")" ;;
+            pages) n="$(echo "$pages" | grep -c ' x .* mm$' || true)"; [ "$n" -ge "$a" ] || miss "$a sheets, not $n" ;;
+            views) n="$(echo "$pages" | grep -c ' lines, ' || true)"; [ "$n" -ge "$a" ] || miss "$a views, not $n" ;;
+            takes) n="$(amount "$file" "$a" "$b")"; awk "BEGIN { exit !($n >= $c && $n <= $d) }" || miss "$b of $a between $c and $d, not $n" ;;
+            piece) "$hemaform" check "$file" "$a" 2>&1 | grep -qF "$a  $b $c $d" || miss "$a  $b $c $d" ;;
+            says) "$hemaform" check "$file" "$a" 2>&1 | grep -qF "$b" || miss "$a that says $b" ;;
+        esac
+    done < "$task/want"
+    echo "$1: $missed missing"
+    [ "$missed" -eq 0 ]
+}
+
+case "${1:-}" in
+    start)
+        [ $# -eq 3 ] && [ -d "$trials/$2" ] || usage
+        mkdir -p "$3"
+        cp "$hemaform" "$trials/../guide.md" "$3"
+        for file in "$trials/$2"/*; do case "$file" in */grade.hema|*/want) ;; *) cp "$file" "$3" ;; esac; done ;;
+    grade)
+        [ $# -eq 3 ] && [ -d "$trials/$2" ] || usage
+        grade "$2" "$3" ;;
+    test)
+        bad=0
+        for answer in "$trials"/done/*.hema; do
+            name="$(basename "$answer" .hema)"
+            mkdir -p "$work/$name"
+            "$0" start "$name" "$work/$name"
+            cp "$answer" "$work/$name/project.hema"
+            grade "$name" "$work/$name" || bad=1
+        done
+        exit "$bad" ;;
+    *) usage ;;
+esac
