@@ -55,6 +55,19 @@ The short names are made so that two copies of a file do not give the same one t
 
 Side 0 of a wall is the one on your right going from `a` to `b`, side 2 the one on your left, and both are measured from `a`; side 0 of an outline goes from its first point to the second, side 1 from there to the third. A lying `rod` of `rect` has side 0 on the right and side 1 on the left; an upright one counts them like its outline.
 
+### Versions
+
+```
+hema 1
+```
+
+A line like this outside the pieces says which version of the language a file is written in. New files carry it. There is only version 1 so far.
+
+- A file without the line is read as always, and Hemaform does not add it. Write it by hand to have its version checked. Said twice, as when two copies are joined, it is still fine.
+- The number goes up when the language gains or changes something that an earlier `hemaform` cannot read.
+- A file with a higher number than `hemaform` knows is not opened, and the mistake says to update it. Studio does not write over such a file.
+- A lower number opens the same while `hemaform` still reads that version. When it no longer does, the mistake says so, and this section will say what to change in the file.
+
 ## Looking at it
 
 The bar has four places, and Tab goes to the next one. Each shows only what it needs.
@@ -406,6 +419,15 @@ With a place the shadows follow a day and an hour, and the plan has a north arro
 `hemaform sun FILE 2026-06-21 door=1200,-500 table=3000,2000,750 @14` prints when the sun rises and sets, the hours of sun at each point and between which hours, the same over the top of piece 14, and the average through the year. A point is x, y and z in millimetres, and lies on the ground without z. The day from sunrise to sunset is looked at 64 times, so in Peru a time is right to about six minutes. Without a day it takes both solstices.
 
 `--sun 2026-06-21T08:00` at the end of `hemaform view FILE --picture OUT.png` draws the shadows of that hour, and `--sun 2026-06-21` the hours of sun of that day.
+
+## Examples
+
+`examples` has whole projects to read, copy and change, each in a folder of its own. Each one passes `hemaform check` without a warning, and `blood test model` keeps its figures from changing unseen.
+
+- `shed/shed.hema` is a timber shed of 6 x 12 m: footings, posts, trusses, braces, purlins, sheets, boards and a gate, all as separate parts for `hemaform parts`. `hemaform loads` works it out under its weight, the load of the roof and wind from two sides. It prints two sheets.
+- `platform/platform.hema` is a level platform on the slope of `slope.xyz`, beside it, with banks instead of walls, gravel, a slab and a ditch above it. Its `terrace` counts what is dug and what is filled, banks included: change `high` and say `hemaform check platform/platform.hema terrace` until they balance. It prints a plan with contours, a section and the corners to stake in the coordinates of the survey.
+
+The strength of the timber, the loads and the slopes of the banks are ordinary values to begin with, not those of a place: put yours.
 
 ## From the terminal
 
