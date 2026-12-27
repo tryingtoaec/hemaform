@@ -1,6 +1,8 @@
 namespace model
 
 priv const NEAR: f64 = 0.01
+priv const BENDS: f64 = 0.82
+priv const FACES_BACK: f64 = 0.98
 priv const OUTSIDE: f64 = 1.0
 priv const SKIN: f64 = 0.0001
 const FARTHEST: V3 = V3 { x: 1.0e12, y: 1.0e12, z: 1.0e12 }
@@ -318,19 +320,147 @@ fn seen_area(cells: Vec<Cell>, at: u64, f: Face) -> f64 {
     if left > whole * 0.001 { left } else { 0.0 }
 }
 
-fn broadest(cells: Vec<Cell>) -> (Plane, f64) {
-    let planes: Vec<(Plane, f64)> = []
+priv struct SeenFace { cell: u64, face: u64, size: f64 }
+
+priv struct SheetFace { group: u64, plane: Plane, low: V3, high: V3, size: f64, corners: Vec<V3> }
+
+priv fn faces_seen(cells: Vec<Cell>) -> Vec<SeenFace> {
+    let seen: Vec<SeenFace> = []
     for k in 0..cells.len() {
-        for f in cells[k].faces {
-            let size = seen_area(cells, k, f)
-            if size <= 0.0 { continue }
-            let known = planes.find_index({ p => cells[k].lies_on(f, p.0) })
-            if known is .Some(i) { planes[i].1 += size } else { planes.push((f.plane, size)) }
+        for i in 0..cells[k].faces.len() {
+            let size = seen_area(cells, k, cells[k].faces[i])
+            if size > 0.0 { seen.push(SeenFace { cell: k, face: i, size }) }
         }
     }
+    move seen
+}
+
+priv fn planes_of(cells: Vec<Cell>, seen: Vec<SeenFace>) -> Vec<(Plane, f64)> {
+    let planes: Vec<(Plane, f64)> = []
+    for s in seen {
+        let f = cells[s.cell].faces[s.face]
+        let known = planes.find_index({ p => cells[s.cell].lies_on(f, p.0) })
+        if known is .Some(i) { planes[i].1 += s.size } else { planes.push((f.plane, s.size)) }
+    }
+    move planes
+}
+
+priv fn broadest_of(cells: Vec<Cell>, seen: Vec<SeenFace>) -> (Plane, f64) {
+    let planes = planes_of(cells, seen)
     let best = (Plane { normal: V3 { x: 0.0, y: 0.0, z: 1.0 }, shift: 0.0 }, 0.0f64)
     for p in planes { if p.1 > best.1 { best = p } }
     best
+}
+
+fn slopes_of(cells: Vec<Cell>, main: f64) -> Vec<Plane> {
+    if cells.len() < 2 || sheet_side(cells) < main * 1.05 { return [] }
+    [p.0 for p in planes_of(cells, faces_seen(cells)) if p.0.normal.z > 0.2 && p.1 > main * 0.05]
+}
+
+fn broadest(cells: Vec<Cell>) -> (Plane, f64) { broadest_of(cells, faces_seen(cells)) }
+
+priv fn Cell.crossed(c: Cell, p: V3, way: V3) -> (f64, f64, V3) {
+    let (from, to): (f64, f64) = (-FARTHEST.x, FARTHEST.x)
+    let out = way
+    for f in c.faces {
+        let speed = f.plane.normal.dot(way)
+        let gap = -f.plane.over(p)
+        if speed.abs() < 0.000001 {
+            if gap < -NEAR { return (0.0, -1.0, way) }
+            continue
+        }
+        if speed < 0.0 { from = std.f64.max(from, gap / speed) } else if gap / speed < to { to = gap / speed; out = f.plane.normal }
+    }
+    (from, to, out)
+}
+
+priv fn through(cells: Vec<Cell>, p: V3, way: V3, most: f64) -> f64 {
+    let end = p.along(way, most)
+    let (low, high) = (p.lowest(end), p.highest(end))
+    let at: f64 = 0.0
+    let out = way
+    let further = true
+    while further {
+        further = false
+        for c in cells {
+            if c.low.x > high.x + NEAR || c.high.x < low.x - NEAR || c.low.y > high.y + NEAR || c.high.y < low.y - NEAR || c.low.z > high.z + NEAR || c.high.z < low.z - NEAR { continue }
+            let (from, to, by) = c.crossed(p, way)
+            if from <= at + NEAR && to > at + NEAR { at = to; out = by; further = true }
+        }
+    }
+    if out.dot(way) > FACES_BACK { at } else { FARTHEST.x }
+}
+
+priv fn sheet_face(c: Cell, s: SeenFace, group: u64) -> SheetFace {
+    let f = c.faces[s.face]
+    let corners = [c.corner(f, i) for i in 0..f.sides()]
+    let (low, high) = (corners[0], corners[0])
+    for p in corners { low = low.lowest(p); high = high.highest(p) }
+    SheetFace { group, plane: f.plane, low, high, size: s.size, corners: move corners }
+}
+
+priv fn depth_under(cells: Vec<Cell>, s: SeenFace, most: f64) -> f64 {
+    let c = cells[s.cell]
+    let f = c.faces[s.face]
+    let middle = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    for i in 0..f.sides() { middle = middle.along(c.corner(f, i), 1.0 / f.sides().to_f64()) }
+    let way = f.plane.normal.times(-1.0)
+    let deep = through(cells, middle, way, most)
+    for i in 0..f.sides() { deep = std.f64.min(deep, through(cells, middle.along(c.corner(f, i).along(middle, -1.0), 0.5), way, most)) }
+    deep
+}
+
+priv fn SheetFace.meets(a: SheetFace, b: SheetFace) -> bool {
+    a.corners.any({ p => b.plane.over(p).abs() < 1.0 && p.x > b.low.x - 1.0 && p.x < b.high.x + 1.0 && p.y > b.low.y - 1.0 && p.y < b.high.y + 1.0 && p.z > b.low.z - 1.0 && p.z < b.high.z + 1.0 })
+}
+
+priv fn SheetFace.goes_on(a: SheetFace, b: SheetFace) -> bool { a.plane.normal.dot(b.plane.normal) > BENDS && (a.meets(b) || b.meets(a)) }
+
+priv fn width_of(spots: Vec<SheetFace>, group: u64) -> f64 {
+    let (low, high) = (FARTHEST, FARTHEST.times(-1.0))
+    let size: f64 = 0.0
+    for s in spots { if s.group == group { low = low.lowest(s.low); high = high.highest(s.high); size += s.size } }
+    size / high.along(low, -1.0).size()
+}
+
+priv fn grouped(mut spots: Vec<SheetFace>) {
+    for i in 0..spots.len() {
+        if spots[i].group != i { continue }
+        let next = [i].to_vec()
+        while (try next.pop()) is .Ok(at) {
+            for k in i + 1..spots.len() { if spots[k].group != i && spots[at].goes_on(spots[k]) { spots[k].group = i; next.push(k) } }
+        }
+    }
+}
+
+pub fn sheet_side(cells: Vec<Cell>) -> f64 {
+    let seen = faces_seen(cells)
+    let whole = broadest_of(cells, seen).1
+    if cells.len() < 2 || whole == 0.0 { return whole }
+    let spots = [sheet_face(cells[seen[i].cell], seen[i], i) for i in 0..seen.len()]
+    grouped(mut spots)
+    let sizes: Map<u64, f64> = Map.new()
+    for s in spots { sizes.insert(s.group, (sizes.lookup(s.group) ?? 0.0) + s.size) }
+    let main: u64 = 0
+    for i in 0..spots.len() {
+        let (one, best) = (sizes.lookup(spots[i].group) ?? 0.0, sizes.lookup(spots[main].group) ?? 0.0)
+        if one > best || spots[i].group == spots[main].group && spots[i].size > spots[main].size { main = i }
+    }
+    let thick = depth_under(cells, seen[main], FARTHEST.x)
+    if width_of(spots, spots[main].group) < thick * 4.0 { return whole }
+    let wide: Map<u64, bool> = Map.new()
+    for s in spots { if wide.lookup(s.group) is .None { wide.insert(s.group, width_of(spots, s.group) >= thick * 2.0) } }
+    let (along, turned): (f64, f64) = (0.0, 0.0)
+    for flat in [false, true] {
+        if flat && turned <= whole * 0.01 { return whole }
+        for i in 0..spots.len() {
+            if (spots[i].plane.normal.dot(spots[main].plane.normal).abs() > 0.9999) != flat || !(wide.lookup(spots[i].group) ?? false) { continue }
+            let deep = depth_under(cells, seen[i], thick * 3.0)
+            if deep > thick * 3.0 || deep < thick / 3.0 { continue }
+            if flat { along += spots[i].size * 0.5 } else { turned += spots[i].size * 0.5 }
+        }
+    }
+    std.f64.max(along + turned, whole)
 }
 
 pub fn largest_side(cells: Vec<Cell>) -> f64 { broadest(cells).1 }
