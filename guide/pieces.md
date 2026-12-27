@@ -24,7 +24,7 @@ Change their sizes where they are placed. To change one inside, copy it into the
 | `fixtures.hema` | `toilet` `basin` `shower` `bathtub` `laundry_sink` `cabinet` `worktop` `fridge` `cooker` |
 | `pipes.hema` | `drain` `vent` `water_pipe` `floor_drain` `cleanout` `inspection_box` `water_meter` `water_tank` `water_heater` `valve`, told in `hemaform help pipes` |
 | `wiring.hema` | `conduit` `outlet` `light_switch` `lamp` `wall_lamp` `junction_box` `breaker_panel` `energy_meter` `earth_rod` `wiring_plan` `wiring_legend` `one_line`, told in `hemaform help wiring` |
-| `rooms.hema` | `room` |
+| `rooms.hema` | `room` `home` `light_well` |
 | `furniture.hema` | `bed` `table` `chair` `desk` `sofa` `tree` `person` `car` |
 | `all.hema` | includes the others |
 
