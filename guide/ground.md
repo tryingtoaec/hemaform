@@ -49,14 +49,23 @@ The file is one line, `hema land 1`, and then binary, little endian: the places 
 
 Outside Land the plan shows the contour lines too, every fifth one heavier and with its height, also where the ground rises over the height of the cut. The row at the bottom reads the height and slope under the pointer. In 3D a piece is drawn where the pointer meets the slope. Click the ground to see spot heights over it.
 
+## Bringing the land into a project
+
+In Land, a project without ground offers two ways to bring it, also at the top of the tree:
+
+- *Bring it from the phone* opens the list of what the phone filmed. *Process* works out the ground of a recording, and *Use it here* takes it. It is there when this computer receives recordings.
+- *Bring a survey* looks in the folders for a file of points: `.land`, `.xyz` or `.txt`.
+
+The file is copied beside the project, and the points of the film stay with the recording. The middle of the land goes under the middle of what is built, with the ground there at 0. That is a place to begin, not where the house stands on the lot: change the `from` of its line, or pick everything in another place of the bar and move it. In a project with nothing built it keeps its own coordinates when they are near, and starts at its corner when they are far.
+
 ## The land on a sheet
 
-Land draws the ground as it will be printed, with its metres along the frame, a scale and the north. The panel at the right says what is seen and changes it; L folds it away.
+Land draws the ground as it will be printed, with its metres along the frame, a scale and the north, and beside it the same land as a block, whose sides are where the measuring ends, not cliffs. They are windows like the others: each can show the plan, the 3D, a side, a section or a sheet. What is built stays grey over it. The panel at the right says what is seen and changes it; L folds it away.
 
-- *Surface* (T) colours it by height, in steps of one contour; by slope, over about a metre and a half; by its relief alone; or not at all. `+` and `-` change how far apart the contours are, which is the `every` of the file, so the printed sheet follows.
+- *Surface* (T) colours it by height, in steps of one contour; by slope, over about a metre and a half; by its relief alone; or not at all. `+` and `-` change how far apart the contours are, which is the `every` of the file, so the printed sheet follows. The button in the corner of the plan and of the 3D chooses the same.
+- *Earth to move* is what all the pieces dig and fill, and what is left over or has to be brought. With a piece picked it is only of that one, under its sizes.
 - *How sure* gives the area of each kind of ground. What was measured poorly is hatched and its contours are broken, what was bridged is pale, and what nobody measured is blank.
 - *Cloud over it* (8) lets the cloud show through.
-- The 3D view (3) is the same land as a block. Its sides are where the measuring ends, not cliffs.
 
 Heights are measured from the zero of the drawing, not above sea level, and the sheet says so.
 
@@ -70,7 +79,9 @@ The tools at the left are pieces too. Each measure is a line of the file, so it 
 | Area (A) | `area(edge)` | its size level and along the ground |
 | Volume (V) | `volume(edge, high)` | how much to dig and to fill to leave it level at `high`, with the doubt of both |
 
-A volume starts at the level where as much is dug as filled. It only measures: `platform` is the piece that digs. A profile is broken where there is no ground, and pointing along it (J folds it away) marks the place on the plan. Where it is drawn taller than it is, it says how many times.
+Two more tools change the ground: Platform (B) asks for the corners and starts at the level where as much is dug as filled, and Trench (N) for its two ends. They draw the kinds of the project that end in those words, like a `terrace` or a `ditch`, or bring the plain ones the first time. The profile then shows the ground as it will be left, with what is dug in red and what is filled in blue over the ground as it was.
+
+A volume starts at the same level. It only measures: `platform` is the piece that digs. A profile is broken where there is no ground, and pointing along it (J folds it away) marks the place on the plan. Where it is drawn taller than it is, it says how many times.
 
 A cloud without ground offers *Find the ground*, which is `hemaform scan land`.
 

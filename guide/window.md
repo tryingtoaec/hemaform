@@ -2,7 +2,7 @@
 
 The bar has six places, and Tab goes to the next one. The project is the same in all of them: what changes is the tools at the left and what is seen clearly.
 
-- **Land** is the ground as a survey sheet: contours, slopes, profiles, areas and volumes. A file with land and nothing built on it opens there.
+- **Land** is the ground: its plan as a survey sheet and its 3D, with contours, slopes, profiles, areas and volumes, and the tools that dig and fill. What is built stays grey behind it. A file with land and nothing built on it opens there. More in [the ground](ground.md).
 - **Architecture**, **Structure**, **Water** and **Electricity** are the specialties. Each has the tools that draw its pieces, and shows its own pieces whole. The rest stays behind to draw against: solid and grey in Architecture, and like a veil in the others, where a click goes through it to what is behind. A tool that asks for a wall still finds it.
 - **Coordination** shows everything in its colours. Any other file opens there.
 
@@ -27,11 +27,12 @@ Around the drawing:
 | Architecture | room (M), wall (W), door (D), window (I), slab (S), roof (R), stair (T), railing (G), furniture (N) |
 | Structure | column (L), beam (B), slab (S), wall (W), stair (T), footing (U), pile (P), truss (R), brace (Y), steel bars (N) |
 | Water | water pipe (P), drain (D), vent (N), valve (Y), water meter (M), tank (T), water heater (R), floor drain (U), inspection box (B), toilet (I), basin (L), shower (S), sink (W) |
+| Land | height (H), distance (D), profile (P), area (A), volume (V), platform (B), trench (N) |
 | Electricity | conduit (N), outlet (U), switch (S), lamp (L), junction box (B), breaker panel (P), energy meter (M), earth rod (G) |
 
-Land has its measuring tools, and a sheet has what turns the pages and saves them. A tool is there when the project, or the folder `pieces`, has a piece for it.
+A sheet has what turns the pages and saves them. A tool is there when the project, or the folder `pieces`, has a piece for it.
 - **The type** is chosen over the drawing once a tool is in hand: with Wall, each kind of wall that the project has, and after them the ready ones. The tool comes back to the last one used. A kind belongs to a tool by the last word of its name, as in `sliding_door`; in Structure only the walls that carry do, like `concrete_wall`.
-- **The tree** beside it has the views, the sheets and what is already placed, floor by floor and in families: rooms, walls, doors and windows, structure and so on, told apart by the last word of the name of the kind, as in `sliding_door`. In a specialty it has only the pieces of that one. Notes and tables have a place of their own at the end. A piece is called by its `name`, by what follows its `@`, or by its kind and length. A click opens a view or a sheet, or picks a piece and goes to it; a piece picked in the drawing is found in the tree too. Type at its top to find a view, a sheet or a piece by its name. Ctrl+B closes the tree and opens it again. The code (C) and the changes to approve take its place while they are open, and a window under 1080 wide shows only a list of the floors.
+- **The tree** beside it has the views, the sheets and what is already placed, floor by floor and in families: rooms, walls, doors and windows, structure and so on, told apart by the last word of the name of the kind, as in `sliding_door`. In a specialty it has only the pieces of that one, and in Land it starts with where the ground comes from. Notes and tables have a place of their own at the end. A piece is called by its `name`, by what follows its `@`, or by its kind and length. A click opens a view or a sheet, or picks a piece and goes to it; a piece picked in the drawing is found in the tree too. Type at its top to find a view, a sheet or a piece by its name. Ctrl+B closes the tree and opens it again. The code (C) and the changes to approve take its place while they are open, and a window under 1080 wide shows only a list of the floors.
 - **The library** (/) is the other tab of the tree, with a picture of every piece that is no tool: furniture, kitchen and bathroom, trees, people and cars, pipes, and the pieces that you or an agent wrote. The ready ones of the folder `pieces` are there from the start, and the tools offer theirs as types: a brick wall, a hinged door, a concrete column. The first time one is placed, its text and the materials it takes are written in the file, which goes on needing no other; one that was only looked at leaves nothing. In a browser there are only those of the project and the plain ones that every new project starts with. Drag one to the plan or to the 3D, or click it and then click where it goes. Pressing / also starts a search by name, which finds the types of the tools too; Enter takes the first one.
 - **Over the drawing** are the name of what is picked or being drawn, what can be done with the floor, and how many windows there are.
 - **Under it** is what a click does now, and the length of what is picked or being drawn.
@@ -46,7 +47,7 @@ Copy this floor up repeats a floor on top of itself. On a land, Floor from the g
 
 ### Windows and what each shows
 
-The five small pictures over the drawing choose the windows: one, two side by side, two one over the other, a big one and two, or four. Drag the border between them to give one more room. Land always has one.
+The five small pictures over the drawing choose the windows: one, two side by side, two one over the other, a big one and two, or four. Drag the border between them to give one more room. Land keeps windows of its own, a plan and a 3D to begin with, and coming back to the project finds those that were there.
 
 What each window shows is chosen in it, whatever the others show. The two buttons in its corner say what it is (a plan, the 3D, an elevation, a section or a sheet) and which: the floor of a plan, the side of an elevation, the sheet, or whether the 3D is whole or cut at the floor. So two floors, the 3D and a sheet can be in sight at once. Each window keeps its own floor, its own camera and its own tabs: + adds one, x closes it. The window in hand has a red line on its tab. It is the last one clicked, and what is drawn on a plan goes to the floor of that plan. A tool that only passes over another plan shows there how it would be, and nothing changes until the click.
 
@@ -106,7 +107,7 @@ hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --cl
 - `--keys 6` cuts through the middle of everything along x, the land included, so a building in a corner of its land needs a cut of its own. `6@X,Y@X,Y` clicks both ends of another cut on the plan at the left of the window, and it looks to the left of that line. Look first at the same command without `--clean`: the clicks are the pixels of that picture, of the same size.
 - `--keys '1@X,Y'` is the plan of another floor: click its height in the list at the left, in the same way.
 - `from` places only the 3D view. The others always show the whole building.
-- A file that opens on Land, like `examples/platform`, gives the 3D of the land with `--keys 3`, its sheets with `7` and the survey map with `1`, `5` or `6`.
+- A file that opens on Land, like `examples/platform`, gives the 3D of the land with `--keys 3`, its sheets with `7` and the survey map with `1`.
 
 ## Approving what someone else did
 
