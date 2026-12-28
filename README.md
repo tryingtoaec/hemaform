@@ -18,12 +18,13 @@ No wall, door or window is built into the program. Each one is a piece written i
 
 ## What it does
 
-- **Draws**: plans, sections, elevations, 3D and [sheets](guide/sheets.md) in PDF and DXF, in English or in Spanish.
-- **Counts** every brick, bar and board, with a list of [materials](guide/materials.md) and of cuts.
-- **Checks** [what clashes](guide/clashes.md), [where one can fall](guide/walk.md), the [norms](guide/norms.md) of a country, Peru for now, and [what carries](guide/loads.md). The loads are a first look that an engineer signs.
+- **Draws**: plans, sections, elevations, 3D and [sheets](guide/sheets.md) in PDF and DXF, to build from or to show to a client, in English or in Spanish.
+- **Pictures** that [follow the light](guide/real.md), by day or at night with the lamps on, without a graphics card too.
+- **Counts** every brick, bar and board, with a list of [materials](guide/materials.md) and of cuts, and says [what it costs](guide/materials.md) by the prices you write.
+- **Checks** [what clashes](guide/clashes.md), [where one can fall](guide/walk.md), the [norms](guide/norms.md) of a country, Peru for now, [what carries](guide/loads.md), and what an [earthquake](guide/quake.md) does to a regular building of confined masonry, by the norm of Peru. The loads are a first look that an engineer signs.
 - **Follows** [water and drains](guide/pipes.md) and [electricity](guide/wiring.md) through the building.
 - **Compares** [two versions](guide/compare.md) and shows what came, went and changed.
-- **Hands over** [IFC, GLB, CSV and one page for the phone](guide/export.md), and brings an IFC in.
+- **Hands over** [IFC, GLB, CSV and one page for the phone](guide/export.md), and brings an IFC in, saying which pieces did not come.
 - **Measures the land** from a [film of the site](guide/camera.md), a survey or a [point cloud](guide/scan.md). Filming and point clouds need programs that `setup.sh` does not build: see [Building Hemaform](guide/build.md).
 
 ## Start
