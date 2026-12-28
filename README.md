@@ -36,7 +36,7 @@ On Ubuntu 24.04, from the root of the repository:
 dist/hemaform view examples/house/house.hema
 ```
 
-The first command installs what is missing, [Blood](https://github.com/anomalyco/blood) 0.0.24 included, and builds the program. For a project of your own:
+The first command installs what is missing, [Blood](https://github.com/anomalyco/blood) 0.0.25 included, and builds the program. For a project of your own:
 
 ```sh
 dist/hemaform new house.hema

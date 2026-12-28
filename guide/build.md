@@ -19,7 +19,7 @@
 
 On Ubuntu 24.04, `./setup.sh` installs what is missing, Blood included, builds `hemaform`, `hemaform-view` and the page of `hemaform serve` in `dist` and draws `dist/ready.png` with them, without a graphics card. Run it again after a pull.
 
-Run these commands from the repository root with [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24).
+Run these commands from the repository root with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25).
 
 ```sh
 blood pkg fetch
