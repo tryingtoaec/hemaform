@@ -12,7 +12,7 @@ norms = "ada" for "shop"
 
 The 2010 ADA Standards for Accessible Design, read in ada.gov, for new buildings open to the public: `"hotel"`, `"office"`, `"shop"`, `"school"`, `"health"`, `"recreation"`, `"community"` and `"transport"`. They do not rule a private house, so `"house"` is not one of its uses. `hemaform norms` lists its rules with their sections.
 
-A rule sees what a piece measures. The pieces of `pieces/` measure all of these but the landing of a ramp, and yours can:
+A rule sees what a piece measures. Those of `pieces/` measure what follows, except the landing of a ramp and the treads of a `spiral_stair`. A project that copied them before has to copy them again: `hemaform norms FILE` says `not measured` beside a rule that found nothing. Yours can measure them too:
 
 | Measure | What it is |
 |---|---|
@@ -25,7 +25,8 @@ A rule sees what a piece measures. The pieces of `pieces/` measure all of these 
 | `"stair riser"`, `"stair tread"`, `"stair headroom"` | in millimetres |
 | `"toilet seat height"`, `"basin height"` | to the top of the seat and of the rim |
 
-- A `concrete_ramp` puts its handrail at 1000, over the 38 in of 505.4: give it `rail_high: 900`.
+- A `concrete_ramp` puts its handrail at 1000, over the 38 in of 505.4: give it `rail_high: 900`. The seat of a `toilet` is at 425, under the 17 in of 604.4: give it `high: 410`. The rail on the landing of a stair is drawn as a guard, at 1000, and is not looked at as a handrail.
 - A `corner_stair`, a `return_stair` and a `spiral_stair` draw one handrail, and ADA asks for one on each side. Draw the other, and say so with `passed`.
 - A `room` for `"passage"` is judged by its width and its height. The space to turn a chair and the space in front of doors and fixtures are not looked at: draw them.
-- Where ADA asks it of one door or of one toilet in each room, the program looks at all of them. Let the others go with `passed`, and its reason.
+- Where ADA asks it of one door or of one toilet in each room, the program looks at all of them. Let the others go with `passed`, and its reason. In a hotel all the doors to and in the guest rooms need their clear width, by 206.5.3.
+- Work areas are mostly exempt, by 203.9, and dwellings have rules of their own, in 233: that is why `"industry"` and `"apartments"` are not among its uses, though ADA reaches some of them.
