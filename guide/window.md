@@ -95,7 +95,7 @@ The same menu, the one of the name of the file, has Export and Import.
 
 Open a file (Ctrl+O) opens these three too, each as a new project. A DWG needs `dwg2dxf`, as [Drawings to draw over](underlay.md) tells. In a browser the menu has none of this.
 
-Copy this floor up repeats a floor on top of itself, and New floor puts an empty one there. In a file with levels it does what [`hemaform repeat`](levels.md#one-floor-more) does: the copy gets a level of its own, what is over it goes up, and the line below names what was not copied, like a pipe that goes through several floors, a stair that starts below or a plan on a sheet with others, and what went up with the roof. It is one step of Undo. On a land, Floor from the ground (9) makes the floor being drawn start at the height of the ground that is clicked.
+Copy this floor up repeats a floor on top of itself, and New floor puts an empty one there. In a file with levels it does what [`hemaform repeat`](levels.md#one-floor-more) does: the copy gets a level of its own, what is over it goes up, and the line below names what was not copied, like a pipe that goes through several floors, a stair that starts below or a plan on a sheet with others, and what went up with the roof. A height with no level gets one first, and nothing is copied when a locked piece would move. It is one step of Undo. On a land, Floor from the ground (9) makes the floor being drawn start at the height of the ground that is clicked.
 
 ### Drawing faster
 
