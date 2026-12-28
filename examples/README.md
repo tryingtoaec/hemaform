@@ -1,6 +1,6 @@
 # Gallery
 
-Projects written only as text, in `.hema` files. The plans, the 3D, the quantities and every picture here come out of that text.
+Projects written only as text, in `.hema` files. The plans, the 3D, the quantities and every picture here come out of that text: most pictures of buildings [follow the light](../guide/real.md), and the program draws them without a graphics card.
 
 A project enters the gallery when `hemaform check` gives no warning and an architect, an engineer and a site foreman, each played by an agent that did not design it, have looked at its sheets and pictures and approved it. It is a first design all the same: a professional signs what is built.
 
@@ -13,6 +13,10 @@ A shop and two flats on a corner lot of 10 x 16 m with two neighbours. Each agen
 | From the back, with the roof and the patio | Cut from the neighbour to the side street |
 |---|---|
 | ![The flat roof, the patio and the water tanks, seen from the back](corner-building/back.jpg) | ![Section with the shop, the two flats and the footings](corner-building/section.jpg) |
+
+![The same corner after sunset, lit by the lamps of its own file](corner-building/night.jpg)
+
+After sunset, with the lamps that the agent of the services wrote.
 
 - What it takes: 25,709 bricks and 22,272 kg of steel in bars, and the rest by name with `hemaform check`.
 - To read here: [its 18 sheets in PDF](corner-building/corner-building.pdf), [what the client asked](corner-building/ask.md), [how the four worked, what clashed and what is not worked out](corner-building/notes.md), [their agreement](corner-building/agreement.md), and the files of [structure](corner-building/frame.hema), [architecture](corner-building/architecture.hema), [services](corner-building/services.hema) and [sheets](corner-building/sheets.hema).
@@ -78,6 +82,7 @@ These two are short, to read first and to copy from. The three reviewers did not
 | Command | What it gives |
 |---|---|
 | `dist/hemaform view FILE.hema` | a window to turn it, cut it and change it |
+| `dist/hemaform view FILE.hema --picture OUT.png 1200 750 --keys 3 --clean --real` | a realistic picture, in a minute or more; `--night` instead of `--real` is after sunset |
 | `dist/hemaform export FILE.hema OUT.html` | one page for a phone, with the 3D, the sheets and the quantities |
 | `dist/hemaform export FILE.hema FOLDER` | its sheets in PDF and DXF |
 | `dist/hemaform export FILE.hema OUT.ifc` | the building for Revit, ArchiCAD and other programs |
