@@ -46,7 +46,9 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
 - **Under it** is what a click does now, and the length of what is picked or being drawn.
 - **The panel** at the right has the sizes, the materials and the sheets. The next part tells it.
 
-Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C), Fit (F) and Walk through it (Shift+V). Quantities count what exists too. In a small window the wheel rolls the menu.
+Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Roofs (Shift+K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C), Fit (F) and Walk through it (Shift+V). Quantities count what exists too. In a small window the wheel rolls the menu.
+
+Roofs takes the roof off every view and leaves the walls whole, to look inside from above; again puts it back, and the file does not change. A roof is a piece with roof, roofing, rooflight, skylight, rafter, purlin, truss, ridge, gutter or vault in the name of its kind, what stands in one, and a slab, ceiling or finish with a door more than 1.5 m below it and nothing of these over it, or going on beside one like that: the top of the building, also when it is a terrace.
 
 ### Finding a command, and the shortcuts
 
@@ -65,6 +67,7 @@ The same menu, the one of the name of the file, has Export and Import.
 
 - **Export** writes the PDF or the DXF of the sheets, the IFC, the GLB, the HTML for the phone or the CSV, beside the project and with its name. `hemaform export` writes them, so they are the same files: a project without sheets gets the set made for it, and exporting again writes over the last one the window made, if nobody changed it since. Any other file with that name, like one made by another program or a CSV you worked on, is never written over: the new one is then `house-2.csv`. A card says where the file is, and what could not be counted or read. You can keep drawing while it is made.
 - **PNG, this view** saves the view in hand, with its camera and nothing around it, at twice the size it has in the window. It never writes over another: the next is `house-2.png`.
+- **PNG, realistic by day** and **at night** follow the light in the 3D and save `house-day.png` or `house-night.png`. You can go on working meanwhile: see [real](real.md).
 - **Import IFC, DXF or DWG** shows the files of those kinds in the folders. An IFC becomes a project of its own beside it, `house-2.hema` for `house.ifc`, so that exporting it leaves the first alone, and the card says how many pieces came in and what did not. A drawing goes under the project that is open, as an `underlay`, and the card says what is not shown. It is copied beside the project when it is not there. A drawing made more than a kilometre from its zero comes with its lower left corner at (0, 0), and any other keeps its place, so that several of one site match.
 
 Open a file (Ctrl+O) opens these three too, each as a new project. A DWG needs `dwg2dxf`, as [Drawings to draw over](underlay.md) tells. In a browser the menu has none of this.
@@ -146,6 +149,8 @@ What each window shows is chosen in it, whatever the others show. The two button
 - 1 leaves the plan alone and 3 the 3D; 2 brings all the windows back.
 - Front (5) is the elevation, and again the right, the back and the left.
 - Section (6) asks for a line on the plan and shows the building cut there, looking to the left of the line, as a `section` on paper does: what is cut is heavy and has the colour of its material. Drag the line to move the cut, its ends to turn it, and click its middle to look the other way. Two windows with a section have a line each.
+- The second button of a 3D says too how it is seen. **Perspective** is how an eye sees. **Walls upright** is perspective in which a wall does not lean, as photographs of buildings are taken: from high up, more than 40° down, they lean a little again. **Parallel** (Shift+P) draws what is the same size as large far away as near, without a vanishing point. **Axonometric** is parallel too, from a corner and with the three directions equally short: again, it goes to the next corner. All three can be drawn on, measured and cut at the plan. Walking keeps the walls upright, if they were, and is never parallel.
+- **Windows move together** (Shift+L), in Show, takes the others along when one is moved, brought closer or turned: a plan and the 3D over the same place, or two floors one beside the other. When it is turned on, the windows that show the same kind of drawing as the one in hand go to its place. Closer and farther stop where one of them can go no more. Fit (F) still fits each one. Sheets stay where they are.
 - Sheets (7) puts a sheet alone, and Esc goes back. From the tree, or from the button of a window, the sheet stays beside the model. One window at a time shows sheets. A click on a drawing of the sheet opens that section or that floor.
 - With a sheet in hand, "Project data" in the bar writes once, for every sheet, the project, the client, the place, who drew and checked it and the date, and keeps the revisions: its mark, its date, what changes and in which sheets. Save writes the [lines](sheets.md#the-data-of-the-project-and-its-revisions) in the file, as one step for undo. A box left empty adds nothing, and what follows a line, like a note after `//`, stays. "Revisions here" puts their table on that sheet, in a clear place when there is one.
 
@@ -200,6 +205,18 @@ Shift and a click adds a piece to what is picked, or takes it out. Shift and a d
 - When they are all of one kind, the sizes at the right are for all of them: one that says "varies" is not the same in each, and writing there makes it the same.
 
 Each of these is one step for undo. A piece that cannot be drawn exactly the way it was turned or mirrored is named under the drawing, to look at it. What an included file has is changed in that file. Tables on a sheet stay where they are.
+
+### Grouping them
+
+**Group** (Ctrl+G), over the drawing, makes one of all that is picked: a table and its chairs, a bathroom, the posts of a frame. From then on a click on any of them picks them all, and they are moved, copied, turned, repeated and deleted together. A box, Shift+click and Ctrl+A take the whole group too, and Align keeps it as it is beside other pieces.
+
+- **One of them alone**: click it again once the group is picked. Then it moves alone, its sizes are at the right, and Shift+click brings the rest. In the tree a click picks one alone from the start.
+- **Ungroup** (Ctrl+Shift+G) takes what is picked out of its group: the whole group, or that one piece.
+- **To add a piece**, pick the group, Shift+click the piece and press Group again: the group keeps its name. Two groups picked together become a new one.
+- What is hidden is not picked, in a group either: the line under the drawing says how many of its pieces are, and they stay as they are when the rest is moved or deleted.
+- A copy of a whole group is another group. Pasted, a group of several floors starts with its lowest piece on the floor of the plan. A copy of one of its pieces is in none.
+
+In the file it is `group: "1"` on the line of each piece, and a name like `"dining"` can be written there instead. It changes no amount and no drawing. What an included file has is grouped in that file, and a locked piece has to be unlocked first. A kind of piece that has a size of its own called `group` keeps it for that, and stays out.
 
 ### Moving a wall
 
@@ -321,7 +338,7 @@ hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --cl
 
 - `--real` or `--night` at the end follows the light as it goes, for a realistic picture: see [real](real.md).
 - A big building without a graphics card takes its time: one of 1500 pieces, about 20 seconds for a plan or a section and 50 for 3D, with 4 cores. Give the command two minutes, and ask for several pictures one after another, not at once.
-- The name of a view kept in the project goes to it: `--view "The street"`. It is a piece that builds nothing, `viewpoint(eye: (4m, -8m, 1.6m), at: (4m, 0, 1.5m), name: "The street")`: `eye` is who looks `at` what they look at, and `angle`, which can be left out, how tall they see in degrees. One kept while walking has the eye and the angle of who walks. It is in `drawings.hema` of the [ready pieces](pieces.md), and the window brings it when it keeps the first one.
+- The name of a view kept in the project goes to it: `--view "The street"`. It is a piece that builds nothing, `viewpoint(eye: (4m, -8m, 1.6m), at: (4m, 0, 1.5m), name: "The street")`: `eye` is who looks `at` what they look at, and `angle`, which can be left out, how tall they see in degrees, with 0 for a parallel view. One kept while walking has the eye and the angle of who walks. Walls upright is of the window and not of the view. It is in `drawings.hema` of the [ready pieces](pieces.md), and the window brings it when it keeps the first one.
 - `from TURN TILT` turns the 3D view and keeps the whole building in it: `270 30` is the back seen from above, and `235 30` one of its corners. On Land the view is closer, and leaves out the edges of the land unless the line ends with `--clean`.
 - `from X Y Z DISTANCE TURN TILT` places the camera of the 3D view. X, Y and Z are the point it looks at, in metres. DISTANCE is how far from that point it stands. TURN is where it looks: 0 along x, 90 along y, 180 against x, 270 against y. TILT is how many degrees it looks down, from 2 to 88: it cannot look up.
 - The camera stands at X - DISTANCE cos TURN, Y - DISTANCE sin TURN, and at the height Z + DISTANCE sin TILT: about 1.6 above the floor is the eye of a person. From there a tall building leaves the bottom of the picture empty, and with Z at half its height it fills it, seen from higher up.
@@ -330,6 +347,7 @@ hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --cl
 - `--keys 6` cuts through the middle of everything along x, the land included, so a building in a corner of its land needs a cut of its own. `6@X,Y@X,Y` clicks both ends of another cut on the plan at the left of the window, and it looks to the left of that line. Look first at the same command without `--clean`: the clicks are the pixels of that picture, of the same size.
 - `--keys '1@X,Y'` is the plan of another floor: click its height in the list at the left, in the same way.
 - `from` places only the 3D view. The others always show the whole building.
+- `parallel` or `upright` in `--view` draws the 3D without a vanishing point, or in perspective with its walls upright, alone or with a `from`: `--view "parallel, from 225 35.26"` is the axonometric of one corner, and `--view "upright, from 6 3 1 18 60 2"` the street with no wall leaning.
 - A file that opens on Land, like `examples/platform`, gives the 3D of the land with `--keys 3`, its sheets with `7` and the survey map with `1`.
 
 ## Problems and rooms
