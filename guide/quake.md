@@ -48,8 +48,8 @@ Z 0.45 x U 1.00 x C 2.50 x S 1.10 / R 3 x P 272.93 kN = V 112.58 kN at the base:
 
 wall in an earthquake      storey     way      from   long   held  of push    takes  may take    use  needs
                                                  mm     mm     mm        %       kN        kN
-confined_wall@front             1       x      1850   4215   4215       52    36.28    124.66   0.29
-confined_wall@back              1       x      3600   2465   2465       26    14.69     65.47   0.22
+confined_wall@front             1       x      1850   4215   4215     51.5    36.28    124.66   0.29
+confined_wall@back              1       x      3600   2465   2465     26.1    14.69     65.47   0.22
 ```
 
 Take the column at 1975 away and 1925 mm of the front are left outside its columns: it warns, here and in `hemaform check`. The 1015 mm at the left of the door are under 1200, so they do not count, and it says so.
@@ -62,7 +62,7 @@ It follows the method of equal static forces, chapter 4 of E.030 as RM 183-2026-
 
 - **The push.** V = Z U C S / R x P, with R of 3 and a period of its height over 60. P is all that is drawn over the foot of the walls and says what it weighs, more what is written as `dead`, and 25 % of the live load, or 50 % in classes A2 and B and 25 % on their roof. It goes up the storeys by their weight and height.
 - **Who takes it.** Each floor is stiff in its plane and moves and turns as one. Each stretch of wall of 1200 mm or more takes its part by how much it bends and shears, with its columns and the walls that meet it. The push acts at the middle of the weight and 5 % of the width to either side, with 30 % of it the other way at once. A niche takes its bricks away.
-- **What each wall may take.** Half of that, a moderate earthquake, against 0.55 of what cracks it. All of it, a severe one, against what the walls with columns of the storey hold together.
+- **What each wall may take.** Half of that, a moderate earthquake, with 25 % more in a wall that takes 30 % or more of the push, by article 53 of E.030, against 0.55 of what cracks it. All of it, a severe one, against what the walls with columns of the storey hold together.
 - **The rest.** How much wall with columns there is for its area, how much each storey leans, how high the walls are for their thickness, whether every wall that takes 10 % or more has columns, and whether the building tips.
 
 `way` is x or y, or its degrees in a building that is turned, and `from` is where the stretch begins along it. `held` is how much of it is between concrete columns as near as article 20.1 of E.070 asks: twice the clear height or 5 m, whichever is less. A column counts when it is concrete against the bricks from the foot of the wall to its top or to a concrete beam there, as in `confined_wall` or a piece of its own under 600 mm, at least 150 mm one way and as wide as the bricks the other. A wall that shows `bars` under `needs` has to have them laid along its joints, by article 27.
