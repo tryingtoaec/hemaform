@@ -41,8 +41,9 @@ camera/build.sh
 To publish a version:
 
 1. Raise `VERSION` in `cli/install.blood`. It is three numbers, and a computer takes only a higher one than its own.
-2. Run `./pack.sh` on Ubuntu 24.04. A package made on a newer system may not start on an older one.
-3. Make a release of the repository, marked as the latest, with those two files and with no other `SHA256SUMS`. Call its tag `VERSION`, without a `v`.
+2. Write in `notes.md` what this version does and does not do, with the name of its package.
+3. Push a tag `vVERSION`, like `v0.1.0`. GitHub runs the tests, makes the package with `./pack.sh` on Ubuntu 24.04 and leaves a draft of the release with it, `SHA256SUMS` and the notes. A package made on a newer system may not start on an older one.
+4. Look at the draft, install its package, and publish it, marked as the latest. Until then nobody sees it and `hemaform update` does not find it.
 
 `web/build.sh` leaves in `dist/page` what `hemaform serve` opens: `index.html`, `boot.js` and the module as raw deflate, named `hemaform.wasm.deflate`. `serve` looks for it beside the program, or in the folder that `HEMAFORM_PAGES` names.
 
