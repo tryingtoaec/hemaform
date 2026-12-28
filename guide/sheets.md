@@ -245,7 +245,7 @@ A solid or a room cannot depend on any of these, except on `levels()` when they 
 
 ## On paper
 
-`hemaform export FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns of what cannot be read, as `hemaform check` does. `hemaform export FILE OUT.pdf` writes only the PDF, with that name, and `OUT.dxf` only the DXF. A survey or a drawing that the project reads is never written over. A `DIR` that is not there is made; a name that ends like a file of another program, `plans.dwg`, is refused.
+`hemaform export FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. A colour that is not the first one of its layer has a layer with the colour in its name, `wood fill a23b36`, so the paper has the colours of the window. It also says how much there is on each layer, and warns of what cannot be read, as `hemaform check` does. `hemaform export FILE OUT.pdf` writes only the PDF, with that name, and `OUT.dxf` only the DXF. A survey or a drawing that the project reads is never written over. A `DIR` that is not there is made; a name that ends like a file of another program, `plans.dwg`, is refused.
 
 ## What cannot be read
 
