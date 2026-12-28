@@ -12,6 +12,7 @@ window(on: face(@north, 0, 1500, 0))
 `include` outside the pieces reads another `.hema` as if it were written there: its materials, its pieces, what it places and its survey. That is how a big project is split, and how several projects share the same pieces.
 
 - The file has to be in the same folder. An included file can include others, and each one is read once however many ask for it.
+- It can be a link to a `.hema` of another folder, as `examples/house` has. `hemaform serve` follows a link out of the folder only for a `.hema` that the saved project includes: a land, a drawing or a picture has to be in the folder itself.
 - To split a project, put the materials and pieces in one file, `base.hema`, and begin each of the others with `include "base.hema"`. Each part then opens and is checked by itself, and a file that includes them all is the whole project: `hemaform check`, `clashes`, `parts`, `loads` and `export` on that one count everything. A part alone can warn that nothing holds it, or that a window has lost what it was placed on, when that is in another file: check the whole before mending it.
 - To share pieces between projects of one folder, include the same file in each. A change in it reaches all of them.
 - A material goes above what starts with it, so its `include` does too.
