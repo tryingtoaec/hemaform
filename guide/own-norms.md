@@ -23,9 +23,9 @@ norms = "river" for "house"
 ```
 
 - `book` is a short name, the title, the edition and the link of where the rules are written. The link can be left out. There can be several.
-- `rule` begins with what each warning cites, the name of a book and the article. After `for` go the uses it holds for, some of those of the first line; without it, all.
+- `rule` begins with what each warning cites, the name of a book, a space and the article. After `for` go the uses it holds for, some of those of the first line; without it, all.
 - What it measures is a name that a piece measures, like `measure "stair riser" = riser`, or one that rooms have by themselves: `"ceiling height"`, `"width"`, `"room area"`, `"daylight"` and `"fresh air"`. A rule for rooms says which after `of`, by their `use`: without it, it looks at no room. `hemaform help norms` lists the names that the pieces have. Any other name works when a piece of yours measures it.
-- The limit is `at least`, `at most` or `less than` a size, `180mm`, `2.4m`, `7ft 6in` or `7.75in`; a share, `8%`; a slope, `1:12`; an area, `6.5 m²` or `70 ft²`; or a plain number, to count things. The size always says its unit: here 180 alone counts 180 things. Written in feet or inches, its warnings say both: `at most 7 3/4 in (196.9 mm), and here it is 8 in (203.2 mm)`.
+- The limit is `at least`, `at most` or `less than` a size, `180mm`, `2.4m`, `7ft 6in` or `7.75in`; a share, `8%`; a slope, `1:12`; an area, `6.5 m²` or `70 ft²`; or a plain number, to count things. The size always says its unit: here 180 alone counts 180 things. Give it in the unit of what is measured: a slope is a share, `"ramp slope" at most 80mm` would be read as 80 %. Written in feet or inches, its warnings say both: `at most 7 3/4 in (196.9 mm), and here it is 8 in (203.2 mm)`.
 - `with` makes it wait for another measure of the same piece, written before: `over` so much, `from` so much on, `up to` so much, or two of them.
 - `or` makes the limit grow: `at least 1.2m or 5mm x "people" up to the next 600mm`. By stretches, `at least 2.1m or 0.3 x "light well height", over 18m 2.7m + 0.15 x "light well height"`.
 - `says`, below a rule, is its text, for `hemaform norms`. Copy it only where the norm may be copied. Else say in your words what it is about.
