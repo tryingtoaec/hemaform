@@ -22,8 +22,6 @@ For a few pieces, or in a project that already has its own, `hemaform pieces hou
 - A file that does not open because it places a piece it lacks takes it too, and the answer ends with what still stops it.
 - In a project of several files, write them in the one that the others include, like `base.hema`. When a file beside it includes it and would have two of the same name, nothing is changed.
 
-## Which pieces there are
-
 | File | Pieces |
 |---|---|
 | `materials.hema` | the materials all the others use |
@@ -40,7 +38,7 @@ For a few pieces, or in a project that already has its own, `hemaform pieces hou
 | `all.hema` | includes the ones above |
 | `drawings.hema` | `paper` `plan` `section` `detail` `cut_names` `elevation` `around` `through` `opening_tags` `rises` `cut_mark` `overview` `sheet_list` `opening_table` `room_table` `description_table` `specification_table` `structure_table` `load_table` `revision_table` `budget_table` `quantities` `dimension` `chain` `axis` `axis_grid` `label` `tag` `level`: those of `hemaform help sheets`, for a file that did not start with `hemaform new`. It is not in `all.hema`: write `include "drawings.hema"` too |
 
-## Walls, columns, slabs and footings
+## Walls, columns, beams, slabs and footings
 
 - Walls go from `a` to `b` along their middle, stand from `base` up `high`, and meet in corners: start and end them half their thickness inside the outline of the house, 80 for a `brick_wall`. Where one ends against the side of another, end it at that face and not at its middle.
 - `top` is the upper face of a slab or a beam, `bottom` the underside of a footing. Both are heights, so what is under the ground is negative. The stem of a `strip_footing` goes up to 150: give its wall `base: 150`, or the footing `top: 0`, and end the `ground_slab` at the inner face of the stem.
@@ -68,6 +66,7 @@ For a few pieces, or in a project that already has its own, `hemaform pieces hou
 - `floor_opening` is a hole drawn in a floor or a flat roof, on the level of that floor: `floor_opening([(1m, 1m), (3m, 1m), (3m, 2m), (1m, 2m)], level: upper)`. It takes the concrete, the bars, the blocks, the finish and the ceiling of whatever goes in an IFC as a slab, a roof or a covering, also one drawn from the floor below, and leaves beams, walls and stairs whole. `top` is the height of the floor over the level, and it opens from `below`, 450, under it to `above`, 300, over it, and a `flat_roof` up to 1500, for its screed climbs along it. A sloping roof over a slab stays whole. Over no slab the hole is meant for the roof, and `check` says how much higher it has to reach: add that to `above`. Where something of what it opens still closes it, `check` says from which side. Put an `edge_railing` round it. A stair needs none: it opens its own. Over nothing, or with no ground or no height, it is told. If your own slab is not found, write `as "IfcSlab"` in its first line.
 - `wall_opening` is a passage without a door, 900 by 2100, or a hole of any height with its `sill`. From the floor it is a way in for [walks](walk.md), and the rooms of both sides keep their outline and their area. `niche` is a hollow that does not go through: 600 by 600 at 1000 from the floor and `depth` 60 into the face that its `face(@wall, side, u, v)` says, 0 or 2. The bars it meets are cut: `hemaform check FILE WALL` says what is left.
 - Doors take `into` as in `hemaform help norms`. `swing` is how far open a leaf is drawn, and `left: false` puts the hinges of `hinged_door` on the other side. The norms hear `wide`, the hole: a `sliding_door` of two leaves frees a little less than half of it. Stand a door on the face its leaf opens towards, and leave the 70 of its `casing` between its hole and a corner.
+- `industrial_door` hangs outside, on a rail as long as its open leaves: leave that wall free, `wide / 2` and 100 more to each side with two leaves, `wide` and 200 more to the right with one, and 230 over the hole.
 - Windows have their `sill` at 1000, as the norm of Peru asks in dwellings. `fixed_window` does not measure it, since what does not open may go lower: its glass then has to be safety glass.
 
 ```
@@ -98,7 +97,6 @@ framed_opening(on: face(@side, 0, 2m, 0), wide: 900, sill: 0, high: 2100, wall: 
 - `truss_roof` puts purlins and sheets over trusses: give it the same `base`, `high`, `side` and `chord`, and as `edge` the rectangle that their ends draw. `way` is the direction of the ridge, across the trusses. Without `live` its sheets weigh nothing to `hemaform loads`; `live: 35` is 30 kg/m² on the roof and 5 for sheets, and `check` goes on saying that their material does not say its own.
 - `cross_brace` takes the four corners of a bay in order, on the faces of its columns, in a wall or in the plane of a roof. Bars of 16 only pull and `loads` leaves them out; `size: 60, wall: 3` is a tube that it counts.
 - `gutter` goes from `a` to `b` with the roof on its left, so round a house as its walls do. It falls towards `b` by `fall`, half a percent, and its pipe goes down there. `a` is on the edge of the sheets and as high as its rim; the height of `b` does not count. The sheets of a `gable_roof` are there at `base - over * tan(pitch) + (deep + batten) / cos(pitch)`, 2519 with its usual sizes, and those of a `truss_roof` at `base + side + chord / 2 + (chord / 2 + purlin) * sqrt(1 + s * s) - over * s`, where `s` is `high - side` over half of its span: stay a little under. `back` brings the pipe to the wall and `from_b` past the end of the eave.
-- `industrial_door` hangs outside, on a rail as long as its open leaves: leave that wall free, `wide / 2` and 100 more to each side with two leaves, `wide` and 200 more to the right with one, and 230 over the hole.
 
 ## Fixtures and furniture
 
