@@ -26,6 +26,27 @@ The drawings are at 1:50, or as near as the largest paper allows, and the paper 
 
 It does not know which details your building needs besides those: add them with `detail`, and more sheets, after it, and the names of the rooms with `room` or `label`. The set in the file does not follow the building by itself. A dimension, a list of materials or a mark does, but a new floor needs its line, and a height typed as a number its change. To make the set again, delete from the line `paper(name: "A-01"` to the end, and run `hemaform sheets` once more. It does nothing to a file that already has a sheet, so to draw your own set do not run it.
 
+### Sheets to present
+
+`hemaform sheets house.hema --present` adds to the end of the file the sheets to show the project to whoever will live in it, called `PR-01`, `PR-02` and on:
+
+- A cover that a picture of the building fills, with the name of the project and the date. The name is the one that the first sheet of the file writes under "Project", or that of the file.
+- The building seen from above one of its corners.
+- The plans with their walls, their furniture and the names of their rooms, without dimensions, marks, wires or pipes, and the site when the land is measured.
+- The elevations and two sections with their shadows in grey, which do not follow the sun of the place.
+
+The picture of the cover is a file beside the project. For `house.hema` it is `house-day.png`, and the command says how to make it:
+
+```sh
+hemaform view house.hema --picture house-day.png 1600 1000 --keys 3 --clean --real
+```
+
+Until it is there the cover is grey and `check` warns of it. Make it again when the building changes. Any other picture serves: write its name in the line `photo` of `PR-01`.
+
+In [the window](window.md), "Make sheets to present" makes the same ones, without the date.
+
+These sheets go with the others or alone, and `sheets()`, the list of the sheets, leaves them out. To have both, run `hemaform sheets house.hema` first, since that one does nothing to a file that already has a sheet. To make them again, delete from the line `cover(name: "PR-01"` to the last line of `PR-` and run it once more.
+
 ## The data of the project and its revisions
 
 These lines, outside the pieces, go on every sheet that has a strip of titles, so nothing has to be repeated in each `paper`:
