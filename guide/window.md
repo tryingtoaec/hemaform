@@ -152,7 +152,7 @@ What each window shows is chosen in it, whatever the others show. The two button
 - The second button of a 3D says too how it is seen. **Perspective** is how an eye sees. **Walls upright** is perspective in which a wall does not lean, as photographs of buildings are taken: from high up, more than 40° down, they lean a little again. **Parallel** (Shift+P) draws what is the same size as large far away as near, without a vanishing point. **Axonometric** is parallel too, from a corner and with the three directions equally short: again, it goes to the next corner. All three can be drawn on, measured and cut at the plan. Walking keeps the walls upright, if they were, and is never parallel.
 - **Windows move together** (Shift+L), in Show, takes the others along when one is moved, brought closer or turned: a plan and the 3D over the same place, or two floors one beside the other. When it is turned on, the windows that show the same kind of drawing as the one in hand go to its place. Closer and farther stop where one of them can go no more. Fit (F) still fits each one. Sheets stay where they are.
 - Sheets (7) puts a sheet alone, and Esc goes back. From the tree, or from the button of a window, the sheet stays beside the model. One window at a time shows sheets. A click on a drawing of the sheet opens that section or that floor.
-- With a sheet in hand, "Project data" in the bar writes once, for every sheet, the project, the client, the place, who drew and checked it and the date, and keeps the revisions: its mark, its date, what changes and in which sheets. Save writes the [lines](sheets.md#the-data-of-the-project-and-its-revisions) in the file, as one step for undo. A box left empty adds nothing, and what follows a line, like a note after `//`, stays. "Revisions here" puts their table on that sheet, in a clear place when there is one.
+- With a sheet in hand, "Project data" in the bar writes once, for every sheet, the project, the client, the place, who drew and checked it and the date, and keeps the revisions: its mark, its date, what changes and in which sheets. Save writes the [lines](sheets.md#the-data-of-the-project-and-its-revisions) in the file, as one step for undo. A box left empty adds nothing, and what follows a line, like a note after `//`, stays. "Revisions here" puts their table on that sheet, in a clear place when there is one. While a sheet is drawn again after a change, the row at the bottom says that you still see the one before.
 
 Pieces are picked and moved in these views too, with their height. The program tries the sizes, points and outlines of a piece to find which ones lift it, and changes those: `base` and `top` in one, `sill` in another. When none does, it writes `level`. Each size that moves an end up or down has a dot on that end, and a dot dragged close to a corner of another piece takes its exact place. The end of a wall takes along what meets it there; the corner of a slab or a roof moves alone.
 
@@ -241,6 +241,15 @@ Pick a piece, or several, and press Repeat over the drawing. How many go in all,
 Type how many go in all, an `x` and how far apart they are, and press Enter: `6x1200` is six, 1.20 m from one to the next. `6x` is only how many and `1200` only how far, which along a line places as many as fit. Around a point the second number is degrees, against the clock: `5x15`. Distances are read as in the rest of the window: under 50, or with a point, they are in metres.
 
 They all stay picked, so Repeat again makes a row of rows. Each one is a line of its own in the file, and can be changed alone.
+
+### A parallel one at a distance
+
+**Offset** (Shift+D), an icon of the strip, leaves another piece like the one that is picked, parallel to it. With none picked, the first click picks it. Point to the side where it goes and click, or type the distance and press Enter.
+
+- A wall, a beam, an axis and whatever else goes from one point to another: the distance is from line to line, along the middle of the wall. Its sizes go with it, and its doors, windows and lock do not.
+- A slab, a roof and whatever else is drawn by its outline: every side goes that far out, or in when the pointer is inside. When it does not fit inside, nothing changes and the line below says so. It has to be drawn with `edge`, all at one height and without passing twice by a point, so pipes and slabs with a courtyard in their outline are left out.
+
+It works in the plan and in the 3D, and holds on to the ends and lines of the other pieces. It goes on from the new one until Esc, so typing `1200` and Enter again leaves another 1.20 m farther. Each is one line in the file and one step for undo, and what was there does not change.
 
 ### Cutting, lengthening and splitting
 
