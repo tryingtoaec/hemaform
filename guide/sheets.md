@@ -42,7 +42,7 @@ The picture of the cover is a file beside the project. For `house.hema` it is `h
 hemaform view house.hema --picture house-day.png 1600 1000 --keys 3 --clean --real
 ```
 
-Until it is there the cover is grey and `check` warns of it. Make it again when the building changes. Any other picture serves: write its name in the line `photo` of `PR-01`.
+Until it is there the cover is grey, `check` warns of it and `export` ends with 1. Make it again when the building changes. Any other picture serves: write its name in the line `photo` of `PR-01`.
 
 In [the window](window.md), "Make sheets to present" makes the same ones, without the date.
 
@@ -99,6 +99,7 @@ elevation("right", on_sheet: "A-02")
 - `sizes: "wall"` writes two rows of dimensions on each side of the plan: every piece of those kinds and every opening on that side, also in a wall that stands up to 1.5 m farther in, and the whole from outside to outside. `sizes: "wall post"` counts both kinds. It counts what the cut goes through, so a window over the cut is not there: raise it with `cut_at`. An opening is a gap in one piece: through a gap between two walls it sees what stands behind, and a wall and its pilasters made as one piece are measured by the pilasters alone. Walls have to follow x and y. `past: [1200, 0, 0, 0]` leaves 1200 mm more before the rows of the front, to clear a balcony or a door that opens out there: they are the front, the right, the back and the left. `hemaform sheets` writes it by itself.
 - `marks` says where each section goes, with a letter and the name of the section, and on which sheet it is. A cut shorter than 2.5 m that ends indoors, like a detail, has its circle only outside, and a small corner shows where it ends and which way it looks.
 - `tags: ["D", "W"]` writes the mark of each door in its gap and that of each window beside it, the ones of `opening_table`. Give both the same letters: `["P", "V"]` in the plan and `doors: "P", windows: "V"` in the table. A window over the cut has its mark too. For a view of your own, `opening_tags(doors: "D", windows: "W")`.
+- `names: true` writes the name of each room of that floor in its middle. The rooms of `pieces/rooms.hema` write their own, so it is for others.
 - `through(a, b)` is one row of dimensions along a line, with the rooms and the walls between them. It goes from the first wall that the line meets to the last, so begin and end it outside the building: what is before the first or after the last is not written. It is a piece of its own, not of a view: it goes on every plan that sees that height, so give it the `level` of its floor.
 - `section(a, b)` looks to the left of the line from `a` to `b`, with `a` on the left of the paper, and sees 12 m that way, or `deep`. It takes in all the height that is built, or goes from `foot` to `head`. `heights` writes those levels on its left and what is between them.
 - `elevation(side)` shows the whole building from one side: `"front"` looks along y, `"right"` from the right of that, then `"back"` and `"left"`. It leaves out what is under `ground`. A section and an elevation draw the line of the `ground`, unless the file has the piece `land`: then they cut it.
