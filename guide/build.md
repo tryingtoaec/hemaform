@@ -19,7 +19,7 @@
 
 On Ubuntu 24.04, `./setup.sh` installs what is missing, Blood included, builds `hemaform`, `hemaform-view` and the page of `hemaform serve` in `dist` and draws `dist/ready.png` with them, without a graphics card. Run it again after a pull.
 
-Run these commands from the repository root with [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24).
+Run these commands from the repository root with [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26).
 
 ```sh
 blood pkg fetch
@@ -47,4 +47,4 @@ To publish a version:
 
 `web/build.sh` leaves in `dist/page` what `hemaform serve` opens: `index.html`, `boot.js` and the module as raw deflate, named `hemaform.wasm.deflate`. `serve` looks for it beside the program, or in the folder that `HEMAFORM_PAGES` names.
 
-`native/build.sh` makes `dist/hemaform-view`. It builds its own copy of the `ui` toolkit with `native/ui.patch`, which adds sideways scrolling, dragging out of an X11 window with any button, drawing under the interface, and several windows that wait for each other, share what is copied and draw with one device of the graphics card. It needs the headers of Wayland, xcb, xkbcommon, HarfBuzz, FreeType and Fontconfig, and `$WGPU` naming the `wgpu-linux-x86_64-release.zip` of wgpu-native 29.0.1.1. `native/build.sh test` runs the tests of `app` over that same copy.
+`native/build.sh` makes `dist/hemaform-view`. It builds its own copy of the `ui` toolkit with `native/ui.patch`, which adds sideways scrolling, dragging out of an X11 window with any button, drawing under the interface, and several windows that wait for each other and draw with one device of the graphics card. It needs the headers of Wayland, xcb, xkbcommon, HarfBuzz, FreeType and Fontconfig, and `$WGPU` naming the `wgpu-linux-x86_64-release.zip` of wgpu-native 29.0.1.1. `native/build.sh test` runs the tests of `app` over that same copy.
