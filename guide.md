@@ -34,7 +34,7 @@ wall@south((0, 0), (8m, 0), high: up - 200)
 wall@east((8m, 0), (8m, 6m), high: up - 200)
 wall@north((8m, 6m), (0, 6m), high: up - 200)
 wall@west((0, 6m), (0, 0), high: up - 200)
-door@entry(on: face(@south, 0, 1200, 0), wide: 1000, into: "entrance")
+door@entry(on: face(@south, 2, 1200, 0), wide: 1000, into: "entrance")
 window@living(on: face(@south, 0, 5m, 0), wide: 1800, sill: 1000)
 
 slab@upper(outline, top: up)
@@ -52,10 +52,11 @@ The walls are drawn by their middle, so the slabs go 100 further, out to their f
 - Sizes are millimetres; `2.7m` and `15cm` also work. x goes right and y up in the plan, z is height. Angles are degrees, counterclockwise.
 - Values go in the order the piece asks for them or by name: `wall((0, 0), (8m, 0), high: 3m)`. What has a starting value can be left out.
 - `wall@south(...)` gives it a name that others can stand on. A name is one for the whole project, whatever the kind: a door and a wall cannot both be `@south`.
-- `face(@south, 0, 1200, 0)` is a place on another piece: its side, how far along and how high. Side 0 of a wall is on your right going from `a` to `b`, and side 2 on your left; both are measured from `a`. Doors and windows have their middle that far along.
+- `face(@south, 0, 1200, 0)` is a place on another piece: its side, how far along and how high. Side 0 of a wall is on your right going from `a` to `b`, and side 2 on your left; both are measured from `a`. Doors and windows have their middle that far along, and the leaf of a door opens towards the side it is on: `door@entry` opens inwards.
 - `level: 2900` puts any piece that stands on the ground that much higher. `level upper = 2900 as "First floor"`, outside the pieces, gives that height a name to write in its place, `level: upper`, and in the drawings. `room` gives a room its name, area and height: `hemaform help levels`.
-- `let up = 2900`, `for i in 0..5 { wall((i * 3m, 0), (i * 3m, 4m)) }`, which stops before 5, and `if` work outside the pieces too. `//` starts a comment.
+- `let up = 2900`, `for i in 0..5 { wall((i * 3m, 0), (i * 3m, 4m)) }`, which stops before 5, and `if` work outside the pieces too. A piece does not see them: what it needs from outside goes between its `( )`. `//` starts a comment.
 - A `slab` hangs from its `top`, and the walls stand on it with `level`. A `stair` begins at `a` and goes towards `b`, as far as its steps take to climb `climb` and not up to `b`, and opens the slab it arrives at. `hemaform check house.hema stair` says where it ends.
+- The usual `wall` ends flat, and `roof` leaves a triangle open over two of them. `hemaform pieces house.hema gable_wall` writes the piece that closes it: `hemaform help pieces`.
 
 ## A piece of your own
 
@@ -94,7 +95,7 @@ bench@porch((1m, -2m), long: 1700)
 | [pieces](guide/pieces.md) | place ready pieces: brick and stud walls, footings and other foundations, stairs, pitched and flat roofs, doors, furniture |
 | [levels](guide/levels.md) | name the floors, put one floor more in a building, write the rooms with their areas |
 | [files](guide/files.md) | split a project, or share pieces between several |
-| [materials](guide/materials.md) | define a material, count amounts, get the cut list |
+| [materials](guide/materials.md) | define a material, count amounts, get the cut list, write prices and get the budget |
 | [sheets](guide/sheets.md) | draw plans, sections, elevations, dimensions, hatching, tables and door schedules, and print them, in English or in Spanish |
 | [norms](guide/norms.md) | check against the building code of a country |
 | [walk](guide/walk.md) | find rooms nobody can enter, edges and doors one can fall from, walls that stop short and railings left in the air |
@@ -113,6 +114,7 @@ bench@porch((1m, -2m), long: 1700)
 | [install](guide/install.md) | put it in the menu, open a `.hema` with a double click, get a newer version, take it out |
 | [examples](guide/examples.md) | read whole projects |
 | [window](guide/window.md) | use the program with a pointer |
+| [real](guide/real.md) | get a realistic picture, by day or at night with the lamps on |
 | [clouds](guide/clouds.md) | put a point cloud beside the building |
 | [camera](guide/camera.md) | film the site with a phone |
 | [scan](guide/scan.md) | turn a film into a measured cloud |
