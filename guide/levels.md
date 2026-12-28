@@ -45,7 +45,7 @@ Then it says what is left, and that is by hand:
 - What was there and is not the same now, because its line measures from the level over `second` and does not say `second`: a column from the ground to the roof should, a wall of the floor below should not. Every piece is compared with what it was by the box it fills, so look inside a rack or a stair that measures the height of a floor.
 - A height written down from the roof, like `let eave = roof - 300`: what uses it stays on the old floor and its copy goes to the new one. Take out the old gutter.
 - What the floor under a roof has and one under another floor does not, on the old floor and on the new one: the tops of walls, vents, a beam in place of a parapet. `hemaform clashes FILE` finds them, and the floor below is the one to copy from.
-- What a beam carries when its `dead` and `live` are numbers in its line, and the footings: `hemaform loads FILE` says which do not hold. It does not look at earthquakes.
+- What a beam carries when its `dead` and `live` are numbers in its line, and the footings: `hemaform loads FILE` says which do not hold. It looks at [earthquakes](quake.md) only in regular buildings of brick walls, when a line asks.
 - The water: a tank one floor higher may need a pump. `check` says so.
 - Elevations and sections whose height is a number, texts like `"+5.70"`, and pieces that say `second` inside.
 
