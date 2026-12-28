@@ -86,7 +86,7 @@ bench@porch((1m, -2m), long: 1700)
 
 ## Topics
 
-`hemaform help TOPIC` prints one of these. `hemaform help WORD` prints how a function, a piece or a command is written, the first lines of the guide that speak of it and the topics with more: `hemaform help face`, `hemaform help stair`.
+`hemaform help TOPIC` prints one of these. Of a long one it prints the beginning and the titles of its parts: `hemaform help sheets dimensions` prints that part, and `hemaform help sheets all` the whole page. `hemaform help WORD` prints how a function, a piece or a command is written, the first lines of the guide that speak of it and the topics with more: `hemaform help face`, `hemaform help stair`.
 
 | Topic | Read it to |
 |---|---|

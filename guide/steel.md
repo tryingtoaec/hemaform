@@ -123,6 +123,8 @@ pad@one                         214    750    60.20     531     774    86.88   0
 
 ## How it gets there
 
+### Beams, ribs and slabs
+
 - **The load** is 1.4 dead + 1.7 live, by 9.2.1, with every floor loaded at once. For a beam the frame is worked out again with the live load of each span by itself: at each point of the beam the spans whose live load makes it worse count and the others do not, as 8.9.2 asks, which is a little more than its two arrangements. The live load that arrives through another beam, of concrete, steel or timber, is put on and off in the same way, by the span of that beam. What a floor or a `push` leaves straight on a column stays on. Columns, footings and the sag take all of it at once.
 - **The ribs** are found by the long bars drawn at the bottom of the slab, along `spans`. Each one carries the floor half way to its neighbours, or to a wall that runs beside the last one, and rests on every wall and beam that crosses it, up to where a hole cuts it by more than 500 mm. An opening wider than 300 mm that goes up to the slab leaves the ribs over it without that wall. Its section is the narrowest of thirteen cuts along each span and each end that hangs, so a neck shorter than a thirteenth of the span can be missed. A rib drawn with no bar at its bottom, among others that have one, is not seen: look for it in the drawing. The supports leave it free to turn and hold it down as well as up, as walls and beams cast with it do: a short span beside a long one pulls up on the support at its end, so see by hand that something holds it down there. It warns when, without that pull, the rib would tip over. The slab is taken to weigh the same all over. The live load is put on the spans that make each point worse and left out of the others, as 8.9.2 asks. Its width is that of the rib, also where the flange is pressed, which asks for a little more steel.
 - **The shear of a rib** is what its concrete holds alone, with the tenth more of 8.11.8, and 11.5.6.1 asks for no stirrups in it. It is looked at from `d` past the middle of each support.
@@ -144,6 +146,8 @@ A beam of 250 x 400 with two bars of 15.9 mm at 60 mm from its underside, on two
 
 With two spans of 4 m, 640 kg/m of dead load with its own weight and 1200 of live, 8.79 and 20.0 kN/m once grown: with the live load on one span only, its end support takes (6 x 8.79 + 7 x 20.0) / 16 x 4 = 48.2 kN, and the span bends with 48.2² / (2 x 28.8) = 40.3 kN m. With both loaded it would be 9 / 128 x 28.8 x 4² = 32.4. The support in the middle is worse with both: 28.8 x 4² / 8 = 57.6.
 
+### Columns
+
 **A column** is a `member` with the number that leans no more than 15° from the vertical, of any section. Only the concrete of that solid counts: plaster, a pipe in a hole and the other columns of the same piece add nothing to it.
 
 - **What it holds** is 10.2: the concrete gives up at 0.003 and presses with 0.85 f'c, and each bar works as far as the section turns there, up to 420 MPa. It holds 0.7 of that, by 9.3.2.2, up to 0.9 when it is hardly pressed, and never more than the 0.8 x 0.7 (0.85 f'c (Ag - As) + fy As) of 10.3.6.2. It is worked out in 36 directions, so a column of a corner is judged with both bendings at once.
@@ -159,6 +163,8 @@ A column of 300 x 300 with eight bars of 15.9 that stands alone, 3 m high, with 
 
 The same column with 4000 kg that push its top aside, by hand: 1.4 x 4000 x 9.807 = 54.9 kN of shear, with 1.4 x 10000 x 9.807 = 137.3 kN over it. Its bars are 240 mm deep, so its concrete holds 0.85 x 0.17 x √21 x (1 + 137300 / (14 x 90000)) x 300 x 240 = 52.9 kN. A tie of 9.5 every 150 has two legs, 142 mm², and adds 0.85 x 142 x 420 x 240 / 150 = 81.0: it holds 133.9. But 54.9 is over half of 52.9, so its ties go every 240 / 2 = 120 mm, and it warns.
 
+### Footings
+
 **A footing** is worked out from the ground up. The ground presses it with 1.4 dead + 1.7 live, without the slab's own weight, in a straight line from one edge to the other: even when the load is in the middle, and more on one side when it is off. Off both ways at once, each way is taken by itself. What sticks out is a cantilever from the face of the neck or stem, by 15.4.2, and a stepped footing is looked at from each step.
 
 - **Plain concrete** comes first, by chapter 22: it holds 0.65 x 0.42 √f'c in bending and 0.65 x 0.11 √f'c in shear, of a height 50 mm less than what is drawn, and has to be 300 mm high. A strip footing that sticks out less than it is high is nearly always enough like that.
@@ -171,6 +177,8 @@ The footing above, by hand: 30000 kg and the column and its neck, 2292 more, are
 A moment on a neck, by hand: a pad like that one with 306 mm of `d`, a neck of 300 and 88.6 kN m to hand on. The line round it is 606 mm each way, 2424 in all, and bending takes 1 / (1 + 2/3) = 0.6 of the moment. Jc = 306 x 606³ / 6 + 606 x 306³ / 6 + 306 x 606³ / 2 = 4.83 x 10^10 mm⁴, so the other 0.4 adds 0.4 x 88.6 x 10^6 x 303 / 4.83 x 10^10 = 0.222 N/mm², as 165 kN more all round. With 272 kN that punch it, that is 436 of the 953 it holds: 0.46.
 
 A column of 200 with f'c 42 on a neck of 300 with f'c 21: the neck is 1.5 times as wide, so it holds 0.70 x 0.85 x 21 x 200² x 1.5 = 750 kN.
+
+### How far the bars go, and what covers them
 
 **How far the bars go**, how near they are and how much concrete covers them is read from the bars as they are drawn, when each is a `rod` with its thickness in numbers. Each fault says where, what is there and what its article asks.
 
