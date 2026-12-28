@@ -21,7 +21,7 @@ It goes in your own folder, without an administrator. `hemaform uninstall` takes
 - Finds clashes, falls, rooms nobody can enter, and some rules of the building code of Peru.
 - Follows water, drains and electricity through the building.
 - Takes a first look at what carries the building, with timber, steel, concrete and brick walls.
-- Keeps apart what an agent changed until you approve it, and locks the pieces that it must not touch.
+- Keeps apart what an agent changed until you approve it. Its commands do not change the pieces you lock.
 - Hands over IFC, GLB, CSV and a page for the phone, and brings an IFC in.
 
 ## What it does not do
