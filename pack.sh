@@ -2,6 +2,7 @@
 set -eu
 cd "$(dirname "$0")"
 ./setup.sh
+export PATH="$HOME/.blood/bin:/usr/lib/llvm-19/bin:$PATH" CC=clang-19
 scan/build.sh
 phone/build.sh
 version=$(dist/hemaform version)
