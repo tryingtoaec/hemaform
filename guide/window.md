@@ -46,7 +46,9 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
 - **Under it** is what a click does now, and the length of what is picked or being drawn.
 - **The panel** at the right has the sizes, the materials and the sheets. The next part tells it.
 
-Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C), Fit (F) and Walk through it (Shift+V). Quantities count what exists too. In a small window the wheel rolls the menu.
+Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Roofs (Shift+K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C), Fit (F) and Walk through it (Shift+V). Quantities count what exists too. In a small window the wheel rolls the menu.
+
+Roofs takes the roof off every view and leaves the walls whole, to look inside from above; again puts it back, and the file does not change. A roof is a piece with roof, roofing, rooflight, skylight, rafter, purlin, truss, ridge, gutter or vault in the name of its kind, what stands in one, and a slab, ceiling or finish with a door more than 1.5 m below it and nothing of these over it, or going on beside one like that: the top of the building, also when it is a terrace.
 
 ### Finding a command, and the shortcuts
 
@@ -93,7 +95,7 @@ The panel at the right says what is picked, or what the tool in hand is about to
 - The first sizes are in sight and "more sizes" opens the rest. A click on Yes makes it No, and the materials and the floor open a list, which the wheel rolls.
 - **Locked** (Ctrl+L) is for a piece you decided. The commands and the tools that an agent uses refuse to change it and say why, and so does the window, until Ctrl+L or No unlocks it. It is `locked: true` on the line of the piece, it goes for all that is picked at once, and a copy comes without it. Undo works as always. A piece of an included file is locked in that file, and locking one that a `for` places takes that `for` apart, as any change to it does.
 - **On it** are the doors, windows and whatever else stands on the piece: click one to pick it.
-- **Materials** (Q) is what the pieces picked take, or the whole project when nothing is. When they do not all fit, the wheel rolls them. Copy leaves it ready to paste in a spreadsheet, and Parts opens the list of cuts, of that piece or of the whole project.
+- **Materials** (Q) is what the pieces picked take, or the whole project when nothing is. When they do not all fit, the wheel rolls them. Copy leaves it ready to paste in a spreadsheet, and Parts opens the list of cuts, of that piece or of the whole project. When the file has prices, the last line is what it costs: `hemaform help materials`.
 - Under them are the sheets where the piece is drawn. With nothing picked, the panel says how large the project is.
 - At its foot is what can be done with the piece: see inside it, set the size of a drawing on a sheet, delete it.
 
