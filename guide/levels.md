@@ -22,6 +22,25 @@ room@bed([(200, 200), (4900, 200), (4900, 4800), (200, 4800)], name: "Bedroom", 
 - Two levels cannot have the same height or name, and a level cannot be called like a material, a survey or a `let` outside the pieces.
 - `level(at, high: 620)`, the piece that writes a height, is another thing and stays as it was.
 
+## Floors that are the same
+
+Floors that are the same are written once, in a `for` over their levels:
+
+```
+for l in [first, second, third] {
+    wall@north((0, 0), (8m, 0), level: l)
+    window@bed(on: face(@north, 0, 1500, 0))
+    if l == third { window@high(on: face(@north, 0, 5m, 0)) }
+}
+door@terrace(on: face(@north_third, 0, 3m, 0))
+```
+
+- Each name takes the word of its floor: `north_first`, `north_second`, `north_third`. Inside the `for`, `@north` is the one of the same floor; outside it, write `@north_third`.
+- What is different on a floor goes in an `if`, or on a line of its own outside.
+- One more floor like them is one more word in the list, and `hemaform repeat building.hema second third` puts it there, with the level and what is written outside.
+- The list has the words of two levels or more, already written above it: with one alone, or with numbers, names stay as they are written.
+- `hemaform set`, `rename` and `remove` do not change what is inside: it is changed by hand, on all its floors at once.
+
 ## One floor more
 
 ```sh
