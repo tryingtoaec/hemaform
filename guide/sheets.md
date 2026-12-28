@@ -29,7 +29,7 @@ It does not know which details your building needs besides those: add them with 
 
 ### Sheets to present
 
-`hemaform sheets house.hema --present` adds to the end of the file the sheets to show the project to whoever will live in it, called `PR-01`, `PR-02` and on. They go after the other sheets in the window, the PDF and the DXF, wherever the file writes them:
+`hemaform sheets house.hema --present` adds to the end of the file the sheets to show the project to whoever will live in it, called `PR-01`, `PR-02` and on. They go after the other sheets in the window, the PDF and the DXF, by their numbers, wherever the file writes them:
 
 - A cover that a picture of the building fills, with the name of the project and the date. The name is the one that the first sheet of the file writes under "Project", or that of the file.
 - The building seen from above one of its corners.
