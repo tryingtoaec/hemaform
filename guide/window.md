@@ -20,7 +20,7 @@ Draw what exists, in Show, writes what is drawn with `existing: true`, with the 
 
 Around the drawing:
 
-- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting, measuring (H) and push and pull (Shift+U), and then trimming (J), splitting (Z) and making alike (Shift+E); after them what is drawn: room (M), wall (W), door (D), window (I), opening (Shift+O), slab (S), roof (R), stair (T), ramp (Shift+R), railing (G), column (L), beam (B), footing (U), axis (Shift+A), dimension (E) and text (A). It changes with the place:
+- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting, measuring (H) and push and pull (Shift+U), and then trimming (J), splitting (Z), cutting a corner (Shift+C) and making alike (Shift+E); after them what is drawn: room (M), wall (W), door (D), window (I), opening (Shift+O), slab (S), roof (R), stair (T), ramp (Shift+R), railing (G), column (L), beam (B), footing (U), axis (Shift+A), dimension (E) and text (A). It changes with the place:
 
 | Place | Tools |
 |---|---|
@@ -46,7 +46,9 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
 - **Under it** is what a click does now, and the length of what is picked or being drawn.
 - **The panel** at the right has the sizes, the materials and the sheets. The next part tells it.
 
-Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C), Fit (F) and Walk through it (Shift+V). Quantities count what exists too. In a small window the wheel rolls the menu.
+Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K), Roofs (Shift+K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C), Fit (F) and Walk through it (Shift+V). Quantities count what exists too. In a small window the wheel rolls the menu.
+
+Roofs takes the roof off every view and leaves the walls whole, to look inside from above; again puts it back, and the file does not change. A roof is a piece with roof, roofing, rooflight, skylight, rafter, purlin, truss, ridge, gutter or vault in the name of its kind, what stands in one, and a slab, ceiling or finish with a door more than 1.5 m below it and nothing of these over it, or going on beside one like that: the top of the building, also when it is a terrace.
 
 ### Finding a command, and the shortcuts
 
@@ -242,10 +244,11 @@ They all stay picked, so Repeat again makes a row of rows. Each one is a line of
 
 ### Cutting, lengthening and splitting
 
-These two are icons of the strip, under Measure, and work on walls, beams and whatever else goes from one point to another, in the plan and in 3D. Before each click the drawing shows how it comes out. They go on until Esc, and each click is one step for undo.
+These three are icons of the strip, under Measure, and work in the plan and in 3D: the first two on walls, beams and whatever else goes from one point to another, and the last one on walls. Before each click the drawing shows how it comes out. They go on until Esc, and each click is one step for undo.
 
 - **Trim or extend** (J): click the piece to reach, and then each wall or beam that has to get there, on the part that stays. The other end gets longer or shorter up to it, always along its own line. A wall or a beam is reached at its axis, so the corner closes as a drawn one does; the line of its axis counts beyond its ends too. A slab or a roof is reached at its edge, and a column at its centre.
 - **Split** (Z): click where to cut. It holds on to the middle and to where other walls meet it. A number and Enter cut that far from the nearest end. The first part keeps the name, and what stands on the wall goes on standing on the part that is under it.
+- **Cut a corner** (Shift+C): point near the corner of two walls, or at the end of one that would meet another if both went on. The drawing shows it cut at 60 cm from where their lines cross. A number changes that, like `900`, `0.9` or `90cm`, a click or Enter leaves it, and the size stays for the next corner while the window is open. Both walls get shorter, or longer where they do not touch, and a new one goes between them, as the one pointed at in everything but its name and what it counts from its start, like `columns`: it places its own. The footing or the beam on the same ends goes along, and where both walls have the same kind of it, so does the cut. A room made with a click follows the walls; a slab, a column and a room drawn by its corners stay as they are. When a third wall ends there, or the two are not on one floor, or one is too short, nothing changes and the line below says why.
 
 Doors, windows and the rest stay where they were, except what is on the very end that moves. When one would be cut in two or left without its wall nothing changes, and the line below names it. What the wall was joined to, like a slab or another wall, stays too, and so do rooms and notes: only a dimension from one end of the wall to the other goes with it. What the piece counts from its start, like the `columns` of `confined_wall` or the `sink` of `worktop`, is counted again from the new one, so it stays too. A list with none left, `columns: []`, is as if it were not written: the wall places its own. A piece that would not come out as the same one cut there, like a stair, a ramp or a worktop with its sink in two, is left as it is, and the line below says so.
 
@@ -274,6 +277,13 @@ Add a drawing lists what the project can show: the plan of each floor, the roof,
 A click on the title under a drawing, or anywhere on a table, picks it, and dragging it from there moves it. It holds on to the edges of the others, to line up with them. The others stay where they were, so moving one writes the place of all the ones that had none. Over the sheet are the Scale of the drawing, Take it off, and Share the sheet evenly, which forgets the places of the drawings and spreads them as at the start: the tables stay. A drawing with a lock stays where it is, and one that takes its place inside its piece is moved in the code.
 
 Measure (H) says how far apart two points are, and how much of that is across and how much is up. On the plan it holds on to what is drawn; in the 3D, a front or a section, to the corners and edges of the piece under the pointer. It writes nothing in the file: a dimension does.
+
+Over the drawing it offers two more, that write nothing either. They hold on to the same points, in any view.
+
+- **Angle** (Shift+H) takes a point on one side, the corner and a point on the other side, and reads from 0 to 180 degrees. In a front it gives the slope of a roof.
+- **Area** goes round an outline, corner by corner, and ends on the first one or with Enter. It says its m² and how long it is around, and in the 3D it is the area along the slope; a plan, a front or a section measure it flat, as they draw it. When its corners are more than 1 cm off one plane the line below says by how much: one of them is likely on something behind. An outline that crosses itself has no area. In the 3D, one click on a face gives the area of that face without its holes.
+
+Backspace takes the last point back, a click after the end starts again, and Esc stops.
 
 ### Push and pull a face
 
