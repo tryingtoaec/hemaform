@@ -13,7 +13,7 @@ A cloud of points, like the one `hemaform scan cloud` makes, can lie where the b
 - Click a point to read its x, y and height in the building. A second click gives the distance between the two, how much of it is level and how much is height. Esc clears them.
 - The wheel goes towards the point under the pointer. Cloud (8) hides and shows it. Where there is ground, Land shows the cloud only as much as its slider says, and going from there to another place puts it away.
 
-Cloud view (0, also in Show) says how clouds look. What is chosen there is kept for the next time in `~/.local/share/hemaform/view`, or by the browser, except hidden clouds and cuts.
+Cloud view (0, also in Visible) says how clouds look. What is chosen there is kept for the next time in `~/.local/share/hemaform/view`, or by the browser, except hidden clouds and cuts.
 
 - The list shows or hides each cloud, and adds others from the same folder. While one is picked in it, brightness, contrast and warmth change only that one.
 - Points grow as you come closer or keep one size on the screen. *Fill gaps* blends points of one surface and closes the holes between them. Ground seen almost edge on still shows some points as discs.

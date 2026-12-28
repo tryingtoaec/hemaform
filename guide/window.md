@@ -10,7 +10,7 @@ The bar has six places, and Tab goes to the next one. The project is the same in
 
 What says the specialty of a piece is told in [Exporting](export.md). Dimensions, labels and tables are of all of them.
 
-At the foot of the tree is the rest, with how many pieces each specialty has. A click on one hides it, and again shows it; each place of the bar remembers its own. Coordination has all of them there. In Structure and Water the ground starts hidden, because footings and drains are under it. A window under 1080 wide has no tree, and there they are in Show. What is hidden is not picked, and nothing drawn holds on to it, but it still counts in the quantities, the checks and the sheets. Going to a hidden piece, from a warning or by its name, shows its specialty again, and so does drawing one.
+At the foot of the tree is the rest, with how many pieces each specialty has. A click on one hides it, and again shows it; each place of the bar remembers its own. Coordination has all of them there. In Structure and Water the ground starts hidden, because footings and drains are under it. A window under 1080 wide has no tree, and there they are in Visible. What is hidden is not picked, and nothing drawn holds on to it, but it still counts in the quantities, the checks and the sheets. Going to a hidden piece, from a warning or by its name, shows its specialty again, and so does drawing one.
 
 In a picture, each tab goes to the next place: `hemaform view FILE --picture OUT.png --keys $'\t\t\t3'` is the structure in 3D.
 
@@ -18,14 +18,14 @@ In a picture, each tab goes to the next place: `hemaform view FILE --picture OUT
 
 With the pointer on a row of the tree that has pieces (a floor, a family, a kind or one piece) two marks come out at its right. The eye hides what the row has, and the frame with a dot leaves only that. A row that is hidden stays in the tree, faint and with its eye crossed out, and a click on that eye shows it again. A wall goes with its doors and windows.
 
-- **Ctrl+H** hides what is picked in the drawing and **Ctrl+Shift+H** leaves only that; again, and the rest is back. They are in Show too, as Hide this and Only this.
-- While something is hidden, the foot of the tree says how many pieces and has **Show all**. A window with no tree has it in Show, and the line under the drawing says so.
+- **Ctrl+H** hides what is picked in the drawing and **Ctrl+Shift+H** leaves only that; again, and the rest is back. They are in Visible too, as Hide this and Only this.
+- While something is hidden, the foot of the tree says how many pieces and has **Show all**. A window with no tree has it in Visible, and the line under the drawing says so.
 
 What is hidden is not drawn in any view, throws no shadow and is not picked, and nothing drawn holds on to it. It still counts in the quantities, the checks and the sheets. Only the review of changes and a problem that is being looked at show it, in their colours. It is hidden in every place of the bar until it is shown or the project is closed: nothing of this is written in the file, and Undo has nothing to do with it. Going to a hidden piece, from a warning, by its name or by a click on its row, shows it again. A piece just drawn, or one that comes from outside, is always seen.
 
 ### What already stands
 
-Draw what exists, in Show, writes what is drawn with `existing: true`, with the cloud under the pointer, until it is chosen again. Meanwhile what will be built is pale. The rest of the time what exists is grey, and the cloud is put away.
+Draw what exists, in Visible, writes what is drawn with `existing: true`, with the cloud under the pointer, until it is chosen again. Meanwhile what will be built is pale. The rest of the time what exists is grey, and the cloud is put away.
 
 Around the drawing:
 
@@ -60,16 +60,25 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
 
 A project opens on what is built: a house on a plot of 100 m fills the drawing, and not its land. Fit (F) goes back there, and F once more shows all of it, with its land and trees.
 
-Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K) or anywhere (Shift+X), Roofs (Shift+K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C), Fit (F) and Walk through it (Shift+V). Quantities count what exists too. In a small window the wheel rolls the menu.
+How a drawing is seen is in the corner of that drawing, and the rest is at the top right, each with its key:
+
+- **3D** and **Whole**, in the corner, say what is drawn: which kind of drawing, which floor or side, the 3D cut at the plan (K) or anywhere (Shift+X), and its lens.
+- **Light** (in the 3D and the elevations): drawn lines or the day (.), the night (;), the sun of a day and an hour (4), and the weather.
+- **Visible**: Roofs (Shift+K), Floor below, Dimensions and notes, the inside of the pieces (X), what exists, the cloud (8), and Hide this and Only this for what is picked. With something hidden the button says how many, and Show all brings it back.
+- **Sheets** (7), **Quantities** (Q) and **Code** (C) are one click, at the top, and another click goes back. Quantities count what exists too.
+- **Panels** has every panel: the tree, the sizes, those three, Loads (O), Rooms and Problems (!).
+- **Search** (Ctrl+K), **Help** (?) and **Settings**: dark, the size of the interface and what goes in its own window.
+
+A narrow window leaves the pictures without their words, and those three only in Panels. The wheel rolls a menu that does not fit.
 
 Roofs takes the roof off every view and leaves the walls whole, to look inside from above; again puts it back, and the file does not change. A roof is a piece with roof, roofing, rooflight, skylight, rafter, purlin, truss, ridge, gutter or vault in the name of its kind, what stands in one, and a slab, ceiling or finish with a door more than 1.5 m below it and nothing of these over it, or going on beside one like that: the top of the building, also when it is a terrace.
 
 ### Finding a command, and the shortcuts
 
-- **Ctrl+K** opens a field over the drawing. Type part of a name, with its accents or without them, and what is called that comes in rows: tools, views, floors, sheets, what is in Show and in the menu of the project, what can be done with what is picked, and every piece of the library, by its name in either language. The arrows walk the rows, Enter does the one that is lit, and so does a click. Each row says its key, when it has one. Esc closes it, and what was half drawn is still there.
+- **Ctrl+K** opens a field over the drawing. Type part of a name, with its accents or without them, and what is called that comes in rows: tools, views, floors, sheets, what is in Light, Visible, Panels and Settings and in the menu of the project, what can be done with what is picked, and every piece of the library, by its name in either language. The arrows walk the rows, Enter does the one that is lit, and so does a click. Each row says its key, when it has one. Esc closes it, and what was half drawn is still there.
 - **?** opens the sheet of shortcuts: the keys of the place you are in, and what the mouse does. ?, Esc or a click outside closes it.
 
-Both are in Show too. What cannot be done now, like Paste with nothing copied, is left out of the rows.
+Both are at the top right too, as Search and Help. What cannot be done now, like Paste with nothing copied, is left out of the rows.
 
 The floors of the tree are the levels that the file names. Where it names none, the heights less than 2 m apart make one floor, called by the height that has more pieces, and the height being drawn on is always there.
 
@@ -86,7 +95,7 @@ It is written in the lines of the levels and in those of the pieces that need it
 
 The name of the file opens a menu with the last projects. Ctrl+O shows them all, with the day each was last written by the clock of this computer, and looks for others in the folders; Ctrl+N makes a new one. Save as (Ctrl+Shift+S) writes a copy with another name or in another folder, and goes on in it: the first stays as it is. In another folder it takes along the files the project uses, like those it includes, its land and its drawings; in the same one, both share them. It never writes over a file, and the copy cannot take the name of one the project uses. If the file of the project was moved or deleted while it was open, it writes what the window has, with the files it includes. `hemaform view` alone starts there. In an [installed](install.md) program, New version (U) at its top looks for a newer one, checks it and installs it. In a browser a page is one file, so there is no list.
 
-The plan of an upper floor has the walls and columns of the floor under it in faint dashes, cut at the height of that floor's plan and open at its doors, to draw the new walls over them: what is drawn holds on to their corners and faces. The floor under it is the first level at least 2 m lower, so a half level is passed over, and only what reaches up to a metre or less from this floor has dashes: a half level over the ground floor does not have those of the basement. The dashes go where something covers those walls, a slab or a roof without its holes, and no wall of the floor stands on them. They are only in the plans of the window, never in a sheet, on the land or in a picture with `--clean`, and Floor below in Show puts them away.
+The plan of an upper floor has the walls and columns of the floor under it in faint dashes, cut at the height of that floor's plan and open at its doors, to draw the new walls over them: what is drawn holds on to their corners and faces. The floor under it is the first level at least 2 m lower, so a half level is passed over, and only what reaches up to a metre or less from this floor has dashes: a half level over the ground floor does not have those of the basement. The dashes go where something covers those walls, a slab or a roof without its holes, and no wall of the floor stands on them. They are only in the plans of the window, never in a sheet, on the land or in a picture with `--clean`, and Floor below, in Visible, puts them away.
 
 ### Exporting and importing
 
@@ -128,11 +137,11 @@ The panel at the right says what is picked, or what the tool in hand is about to
 - **Values**, with nothing picked, are the `let` written outside the pieces, in the file and in the ones it includes, with their names. Type another number or text over one, and with Enter, Tab or a click elsewhere everything that takes it changes at once, in one step for Undo, as `hemaform set FILE NAME=VALUE` does. Escape leaves it as it was. A 0 or under with which a piece can no longer be made, like the height of a wall, is not kept, and the bar says so; one that leaves a piece without one of its parts, like a column with its steel and no concrete, is kept, and the bar says it. One that is worked out, like `back = long + 2m`, has its formula under it and is only to read: change the ones it is made of, or the formula in the file. So are points and lists, a name with two `let`, and in a browser the ones of an included file, with that file under them.
 - At its foot is what can be done with the piece: see inside it, set the size of a drawing on a sheet, delete it.
 
-Ctrl+I, or Sizes in Show, folds the panel, and the drawing takes its place. Then, and in a window too narrow for it, the sizes of what is picked float over the drawing.
+Ctrl+I, or Sizes in Panels, folds the panel, and the drawing takes its place. Then, and in a window too narrow for it, the sizes of what is picked float over the drawing.
 
 ### A panel or a drawing in its own window
 
-The small square with an arrow, at the top of the tree, at the top of the sizes and at the end of the tabs of each drawing, takes that part out to a window of its own, and the rest takes its place. Show has the two panels too. The library goes with the tree, because they are two tabs of one panel, and in a wide window it has more pieces in a row.
+The small square with an arrow, at the top of the tree, at the top of the sizes and at the end of the tabs of each drawing, takes that part out to a window of its own, and the rest takes its place. Settings has the two panels too. The library goes with the tree, because they are two tabs of one panel, and in a wide window it has more pieces in a row.
 
 - It is the same project: a piece picked in one window is picked in the others, and a size typed there changes the drawing at once. The keys work from any of them.
 - The same square puts it back, and so does closing its window, or Ctrl+B for the tree and Ctrl+I for the sizes.
@@ -145,7 +154,7 @@ The next time the program starts, everything is in one window again. In a browse
 
 ### Larger or smaller
 
-Ctrl and + makes the interface larger, Ctrl and - smaller, and Ctrl and 0 leaves it at 100 %. They are in Show too, and work while something is being written. It goes from 80 % to 175 % in steps, and text, icons, panels and drawings change together, also in the windows taken out. It adds to the scale that the screen already has.
+Ctrl and + makes the interface larger, Ctrl and - smaller, and Ctrl and 0 leaves it at 100 %. They are in Settings too, and work while something is being written. It goes from 80 % to 175 % in steps, and text, icons, panels and drawings change together, also in the windows taken out. It adds to the scale that the screen already has.
 
 - The interface needs 720 x 480 to have room for its panels, so in a small window it does not grow past what fits. If the window is made smaller later, the interface shrinks until there is room again.
 - The size is kept for the next time, in `~/.local/share/hemaform/taste` on this computer and in the browser itself for a page. What cannot be read there is left out.
@@ -153,7 +162,7 @@ Ctrl and + makes the interface larger, Ctrl and - smaller, and Ctrl and 0 leaves
 
 ### Dark or light
 
-Dark, in Show, or `*`, makes the panels, the plan, the elevations and the section dark with light lines, and again light. It is kept as the size is, and the windows taken out change too.
+Dark, in Settings, or `*`, makes the panels, the plan, the elevations and the section dark with light lines, and again light. It is kept as the size is, and the windows taken out change too.
 
 - The 3D stays as it is, because its light is that of the day, and so do the sheets, which are the white paper that is printed.
 - Land keeps its paper, and so does a plan while it shows hours of sun: their colours are read against a legend.
@@ -172,7 +181,7 @@ A project that says its `language` ([sheets](sheets.md)) is shown in it. Any oth
 
 The five small pictures over the drawing choose the windows: one, two side by side, two one over the other, a big one and two, or four. Drag the border between them to give one more room. Land keeps windows of its own, a plan and a 3D to begin with, and coming back to the project finds those that were there.
 
-What each window shows is chosen in it, whatever the others show. The two buttons in its corner say what it is (a plan, the 3D, an elevation, a section or a sheet) and which: the floor of a plan, the side of an elevation, the sheet, or whether the 3D is whole or cut at the floor. So two floors, the 3D and a sheet can be in sight at once. Each window keeps its own floor, its own camera and its own tabs: + adds one, x closes it. The window in hand has a red line on its tab. It is the last one clicked, and what is drawn on a plan goes to the floor of that plan. A tool that only passes over another plan shows there how it would be, and nothing changes until the click.
+What each window shows is chosen in it, whatever the others show. The first two buttons in its corner say what it is (a plan, the 3D, an elevation, a section or a sheet) and which: the floor of a plan, the side of an elevation, the sheet, or whether the 3D is whole or cut at the floor. So two floors, the 3D and a sheet can be in sight at once. Each window keeps its own floor, its own camera and its own tabs: + adds one, x closes it. The window in hand has a red line on its tab. It is the last one clicked, and what is drawn on a plan goes to the floor of that plan. A tool that only passes over another plan shows there how it would be, and nothing changes until the click.
 
 - A click on a view in the tree goes to the window that already has it. When none does, it opens where there is one like it: a floor in a window with a plan, a side in the one that has the 3D.
 - 1 leaves the plan alone and 3 the 3D; 2 brings all the windows back.
@@ -180,7 +189,7 @@ What each window shows is chosen in it, whatever the others show. The two button
 - Section (6) asks for a line on the plan and shows the building cut there, looking to the left of the line, as a `section` on paper does: what is cut is heavy and has the colour of its material. Drag the line to move the cut, its ends to turn it, and click its middle to look the other way. Two windows with a section have a line each.
 - **Cut anywhere** (Shift+X) opens the 3D through the middle, across the side you look at. Drag the red arrows to move the cut, and the white dots at its ends to turn it, 5° at a time; a click on the arrows keeps the other side. It is a red line on the plan too, and is moved there the same way. Shift+X again cuts at any height, and once more leaves the 3D whole; the second button of the window has the same. What is cut away is not picked either. It goes together with the cut at the plan (K), each 3D has its own, and it is not kept in the file. The flat ground around the building and the clouds of points stay whole; land that was measured is cut like the rest.
 - The second button of a 3D says too how it is seen. **Perspective** is how an eye sees. **Walls upright** is perspective in which a wall does not lean, as photographs of buildings are taken: from high up, more than 40° down, they lean a little again. **Parallel** (Shift+P) draws what is the same size as large far away as near, without a vanishing point. **Axonometric** is parallel too, from a corner and with the three directions equally short: again, it goes to the next corner. All three can be drawn on, measured and cut at the plan. Walking keeps the walls upright, if they were, and is never parallel.
-- **Windows move together** (Shift+L), in Show, takes the others along when one is moved, brought closer or turned: a plan and the 3D over the same place, or two floors one beside the other. When it is turned on, the windows that show the same kind of drawing as the one in hand go to its place. Closer and farther stop where one of them can go no more. Fit (F) still fits each one. Sheets stay where they are.
+- **Move views together** (Shift+L), in Settings, takes the others along when one is moved, brought closer or turned: a plan and the 3D over the same place, or two floors one beside the other. When it is turned on, the windows that show the same kind of drawing as the one in hand go to its place. Closer and farther stop where one of them can go no more. Fit (F) still fits each one. Sheets stay where they are.
 - Sheets (7) puts a sheet alone, and Esc goes back. From the tree, or from the button of a window, the sheet stays beside the model. "Make sheets to present", under the sheets of the tree and in Ctrl+K, adds [the ones that show the project to a client](sheets.md), with a cover for a picture of the building: Export, "PNG, realistic by day", with the 3D open, makes that picture beside the project, and the cover takes it by itself. Export writes over nothing, so to change the picture delete the one before, `house-day.png` for `house.hema`, and make it again. In a large building it stops the window some seconds. Undo takes them all away. One window at a time shows sheets. A click on a drawing of the sheet opens that section or that floor.
 - With a sheet in hand, "Project data" in the bar writes once, for every sheet, the project, the client, the place, who drew and checked it and the date, and keeps the revisions: its mark, its date, what changes and in which sheets. Save writes the [lines](sheets.md#the-data-of-the-project-and-its-revisions) in the file, as one step for undo. A box left empty adds nothing, and what follows a line, like a note after `//`, stays. "Revisions here" puts their table on that sheet, in a clear place when there is one. While a sheet is drawn the row at the bottom says so, and after a change it says that you still see the one before.
 
@@ -214,7 +223,7 @@ On a plan and in the 3D, what a drawing says is dragged off what it covers, and 
 - **The name of a room** is dragged by its letters. Near the middle of the room it goes back to it. The room is moved with the walls round it: Shift and a drag draws a box over them all.
 - **A label or a tag** is dragged by its text, and the point of its arrow stays. Dragged by its line, all of it moves.
 - **A dimension** is dragged by its line, nearer to what it measures or farther from it. Its ends change what it measures.
-- **Dimensions and notes**, in Show, hides the dimensions, labels, tags, axes and whatever else is drawn and not built, like the outline of a lot, in every window until it is chosen again. They leave the tree meanwhile, and the names of the rooms stay. It writes nothing in the file, the sheets keep them all, and drawing a new one brings them back.
+- **Dimensions and notes**, in Visible, hides the dimensions, labels, tags, axes and whatever else is drawn and not built, like the outline of a lot, in every window until it is chosen again. They leave the tree meanwhile, and the names of the rooms stay. It writes nothing in the file, the sheets keep them all, and drawing a new one brings them back.
 
 Move, over the drawing, takes all of any of them somewhere else. What is dragged is written in the sizes `right` and `up` of the piece, or in `off` for a dimension. A piece of your own that writes a text and has sizes with those names is dragged the same way.
 
@@ -368,14 +377,14 @@ Opening a project, looking at it and closing it writes nothing. When you change 
 
 ## Daylight
 
-The 3D is lit like a day outside: the sun with its shadows, the light that comes from every part of the sky, and materials that look like what they are. Corners, eaves and rooms get darker as they do in a building, and the cut at the plan (K) lets the day into the rooms. Daylight in Show, or a point, goes back to the drawn lines, and again to the day. With it on, an elevation draws the shadows of eaves, canopies and recesses too, with the light over the left shoulder at 45 degrees as on a sheet, so a shadow is as high as the eave is deep. Nothing is shaded under the ground.
+The 3D is lit like a day outside: the sun with its shadows, the light that comes from every part of the sky, and materials that look like what they are. Corners, eaves and rooms get darker as they do in a building, and the cut at the plan (K) lets the day into the rooms. Drawn lines in Light, or a point, goes back to the drawn lines, and again to the day. With it on, an elevation draws the shadows of eaves, canopies and recesses too, with the light over the left shoulder at 45 degrees as on a sheet, so a shadow is as high as the eave is deep. Nothing is shaded under the ground.
 
 - With a `place` in the file the light follows the hour of Sun (4), and evening light is low and warm.
 - The look comes from the name of the material: see `guide/materials.md`.
 - The ground around and the hills far away are only a background, as the sky is: they are not the land of the project.
 - It is for Coordination and Architecture, where land shows its own colour under this light. The other places keep the drawn lines, and so do these while they show what exists being drawn, Loads, hours of sun, a clash or changes to approve.
-- A comma (,), or Weather in Show, goes from the clear sky to some clouds, overcast, rain, fog and snow, and back. Under an overcast sky there are no shadows; rain wets what has no roof over it and snow lies there. It is only for looking: nothing in the file, the loads or the hours of sun changes, and the drops and the flakes stand still. In a picture, `--keys 3,,,` is the 3D in the rain.
-- A semicolon (;), or Night in Show, is the 3D at night with its lamps on, and again the day. A piece shines when its name or its material ends in `lamp`, by its `watts`, as in [the realistic picture](real.md), and its light stops at walls and floors, so it leaves a building by the windows. It leaves a lamp from just under it, so one that stands on something else, like a table, belongs in the piece of what holds it, or it stays dark. The 40 lamps nearest to the eye are lit, and with the plan cut those of that floor go first. After the sun sets at the hour of Sun (4) they are on by themselves. It goes with any weather and with the cut at the plan: in a picture, `--keys '3;'` is the 3D at night and `--keys '3;k'` shows the rooms lit from above.
+- A comma (,) goes from the clear sky to some clouds, overcast, rain, fog and snow, and back. Under an overcast sky there are no shadows; rain wets what has no roof over it and snow lies there. It is only for looking: nothing in the file, the loads or the hours of sun changes, and the drops and the flakes stand still. Light has each by its name. In a picture, `--keys 3,,,` is the 3D in the rain.
+- A semicolon (;), or Night in Light, is the 3D at night with its lamps on, and again the day. A piece shines when its name or its material ends in `lamp`, by its `watts`, as in [the realistic picture](real.md), and its light stops at walls and floors, so it leaves a building by the windows. It leaves a lamp from just under it, so one that stands on something else, like a table, belongs in the piece of what holds it, or it stays dark. The 40 lamps nearest to the eye are lit, and with the plan cut those of that floor go first. After the sun sets at the hour of Sun (4) they are on by themselves. It goes with any weather and with the cut at the plan: in a picture, `--keys '3;'` is the 3D at night and `--keys '3;k'` shows the rooms lit from above.
 - The plan, the front, the section and the sheets are always drawn with lines.
 - After a change the light of the sky is counted again over a few frames, so it settles just after the piece does. Pictures wait for it.
 - `hemaform view FILE --pace 1600 1000` turns once around the building and says how long a frame takes on this computer. Under 16 ms it moves without a jump.
@@ -410,7 +419,7 @@ hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --cl
 
 ## Problems and rooms
 
-`!` and a number in the bar say that something is to be mended. That, the key `!`, or Problems in Show, opens the list in the place of the tree. It says what `hemaform check` and `hemaform clashes` say, and is made again when you stop editing. Loads and sheets take longer, so they wait for you to press "Look at the loads too", which turns Loads on, and "Look at the sheets too", which draws them all once. Until then the count at the top says that they are apart: "Nothing to mend, loads and sheets apart".
+`!` and a number in the bar say that something is to be mended. That, the key `!`, or Problems in Panels, opens the list in the place of the tree. It says what `hemaform check` and `hemaform clashes` say, and is made again when you stop editing. Loads and sheets take longer, so they wait for you to press "Look at the loads too", which turns Loads on, and "Look at the sheets too", which draws them all once. Until then the count at the top says that they are apart: "Nothing to mend, loads and sheets apart".
 
 A warning that goes away by changing one size of its piece says it when you open it: "Height 88 cm → 1 m", with **Mend it like this** below, and a second way when there is one. They are the sizes that `hemaform check` says "would do", without those that would give the piece another warning, like a window that goes past the edge of its wall. A length carries what meets that end, as in the sizes. What it does to the pieces around is looked at right after. With two warnings or more, **See what can be mended at once** lists each piece with what would change, the nearest size for each, and only then offers to mend them all. Lengths are not in that list: they are mended one by one. Either way is one step of Undo. What is locked, or in an included file, is counted and left as it is, and a warning with no size to answer it offers nothing.
 
