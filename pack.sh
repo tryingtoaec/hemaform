@@ -9,7 +9,7 @@ name=hemaform-$version-linux-x86_64
 rm -rf "dist/$name" "dist/$name.tar.gz" dist/SHA256SUMS
 mkdir -p "dist/$name/licenses"
 cp -r dist/hemaform dist/hemaform-view dist/hemaform-scan dist/hemaform-inbox dist/process-take.sh dist/take-scale.awk \
-    dist/poco-m5s.lens dist/phone guide.md guide pieces LICENSE "dist/$name/"
+    dist/poco-m5s.lens dist/phone dist/page guide.md guide pieces LICENSE "dist/$name/"
 cp app/sans.license "dist/$name/licenses/sans"
 blood=$HOME/.blood/toolchains/v$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)
 cp "$blood/LICENSE" "$blood/THIRD-PARTY-NOTICES.md" "$blood/UNICODE-LICENSE.txt" "dist/$name/licenses/"

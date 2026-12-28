@@ -44,7 +44,19 @@ Sizes are millimetres; `2.7m` and `15cm` also work. Inside a piece placed on ano
 - What would never end is stopped and told, with its line: a piece of more than 400,000 steps or 50,000 solids, a list of more than 1,000,000 values, a text of more than 100,000 letters, a file of some 800,000 pieces.
 - `first(point)` is true for one of the pieces of this kind that meet there, so a shared column is built once.
 
-A line outside a piece places it, and `wall@north(...)` gives it a name others can stand on: `window(on: face(@north, 0, 1500, 0))` is on side 0, 1500 along and 0 up. A name has letters, digits and `_`; the plain numbers of older files, like `wall@12`, are names too. A piece placed without one gets a short name of its own, like `wall@k7f3qd`, made from what its line says. Studio and `hemaform set` keep it when they change the piece, and write it in the file; a line changed by hand gets another, so write the name in it first. `hemaform rename` changes a name everywhere it is said. Two pieces cannot share a name, not even of different kinds: the file is not read until one of them changes, and the mistake says both lines. So a piece placed in a `for` cannot have one, and nothing can stand on it: write the walls that have doors on lines of their own, and for floors that are the same draw one and copy it with [`hemaform repeat`](levels.md). Any piece that stands on the ground takes `level: 2900` to stand higher. A piece knows its own values and what it stands on, not what is around it: a stair is told the thickness of the slab it opens. The saved file is this same text.
+A line outside a piece places it, and `wall@north(...)` gives it a name others can stand on: `window(on: face(@north, 0, 1500, 0))` is on side 0, 1500 along and 0 up. A name has letters, digits and `_`; the plain numbers of older files, like `wall@12`, are names too. A piece placed without one gets a short name of its own, like `wall@k7f3qd`, made from what its line says. Studio and `hemaform set` keep it when they change the piece, and write it in the file; a line changed by hand gets another, so write the name in it first. `hemaform rename` changes a name everywhere it is said. Two pieces cannot share a name, not even of different kinds: the file is not read until one of them changes, and the mistake says both lines. So a piece placed in a `for` cannot have one, and nothing can stand on it: write the walls that have doors on lines of their own. Only a `for` over levels gives names, one for each floor: [Floors that are the same](levels.md#floors-that-are-the-same). Any piece that stands on the ground takes `level: 2900` to stand higher. A piece knows its own values and what it stands on, not what is around it: a stair is told the thickness of the slab it opens. The saved file is this same text.
+
+A corner that several lines use gets a name with `let`, so moving an axis is one change: `let A1 = (0, 0)` and `let C1 = (8m, 0)` above, then `wall@south(A1, C1)`, `concrete_beam(A1, C1)` and `concrete_column(A1)` of [Pieces](pieces.md). It pays from the third time a point is written.
+
+A rule of the project is a piece that draws nothing, and its warning comes out in `hemaform check` like any other:
+
+```
+piece rules() {
+    for w in all("wall") { check w.high <= 2.7m, "the walls of this house are 2.7 m high at most, not " + w.high }
+}
+
+rules@house()
+```
 
 The short names are made so that two copies of a file do not give the same one to different pieces, so copies that grew apart can be joined line by line. With `*.hema merge=union` in `.gitattributes`, git does it alone. A piece changed in both copies comes out twice under one name, and that is the mistake that says both lines.
 

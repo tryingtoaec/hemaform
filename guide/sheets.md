@@ -29,7 +29,7 @@ It does not know which details your building needs besides those: add them with 
 
 ### Sheets to present
 
-`hemaform sheets house.hema --present` adds to the end of the file the sheets to show the project to whoever will live in it, called `PR-01`, `PR-02` and on. They go after the other sheets in the window, the PDF and the DXF, wherever the file writes them:
+`hemaform sheets house.hema --present` adds to the end of the file the sheets to show the project to whoever will live in it, called `PR-01`, `PR-02` and on. They go after the other sheets in the window, the PDF and the DXF, by their numbers, wherever the file writes them:
 
 - A cover that a picture of the building fills, with the name of the project and the date. The name is the one that the first sheet of the file writes under "Project", or that of the file.
 - The building seen from above one of its corners.
@@ -245,7 +245,7 @@ A solid or a room cannot depend on any of these, except on `levels()` when they 
 
 ## On paper
 
-`hemaform export FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. It also says how much there is on each layer, and warns of what cannot be read, as `hemaform check` does. `hemaform export FILE OUT.pdf` writes only the PDF, with that name, and `OUT.dxf` only the DXF. A survey or a drawing that the project reads is never written over. A `DIR` that is not there is made; a name that ends like a file of another program, `plans.dwg`, is refused.
+`hemaform export FILE [DIR]` writes every page beside the file, or in `DIR`: one PDF with a page for each, and one DXF with every view at its real size in millimetres and a layout for each page. Each material has its own layers, `steel`, `steel cut` and `steel fill`, and `steel hatch` when it has one, so the weight or colour of all of it is changed in one place. A colour that is not the first one of its layer has a layer with the colour in its name, `wood fill a23b36`, so the paper has the colours of the window. It also says how much there is on each layer, and warns of what cannot be read, as `hemaform check` does. `hemaform export FILE OUT.pdf` writes only the PDF, with that name, and `OUT.dxf` only the DXF. A survey or a drawing that the project reads is never written over. A `DIR` that is not there is made; a name that ends like a file of another program, `plans.dwg`, is refused.
 
 ## What cannot be read
 

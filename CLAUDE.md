@@ -8,7 +8,7 @@ A program for building projects written as text (`.hema`), and an app to look at
 ./setup.sh
 ```
 
-On Ubuntu 24.04 it installs what is missing, Blood included, builds `dist/hemaform` and `dist/hemaform-view`, and draws `dist/ready.png` without a graphics card. Look at that picture before going on. It takes about a minute the first time and seconds after that, so run it again after a pull.
+On Ubuntu 24.04 it installs what is missing, Blood included, builds `dist/hemaform`, `dist/hemaform-view` and `dist/page`, that `hemaform serve` opens, and draws `dist/ready.png` without a graphics card. Look at that picture before going on. It takes about five minutes the first time and less after that, so run it again after a pull.
 
 ## See what you change
 
@@ -28,6 +28,7 @@ dist/hemaform view FILE.hema --picture OUT.png --keys 3
 blood check app web cli scan phone
 blood build cli.main --release -o dist/hemaform
 native/build.sh
+web/build.sh
 blood test model
 blood test model -k TEXT
 blood test cli

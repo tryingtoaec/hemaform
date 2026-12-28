@@ -76,9 +76,10 @@ bench@porch((1m, -2m), long: 1700)
 
 ## Changing a building that exists
 
-- `hemaform set house.hema wall@south high=2.6m thick=150` changes a piece by its name in the file where it is written, and says what came of it. `set house.hema window sill=1m` changes all the windows. A piece with two ends is moved by giving both, `set house.hema wall@south 'a=(0, -1m)' 'b=(8m, -1m)'`; one alone makes it longer or turns it. When others are measured from it by a `let west = 3500`, `set house.hema west=3m` moves them all. `hemaform rename house.hema wall@south front` gives it another name, also where others stand on it.
+- `hemaform read house.hema upper` prints only the lines that write one floor, and the kinds that are on none; with a name or a kind, only those of that piece. In a long file, read that way before a change and not the whole file.
+- `hemaform set house.hema wall@south high=2.6m thick=150` changes a piece by its name in the file where it is written, and says what came of it. `set house.hema window sill=1m` changes all the windows. A piece with two ends is moved by giving both, `set house.hema wall@south 'a=(0, -1m)' 'b=(8m, -1m)'`; one alone makes it longer or turns it. When others are measured from it by a `let west = 3500`, `set house.hema west=3m` moves them all. `hemaform rename house.hema wall@south front` gives it another name, also where others stand on it. `try` in place of `set` says the same and writes nothing.
 - `hemaform add house.hema 'window@bath(on: face(@south, 0, 5m, 0), sill: 1.8m)'` writes a new piece beside the last of its kind, in the right file, and says what came of it, like `set`. Several go in one command, each between quotes, and a name that is taken is refused. `hemaform remove house.hema window@bath` takes it out.
-- `hemaform repeat house.hema upper attic` puts one floor more in the building, the same as the one on the level `upper`, raises the roof and says what did not follow: `hemaform help levels`.
+- `hemaform repeat house.hema upper attic` puts one floor more in the building, the same as the one on the level `upper`, raises the roof and says what did not follow: `hemaform help levels`. In a new building, write floors that are the same only once, in `for l in [first, second] { wall@north(..., level: l) }`: the names become `north_first` and `north_second`.
 - `hemaform check house.hema wall@south` says where it is and in which file. A project can be `house.hema` and the files it includes: check and export the whole, and edit each piece in its own.
 - What goes together is changed together, as a piece does not know what is around it. A thicker `slab` that keeps its `top` comes down into the walls under it: lower their `high`, and give the stair the new `floor`. A wider `stair` needs its railing moved. A wall moved takes its doors with it, since they stand on it, but not its neighbours: `set` names the ones it no longer touches.
 - Copy the folder before beginning, beside it and not inside, `cp -r . ../before`, and `hemaform compare ../before/house.hema house.hema` says all that changed, also what was not meant to, and which sheets print another way; with a name like `changes.pdf` after them it draws those before and after, also for a building without sheets.
@@ -86,7 +87,7 @@ bench@porch((1m, -2m), long: 1700)
 
 ## Topics
 
-`hemaform help TOPIC` prints one of these. `hemaform help WORD` prints how a function, a piece or a command is written, the first lines of the guide that speak of it and the topics with more: `hemaform help face`, `hemaform help stair`.
+`hemaform help TOPIC` prints one of these. Of a long one it prints the beginning and the titles of its parts: `hemaform help sheets dimensions` prints that part, and `hemaform help sheets all` the whole page. `hemaform help WORD` prints how a function, a piece or a command is written, the first lines of the guide that speak of it and the topics with more: `hemaform help face`, `hemaform help stair`.
 
 | Topic | Read it to |
 |---|---|
