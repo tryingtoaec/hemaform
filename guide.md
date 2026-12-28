@@ -102,6 +102,7 @@ bench@porch((1m, -2m), long: 1700)
 | [sheets](guide/sheets.md) | draw plans, sections, elevations, dimensions, hatching, tables and door schedules, and print them, in English or in Spanish |
 | [norms](guide/norms.md) | check against the building code of a country |
 | [own-norms](guide/own-norms.md) | write the rules of a city, a client or another country, alone or on top of others |
+| [us-norms](guide/us-norms.md) | build in the United States: what the program looks at of ADA, and what it does not |
 | [walk](guide/walk.md) | find rooms nobody can enter, edges and doors one can fall from, walls that stop short and railings left in the air |
 | [clashes](guide/clashes.md) | find what is in the same place, and leave out what is meant to be |
 | [pipes](guide/pipes.md) | draw drains, vents and water, and follow what flows: slopes, sizes, pressure and metres |
