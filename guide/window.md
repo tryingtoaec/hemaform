@@ -192,7 +192,7 @@ Move, over the drawing, takes all of any of them somewhere else. What is dragged
 
 Shift and a click adds a piece to what is picked, or takes it out. Shift and a drag draws a box over the drawing: to the right it takes what is whole inside, to the left everything that it touches. All like this, over the drawing, takes every piece of that kind on the same floor, and Ctrl+A the whole floor. In a specialty the box and Ctrl+A take only its own pieces. In the 3D the box works too, and Shift with the right button moves the view.
 
-- **Drag** one of them and they all go; with Ctrl they stay and a copy goes. The doors and windows of a wall go with it, and a door or a window alone, or its copy, goes to the wall under the pointer.
+- **Drag** one of them and they all go; with Ctrl they stay and a copy goes. The doors and windows of a wall go with it, and a door or a window alone, or its copy, goes to the wall under the pointer. It opens to the same side until the pointer leaves the wall by the other face, and on the front an open door is taken by its gap too, where nothing but a wall shows through it.
 - **Move** and **Copy** are exact: click the point to hold by, like a corner, and then where it goes, or type how far and press Enter. Copy goes on giving one more with each click until Esc.
 - **Repeat** leaves several at the same distance, in one of three ways. [The next part](#repeating-them) tells it.
 - **Turn**, **Mirror** and **Align** open a small menu. The turns of 45°, a quarter and a half, and Mirror, go around the middle of what is picked.
@@ -241,6 +241,15 @@ Pick a piece, or several, and press Repeat over the drawing. How many go in all,
 Type how many go in all, an `x` and how far apart they are, and press Enter: `6x1200` is six, 1.20 m from one to the next. `6x` is only how many and `1200` only how far, which along a line places as many as fit. Around a point the second number is degrees, against the clock: `5x15`. Distances are read as in the rest of the window: under 50, or with a point, they are in metres.
 
 They all stay picked, so Repeat again makes a row of rows. Each one is a line of its own in the file, and can be changed alone.
+
+### A parallel one at a distance
+
+**Offset** (Shift+D), an icon of the strip, leaves another piece like the one that is picked, parallel to it. With none picked, the first click picks it. Point to the side where it goes and click, or type the distance and press Enter.
+
+- A wall, a beam, an axis and whatever else goes from one point to another: the distance is from line to line, along the middle of the wall. Its sizes go with it, and its doors, windows and lock do not.
+- A slab, a roof and whatever else is drawn by its outline: every side goes that far out, or in when the pointer is inside. When it does not fit inside, nothing changes and the line below says so. It has to be drawn with `edge`, all at one height and without passing twice by a point, so pipes and slabs with a courtyard in their outline are left out.
+
+It works in the plan and in the 3D, and holds on to the ends and lines of the other pieces. It goes on from the new one until Esc, so typing `1200` and Enter again leaves another 1.20 m farther. Each is one line in the file and one step for undo, and what was there does not change.
 
 ### Cutting, lengthening and splitting
 
@@ -330,7 +339,7 @@ hemaform view examples/shed/shed.hema --picture plan.png 1600 1000 --keys 1 --cl
 
 - `--real` or `--night` at the end follows the light as it goes, for a realistic picture: see [real](real.md).
 - A big building without a graphics card takes its time: one of 1500 pieces, about 20 seconds for a plan or a section and 50 for 3D, with 4 cores. Give the command two minutes, and ask for several pictures one after another, not at once.
-- The name of a view kept in the project goes to it: `--view "The street"`. It is a piece that builds nothing, `viewpoint(eye: (4m, -8m, 1.6m), at: (4m, 0, 1.5m), name: "The street")`: `eye` is who looks `at` what they look at, and `angle`, which can be left out, how tall they see in degrees, with 0 for a parallel view. One kept while walking has the eye and the angle of who walks. Walls upright is of the window and not of the view. It is in `drawings.hema` of the [ready pieces](pieces.md), and the window brings it when it keeps the first one.
+- The name of a view kept in the project goes to it: `--view "The street"`. If two views have the same name it goes to the first; the tree then shows each with what follows its `@`, which `--view` also takes. It is a piece that builds nothing, `viewpoint(eye: (4m, -8m, 1.6m), at: (4m, 0, 1.5m), name: "The street")`: `eye` is who looks `at` what they look at, and `angle`, which can be left out, how tall they see in degrees, with 0 for a parallel view. One kept while walking has the eye and the angle of who walks. Walls upright is of the window and not of the view. It is in `drawings.hema` of the [ready pieces](pieces.md), and the window brings it when it keeps the first one.
 - `from TURN TILT` turns the 3D view and keeps the whole building in it: `270 30` is the back seen from above, and `235 30` one of its corners. On Land the view is closer, and leaves out the edges of the land unless the line ends with `--clean`.
 - `from X Y Z DISTANCE TURN TILT` places the camera of the 3D view. X, Y and Z are the point it looks at, in metres. DISTANCE is how far from that point it stands. TURN is where it looks: 0 along x, 90 along y, 180 against x, 270 against y. TILT is how many degrees it looks down, from 2 to 88: it cannot look up.
 - The camera stands at X - DISTANCE cos TURN, Y - DISTANCE sin TURN, and at the height Z + DISTANCE sin TILT: about 1.6 above the floor is the eye of a person. From there a tall building leaves the bottom of the picture empty, and with Z at half its height it fills it, seen from higher up.
