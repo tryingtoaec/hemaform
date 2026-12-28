@@ -48,6 +48,22 @@ dist/hemaform view examples/house/house.hema
 dist/hemaform export examples/house/house.hema house.html
 ```
 
+## House with a pool
+
+[![The house from its garden, with the pool in front](pool-house/pool-house.jpg)](pool-house/pool-house.pdf)
+
+One floor of glass and timber, after the picture of `assets/maquette.png`: living room, kitchen with an island and dining table in one space, two bedrooms and a bath, under a low roof that goes past the glass over a terrace and a long pool. Posts and beams stay in sight, the walls are studs on a slab, and it has its land, its drains, its water and its lamps.
+
+| At dusk, with its own lamps | Inside |
+|---|---|
+| ![The house at dusk, with its lamps lit over the pool](pool-house/night.jpg) | ![From the kitchen: the island, the living room and the glass doors to the pool](pool-house/inside.jpg) |
+
+![The house cut under its roof, with its rooms, the terrace and the pool, and without its trees](pool-house/section.jpg)
+
+- What it takes: 585 pieces with no clash between them, 6.15 m³ of timber in posts and beams, 2.87 m³ in studs, 50.2 m³ of concrete, and the rest by name with `hemaform check`.
+- To read here: [its 14 sheets in PDF](pool-house/pool-house.pdf), [what was asked](pool-house/ask.md), [what was chosen, assumed and left to solve](pool-house/notes.md), [the house](pool-house/pool-house.hema), [its own pieces](pool-house/parts.hema), [its pipes and wires](pool-house/services.hema) and [its sheets](pool-house/sheets.hema).
+- No code of the United States is in the program, so it was not checked against one. Earthquakes, wind from the side and the shell of the pool are for an engineer.
+
 ## Four projects from a paragraph
 
 Each one began with what a client would write, its `ask.md`, and an agent that had only the guide and `hemaform`. Its `notes.md` says what it chose, what it assumed and what an engineer still has to work out: the soil and the loads of wind and earthquake are assumed, and in the chapel and the hall the strength of bolts, and in the hall that of welds and plates too, was not calculated.
