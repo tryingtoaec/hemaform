@@ -26,6 +26,8 @@ piece pile(at: point, wide = 250, top = 500, deep = 1200, finish = concrete) {
 
 `hemaform land plot.xyz` says how big a survey is, its lowest and highest points, and the line that uses it. `hemaform land plot.xyz house.hema` writes that line in a building with three pieces to begin with: `land`, a level `platform` that digs and fills, and a `trench` that follows the ground. It makes the building when there is none. The solid of a `platform` is only what it fills, so its box and its drawing leave out the part that is dug: draw its `edge` with `note` to see it all.
 
+The ground of an IFC comes as a survey too, with `hemaform import FILE.ifc NEW.hema`: [From other programs](export.md).
+
 ## The ground in a cloud
 
 `hemaform scan land field.ply field.land` finds the bare ground in a cloud of points in metres with z up, like the one `hemaform scan cloud` makes, and writes it as a survey. `hemaform land field.land house.hema` puts it under a building, where the cloud of that building already is. It looks at places of 25 cm; `10cm` at the end asks for finer ones, and `hemaform scan land` alone says how to write it all.
@@ -43,7 +45,7 @@ On such ground:
 
 - Contours are smoothed without going more than 3 cm from the measured height, and are printed broken where it was measured poorly or bridged.
 - `under(site)` and `onto(site, [a, b])` leave the holes open. A platform that goes over one warns with how much of it was not measured, and does not count it.
-- `works(site, edge, high)` is a list for level ground at `high` inside an outline: cubic metres to dig, to fill, square metres of ground, the same along the slope, the share of the outline that has ground, and how much the first two can be wrong, in cubic metres. That doubt is as if every place were wrong to the same side, so it is wide on purpose.
+- `works(site, edge, high)` is a list for level ground at `high` inside an outline: cubic metres to dig, to fill, square metres of ground, the same along the slope, the share of the outline that has ground, and how much the first two can be wrong, in cubic metres. That doubt is as if every place were wrong to the same side, so it is wide on purpose. To dig as much as is filled, try heights until both are alike: Platform (B) in the window finds that one by itself.
 
 The file is one line, `hema land 1`, and then binary, little endian: the places across and along (`u32`), the side of a place and the centre of the first one (`f64`, millimetres), then for every place its height over that (`f32`), its doubt and how far two passes are apart (`u16`, millimetres), how high the cover is (`u8`, centimetres), and 0 well, 1 poorly, 2 bridged or 3 nothing (`u8`).
 

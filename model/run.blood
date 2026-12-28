@@ -27,7 +27,7 @@ pub struct Paint { pub color: u32, pub material: u64 }
 pub struct Seat { pub host: u64, pub side: u64, pub u: f64, pub v: f64 }
 
 @derive(Copy)
-pub struct Side { pub at: V3, pub run: V3, pub out: V3 }
+pub struct Side { pub at: V3, pub run: V3, pub out: V3, pub turn: f64 = 0.0, pub reach: f64 = 0.0 }
 
 pub struct Solid { pub bodies: Vec<Body> = [], pub sides: Vec<Side> = [], pub lands: Vec<Land> = [] }
 
@@ -40,7 +40,7 @@ pub enum Value {
     Material(str),
     Point(V3),
     List(Vec<Value>),
-    Band { ring: Vec<V2>, at: V2, dir: V2 },
+    Band { ring: Vec<V2>, at: V2, dir: V2, bends: Vec<Bend> },
     Solid(Solid),
     Element(u64),
     Seat(Seat),
@@ -74,6 +74,7 @@ pub struct Made {
     pub at: u64 = 0,
     pub opens: Vec<Opening> = [],
     pub band: f64 = 0.0,
+    pub bow: f64 = 0.0,
     pub fault: Option<Fault> = .None,
     pub guards: Vec<Guard> = [],
     pub free: Vec<Cell> = [],
@@ -132,23 +133,29 @@ priv struct Run {
     alongs: u64 = 0,
     copied: u64 = 0,
     held: u64 = 0,
+    hollow: Option<Hollow> = .None,
+    short: Map<str, (u64, Vec<Lacking>)> = Map.new(),
 }
+
+priv struct Lacking { name: str, low: f64, high: f64 }
 
 fn seat_frame(d: Doc, seat: Seat) -> Option<(Frame, f64)> {
     let .Some(made) = d.made_of(seat.host) else { return .None }
-    let .Some(side) = made.solid.sides.get_cloned(seat.side) else { return .None }
+    let .Some(whole) = made.solid.sides.get_cloned(seat.side) else { return .None }
+    let side = whole.spot(seat.u)
     let up = V3 { x: 0.0, y: 0.0, z: 1.0 }
-    let at = side.at.along(side.run, seat.u).along(up, seat.v)
+    let at = side.at.along(up, seat.v)
     let deep: f64 = 0.0
     let inward = side.out.times(-1.0)
-    let probe = at.along(up, 1.0)
+    let slack = facet_slack(side)
+    let probe = at.along(up, 1.0).along(inward, slack)
     for body in (if made.shell.is_empty() { made.solid.bodies.view_of() } else { made.shell.view_of() }) {
         let met = [c.struck(probe, inward) ?? continue for c in body.cells]
         let through: f64 = 0.0
         while met.any({ m => m.0 < through + 1.0 && m.1 > through }) { for m in met { if m.0 < through + 1.0 { through = std.f64.max(through, m.1) } } }
         deep = std.f64.max(deep, through)
     }
-    .Some((Frame { at, x: up.cross(side.out), y: up, z: side.out }, deep))
+    .Some((Frame { at, x: up.cross(side.out), y: up, z: side.out }, if deep > 0.0 { deep + slack } else { 0.0 }))
 }
 
 pub fn evaluate(d: Doc, id: u64, detailed: bool) -> Made {
@@ -202,6 +209,7 @@ priv fn enter(d: Doc, mut r: Run, piece: Piece, move given: Vec<Given>, line: u3
     let around = std.mem.replace(mut r.inside, r.entered)
     let stood = r.stands
     let around_past = r.past
+    let around_hollow = r.hollow
     if given.any({ g => g.name == EXISTING && g.value is .Flag(true) }) { r.stands = true }
     if piece.param(LOCKED) is .None && given.count({ g => g.name == LOCKED }) > 1 { note_warning(mut r, "${piece.name} says locked more than once, and it is locked when any of them is true") }
     let from = r.names.len()
@@ -224,6 +232,7 @@ priv fn enter(d: Doc, mut r: Run, piece: Piece, move given: Vec<Given>, line: u3
             if found.0.x.size() < 0.9999 { note_warning(mut r, "side ${seat.side} of @${d.tag(seat.host)} ${if found.0.x.size() < 0.05 { "faces up or down" } else { "leans" }}, so what ${piece.name} draws comes out squeezed on it: a piece stands on an upright side") }
             r.frame = found.0
             r.past = found.1 == 0.0
+            r.hollow = d.side_of(seat).and_then({ move side => side.hollow(found.0, found.1) })
             r.names.push(Given { name: "deep", value: .Number(found.1) })
         }
         r.names.push(Given { name: p.name.clone(), value: move value })
@@ -237,6 +246,7 @@ priv fn enter(d: Doc, mut r: Run, piece: Piece, move given: Vec<Given>, line: u3
     r.inside = around
     r.stands = stood
     r.past = around_past
+    r.hollow = around_hollow
 }
 
 priv fn statements(d: Doc, mut r: Run, code: Code, body: Vec<u64>) fails { Fault } {
@@ -336,7 +346,7 @@ priv fn statement(d: Doc, mut r: Run, code: Code, node: u64) fails { Fault } {
             })
         },
         .Check { holds, text } => {
-            if !flag(d, mut r, code, holds, "check", line)? { r.made.warnings.push(message(d, mut r, code, text, line)?) }
+            if !flag(d, mut r, code, holds, "check", line)? { let said = message(d, mut r, code, text, line)?; fall_short(d, mut r, code, holds, text, said) }
         },
         .Guard { solid, text } => r.made.guards.push(Guard { cells: cells(d, mut r, code, solid, line)?, text: message(d, mut r, code, text, line)? }),
         .Free(solid) => r.made.free.append_move(cells(d, mut r, code, solid, line)?),
@@ -369,6 +379,7 @@ priv fn statement(d: Doc, mut r: Run, code: Code, node: u64) fails { Fault } {
             let into: Option<Vec<str>> = if from is .Some(at) { .Some(opened_kinds(d, mut r, code, at, line)?) } else { .None }
             let whole: Vec<str> = if but is .Some(at) { names_listed(d, mut r, code, at, "open but needs a list of parts or materials, like [\"column\", \"steel\"]", line)? } else { [] }
             let taken = cells(d, mut r, code, solid, line)?
+            if r.hollow is .Some(h) { taken = [h.through(c.clone()) for c in taken] }
             if taken.is_empty() && r.past { r.made.warnings.push("it stands past the edge of what it stands on, so it opens nothing") }
             for _ in taken { r.made.opens.push(Opening { into: into.clone(), but: whole.clone() }) }
             r.made.open.append_move(move taken)
@@ -428,6 +439,93 @@ priv fn added_to(code: Code, name: str, value: u64) -> Option<(Op, u64)> {
 
 priv fn flag(d: Doc, mut r: Run, code: Code, node: u64, who: str, line: u32) -> bool fails { Fault } {
     match eval(d, mut r, code, node)? { .Flag(on) => on, other => fail Fault { line, text: "$who needs something true or false, and got ${other.called()}" } }
+}
+
+priv struct ReadLeaf { name: str, node: u64, within: Vec<u64> = [] }
+
+priv fn called_leaf(d: Doc, code: Code, node: u64) -> ReadLeaf {
+    let (from, tail) = (node, "")
+    loop {
+        match code.nodes[from] {
+            .Part { of, name } => { tail = ".$name$tail"; from = of },
+            .Item { of, .. } => from = of,
+            .Name(name) => return ReadLeaf { name: "$name$tail", node },
+            .Element(tag) => return ReadLeaf { name: "@${d.tag(code.slot(tag))}$tail", node },
+            .Call { name, args, .. } => {
+                let given = [called_leaf(d, code, a.node).name.clone() for a in args]
+                return ReadLeaf { name: "$name(${std.text.join(given, ", ")})$tail", node, within: [a.node for a in args] }
+            },
+            .Number(n) => return ReadLeaf { name: "${shortest(n)}$tail", node },
+            _ => return ReadLeaf { name: "…$tail", node },
+        }
+    }
+}
+
+priv fn leaves_of(d: Doc, code: Code, node: u64) -> Vec<ReadLeaf> {
+    let (out, left): (Vec<ReadLeaf>, Vec<u64>) = ([], [node])
+    while (try left.pop()) is .Ok(at) && out.len() < MOST_LEAVES {
+        match code.nodes[at] {
+            .Pair { left: a, right: b, .. } => { left.push(b); left.push(a) },
+            .Not(of) | .Minus(of) => left.push(of),
+            .Tuple(all) | .List(all) => for i in 0..all.len() { left.push(all[all.len() - 1 - i]) },
+            .Either { when, yes, no } => { left.push(no); left.push(yes); left.push(when) },
+            .Name(_) | .Part { .. } | .Item { .. } | .Call { .. } => {
+                let leaf = called_leaf(d, code, at)
+                for i in 0..leaf.within.len() { left.push(leaf.within[leaf.within.len() - 1 - i]) }
+                if !out.any({ one => one.name == leaf.name }) { out.push(move leaf) }
+            },
+            _ => {},
+        }
+    }
+    move out
+}
+
+priv const MOST_LEAVES: u64 = 64
+
+priv fn number_there(d: Doc, mut r: Run, code: Code, node: u64) -> Option<f64> { if (try eval(d, mut r, code, node)) is .Ok(.Number(n)) { .Some(n) } else { .None } }
+
+priv fn failing(d: Doc, mut r: Run, code: Code, holds: u64) -> Vec<u64> {
+    let (out, left): (Vec<u64>, Vec<(u64, bool)>) = ([], [(holds, true)])
+    let looked: u64 = 0
+    while (try left.pop()) is .Ok((at, want)) && looked < MOST_LEAVES {
+        looked += 1
+        match code.nodes[at] {
+            .Not(of) => left.push((of, !want)),
+            .Pair { op, left: a, right: b } => {
+                if op == .Add || op == .Less || op == .Times || op == .Over || op == .Rest || (try eval(d, mut r, code, at)) is .Ok(.Flag(on)) && on == want { continue }
+                if op == .And || op == .Or { left.push((b, want)); left.push((a, want)) } else { out.push(at) }
+            },
+            _ => {},
+        }
+    }
+    move out
+}
+
+priv fn fall_short(d: Doc, mut r: Run, code: Code, holds: u64, text: u64, said: str) {
+    let (had, steps, cells, copied) = (r.made.warnings.len(), r.steps, r.cells, r.copied)
+    let told = leaves_of(d, code, text)
+    let now: Vec<Lacking> = []
+    for at in failing(d, mut r, code, holds) {
+        for leaf in leaves_of(d, code, at) {
+            if told.any({ one => one.name == leaf.name }) || now.any({ one => one.name == leaf.name }) { continue }
+            if !leaf.within.is_empty() && leaf.within.all({ node => !leaves_of(d, code, node).is_empty() && leaves_of(d, code, node).all({ inner => number_there(d, mut r, code, inner.node) is .Some(_) }) }) { continue }
+            if number_there(d, mut r, code, leaf.node) is .Some(n) { now.push(Lacking { name: leaf.name.clone(), low: n, high: n }) }
+        }
+    }
+    r.made.warnings.truncate(had)
+    r.steps = steps
+    r.cells = cells
+    r.copied = copied
+    if now.is_empty() { r.made.warnings.push(said.clone()); return }
+    let (nth, all): (u64, Vec<Lacking>) = if r.short.lookup(said) is .Some(kept) { kept.clone() } else { (had, []) }
+    for one in now {
+        let known = false
+        for i in 0..all.len() { if all[i].name == one.name { known = true; all[i].low = std.f64.min(all[i].low, one.low); all[i].high = std.f64.max(all[i].high, one.high) } }
+        if !known { all.push(one.clone()) }
+    }
+    let whole = "$said (${std.text.join([if s.low == s.high { "${s.name} ${shortest(s.low)}" } else { "${s.name} ${shortest(s.low)} to ${shortest(s.high)}" } for s in all], ", ")})"
+    if nth == had { r.made.warnings.push(move whole) } else { r.made.warnings[nth] = move whole }
+    r.short.insert(said.clone(), (nth, move all))
 }
 
 priv fn message(d: Doc, mut r: Run, code: Code, node: u64, line: u32) -> str fails { Fault } {
@@ -545,7 +643,7 @@ priv fn eval(d: Doc, mut r: Run, code: Code, node: u64) -> Value fails { Fault }
             if d.code.survey(name) is .Some(at) { return .Surface(at) }
             if d.code.level(name) is .Some(at) { return .Number(d.code.levels[at].at) }
             if name == "ground" { return .Number(d.code.ground ?? 0.0) }
-            fail Fault { line, text: "there is no $name here${meant(name, r.known(d), "give it with let, or between quotes if it is a text")}" }
+            fail Fault { line, text: "there is no $name here${meant(name, r.known(d), if r.piece == "" { "give it with let, or between quotes if it is a text" } else { "a piece does not see a let from outside, so take it between its ( ), write its let inside, or put it between quotes if it is a text" })}" }
         },
         .Tuple(nodes) => {
             let n = [number(d, mut r, code, part)? for part in nodes]
@@ -594,7 +692,7 @@ priv fn eval(d: Doc, mut r: Run, code: Code, node: u64) -> Value fails { Fault }
             .Seat(seat) => if name == "up" { .Number(seat.v) } else { fail Fault { line, text: "a place on a piece has up, not $name" } },
             .Element(id) => {
                 r.made.leans.push(id)
-                d.value(id, name) ?? fail Fault { line, text: "@${d.tag(id)} has no $name: ${if d.code.named(d.element(id).kind) is .Some(piece) { "${piece.name} has ${piece.takes()}, level, existing and locked" } else { "there is no such piece" }}" }
+                d.value(id, name) ?? fail Fault { line, text: "@${d.tag(id)} has no $name: ${if d.code.named(d.element(id).kind) is .Some(piece) { "${piece.name} has ${piece.takes()}, level, existing, locked, passed and group" } else { "there is no such piece" }}" }
             },
             other => fail Fault { line, text: "${other.called()} has no $name" },
         },
@@ -744,10 +842,18 @@ priv fn piece_call(d: Doc, mut r: Run, code: Code, piece: Piece, id: u64, args: 
             given.push(Given { name, value: if r.placing && !code.figure(args[i].node) { d.code.at_height(up) } else { .Number(up) } })
             continue
         }
-        if (name == EXISTING || name == LOCKED) && piece.param(name) is .None {
+        if (name == EXISTING || name == LOCKED || name == GROUPED) && piece.param(name) is .None {
             let value = eval(d, mut r, code, args[i].node)?
-            if !(value is .Flag(_)) { fail Fault { line, text: "$name is true or false" } }
-            if name == LOCKED && !r.placing { note_warning(mut r, "locked does nothing to a ${piece.name} inside another piece: lock the piece that is placed") }
+            if name == GROUPED && !(value is .Text(_)) { fail Fault { line, text: "group is a name between quotes, like group: \"dining\"" } }
+            if name != GROUPED && !(value is .Flag(_)) { fail Fault { line, text: "$name is true or false" } }
+            if name != EXISTING && !r.placing { note_warning(mut r, "$name does nothing to a ${piece.name} inside another piece: ${if name == LOCKED { "lock" } else { "group" }} the piece that is placed") }
+            given.push(Given { name, value: move value })
+            continue
+        }
+        if name == EXCUSED && piece.param(name) is .None {
+            let value = eval(d, mut r, code, args[i].node)?
+            if !is_excuse(value) { fail Fault { line, text: "passed is the warning and why it can pass, between quotes, or a list of them" } }
+            if !r.placing { note_warning(mut r, "passed does nothing to a ${piece.name} inside another piece: write it on the piece that is placed") }
             given.push(Given { name, value: move value })
             continue
         }
@@ -795,9 +901,15 @@ fn play_main(d: Doc, code: Code, lines: Vec<u64>) -> Vec<Placed> fails { Fault }
 }
 
 fn Doc.let_heights(d: Doc, code: Code) -> Map<str, f64> fails { Fault } {
+    let out: Map<str, f64> = Map.new()
+    for (name, value) in d.let_values(code)?.entries() { if d.code.height_of(value) is .Some(high) { out.insert(name.clone(), high) } }
+    move out
+}
+
+fn Doc.let_values(d: Doc, code: Code) -> Map<str, Value> fails { Fault } {
     let r = Run { id: 0, frame: Frame.world(), placing: true }
     for node in code.main { statement(d, mut r, code, node)? }
-    let out: Map<str, f64> = Map.new()
-    for g in r.names { if d.code.height_of(g.value) is .Some(high) { out.insert(g.name.clone(), high) } }
+    let out: Map<str, Value> = Map.new()
+    for g in r.names { out.insert(g.name.clone(), g.value.clone()) }
     move out
 }

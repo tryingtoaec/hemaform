@@ -1,7 +1,7 @@
 namespace app
 
 @derive(Copy)
-pub enum Haul { Off, Kit, Ready { copy: bool }, Held { copy: bool, from: model.V2, floor: Option<f64> }, Pivot, Swing { about: model.V2, from: Option<f64>, turn: f64, level: f64 }, Limit, Trim { limit: u64 }, Split }
+pub enum Haul { Off, Kit, Repeat, Ready { copy: bool }, Held { copy: bool, from: model.V2, floor: Option<f64> }, Pivot, Swing { about: model.V2, from: Option<f64>, turn: f64, level: f64 }, Limit, Trim { limit: u64 }, Split, Corner, Match { from: u64 }, Offset { id: u64, by: f64, side: f64, still: model.V2 }, Box { from: Option<model.V2>, every: bool }, Widen { low: model.V2, high: model.V2, hold: Option<model.V2>, every: bool }, Paint }
 
 priv const TURNS: [(str, str, f64); 5] = [("A quarter to the left", "Un cuarto a la izquierda", 90.0), ("A quarter to the right", "Un cuarto a la derecha", -90.0), ("Half a turn", "Media vuelta", 180.0), ("45° to the left", "45° a la izquierda", 45.0), ("45° to the right", "45° a la derecha", -45.0)]
 priv const EDGES: [(str, str, model.Alignment); 6] = [("Left", "A la izquierda", .Left), ("Centre", "Al centro", .Centre), ("Right", "A la derecha", .Right), ("Bottom", "Abajo", .Bottom), ("Middle", "Al medio", .Middle), ("Top", "Arriba", .Top)]
@@ -30,6 +30,8 @@ fn State.alike(s: State) -> bool {
 
 fn State.chosen_said(s: State) -> str {
     if !s.crowd() { return s.said_piece(s.picked) }
+    let name = s.doc.whole_group(s.group)
+    if name != "" { return "${s.say("Group", "Grupo")} $name, ${s.pieces_said(s.group.len())}" }
     "${if s.alike() { "${s.said_kind(s.kind())}, " } else { "" }}${s.pieces_said(s.group.len())}"
 }
 
@@ -43,7 +45,7 @@ fn State.can_take(s: State, id: u64) -> bool { s.doc.has(id) && !s.doc.is_ground
 
 priv fn State.can_choose(s: State, id: u64) -> bool { s.awake(id) && s.can_take(id) }
 
-priv fn State.on_floor(s: State, id: u64, level: f64) -> bool {
+fn State.on_floor(s: State, id: u64, level: f64) -> bool {
     let .Some(made) = s.doc.made_of(id) else { return false }
     if made.solid.bodies.is_empty() { (s.doc.level(id) - level).abs() < 1.0 } else { made.high.z >= level - 1.0 && made.low.z < level + model.CUT }
 }
@@ -51,18 +53,20 @@ priv fn State.on_floor(s: State, id: u64, level: f64) -> bool {
 fn State.choose_floor(mut s: State) {
     let flat = s.sees(.Plan) is .Some(_)
     s.choose([id for id in 1..=s.doc.last() if s.can_choose(id) && (!flat || s.on_floor(id, s.level))])
+    s.choose(s.in_groups(s.group))
 }
 
 fn State.choose_alike(mut s: State) {
     if s.picked == 0 { return }
     let kind = s.doc.element(s.picked).kind
     let floor = model.level_of(s.tree.storeys, s.doc.level(s.picked))
-    s.choose([id for id in 1..=s.doc.last() if s.can_take(id) && s.doc.element(id).kind == kind && model.level_of(s.tree.storeys, s.doc.level(id)) == floor])
+    s.choose([id for id in 1..=s.doc.last() if s.can_take(id) && !s.is_hidden(id) && s.doc.element(id).kind == kind && model.level_of(s.tree.storeys, s.doc.level(id)) == floor])
 }
 
 fn State.toggle_pick(mut s: State, id: u64) {
     let all = s.chosen()
-    if all.contains(id) { all.retain({ known => known != id }) } else { all.push(id) }
+    let taken = s.in_groups([id])
+    if all.contains(id) { all.retain({ known => !taken.contains(known) }) } else { for more in taken { if !all.contains(more) { all.push(more) } } }
     s.choose(all)
 }
 
@@ -101,6 +105,7 @@ fn State.boxed(s: State, from: model.V2, to: model.V2) -> Vec<u64> {
     for id in 1..=s.doc.last() {
         if !s.can_choose(id) || e.plan() && !s.on_floor(id, e.level) { continue }
         let .Some(made) = s.doc.made_of(id) else { continue }
+        if !made.solid.bodies.is_empty() && e.leaves_out(made.low, made.high) { continue }
         let rings = seen_rings(e, made)
         if rings.is_empty() { continue }
         let taken = if touched && !made.solid.bodies.is_empty() { rings.any({ ring => meets(ring, low, high) }) } else { rings.all({ ring => ring.all({ p => p.x >= low.x && p.y >= low.y && p.x <= high.x && p.y <= high.y }) }) }
@@ -111,7 +116,7 @@ fn State.boxed(s: State, from: model.V2, to: model.V2) -> Vec<u64> {
 
 fn State.choose_boxed(mut s: State, from: model.V2, to: model.V2) {
     let all = s.chosen()
-    for id in s.boxed(from, to) { if !all.contains(id) { all.push(id) } }
+    for id in s.in_groups(s.boxed(from, to)) { if !all.contains(id) { all.push(id) } }
     s.choose(all)
 }
 
@@ -132,13 +137,16 @@ priv fn State.try_carry(mut s: State, by: model.V2, up: f64, copy: bool) {
     s.copies = []
     if by.size() < 1.0 && up == 0.0 { return }
     let model.Carried { edit, .. } = s.doc.carry(s.carried(up), model.Carry.by(by), copy)
+    if !copy && s.pasting() { s.leave_shared(mut edit) }
     if edit.changes.is_empty() { return }
     if up != 0.0 { s.doc.raise(mut edit, up) }
     if copy && edit.changes.all({ c => s.doc.has_twin(c.element) }) { s.told = s.said_twin(); return }
     if copy { s.name_copies(mut edit) }
-    if copy { s.copies = [c.id for c in edit.changes if !(c.element.host() is .Some(seat) && edit.changes.any({ other => other.id == seat.host }))] }
+    if copy { s.copies = s.loose_in(edit) }
     s.doc.attempt(move edit)
 }
+
+fn State.loose_in(_: State, edit: model.Edit) -> Vec<u64> { [c.id for c in edit.changes if !(c.element.host() is .Some(seat) && edit.changes.any({ other => other.id == seat.host }))] }
 
 fn State.pasting(s: State) -> bool { s.haul is .Held { floor: .Some(_), .. } }
 
@@ -153,14 +161,14 @@ priv fn State.copied_across(mut s: State, at: model.V2) -> bool {
     let old = s.doc.element(ids[0]).host() ?? return false
     let seat = s.seat_under(at, ids[0]) ?? return false
     if seat.host == old.host { return false }
-    let copy = s.doc.unlocked(s.moved_to(ids[0], seat))
+    let copy = s.doc.as_new(s.moved_to(ids[0], seat))
     if s.doc.has_twin(copy) { s.told = s.said_twin(); return true }
     s.copies = [s.doc.fresh()]
     s.doc.attempt(s.doc.add(copy))
     true
 }
 
-priv fn State.said_twin(s: State) -> str { s.say("There is one just like it there, so no copy is left. Take it somewhere else", "Ahí ya hay una igual, así que no se deja copia. Llévala a otro sitio") }
+fn State.said_twin(s: State) -> str { s.say("There is one just like it there, so no copy is left. Take it somewhere else", "Ahí ya hay una igual, así que no se deja copia. Llévala a otro sitio") }
 
 fn State.push_chosen(mut s: State, at: model.V2, from: model.V3, copy: bool) {
     s.doc.cancel()
@@ -182,8 +190,8 @@ fn State.keep_copies(mut s: State) {
     s.doc.keep()
     let made = [id for id in s.copies if s.doc.has(id)]
     s.copies = []
-    for id in made { s.bring_back(id) }
-    if !made.is_empty() { s.choose(made) }
+    s.bring_back(made)
+    if !made.is_empty() { s.choose(s.in_groups(made)) }
 }
 
 fn State.haul_start(mut s: State, copy: bool) {
@@ -200,14 +208,22 @@ fn State.paste(mut s: State) {
     s.tool = ""
     s.choose([])
     let from = s.doc.centre(ids) ?? return
-    s.haul = .Held { copy: true, from, floor: .Some(s.tree.storeys[model.level_of(s.tree.storeys, s.doc.level(ids[0]))].at) }
+    let low = s.doc.level(ids[0])
+    for id in ids { low = std.f64.min(low, s.doc.level(id)) }
+    s.haul = .Held { copy: !s.clip_goes, from, floor: .Some(s.tree.storeys[model.level_of(s.tree.storeys, low)].at) }
+    s.study_veils()
     s.haul_follow(s.pointer)
 }
 
 fn State.haul_follow(mut s: State, at: model.V2) {
     if s.haul is .Kit { s.kit_follow(at); return }
+    if s.haul is .Paint { s.paint_follow(at); return }
+    if s.repeats() { s.repeat_follow(at); return }
     if s.swinging() { s.swing_follow(at); return }
+    if s.offsetting() { s.offset_follow(at); return }
     if s.shaping() is .Some(_) { s.shape_follow(at); return }
+    if s.widening() { s.widen_follow(at); return }
+    if s.matching() { s.match_follow(at); return }
     s.settle()
     s.doc.cancel()
     s.doc.settle()
@@ -220,10 +236,10 @@ fn State.haul_follow(mut s: State, at: model.V2) {
     let aim = s.aim ?? return
     let up = s.level - (floor ?? s.level)
     if up.abs() < 1.0 { up = 0.0 }
-    if copy && s.copied_across(at) { return }
+    if copy && s.copied_across(at) || !copy && s.pasting() && s.cut_across(at) { return }
     let left = if s.pasting() { [id for id in s.clipped if s.doc.has(id)].len() - s.carried(up).len() } else { 0 }
-    if s.pasting() { s.told = if left == 0 { "" } else if left == 1 { s.say("One of them stays, because it goes in what it stands on: copy that with it", "Una se queda, porque va dentro de otra: copia también esa") } else { s.say("$left of them stay, because they go in what they stand on: copy that with them", "$left se quedan, porque van dentro de otras: copia también esas") } }
-    if s.carried(up).is_empty() { s.told = s.say("A ${plain_kind(s.doc.element(s.clipped[0]).kind)} goes in what it stands on: copy that with it, or place it with its tool", "${s.said_kind(s.doc.element(s.clipped[0]).kind)}: va dentro de otra pieza. Copia también esa, o ponla con su herramienta"); return }
+    if s.pasting() { s.told = if left == 0 { "" } else if left == 1 { s.say("One of them stays, because it goes in what it stands on: take that with it", "Una se queda, porque va dentro de otra: lleva también esa") } else { s.say("$left of them stay, because they go in what they stand on: take that with them", "$left se quedan, porque van dentro de otras: lleva también esas") } }
+    if s.carried(up).is_empty() { s.told = s.say("A ${plain_kind(s.doc.element(s.clipped[0]).kind)} goes in what it stands on: take that with it, or place it with its tool", "${s.said_kind(s.doc.element(s.clipped[0]).kind)}: va dentro de otra pieza. Lleva también esa, o ponla con su herramienta"); return }
     let way = aim.at.less(from)
     if millimetres(s.typed) is .Some(mm) && way.size() > 1.0 {
         aim = model.Aim { at: from.along(way.unit(), mm).round(), hold: .Line, guide: .Some(from) }
@@ -234,21 +250,29 @@ fn State.haul_follow(mut s: State, at: model.V2) {
 
 fn State.haul_press(mut s: State, at: model.V2) {
     if s.haul is .Kit { s.kit_press(at); return }
+    if s.haul is .Paint { s.paint_press(at); return }
+    if s.repeats() { s.repeat_press(at); return }
     if s.swinging() { s.swing_press(at); return }
+    if s.offsetting() { s.offset_press(at); return }
     if s.shaping() is .Some(_) { s.shape_press(at); return }
+    if s.widening() { s.widen_press(at); return }
+    if s.matching() { s.match_press(at); return }
     s.haul_follow(at)
     let aim = s.aim ?? return
     if s.haul is .Ready { copy } { s.haul = .Held { copy, from: aim.at, floor: .None }; return }
     if !s.doc.trying() { return }
-    if s.pasting() { s.keep_copies() } else { s.doc.keep(); s.copies = [] }
+    if s.pasting() && s.clip_goes { s.place_cut() } else if s.pasting() { s.keep_copies() } else { s.doc.keep(); s.copies = [] }
     s.typed = ""
     s.aim = .None
     if s.haul is .Held { copy: false, .. } { s.haul = .Off }
 }
 
 fn State.haul_key(mut s: State, key: str) -> bool {
+    if s.repeats() { return s.repeat_key(key) }
     if s.swinging() { return s.swing_key(key) }
+    if s.offsetting() { return s.offset_key(key) }
     if s.shaping() is .Some(_) { return s.shape_key(key) }
+    if s.widening() { return s.widen_key(key) }
     if !(s.haul is .Held { .. }) { return false }
     if key == "enter" { s.haul_press(s.pointer) } else if s.type_digit(key) { s.haul_follow(s.pointer) } else { return false }
     true
@@ -260,8 +284,13 @@ fn State.haul_said(s: State) -> str {
     match s.haul {
         .Off => "",
         .Kit => s.kit_said(),
+        .Repeat => s.repeat_said(),
         .Pivot | .Swing { .. } => s.swing_said(),
-        .Limit | .Trim { .. } | .Split => s.shape_said(),
+        .Offset { .. } => s.offset_said(),
+        .Limit | .Trim { .. } | .Split | .Corner => s.shape_said(),
+        .Box { .. } | .Widen { .. } => s.widen_said(),
+        .Match { .. } => s.match_said(),
+        .Paint => s.paint_said(),
         .Ready { .. } => s.say("Click the point to hold by, like a corner. Esc stops", "Haz clic en el punto de donde agarrar, como una esquina. Esc termina"),
         .Held { copy, .. } => if copy { s.say("Click where the copy goes, or type how far and press Enter. Click again for another one, Esc stops", "Haz clic donde va la copia, o escribe la distancia y pulsa Enter. Otro clic pone otra, Esc termina") } else { s.say("Click where it goes, or type how far and press Enter. Esc stops", "Haz clic donde va, o escribe la distancia y pulsa Enter. Esc termina") },
     }
@@ -269,7 +298,9 @@ fn State.haul_said(s: State) -> str {
 
 fn State.haul_long(s: State) -> str {
     if s.swinging() { return s.swing_turn() }
+    if s.offsetting() { return s.offset_long() }
     if s.shaping() is .Some(_) { return s.shape_long() }
+    if s.widening() { return s.widen_long() }
     let .Held { from, .. } = s.haul else { return "" }
     let aim = s.aim ?? return ""
     metres(aim.at.less(from).size())
@@ -302,8 +333,11 @@ fn State.give_all(mut s: State, name: str, value: model.Value) {
 
 fn State.change_choices(s: State) -> Vec<Choice> {
     if s.doc.is_ground(s.picked) || s.doc.traced.contains(s.picked) { return [] }
-    let out: Vec<Choice> = [Choice { text: s.say("Move", "Mover"), key: "", msg: .Haul(false) }, Choice { text: s.say("Copy", "Copiar"), key: "", msg: .Haul(true) }, Choice { text: s.say("Turn", "Girar"), key: "", on: s.menu == .Turn, msg: .Menu(.Turn) }, Choice { text: s.say("Mirror", "Reflejar"), key: "", on: s.menu == .Mirror, msg: .Menu(.Mirror) }]
+    let out: Vec<Choice> = [Choice { text: s.say("Move", "Mover"), key: "", msg: .Haul(false) }, Choice { text: s.say("Copy", "Copiar"), key: "", msg: .Haul(true) }, Choice { text: s.say("Repeat", "Repetir"), key: "", on: s.menu == .Repeat, msg: .Menu(.Repeat) }, Choice { text: s.say("Turn", "Girar"), key: "", on: s.menu == .Turn, msg: .Menu(.Turn) }, Choice { text: s.say("Mirror", "Reflejar"), key: "", on: s.menu == .Mirror, msg: .Menu(.Mirror) }]
     if s.crowd() { out.push(Choice { text: s.say("Align", "Alinear"), key: "", on: s.menu == .Align, msg: .Menu(.Align) }) } else { out.push(Choice { text: s.say("All like this", "Todas las iguales"), key: "", msg: .Alike }) }
+    if s.can_join() { out.push(Choice { text: s.say("Group", "Agrupar"), key: "Ctrl G", msg: .Group(true) }) }
+    if s.can_part() { out.push(Choice { text: s.say("Ungroup", "Desagrupar"), key: s.say("Ctrl Shift G", "Ctrl Mayús G"), msg: .Group(false) }) }
+    if !s.is_drawing(s.picked) { out.push(s.paint_choice()) }
     if s.takes_columns() { out.push(Choice { text: s.say("Columns at crossings", "Columnas en los cruces"), key: "", msg: .Columns }) }
     move out
 }

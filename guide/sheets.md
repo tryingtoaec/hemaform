@@ -26,6 +26,25 @@ The drawings are at 1:50, or as near as the largest paper allows, and the paper 
 
 It does not know which details your building needs besides those: add them with `detail`, and more sheets, after it, and the names of the rooms with `room` or `label`. The set in the file does not follow the building by itself. A dimension, a list of materials or a mark does, but a new floor needs its line, and a height typed as a number its change. To make the set again, delete from the line `paper(name: "A-01"` to the end, and run `hemaform sheets` once more. It does nothing to a file that already has a sheet, so to draw your own set do not run it.
 
+### Sheets to present
+
+`hemaform sheets house.hema --present` adds to the end of the file the sheets to show the project to whoever will live in it, called `PR-01`, `PR-02` and on:
+
+- A cover that a picture of the building fills, with the name of the project and the date. The name is the one that the first sheet of the file writes under "Project", or that of the file.
+- The building seen from above one of its corners.
+- The plans with their walls, their furniture and the names of their rooms, without dimensions, marks, wires or pipes, and the site when the land is measured.
+- The elevations and two sections with their shadows in grey, which do not follow the sun of the place.
+
+The picture of the cover is a file beside the project. For `house.hema` it is `house-day.png`, and the command says how to make it:
+
+```sh
+hemaform view house.hema --picture house-day.png 1600 1000 --keys 3 --clean --real
+```
+
+Until it is there the cover is grey and `check` warns of it. Make it again when the building changes. Any other picture serves: write its name in the line `photo` of `PR-01`.
+
+These sheets go with the others or alone, and `sheets()`, the list of the sheets, leaves them out. To have both, run `hemaform sheets house.hema` first, since that one does nothing to a file that already has a sheet. To make them again, delete from the line `cover(name: "PR-01"` to the last line of `PR-` and run it once more.
+
 ## The data of the project and its revisions
 
 These lines, outside the pieces, go on every sheet that has a strip of titles, so nothing has to be repeated in each `paper`:
@@ -85,6 +104,7 @@ elevation("right", on_sheet: "A-02")
 
 - `detail((-300, 1m), (450, 1m), name: "Foot of the wall", on_sheet: "A-02", foot: -900, head: 500)` is a `section` at 1:10, or another `by`, that opens what it cuts and writes on its right the name, the material and the thickness of each part, from `cut_names`. Two that say the same share one name, and the thickness is that of the layer, also when the cut goes through it at an angle. It sees 600 mm past the cut. On a sheet of details, write `scale: 10` in its `paper`, so that its strip of titles says so. Give it `foot` and `head`, and begin it outside the wall, with the names on the side of the room. `only: "wall slab"` leaves the rest out, `inside: "wall"` opens those alone, and `heights` writes levels.
 - `overview(on_sheet: "A-01")` is the building from above its front right corner, or from where `toward` says. `sheet_list` and `quantities` are the tables of the first sheet, with `at` for their upper left corner.
+- `photo(file: "street.png", name: "From the street", on_sheet: "A-01")` puts on a sheet a PNG or a JPEG that is beside the file: the building as `hemaform view house.hema --picture street.png 1600 1000 --keys 3 --clean --real` draws it ([A realistic picture](real.md)), or a photo of the site. It keeps its proportions in the middle of `wide` by `tall`, 380 x 230 millimetres of paper when nothing is said, and `at` is the lower left corner of that place. It goes in the PDF, in the HTML and in the window. A DXF has only its outline. While the file is not there the sheet shows its place in grey, with the name of the file, and `check` says it. Change the building and the picture stays as it was, so make it again. `photo` is made of `picture(file, name, sheet, place, wide, tall)`, for a piece of your own.
 - `opening_table(on_sheet: "A-05")` has a row for each kind of door and window: its mark, its size, how high its sill is over the floor, in metres, and how many there are. `room_table(on_sheet: "A-05")` has the rooms of each level with their area, their height and a column for each finish that some room says. For other columns or words, write a piece like them from the lists they use, `openings` and `rooms`.
 - `description_table(on_sheet: "A-06")` says what the project is, from the building itself: its norms, its levels, its size between the outer faces of its walls or posts, or of all that is built when it finds no floor, its height and its rooms, the kinds of piece in its foundation, walls, floors and roof with how many there are and of which materials, and what its soil holds. A kind goes where its name or its `as` puts it in an IFC. `specification_table(on_sheet: "A-06")` says where each material goes, and what it weighs and at what stress it gives when its line says so. What is asked of a material is yours to write: `said: [["concrete", "Cured with water for 7 days"], ["steel", "Grade 60, laps of 40 diameters"]]` adds a column with it. Use the name of the `material` line; another name, like `"Paint"`, gets a row of its own at the end. They write nothing that the file does not say, so a grade or a norm that is missing there is missing here.
 
