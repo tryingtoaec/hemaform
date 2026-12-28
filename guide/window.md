@@ -14,6 +14,15 @@ At the foot of the tree is the rest, with how many pieces each specialty has. A 
 
 In a picture, each tab goes to the next place: `hemaform view FILE --picture OUT.png --keys $'\t\t\t3'` is the structure in 3D.
 
+### Hiding pieces and leaving some alone
+
+With the pointer on a row of the tree that has pieces (a floor, a family, a kind or one piece) two marks come out at its right. The eye hides what the row has, and the frame with a dot leaves only that. A row that is hidden stays in the tree, faint and with its eye crossed out, and a click on that eye shows it again. A wall goes with its doors and windows.
+
+- **Ctrl+H** hides what is picked in the drawing and **Ctrl+Shift+H** leaves only that; again, and the rest is back. They are in Show too, as Hide this and Only this.
+- While something is hidden, the foot of the tree says how many pieces and has **Show all**. A window with no tree has it in Show, and the line under the drawing says so.
+
+What is hidden is not drawn in any view, throws no shadow and is not picked, and nothing drawn holds on to it. It still counts in the quantities, the checks and the sheets. Only the review of changes and a problem that is being looked at show it, in their colours. It is hidden in every place of the bar until it is shown or the project is closed: nothing of this is written in the file, and Undo has nothing to do with it. Going to a hidden piece, from a warning, by its name or by a click on its row, shows it again. A piece just drawn, or one that comes from outside, is always seen.
+
 ### What already stands
 
 Draw what exists, in Show, writes what is drawn with `existing: true`, with the cloud under the pointer, until it is chosen again. Meanwhile what will be built is pale. The rest of the time what exists is grey, and the cloud is put away.
@@ -44,7 +53,7 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
   - They are there for every project, and the first time one is placed its text is written in the file: the project opens anywhere, without your pieces. Where the project already has another piece called the same, yours comes under a second name, like `dining_set_table`. A material called the same is the one of the project.
   - Each is a `.hema` of its own in `~/.local/share/hemaform/pieces`, so one can be copied to another computer, with its name as it is. "Take out of My pieces", over the drawing while one is in hand, moves it to `old` in that folder, and so does keeping another under its name. The projects that have it keep it, and saying no to what an agent wrote leaves the ones you placed. A file there that cannot be read says so when the library opens. In a browser there are none.
 - **Over the drawing** are the name of what is picked or being drawn, what can be done with the floor, and how many windows there are. In a narrow window, More has what does not fit.
-- **Under it** is what a click does now, and the length of what is picked or being drawn.
+- **Under it** is what a click does now, and the length of what is picked or being drawn. When there is more than one piece where you clicked, it says that the minus key (-) picks what is under it: each press goes to the next one at the pointer, and after the last to the first. It works on a plan, a front, a section and the 3D.
 - **The panel** at the right has the sizes, the materials and the sheets. The next part tells it.
 
 Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K) or anywhere (Shift+X), Roofs (Shift+K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C), Fit (F) and Walk through it (Shift+V). Quantities count what exists too. In a small window the wheel rolls the menu.
@@ -84,7 +93,7 @@ What a tool can do besides one piece at a time is over the drawing, after its ty
 - **A curved wall** takes three clicks: where it starts, where it ends and a point that it passes by. Instead of the third one, type how far its middle is from the straight line and press Enter; the pointer says to which side. Half a circle is the most that one wall bends. The next one starts where that one ends. To change it, pick it and drag the dot in its middle, or type another Bow in the panel. Whatever piece has two points and a number called `bow` is drawn like that.
 - **Fill the wall** is for doors, windows and whatever stands on the foot of a wall. A click puts as many as fit, each as far from the next as from the ends, with half its width or more between them. It keeps clear of the corners, the walls that meet that one, its doors and windows, and its columns, and fills each stretch between them. With the pointer on the wall, type how many you want in each stretch, like `3`, and click or press Enter; they can then be closer. They are one step for undo.
 
-- **By the walls** is for slabs and roofs. Click inside a building and the slab takes the outer face of its walls, also in an L or a U, through doors and windows; a roof starts at the top of the walls. Click a courtyard after that and it is left open, up to its walls; a pitched roof, which cannot, says so. The walls have to close and be higher than 1.80 m. What it writes is a plain outline, to change as any other.
+- **By the walls** is for slabs and roofs. Click inside a building and the slab takes the outer face of its walls, also in an L or a U, through doors and windows; a roof starts at the top of the walls. Click a courtyard after that and it is left open, up to its walls; a pitched roof opens too, with its eaves over the courtyard, and a curved one, which cannot, says so. The walls have to close and be higher than 1.80 m. What it writes is a plain outline, to change as any other.
 - **A roof of one side**, like Slope roof, asks for one more click once its outline is closed, drawn by any of these ways: the side where the water runs off. An arrow shows it, and the roof is seen falling to the side nearest the pointer. It starts there at the top of the walls inside its outline, or at 2.60 m when they do not close.
 - **A brace** (Y in Structure), like Cross brace, takes the two feet of its bay, one click at the face of each column. It goes up to the top of the lower of the two, or to 2.60 m where nothing stands.
 
