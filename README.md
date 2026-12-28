@@ -77,27 +77,29 @@ A change that does not fit is not written, two changes of one file wait for each
 
 ## Start
 
-On Ubuntu 24.04, from the root of the repository:
+On Linux, download the package of [the latest version](https://github.com/tryingtoaec/hemaform/releases/latest) and, where it is:
 
 ```sh
-./setup.sh
-dist/hemaform view examples/house/house.hema
+tar xzf hemaform-*-linux-x86_64.tar.gz
+./hemaform-*-linux-x86_64/hemaform install
 ```
 
-The first command installs what is missing, [Blood](https://github.com/anomalyco/blood) included, and builds the program. For a building of your own:
+It goes in your own folder and in the menu. Then make a building:
 
 ```sh
-dist/hemaform new house.hema
+hemaform new house.hema
 ```
 
 Put the six lines above at its end, and then:
 
 ```sh
-dist/hemaform check house.hema
-dist/hemaform view house.hema
+hemaform check house.hema
+hemaform view house.hema
 ```
 
-An agent begins with [guide.md](guide.md). To change the program, see [Building Hemaform](guide/build.md).
+An agent begins with [guide.md](guide.md).
+
+To build the program instead, on Ubuntu 24.04, `./setup.sh` installs what is missing, [Blood](https://github.com/anomalyco/blood) included, and leaves it in `dist`. [Building Hemaform](guide/build.md) has the rest.
 
 ## Before you build anything
 
