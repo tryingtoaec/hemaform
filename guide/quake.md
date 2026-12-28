@@ -81,6 +81,7 @@ Only a regular building of up to five storeys and 15 m gets numbers. In any othe
 - a wall is not square with the others, goes up through two floors in one solid, begins over 100 mm higher or lower than the others of its storey, or stands on something that does not go down to the ground; the first storey is under the ground or stands over it. A line like `ground = -150` says that its lowest walls go down to it, drawn footing or not;
 - a wall that says `bearing` is 1800 mm high or more and no floor rests on it;
 - there is a wall of concrete among those of brick, 600 mm long or more, like the box of a lift, whether it says `bearing` or not;
+- a wall that says `bearing` is curved or not of one thickness, seen from above;
 - two walls are drawn in the same place, or the building is over 100 km away from 0, 0;
 - a floor or a wall that bears does not say what it weighs, or a brick what it holds, or it says it in kg/cm²;
 - a way has no wall of 1200 mm that goes from floor to floor.

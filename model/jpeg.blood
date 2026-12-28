@@ -8,7 +8,7 @@ priv const QUICK: u64 = 9
 
 priv struct Codes { quick: Vec<u16> = [], tops: [i64; 18] = [0; 18], shifts: [i64; 18] = [0; 18], letters: Vec<u8> = [] }
 
-priv struct Channel { name: u8, across: u64, down: u64, table: u64, wide: u64, tall: u64, held: Vec<i16> = [], plane: Vec<u8> = [], last: i64 = 0, dc: u64 = 0, ac: u64 = 0 }
+priv struct Channel { name: u8, across: u64, down: u64, table: u64, wide: u64, tall: u64, held: Vec<i16> = [], plane: Vec<u8> = [], last: i64 = 0, dc: u64 = 0, ac: u64 = 0, seen: bool = false }
 
 priv struct Sweep { channels: Vec<u64>, first: u64, end: u64, high: u32, low: u32, next: u64 = 0, count: u64 }
 
@@ -29,6 +29,7 @@ struct Jpeg {
     run: u64 = 0,
     bits: u64 = 0,
     count: u32 = 0,
+    empty: u64 = 0,
     scan: Option<Sweep> = .None,
     over: bool = false,
     row: u64 = 0,
@@ -68,13 +69,17 @@ fn Jpeg.open(move data: Vec<u8>) -> Jpeg fails { Fault } {
 
 priv fn Jpeg.segment(mut j: Jpeg) fails { Fault } {
     while j.at + 1 < j.data.len() && !(j.data[j.at] == 0xFF && j.data[j.at + 1] != 0 && j.data[j.at + 1] != 0xFF) { j.at += 1 }
-    if j.at + 4 > j.data.len() {
-        if j.channels.is_empty() { fail unread("this JPEG is cut short") }
+    if j.at + 4 > j.data.len() && !(j.at + 2 <= j.data.len() && j.data[j.at + 1] == 0xD9) {
+        if j.late || !j.whole() { fail unread("this JPEG is cut short") }
         j.over = true
         return
     }
     let mark = j.data[j.at + 1]
-    if mark == 0xD9 { j.over = true; return }
+    if mark == 0xD9 {
+        if !j.whole() { fail unread("this JPEG is damaged") }
+        j.over = true
+        return
+    }
     if mark >= 0xD0 && mark <= 0xD8 || mark == 1 { j.at += 2; return }
     let size = big(j.data, j.at + 2, 2)
     let body = j.data.slice(std.num.min(j.at + 4, j.data.len()), std.num.min(j.at + 2 + std.num.max(size, 2), j.data.len()))
@@ -107,6 +112,8 @@ priv fn Jpeg.segment(mut j: Jpeg) fails { Fault } {
         _ => {},
     }
 }
+
+priv fn Jpeg.whole(j: Jpeg) -> bool { !j.channels.is_empty() && j.channels.all({ c => c.seen }) }
 
 priv fn turn_in(body: Vec<u8>) -> Option<u64> {
     if body.len() < 14 || !std.bytes.starts_with(body, b"Exif") { return .None }
@@ -145,6 +152,9 @@ priv fn Jpeg.frame(mut j: Jpeg, body: Vec<u8>, late: bool) fails { Fault } {
     if j.wide == 0 || j.tall == 0 || j.channels.is_empty() || j.channels.len() == 2 || j.channels.len() > 4 { fail unread("this JPEG is damaged") }
     let columns = up(j.wide, 8 * j.across)
     let rows = up(j.tall, 8 * j.down)
+    let blocks: u64 = 0
+    for c in j.channels { blocks += columns * rows * c.across * c.down }
+    if blocks > j.data.len() * 8 { fail unread("this JPEG is cut short") }
     for c in mut j.channels {
         c.wide = columns * c.across
         c.tall = rows * c.down
@@ -162,6 +172,7 @@ priv fn Jpeg.begin(mut j: Jpeg, body: Vec<u8>) fails { Fault } {
         let at = j.channels.find_index({ c => c.name == body[1 + i * 2] }) ?? fail unread("this JPEG is damaged")
         j.channels[at].dc = (body[2 + i * 2] >> 4 & 3).to_u64()
         j.channels[at].ac = 4 + (body[2 + i * 2] & 3).to_u64()
+        j.channels[at].seen = true
         s.channels.push(at)
     }
     if !j.late { s.first = 0; s.end = 63; s.high = 0; s.low = 0 }
@@ -178,6 +189,7 @@ priv fn Jpeg.own_tall(j: Jpeg, at: u64) -> u64 { up(up(j.tall * j.channels[at].d
 priv fn Jpeg.restart(mut j: Jpeg) {
     j.bits = 0
     j.count = 0
+    j.empty = 0
     j.run = 0
     for c in mut j.channels { c.last = 0 }
 }
@@ -185,12 +197,13 @@ priv fn Jpeg.restart(mut j: Jpeg) {
 priv fn Jpeg.fill(mut j: Jpeg) {
     while j.count <= 48 {
         let b: u64 = 0
-        if j.at < j.data.len() {
+        if j.at < j.data.len() && j.data[j.at] != 0xFF {
             b = j.data[j.at].to_u64()
-            if b == 0xFF {
-                if j.at + 1 < j.data.len() && j.data[j.at + 1] == 0 { j.at += 2 } else { b = 0 }
-            } else { j.at += 1 }
-        }
+            j.at += 1
+        } else if j.at + 1 < j.data.len() && j.data[j.at + 1] == 0 {
+            b = 0xFF
+            j.at += 2
+        } else { j.empty += 8 }
         j.bits = j.bits << 8 | b
         j.count += 8
     }
@@ -321,6 +334,7 @@ fn Jpeg.work(mut j: Jpeg, most: u64, shrink: u64) -> bool fails { Fault } {
         let end = std.num.min(s.next + most / 200 + 1, s.count)
         while s.next < end {
             j.unit(s)?
+            if j.empty > j.count.to_u64() { fail unread(if j.at + 2 > j.data.len() { "this JPEG is cut short" } else { "this JPEG is damaged" }) }
             s.next += 1
         }
         if s.next < s.count { j.scan = .Some(move s) }
