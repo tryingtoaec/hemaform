@@ -80,6 +80,7 @@ pub struct Defined { pub name: str, pub text: str, from: u64 = 0, to: u64 = 0, p
 pub struct Code {
     pub nodes: Vec<Node> = [],
     pub tags: Vec<str> = [],
+    pub floor_names: Vec<str> = [],
     pub slots: Vec<u64> = [],
     pub lines: Vec<u32> = [],
     priv shifts: Vec<(u32, u32)> = [],
@@ -116,7 +117,7 @@ priv struct Token { kind: Kind, at: u64, to: u64, line: u32, value: f64 }
 
 fn quote_of(t: Token) -> u64 { if t.kind == .Text { 1 } else { 0 } }
 
-struct Reader { opens: bool = false, source: str, tokens: Vec<Token>, next: u64 = 0, code: Code, deep: u64 = 0, tagged: Map<str, u64> = Map.new() }
+struct Reader { opens: bool = false, source: str, tokens: Vec<Token>, next: u64 = 0, code: Code, deep: u64 = 0, tagged: Map<str, u64> = Map.new(), floor_tags: Map<str, str> = Map.new(), outside: bool = false }
 
 priv fn wordy(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || b >= 128 }
 
@@ -239,7 +240,8 @@ priv fn Reader.expected(r: Reader, what: str) -> Fault {
 }
 
 priv fn Reader.tag(mut r: Reader, t: Token) -> u64 {
-    let tag = "${r.source[t.at + 1..t.to]}"
+    let said = "${r.source[t.at + 1..t.to]}"
+    let tag = r.floor_tags.lookup(said) ?? said
     if r.tagged.lookup(tag) is .Some(known) { return known }
     r.code.tags.push(tag.clone())
     r.tagged.insert(move tag, r.code.tags.len())
@@ -322,12 +324,17 @@ priv fn Reader.either(mut r: Reader, line: u32) -> u64 fails { Fault } {
 
 priv fn Reader.statement(mut r: Reader) -> u64 fails { Fault } {
     let line = r.token().line
+    let outside = std.mem.replace(mut r.outside, false)
     r.deep += 1
     defer r.deep -= 1
     if r.deep > DEEPEST { fail Fault { line, text: "this is nested too deep" } }
     if r.token().kind == .Word && r.tokens[r.next + 1].kind == .Element && r.tokens[r.next + 1].at == r.token().to && r.sees_at(r.next + 2, "(") { return r.placed(line)? }
     if r.takes("let") { return r.push(.Let { name: r.name()?, value: r.after("=")?, fresh: true }, line) }
-    if r.takes("for") { return r.push(.For { name: r.name()?, over: r.range(line)?, body: r.block()? }, line) }
+    if r.takes("for") {
+        let (name, over) = (r.name()?, r.range(line)?)
+        let floors = r.floors_in(over)
+        return if outside && floors.len() > 1 && !r.tags_placed().is_empty() { r.each_floor(line, name, floors)? } else { r.push(.For { name, over, body: r.block()? }, line) }
+    }
     if r.takes("if") { return r.push(.If { when: r.expression(0)?, yes: r.block()?, no: r.otherwise()? }, line) }
     if r.takes("add") { return r.push(.Add { solid: r.expression(0)?, color: r.maybe("in")?, name: r.maybe("as")? }, line) }
     if r.takes("cut") { return r.push(.Cut(r.expression(0)?), line) }
@@ -358,6 +365,47 @@ priv fn Reader.statement(mut r: Reader) -> u64 fails { Fault } {
     }
     if r.takes("note") { return r.note(line)? }
     r.placed(line)?
+}
+
+priv fn Reader.floors_in(r: Reader, over: u64) -> Vec<(u64, str)> {
+    let .List(all) = r.code.nodes[over] else { return [] }
+    let out: Vec<(u64, str)> = []
+    for node in all {
+        let .Name(word) = r.code.nodes[node] else { return [] }
+        if !r.code.levels.any({ l => l.word == word }) { return [] }
+        out.push((node, word.clone()))
+    }
+    move out
+}
+
+priv fn Reader.tags_placed(r: Reader) -> Vec<str> {
+    let out: Vec<str> = []
+    let open: u64 = 0
+    for i in r.next..r.tokens.len() {
+        let t = r.tokens[i]
+        if r.sees_at(i, "{") { open += 1 }
+        if r.sees_at(i, "}") { open = open.saturating_sub(1) }
+        if open == 0 { break }
+        if open == 1 && t.kind == .Element && r.tokens[i - 1].kind == .Word && r.tokens[i - 1].to == t.at && r.sees_at(i + 1, "(") { out.push("${r.source[t.at + 1..t.to]}") }
+    }
+    move out
+}
+
+priv fn Reader.each_floor(mut r: Reader, line: u32, name: str, floors: Vec<(u64, str)>) -> u64 fails { Fault } {
+    let (start, tags, outer) = (r.next, r.tags_placed(), r.floor_tags.clone())
+    for tag in tags { r.code.floor_names.push(tag.clone()) }
+    let turns: Vec<u64> = []
+    for (node, word) in floors {
+        r.next = start
+        for tag in tags { r.floor_tags.insert(tag.clone(), "${tag}_$word") }
+        let body = r.block()?
+        let over = r.push(.List([node]), line)
+        turns.push(r.push(.For { name: name.clone(), over, body: move body }, line))
+    }
+    r.floor_tags = move outer
+    let once = r.push(.Flag(true), line)
+    let over = r.push(.List([once]), line)
+    r.push(.For { name: name.clone(), over, body: move turns }, line)
 }
 
 priv fn Reader.placed(mut r: Reader, line: u32) -> u64 fails { Fault } {
@@ -996,6 +1044,7 @@ priv fn Reader.lines(mut r: Reader, files: Files) fails { Fault } {
         } else {
             places = true
             let from = r.token().at
+            r.outside = true
             let made = r.statement()?
             if r.code.levels.any({ l => names_it(r.code.nodes[made], l.word) }) { fail Fault { line: r.code.lines[made], text: "this let is called like a level: give it another name" } }
             r.code.main.push(made)
