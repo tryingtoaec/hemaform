@@ -243,6 +243,15 @@ Type how many go in all, an `x` and how far apart they are, and press Enter: `6x
 
 They all stay picked, so Repeat again makes a row of rows. Each one is a line of its own in the file, and can be changed alone.
 
+### A parallel one at a distance
+
+**Offset** (Shift+D), an icon of the strip, leaves another piece like the one that is picked, parallel to it. With none picked, the first click picks it. Point to the side where it goes and click, or type the distance and press Enter.
+
+- A wall, a beam, an axis and whatever else goes from one point to another: the distance is from line to line, along the middle of the wall. Its sizes go with it, and its doors, windows and lock do not.
+- A slab, a roof and whatever else is drawn by its outline: every side goes that far out, or in when the pointer is inside. When it does not fit inside, nothing changes and the line below says so. It has to be drawn with `edge`, all at one height and without passing twice by a point, so pipes and slabs with a courtyard in their outline are left out.
+
+It works in the plan and in the 3D, and holds on to the ends and lines of the other pieces. It goes on from the new one until Esc, so typing `1200` and Enter again leaves another 1.20 m farther. Each is one line in the file and one step for undo, and what was there does not change.
+
 ### Cutting, lengthening and splitting
 
 These two are icons of the strip, under Measure, and work on walls, beams and whatever else goes from one point to another, in the plan and in 3D. Before each click the drawing shows how it comes out. They go on until Esc, and each click is one step for undo.
