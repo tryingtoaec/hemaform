@@ -17,6 +17,8 @@ In the window it is in the menu of the name of the file: Export, and then **PNG,
 - With the cut of the plan (K) on, light comes in through the cut, and the cut itself is dark.
 - Clouds of points, drawings laid under the building, marks and dimensions are left out.
 
+To put it on a sheet, `photo(file: "day.png", on_sheet: "A-01")`: `hemaform help sheets` tells about it.
+
 ## Lamps
 
 A part is a lamp when its name, or the name of its material, ends in `lamp`: `in lamp`, `as "wall lamp"`, `as "outside lamp, 50 W"`. The lamps of `wiring.hema` already are. It shines from all its faces, with its own colour made a little warmer.
