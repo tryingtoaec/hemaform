@@ -1,4 +1,4 @@
-# Materials, quantities and the cut list
+# Materials, quantities, the cut list and the budget
 
 ```
 material brick = #b5614a by piece
@@ -69,5 +69,19 @@ piece concrete_list(on_sheet = "S-01", at: point = (400, 300)) {
 ```
 
 `hemaform export FILE OUT.csv` writes the same list for a spreadsheet, with one row for each size of part: part, material, count, length, width, thickness and wall in millimetres, round or not, how many are cut to shape, metres, amount and its unit. What `use` counts goes in rows called `not drawn`, so the amounts of a material add up to what `hemaform check` says. It is separated by commas, with a point for decimals.
+
+## What it costs
+
+```
+currency = "S/"
+price concrete = 420
+price brick = 1.20
+```
+
+These figures are only an example: the program knows no prices, so write your own. `price` is what one unit of a material costs, in the unit it is measured by, and goes under the `material` line. `currency` is only what is written beside the total. Prices can go in a file of their own, `prices.hema`, that the project includes after its materials. Neither line changes a quantity.
+
+`hemaform budget FILE` multiplies the amounts that `check` says by those prices and adds them up. A material without a price is named as such, and the total then says that it is only that of what has one; `0` is a price. Each cost comes from the amount as it is written, rounded to cents, so the table adds up by hand. `hemaform budget FILE OUT.csv` writes it for a spreadsheet: material, amount, unit, price and cost.
+
+`budget_table(on_sheet: "A-05", at: (20, 400))` is that table on a sheet, and the set that `hemaform sheets` makes brings it when there are prices. Inside a piece, `costs()` is its list: `[material, amount, price, cost]` for each one and a last row with the total, all of them texts. The page of `hemaform export FILE OUT.html` has the budget under the quantities, and in the window Materials ends with what the pieces picked cost, or the whole project. There is no labour, tax or waste in it unless the prices have it.
 
 `detailed` is true when someone looks inside a piece and when quantities are counted. A piece draws one block while it is false and everything it is made of when it is true. While a piece is open, pointing at a part lights it up and says its name and size.
