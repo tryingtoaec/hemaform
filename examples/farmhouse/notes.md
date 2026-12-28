@@ -35,4 +35,4 @@ In the gallery: `farmhouse.pdf`, with 15 sheets of 594 x 420 mm, and the picture
 
 - The survey in `meadow.xyz` is made up, and so are the trees, the fence and the drive.
 - The pictures are what the program draws, without touching them up. By day it is `--real`, and at dusk and inside `--night`, with the lamps of `services.hema`. The section is an ordinary picture, because the program does not follow the light in a section, and it is trimmed at its sides.
-- The amounts are net. Wool, wood of the finishes and drywall go by area, without offcuts.
+- The amounts are net. Wool, wood of the finishes and drywall go by area, without offcuts. The garage has open joists and no wool over it.
