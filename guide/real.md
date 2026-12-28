@@ -14,7 +14,7 @@ In the window it is in the menu of the name of the file: Export, and then **PNG,
 - It is for the 3D of a building in daylight. With a plan, a section, the land alone, loads, a comparison or the hours of a whole day of sun, it says so and draws nothing.
 - With a `place` in the file, `--sun 2026-06-21T18:10` puts the sun where it is at that hour. Once it is down it is night by itself, without `--night`.
 - It keeps the weather of the 3D: `--keys 3,` is with some clouds, and each comma more goes on to overcast, rain, fog and snow. The rain and the snow stay out of what has a roof, and the hour or `--night` go with any of them.
-- With the cut of the plan (K) or the one anywhere (Shift+X) on, light comes in through the cut, and the cut itself is dark. `--keys 3X --view "Cut in two"` cuts the building through its middle, across the side that the view looks at.
+- With the cut of the plan (K) or the one anywhere (Shift+X) on, light comes in through the cut, and the cut itself is dark. `--keys 3X --view "from 270 15"`, or the name of a view of the project, cuts the building through its middle, across the side that it looks at.
 - Clouds of points, drawings laid under the building, marks and dimensions are left out.
 
 To put it on a sheet, `photo(file: "day.png", on_sheet: "A-01")`: `hemaform help sheets` tells about it.

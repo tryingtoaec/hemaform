@@ -58,7 +58,7 @@ Three steep roofs of dark standing seam in a row, white upright boards, black wi
 |---|---|
 | ![The porch and the garage door lit after sunset](farmhouse/night.jpg) | ![The kitchen, the island and the dining table under a truss](farmhouse/inside.jpg) |
 
-| By the hearth | The same cut, as a drawing |
+| By the hearth | A section, as a drawing |
 |---|---|
 | ![The sofa and the stone hearth under the trusses](farmhouse/hearth.jpg) | ![Section with the bedrooms, the great room and the garage](farmhouse/section-drawing.jpg) |
 
