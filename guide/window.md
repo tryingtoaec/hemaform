@@ -14,6 +14,15 @@ At the foot of the tree is the rest, with how many pieces each specialty has. A 
 
 In a picture, each tab goes to the next place: `hemaform view FILE --picture OUT.png --keys $'\t\t\t3'` is the structure in 3D.
 
+### Hiding pieces and leaving some alone
+
+With the pointer on a row of the tree that has pieces (a floor, a family, a kind or one piece) two marks come out at its right. The eye hides what the row has, and the frame with a dot leaves only that. A row that is hidden stays in the tree, faint and with its eye crossed out, and a click on that eye shows it again. A wall goes with its doors and windows.
+
+- **Ctrl+H** hides what is picked in the drawing and **Ctrl+Shift+H** leaves only that; again, and the rest is back. They are in Show too, as Hide this and Only this.
+- While something is hidden, the foot of the tree says how many pieces and has **Show all**. A window with no tree has it in Show, and the line under the drawing says so.
+
+What is hidden is not drawn in any view, throws no shadow and is not picked, and nothing drawn holds on to it. It still counts in the quantities, the checks and the sheets. Only the review of changes and a problem that is being looked at show it, in their colours. It is hidden in every place of the bar until it is shown or the project is closed: nothing of this is written in the file, and Undo has nothing to do with it. Going to a hidden piece, from a warning, by its name or by a click on its row, shows it again. A piece just drawn, or one that comes from outside, is always seen.
+
 ### What already stands
 
 Draw what exists, in Show, writes what is drawn with `existing: true`, with the cloud under the pointer, until it is chosen again. Meanwhile what will be built is pale. The rest of the time what exists is grey, and the cloud is put away.
@@ -44,7 +53,7 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
   - They are there for every project, and the first time one is placed its text is written in the file: the project opens anywhere, without your pieces. Where the project already has another piece called the same, yours comes under a second name, like `dining_set_table`. A material called the same is the one of the project.
   - Each is a `.hema` of its own in `~/.local/share/hemaform/pieces`, so one can be copied to another computer, with its name as it is. "Take out of My pieces", over the drawing while one is in hand, moves it to `old` in that folder, and so does keeping another under its name. The projects that have it keep it, and saying no to what an agent wrote leaves the ones you placed. A file there that cannot be read says so when the library opens. In a browser there are none.
 - **Over the drawing** are the name of what is picked or being drawn, what can be done with the floor, and how many windows there are. In a narrow window, More has what does not fit.
-- **Under it** is what a click does now, and the length of what is picked or being drawn.
+- **Under it** is what a click does now, and the length of what is picked or being drawn. When there is more than one piece where you clicked, it says that the minus key (-) picks what is under it: each press goes to the next one at the pointer, and after the last to the first. It works on a plan, a front, a section and the 3D.
 - **The panel** at the right has the sizes, the materials and the sheets. The next part tells it.
 
 Show is a menu with the rest of what can be looked at, each with its key: the inside of the pieces (X), the 3D cut at the plan (K) or anywhere (Shift+X), Roofs (Shift+K), Daylight (.), Quantities (Q), Sizes (Ctrl+I), Sun (4), Loads (O), Cloud (8), the sheets (7), Code (C), Fit (F) and Walk through it (Shift+V). Quantities count what exists too. In a small window the wheel rolls the menu.
