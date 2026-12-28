@@ -29,6 +29,7 @@ It goes in your own folder, without an administrator. `hemaform uninstall` takes
 - **It does not replace an engineer.** The checks of loads, steel and earthquakes are a first look, to be done again and signed by one. Nothing here is enough to build with.
 - Earthquakes are only looked at in regular buildings of confined masonry, by the norms of Peru. Buildings of columns and beams are not.
 - Peru is the only country with rules, and they are some and not the whole code: no broken rule does not mean that a project complies.
+- There are no rules of the United States: nothing here says that a project meets a code of there.
 - It has no prices of its own, and no purchases or schedule.
 - There is no version for Windows or macOS.
 
@@ -40,6 +41,5 @@ It goes in your own folder, without an administrator. `hemaform uninstall` takes
 
 ## Known problems
 
-- `hemaform serve` does not open a project whose included files are links. `cp -rL` makes a copy that it opens.
-- While drawing a wall, a length that is not understood, like `2c`, is passed over without a word, and Enter takes the length under the pointer.
-- After copying a floor with many pipes and wires, look at the warnings and the clashes: some pieces are not copied, or end in the same place as others.
+- Copying a floor of a large building takes a while: half a minute in `examples/corner-building`, on a machine without a graphics card.
+- After it, some work is left by hand: what goes through several floors, like a stair or the pipes that come from below, is not copied, and some pieces of the new floor clash. It names what it did not copy; look at the warnings and at `hemaform clashes`.
