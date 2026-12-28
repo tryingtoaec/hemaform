@@ -294,7 +294,7 @@ A piece of the same kind takes every size, color and material and every yes or n
 
 ### Painting
 
-**Paint** (Shift+B) is over the drawing, beside Move and Copy, and in Ctrl+K. It opens the materials of the project, the most used first, and the ones that do not fit in More, at the end of the row. Pick one and click each face that has to be of it, of any kind of piece, in the plan and in 3D. The face is seen changed before the click, each click is one step for undo, Shift and drag a box paints many at once, and Esc stops.
+**Paint** (Shift+B) is over the drawing, beside Move and Copy, and in Ctrl+K. It opens the materials of the project, the most used first, and the ones that do not fit in More, at the end of the row. Pick one and click each face that has to be of it, of any kind of piece, in the plan and in 3D. The face is seen changed before the click, each click is one step for undo, Shift and drag a box paints many at once, and Esc stops. If the material leaves the project meanwhile, nothing is painted until you pick another.
 
 - In a piece with several materials, like a wall with one inside and another outside, only the one of that face changes. Where the face does not tell, and in a box, it is the one that covers the most.
 - With pieces already picked, choosing the material paints them all at once, in one step.
