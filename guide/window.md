@@ -20,7 +20,7 @@ Draw what exists, in Show, writes what is drawn with `existing: true`, with the 
 
 Around the drawing:
 
-- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting, measuring (H) and push and pull (Shift+U), and then trimming (J), splitting (Z), cutting a corner (Shift+C) and making alike (Shift+E); after them what is drawn: room (M), wall (W), door (D), window (I), opening (Shift+O), slab (S), roof (R), stair (T), ramp (Shift+R), railing (G), column (L), beam (B), footing (U), axis (Shift+A), dimension (E) and text (A). It changes with the place:
+- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting, measuring (H) and push and pull (Shift+U), and then trimming (J), splitting (Z), cutting a corner (Shift+C), making alike (Shift+E) and stretching a side (Shift+M); after them what is drawn: room (M), wall (W), door (D), window (I), opening (Shift+O), slab (S), roof (R), stair (T), ramp (Shift+R), railing (G), column (L), beam (B), footing (U), axis (Shift+A), dimension (E) and text (A). It changes with the place:
 
 | Place | Tools |
 |---|---|
@@ -37,6 +37,7 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
 - **The tree** beside it has the views, the sheets and what is already placed, floor by floor and in families: rooms, walls, doors and windows, structure and so on, told apart by the last word of the name of the kind, as in `sliding_door`. In a specialty it has only the pieces of that one, and in Land it starts with where the ground comes from. Notes and tables have a place of their own at the end. A piece is called by its `name`, by what follows its `@`, or by its kind and length. Keep this 3D view, the last of the views, keeps how the 3D is looked at now, with a name that its panel changes; a click on that name goes back to it, and undo or Delete take it out. It is a line of the project, so it is saved with it and an agent can write one: see below. A click opens a view or a sheet, or picks a piece and goes to it; a piece picked in the drawing is found in the tree too. Type at its top to find a view, a sheet or a piece by its name. Ctrl+B closes the tree and opens it again. The code (C) and the changes to approve take its place while they are open, and a window under 1080 wide shows only a list of the floors.
 - **The library** (/) is the other tab of the tree, with a picture of every piece that is no tool: furniture, kitchen and bathroom, trees, people and cars, pipes, and the pieces that you or an agent wrote. The ready ones of the folder `pieces` are there from the start, and the tools offer theirs as types: a brick wall, a hinged door, a concrete column. The first time one is placed, its text and the materials it takes are written in the file, which goes on needing no other, and one undo takes it all out; one that was only looked at leaves nothing. In a browser there are only those of the project and the plain ones that every new project starts with. Drag one to the plan or to the 3D, or click it and then click where it goes. Pressing / also starts a search by name, which finds the types of the tools too; Enter takes the first one.
 - A piece is not placed until it has all it asks for. When it has a size with no usual value, like `high: number`, the line below says which: write it in Sizes first. Each point it asks for is one click, in their order, but four are the bay of a brace, drawn by its two feet. One drawn by its outline goes through its first corner. What only the code can give is said too.
+- **Undo** with something half done takes back only that: the last corner of an outline, the first end of a wall, or a Move, a turn or a push that has not ended. What was finished stays until the next Undo. In a line of walls it takes back the last wall, and with Copy, Repeat, Trim or Split on, the last thing they did.
 - **My pieces** is the first part of the library. Pick a piece, or several with Shift+click, press "Keep the picked piece" there, type a name and press Enter.
   - One piece becomes a new kind, with the sizes it has now: a door kept as `blue_door` is placed as any other door, and its sizes can be changed. End its name with what it is, as in `blue_door`, and it goes with the doors in the tree.
   - Several become a group, each with its place and height, and what stands on a wall that is kept goes with it. A click places the group on the floor that is seen, and another click one more. Each piece of it can then be changed alone.
@@ -253,7 +254,7 @@ It works in the plan and in the 3D, and holds on to the ends and lines of the ot
 
 ### Cutting, lengthening and splitting
 
-These three are icons of the strip, under Measure, and work in the plan and in 3D: the first two on walls, beams and whatever else goes from one point to another, and the last one on walls. Before each click the drawing shows how it comes out. They go on until Esc, and each click is one step for undo.
+Trim, Split and Cut a corner are icons of the strip, under Measure, and work in the plan and in 3D: the first two on walls, beams and whatever else goes from one point to another, and the last one on walls. Before each click the drawing shows how it comes out. They go on until Esc, and each click is one step for undo.
 
 - **Trim or extend** (J): click the piece to reach, and then each wall or beam that has to get there, on the part that stays. The other end gets longer or shorter up to it, always along its own line. A wall or a beam is reached at its axis, so the corner closes as a drawn one does; the line of its axis counts beyond its ends too. A slab or a roof is reached at its edge, and a column at its centre.
 - **Split** (Z): click where to cut. It holds on to the middle and to where other walls meet it. A number and Enter cut that far from the nearest end. The first part keeps the name, and what stands on the wall goes on standing on the part that is under it.
@@ -274,6 +275,14 @@ A piece of the same kind takes every size, color and material and every yes or n
 - In a piece with several materials, like a wall with one inside and another outside, only the one of that face changes. Where the face does not tell, and in a box, it is the one that covers the most.
 - With pieces already picked, choosing the material paints them all at once, in one step.
 - It writes a size of the piece that is a material, like `finish: oak`. A piece without one has its material fixed in its text, and the line below says so. A locked piece, or one from another file, stays as it is.
+
+### Stretching a side of the building
+
+**Stretch a side** (Shift+M) is under Make alike, and makes a whole building wider or narrower at once, on a plan. Box the side that has to move, with a click on each corner or a drag, reaching well past the building. Then click a point to hold by, like a corner of that side, and click where it goes, or point that way, type how far and press Enter. The drawing shows how it comes out before that last click, Esc leaves all as it was, and it is one step for undo. It goes only across or only up the plan, whichever is more.
+
+What is in the box moves, and what crosses its edge gets longer or shorter: walls, beams, slabs, roofs, rooms, pipes, dimensions, the gaps of an `axis_grid`, and what the drawings of the sheets take in. Doors, windows, columns, furniture and stairs keep their size, and move when their middle is in the box. A box that ends inside a wall takes the whole wall when its middle is in. It goes through all the floors; This floor, over the drawing, does only the one in sight. The land and tables stay.
+
+What a piece counts from its start is counted again, as in cutting. Some do not follow all by themselves: one that says where it is or how long it is with a number, like `x: 500` or `long: 8000`, and a slab with a list of numbers, like the `over` of `ribbed_slab`; a drawing with its place written inside its piece; and a door with a point of its own. What an included file has stays. The line below says how many, so look at them. Pieces up to 2.5 m long are taken as furniture and not named. Draw the edge of the box clear of a stair: its opening stretches and the stair does not. Nothing changes, and the line says why, when the box takes only part of the length of a wall that has to move, when a piece would be shorter than 5 cm, or when a door would not fit in its wall. Loads and slopes are other ones in a wider building, so look at the check again.
 
 ### Sheets
 
@@ -303,7 +312,7 @@ Push and pull (Shift+U) moves one face of a piece in the 3D. The face under the 
 - **The side of a wall** takes the wall along, with what meets it, and with Ctrl it changes the thickness. Its end changes the length, and its top the height of that wall alone. The doors stay where they are.
 - **The side of a slab, a roof or a room** moves between the two beside it. The sides, the top and the sill of a hole are those of its door or its window.
 - It stops while the piece is still 1 cm thick there, and before a door is left out of its wall, and the line says so. A face that would change a locked piece says it at once and is not taken.
-- A change of the file from outside, or a size typed in the panel, lets go of the face and leaves the tool on.
+- A change from outside of the code, or of the piece that is pushed or of what holds it, or a size typed in the panel, lets go of the face and leaves the tool on.
 - A second click in the same place repeats the last distance, for one face after another.
 - The right button turns the view meanwhile. Esc puts the face back, and once more leaves. Each face is one step for undo.
 
