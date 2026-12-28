@@ -50,5 +50,3 @@ dist/hemaform view house.hema
 ```
 
 `dist/hemaform help` lists the commands and the topics of the manual. An agent begins with [guide.md](guide.md). [Building Hemaform](guide/build.md) has its parts, its rules and the commands to build and test it.
-
-The Studio of before is in [studio](studio/CONTRIBUTING.md#build-studio-on-linux-x86-64), frozen, with Blood 0.0.20.

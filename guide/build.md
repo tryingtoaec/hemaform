@@ -19,7 +19,7 @@
 
 On Ubuntu 24.04, `./setup.sh` installs what is missing, Blood included, builds `hemaform`, `hemaform-view` and the page of `hemaform serve` in `dist` and draws `dist/ready.png` with them, without a graphics card. Run it again after a pull.
 
-Run these commands from the repository root with [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24). [Hemaform Studio](../studio/CONTRIBUTING.md#development-tools) builds separately in `studio/` with Blood 0.0.20.
+Run these commands from the repository root with [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24).
 
 ```sh
 blood pkg fetch
@@ -42,7 +42,7 @@ To publish a version:
 
 1. Raise `VERSION` in `cli/install.blood`. It is three numbers, and a computer takes only a higher one than its own.
 2. Run `./pack.sh` on Ubuntu 24.04. A package made on a newer system may not start on an older one.
-3. Make a release of the repository, marked as the latest, with those two files and with no other `SHA256SUMS`. Call its tag `VERSION`, without a `v`: a tag that begins with `v` builds the old Studio.
+3. Make a release of the repository, marked as the latest, with those two files and with no other `SHA256SUMS`. Call its tag `VERSION`, without a `v`.
 
 `web/build.sh` leaves in `dist/page` what `hemaform serve` opens: `index.html`, `boot.js` and the module as raw deflate, named `hemaform.wasm.deflate`. `serve` looks for it beside the program, or in the folder that `HEMAFORM_PAGES` names.
 
