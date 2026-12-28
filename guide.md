@@ -94,7 +94,7 @@ bench@porch((1m, -2m), long: 1700)
 | [pieces](guide/pieces.md) | place ready pieces: brick and stud walls, footings and other foundations, stairs, pitched and flat roofs, doors, furniture |
 | [levels](guide/levels.md) | name the floors, put one floor more in a building, write the rooms with their areas |
 | [files](guide/files.md) | split a project, or share pieces between several |
-| [materials](guide/materials.md) | define a material, count amounts, get the cut list |
+| [materials](guide/materials.md) | define a material, count amounts, get the cut list, write prices and get the budget |
 | [sheets](guide/sheets.md) | draw plans, sections, elevations, dimensions, hatching, tables and door schedules, and print them, in English or in Spanish |
 | [norms](guide/norms.md) | check against the building code of a country |
 | [walk](guide/walk.md) | find rooms nobody can enter, edges and doors one can fall from, walls that stop short and railings left in the air |
