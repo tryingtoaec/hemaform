@@ -204,6 +204,17 @@ Shift+V, or Walk through it over the drawing, stands you in the 3D with your eye
 
 In a picture, `--keys '@X,Y V'` stands at the point of the plan that is clicked, `w` is one step ahead and `d` one to the right: `hemaform view examples/house/house.hema --picture OUT.png --keys '@520,560 Vwww' --clean`. X and Y are pixels of that picture without `--clean`.
 
+### What a drawing says by itself
+
+A plan, an elevation and a section say what anyone asks first, without drawing it:
+
+- A door or a window that stands open has the arc of its swing.
+- Around a floor go the length of the building and, on each side with openings, where they start and end. They measure to the outer faces. A floor that already has a dimension in the file, of any kind, has none of these.
+- A closed space with no `room` on its floor says its area, up to 80 walls.
+- An elevation and a section have the height and the name of each floor at the right, and from one floor to the next at the left.
+
+They follow each change, are in no file and on no sheet, and leave a drawing where the building is too small to read them. Dimensions and notes, in Show, puts them away with the rest of what is written. A picture with `--clean` has none.
+
 ### Names, dimensions and marks
 
 On a plan and in the 3D, what a drawing says is dragged off what it covers, and what it names stays where it is.
