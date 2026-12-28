@@ -134,7 +134,10 @@ priv struct Run {
     copied: u64 = 0,
     held: u64 = 0,
     hollow: Option<Hollow> = .None,
+    short: Map<str, (u64, Vec<Lacking>)> = Map.new(),
 }
+
+priv struct Lacking { name: str, low: f64, high: f64 }
 
 fn seat_frame(d: Doc, seat: Seat) -> Option<(Frame, f64)> {
     let .Some(made) = d.made_of(seat.host) else { return .None }
@@ -343,7 +346,7 @@ priv fn statement(d: Doc, mut r: Run, code: Code, node: u64) fails { Fault } {
             })
         },
         .Check { holds, text } => {
-            if !flag(d, mut r, code, holds, "check", line)? { r.made.warnings.push(message(d, mut r, code, text, line)?) }
+            if !flag(d, mut r, code, holds, "check", line)? { let said = message(d, mut r, code, text, line)?; fall_short(d, mut r, code, holds, text, said) }
         },
         .Guard { solid, text } => r.made.guards.push(Guard { cells: cells(d, mut r, code, solid, line)?, text: message(d, mut r, code, text, line)? }),
         .Free(solid) => r.made.free.append_move(cells(d, mut r, code, solid, line)?),
@@ -436,6 +439,93 @@ priv fn added_to(code: Code, name: str, value: u64) -> Option<(Op, u64)> {
 
 priv fn flag(d: Doc, mut r: Run, code: Code, node: u64, who: str, line: u32) -> bool fails { Fault } {
     match eval(d, mut r, code, node)? { .Flag(on) => on, other => fail Fault { line, text: "$who needs something true or false, and got ${other.called()}" } }
+}
+
+priv struct ReadLeaf { name: str, node: u64, within: Vec<u64> = [] }
+
+priv fn called_leaf(d: Doc, code: Code, node: u64) -> ReadLeaf {
+    let (from, tail) = (node, "")
+    loop {
+        match code.nodes[from] {
+            .Part { of, name } => { tail = ".$name$tail"; from = of },
+            .Item { of, .. } => from = of,
+            .Name(name) => return ReadLeaf { name: "$name$tail", node },
+            .Element(tag) => return ReadLeaf { name: "@${d.tag(code.slot(tag))}$tail", node },
+            .Call { name, args, .. } => {
+                let given = [called_leaf(d, code, a.node).name.clone() for a in args]
+                return ReadLeaf { name: "$name(${std.text.join(given, ", ")})$tail", node, within: [a.node for a in args] }
+            },
+            .Number(n) => return ReadLeaf { name: "${shortest(n)}$tail", node },
+            _ => return ReadLeaf { name: "…$tail", node },
+        }
+    }
+}
+
+priv fn leaves_of(d: Doc, code: Code, node: u64) -> Vec<ReadLeaf> {
+    let (out, left): (Vec<ReadLeaf>, Vec<u64>) = ([], [node])
+    while (try left.pop()) is .Ok(at) && out.len() < MOST_LEAVES {
+        match code.nodes[at] {
+            .Pair { left: a, right: b, .. } => { left.push(b); left.push(a) },
+            .Not(of) | .Minus(of) => left.push(of),
+            .Tuple(all) | .List(all) => for i in 0..all.len() { left.push(all[all.len() - 1 - i]) },
+            .Either { when, yes, no } => { left.push(no); left.push(yes); left.push(when) },
+            .Name(_) | .Part { .. } | .Item { .. } | .Call { .. } => {
+                let leaf = called_leaf(d, code, at)
+                for i in 0..leaf.within.len() { left.push(leaf.within[leaf.within.len() - 1 - i]) }
+                if !out.any({ one => one.name == leaf.name }) { out.push(move leaf) }
+            },
+            _ => {},
+        }
+    }
+    move out
+}
+
+priv const MOST_LEAVES: u64 = 64
+
+priv fn number_there(d: Doc, mut r: Run, code: Code, node: u64) -> Option<f64> { if (try eval(d, mut r, code, node)) is .Ok(.Number(n)) { .Some(n) } else { .None } }
+
+priv fn failing(d: Doc, mut r: Run, code: Code, holds: u64) -> Vec<u64> {
+    let (out, left): (Vec<u64>, Vec<(u64, bool)>) = ([], [(holds, true)])
+    let looked: u64 = 0
+    while (try left.pop()) is .Ok((at, want)) && looked < MOST_LEAVES {
+        looked += 1
+        match code.nodes[at] {
+            .Not(of) => left.push((of, !want)),
+            .Pair { op, left: a, right: b } => {
+                if op == .Add || op == .Less || op == .Times || op == .Over || op == .Rest || (try eval(d, mut r, code, at)) is .Ok(.Flag(on)) && on == want { continue }
+                if op == .And || op == .Or { left.push((b, want)); left.push((a, want)) } else { out.push(at) }
+            },
+            _ => {},
+        }
+    }
+    move out
+}
+
+priv fn fall_short(d: Doc, mut r: Run, code: Code, holds: u64, text: u64, said: str) {
+    let (had, steps, cells, copied) = (r.made.warnings.len(), r.steps, r.cells, r.copied)
+    let told = leaves_of(d, code, text)
+    let now: Vec<Lacking> = []
+    for at in failing(d, mut r, code, holds) {
+        for leaf in leaves_of(d, code, at) {
+            if told.any({ one => one.name == leaf.name }) || now.any({ one => one.name == leaf.name }) { continue }
+            if !leaf.within.is_empty() && leaf.within.all({ node => !leaves_of(d, code, node).is_empty() && leaves_of(d, code, node).all({ inner => number_there(d, mut r, code, inner.node) is .Some(_) }) }) { continue }
+            if number_there(d, mut r, code, leaf.node) is .Some(n) { now.push(Lacking { name: leaf.name.clone(), low: n, high: n }) }
+        }
+    }
+    r.made.warnings.truncate(had)
+    r.steps = steps
+    r.cells = cells
+    r.copied = copied
+    if now.is_empty() { r.made.warnings.push(said.clone()); return }
+    let (nth, all): (u64, Vec<Lacking>) = if r.short.lookup(said) is .Some(kept) { kept.clone() } else { (had, []) }
+    for one in now {
+        let known = false
+        for i in 0..all.len() { if all[i].name == one.name { known = true; all[i].low = std.f64.min(all[i].low, one.low); all[i].high = std.f64.max(all[i].high, one.high) } }
+        if !known { all.push(one.clone()) }
+    }
+    let whole = "$said (${std.text.join([if s.low == s.high { "${s.name} ${shortest(s.low)}" } else { "${s.name} ${shortest(s.low)} to ${shortest(s.high)}" } for s in all], ", ")})"
+    if nth == had { r.made.warnings.push(move whole) } else { r.made.warnings[nth] = move whole }
+    r.short.insert(said.clone(), (nth, move all))
 }
 
 priv fn message(d: Doc, mut r: Run, code: Code, node: u64, line: u32) -> str fails { Fault } {
