@@ -36,9 +36,9 @@ door@terrace(on: face(@north_third, 0, 3m, 0))
 ```
 
 - Each name takes the word of its floor: `north_first`, `north_second`, `north_third`. Inside the `for`, `@north` is the one of the same floor; outside it, write `@north_third`.
-- What is different on a floor goes in an `if`, or on a line of its own outside.
+- What is different on a floor goes in an `if`, or on a line of its own outside. A name inside an `if` or another `for` stays as it is written, `@high`, so it can only be on one floor.
 - One more floor like them is one more word in the list, and `hemaform repeat building.hema second third` puts it there, with the level and what is written outside.
-- The list has the words of two levels or more, already written above it: with one alone, or with numbers, names stay as they are written.
+- The list has the words of two levels or more, written above it: with one alone, or with numbers, names stay as they are written.
 - `hemaform set`, `rename` and `remove` do not change what is inside: it is changed by hand, on all its floors at once.
 
 ## One floor more
