@@ -48,6 +48,24 @@ dist/hemaform view examples/house/house.hema
 dist/hemaform export examples/house/house.hema house.html
 ```
 
+## Modern farmhouse
+
+[![The house from the meadow, with its porch, its garage and trees behind](farmhouse/farmhouse.jpg)](farmhouse/farmhouse.pdf)
+
+Three steep roofs of dark standing seam in a row, white upright boards, black windows, a porch along the front and a garage for two cars, on a meadow that falls to the road. Inside, one great room open up to its timber trusses, three bedrooms, two baths, a powder room, a laundry and a mudroom. Every stud, rafter and header is drawn, and so are the drains, the water and the electricity.
+
+| At dusk, with its own lamps | The great room |
+|---|---|
+| ![The porch and the garage door lit after sunset](farmhouse/night.jpg) | ![The kitchen, the island and the dining table under a truss](farmhouse/inside.jpg) |
+
+| By the hearth | Cut from the bedrooms to the garage |
+|---|---|
+| ![The sofa and the stone hearth under the trusses](farmhouse/hearth.jpg) | ![Section with the bedrooms, the great room and the garage](farmhouse/section.jpg) |
+
+- What it takes: 511 pieces with no clash between them, 23.3 m³ of timber, 440 m² of standing seam, 83.8 m³ of concrete, and the rest by name with `hemaform check`.
+- To read here: [its 15 sheets in PDF](farmhouse/farmhouse.pdf), [what was asked](farmhouse/ask.md), [what was chosen, assumed and left to solve](farmhouse/notes.md), [the house](farmhouse/farmhouse.hema), [its own pieces](farmhouse/parts.hema), [its pipes and wires](farmhouse/services.hema), [its land and trees](farmhouse/yard.hema) and [its sheets](farmhouse/sheets.hema).
+- No code of the United States is in the program, so it was not checked against one. Wind, earthquakes and the joints of the timber are for an engineer.
+
 ## House with a pool
 
 [![The house from its garden, with the pool in front](pool-house/pool-house.jpg)](pool-house/pool-house.pdf)
