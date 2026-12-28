@@ -29,6 +29,7 @@ A line like `add`, `page` or `note` outside a piece draws nothing, and gives a w
 - `hemaform clashes FILE` prints which pieces are in the same place. `check` only says how many clashes there are.
 - `hemaform rooms FILE` prints the levels and the rooms of each, with area and height: [Levels and rooms](levels.md).
 - `hemaform parts FILE` prints the cut list, what to buy and, at the end, all that the building takes, counting what is not drawn, like the mortar of a wall.
+- `hemaform budget FILE` prints what each material costs by the prices the file writes, and the total: `hemaform help materials`.
 - `hemaform sheets FILE` writes a set of sheets in a file that has none: [Sheets](sheets.md).
 - `hemaform flows FILE` follows the pipes and the circuits, as `hemaform help pipes` and `hemaform help wiring` say.
 - `--json` at the end of any `check` writes the answer for a program: `count` of pieces, `warnings`, `takes`, how many `clashes` and what the `norms` say, when the file asks for one, for the whole building, `unseen` when falls and ways in were not looked at, because no room is drawn or because they add up to [too much](walk.md), and when there is a tank of concrete with its bars, which are not worked out, `pieces` when a name is asked for, and `mistake` with its `line` and `text` when the file cannot be read as a building. Sizes are in millimetres.
