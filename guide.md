@@ -76,6 +76,7 @@ bench@porch((1m, -2m), long: 1700)
 
 ## Changing a building that exists
 
+- `hemaform read house.hema upper` prints only the lines that write one floor, and with a name or a kind, only those of that piece. In a long file, read that way before a change and not the whole file.
 - `hemaform set house.hema wall@south high=2.6m thick=150` changes a piece by its name in the file where it is written, and says what came of it. `set house.hema window sill=1m` changes all the windows. A piece with two ends is moved by giving both, `set house.hema wall@south 'a=(0, -1m)' 'b=(8m, -1m)'`; one alone makes it longer or turns it. When others are measured from it by a `let west = 3500`, `set house.hema west=3m` moves them all. `hemaform rename house.hema wall@south front` gives it another name, also where others stand on it.
 - `hemaform add house.hema 'window@bath(on: face(@south, 0, 5m, 0), sill: 1.8m)'` writes a new piece beside the last of its kind, in the right file, and says what came of it, like `set`. Several go in one command, each between quotes, and a name that is taken is refused. `hemaform remove house.hema window@bath` takes it out.
 - `hemaform repeat house.hema upper attic` puts one floor more in the building, the same as the one on the level `upper`, raises the roof and says what did not follow: `hemaform help levels`.
