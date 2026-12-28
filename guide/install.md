@@ -18,7 +18,8 @@ After that the unpacked folder can be deleted. Hemaform is in the menu, a double
 | the entry of the menu, the kind of file and the icon | `applications`, `mime/packages` and `icons/hicolor/scalable/apps` in `~/.local/share` |
 
 - Before it changes anything it tries whether the window starts. If a library is missing it says which one and stops.
-- If `~/.local/bin/hemaform` is already of another program, like the one you built, it stays as it was. The menu opens the installed one.
+- If `~/.local/bin/hemaform` is already of another program, like the one you built, it stays as it was. The installed one is `~/.local/opt/hemaform/hemaform`.
+- If a `hemaform.desktop` that does not open this program is in `applications`, it stays as it was, here and in `uninstall`, and the menu has no new entry until you give that file another name.
 - The menu and the double click are those of the desktop: they need `update-mime-database` and `update-desktop-database`, which every desktop has. If another program opens your `.hema`, choose Hemaform in "Open with".
 
 ## A newer version
