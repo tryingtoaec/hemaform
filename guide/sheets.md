@@ -43,6 +43,8 @@ hemaform view house.hema --picture house-day.png 1600 1000 --keys 3 --clean --re
 
 Until it is there the cover is grey and `check` warns of it. Make it again when the building changes. Any other picture serves: write its name in the line `photo` of `PR-01`.
 
+In [the window](window.md), "Make sheets to present" makes the same ones, without the date.
+
 These sheets go with the others or alone, and `sheets()`, the list of the sheets, leaves them out. To have both, run `hemaform sheets house.hema` first, since that one does nothing to a file that already has a sheet. To make them again, delete from the line `cover(name: "PR-01"` to the last line of `PR-` and run it once more.
 
 ## The data of the project and its revisions
