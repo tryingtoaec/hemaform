@@ -69,6 +69,15 @@ Both are in Show too. What cannot be done now, like Paste with nothing copied, i
 
 The floors of the tree are the levels that the file names. Where it names none, the heights less than 2 m apart make one floor, called by the height that has more pieces, and the height being drawn on is always there.
 
+The … at the end of a floor in the tree opens its card, and so does "Name and height of the floor" in the finder. Each thing it does is one step of Undo.
+
+- **New floor over it** puts an empty floor there, as high as this one, and opens its card to name it. New floor, over the drawing with nothing picked, does the same. The floors over it go up, and a wall that ended at one of them, like `high: roof - upper - 200`, now ends at the new one.
+- **Name**, **Starts at** and **Height** are typed and given with Enter. Where a floor starts moves it with all that is over it, and its height moves only what is over it. A piece of the floor below that reached the one that moved, like a wall under its slab or a column that comes up from its footing, takes the new height in its `high` and its foot stays. A level written under the one that moves, like `level pit = low - 2800`, stays at its height.
+
+What goes with a floor is what is on it: the pieces with its `level`, those that stand on them, and those that start there because of the heights in their points, holes too, which get a `level:` that moves them. A pipe, or anything without a `high`, that goes through several floors goes with the one where it starts and does not get longer, so look at the problems afterwards. The views and sheets that say a height with a number still say that one.
+
+It is written in the lines of the levels and in those of the pieces that need it, in the file where each one is, and the comments stay. A file without levels first gets a line for each of its floors. It cannot be done, and the line below says why, when it would change a locked piece. A call inside a `for` is changed when all it places needs the same change. If not, like with `level: i * 2900`, those pieces stay as they are, and it says how many.
+
 The name of the file opens a menu with the last projects. Ctrl+O shows them all, with the day each was last written by the clock of this computer, and looks for others in the folders; Ctrl+N makes a new one. Save as (Ctrl+Shift+S) writes a copy with another name or in another folder, and goes on in it: the first stays as it is. In another folder it takes along the files the project uses, like those it includes, its land and its drawings; in the same one, both share them. It never writes over a file, and the copy cannot take the name of one the project uses. If the file of the project was moved or deleted while it was open, it writes what the window has, with the files it includes. `hemaform view` alone starts there. In an [installed](install.md) program, New version (U) at its top looks for a newer one, checks it and installs it. In a browser a page is one file, so there is no list.
 
 The plan of an upper floor has the walls and columns of the floor under it in faint dashes, cut at the height of that floor's plan and open at its doors, to draw the new walls over them: what is drawn holds on to their corners and faces. The floor under it is the first level at least 2 m lower, so a half level is passed over, and only what reaches up to a metre or less from this floor has dashes: a half level over the ground floor does not have those of the basement. The dashes go where something covers those walls, a slab or a roof without its holes, and no wall of the floor stands on them. They are only in the plans of the window, never in a sheet, on the land or in a picture with `--clean`, and Floor below in Show puts them away.
@@ -84,7 +93,7 @@ The same menu, the one of the name of the file, has Export and Import.
 
 Open a file (Ctrl+O) opens these three too, each as a new project. A DWG needs `dwg2dxf`, as [Drawings to draw over](underlay.md) tells. In a browser the menu has none of this.
 
-Copy this floor up repeats a floor on top of itself. On a land, Floor from the ground (9) makes the floor being drawn start at the height of the ground that is clicked.
+Copy this floor up repeats a floor on top of itself, and New floor puts an empty one there. On a land, Floor from the ground (9) makes the floor being drawn start at the height of the ground that is clicked.
 
 ### Drawing faster
 
