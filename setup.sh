@@ -30,9 +30,11 @@ if ! echo "$wgpu_sum  $wgpu" | sha256sum -c --status 2>/dev/null; then
     mv "$work/gpu.zip" "$wgpu"
 fi
 
+blood pkg fetch
+[ "${1:-}" != tools ] || exit 0
+
 mkdir -p dist
 rm -f dist/ready.png
-blood pkg fetch
 WGPU=$wgpu native/build.sh
 blood build cli.main --release -o dist/hemaform
 web/build.sh
