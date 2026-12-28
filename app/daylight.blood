@@ -29,6 +29,7 @@ priv const SMOOTH: u32 = 1
 priv const GRASS: u32 = 14
 priv const HEDGE: u32 = 15
 const CROWN: u32 = 16
+const LAMP_LOOK: u32 = 18
 priv const LEAFY_FACES: u64 = 40
 
 fn State.sunlit(s: State) -> bool { (s.stage == .Coordination || s.stage == .Architecture) && !s.existing }
@@ -68,6 +69,7 @@ priv fn leafy(body: model.Body) -> bool {
 fn finish_of(doc: model.Doc, body: model.Body, opened: bool) -> u32 {
     let grows = look_of(body.name)
     if grows >= GRASS { return FINISH_FROM + grows }
+    if glows(doc, body) { return FINISH_FROM + LAMP_LOOK }
     if body.material == model.NO_MATERIAL { return if leafy(body) { FINISH_FROM + CROWN } else { 0 } }
     let name = doc.code.materials[body.material].name
     if name.contains("glass") { return if body.color & 255 >= 51 && body.color & 255 < 140 { GLASS_TONE } else { 0 } }
@@ -150,6 +152,7 @@ fn covered(doc: model.Doc, land: bool) -> Option<(model.V3, model.V3)> {
 fn cast_of(doc: model.Doc, id: u64, skins: Vec<Vec<bool>>) -> Vec<u32> {
     let out: Vec<u32> = []
     let .Some(made) = doc.made_of(id) else { return out }
+    let tone = if made.solid.bodies.any({ body => glows(doc, body) }) { SEEN_THROUGH } else { 0xFF000000 }
     let part: u64 = 0
     for body in made.solid.bodies {
         part += 1
@@ -165,7 +168,7 @@ fn cast_of(doc: model.Doc, id: u64, skins: Vec<Vec<bool>>) -> Vec<u32> {
                 for i in 1..f.sides() - 1 {
                     for p in [first, cell.corner(f, i), cell.corner(f, i + 1)] {
                         for value in [p.x, p.y, p.z] { out.push(std.f32.to_bits((value * 0.001).to_f32())) }
-                        for word in [way, 0, 0xFF000000] { out.push(word) }
+                        for word in [way, 0, tone] { out.push(word) }
                     }
                 }
             }
@@ -327,11 +330,12 @@ fn gathered(h: Hit, px: vec2i) -> vec2f {
     return sum / 16.0;
 }
 
-struct Full { @builtin(position) place: vec4f, @location(0) @interpolate(flat) gain: f32 }
+struct Full { @builtin(position) place: vec4f, @location(0) @interpolate(flat) gain: f32, @location(1) @interpolate(flat) shown: f32 }
 @vertex fn real_vs(@builtin(vertex_index) i: u32) -> Full {
     var open = 0.0;
     for (var k = 0u; k < WAYS; k++) { open += open_to(v.eye.xyz, k); }
-    return Full(vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.0, 1.0), mix(7.5, 1.0, smoothstep(0.015, 0.36, open / f32(WAYS))));
+    let gain = mix(7.5, 1.0, smoothstep(0.015, 0.36, open / f32(WAYS)));
+    return Full(vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.0, 1.0), gain, mix(gain, exposed(), lampish()));
 }
 
 fn toned(c: vec3f) -> vec3f {
@@ -343,6 +347,7 @@ fn toned(c: vec3f) -> vec3f {
 }
 
 fn dawn() -> f32 { return smoothstep(-0.12, 0.12, v.sun.z); }
+${lanternlight()}
 fn sunshine() -> vec3f { return mix(DUSK, SUN, smoothstep(0.0, 0.42, v.sun.z)) * (1.0 - veil()); }
 fn clear_sky(d: vec3f) -> vec3f {
     let glow = pow(max(dot(d, v.sun.xyz), 0.0), 6.0);
@@ -479,7 +484,7 @@ fn real(h: Hit, px: vec2i, gain: f32) -> vec3f {
     let look = look_to(h.at);
     let chosen = h.id != 0u && h.id == v.picks.x;
     let near = h.id != 0u && h.id == v.picks.y && (v.picks.w == 0u || h.part + 1u == v.picks.w);
-    if (h.kind == CUT) { return mix(pow(h.color, vec3f(2.2)), BLOOD, select(select(0.0, 0.45, near), 1.0, chosen)); }
+    if (h.kind == CUT) { return mix(pow(h.color, vec3f(2.2)), BLOOD, select(select(0.0, 0.45, near), 1.0, chosen)) * mix(1.0, 0.33, lampish()); }
     let facing = clamp(dot(h.normal, -look), 0.08, 1.0);
     let wide = foot(h.far) / sqrt(facing);
     var skin = Skin(SITE, h.normal, 0.95, vec3f(0.04));
@@ -498,7 +503,7 @@ fn real(h: Hit, px: vec2i, gain: f32) -> vec3f {
     let sun = lit(h.at, h.normal) * sunshine() * slope;
     let day = mix(0.04, 1.0, dawn());
     let back = SITE * (SUN * v.sun.z * v.around.z * 0.8 * (1.0 - veil()) + skyglow()) * day * (1.0 - h.normal.z) * 0.5 * smoothstep(0.0, 0.5, sky.y);
-    let light = sun + skyglow() * day * sky.x + back + vec3f(0.135, 0.128, 0.118) * (0.22 + sqrt(sky.y)) * day;
+    let light = sun + by_lamps(h.at, skin.normal, h.normal) + skyglow() * day * sky.x + back + vec3f(0.135, 0.128, 0.118) * (0.22 + sqrt(sky.y)) * day;
     let bounce = reflect(look, skin.normal);
     let shine = faced(dot(skin.normal, -look), skin.shine, skin.rough);
     let half_way = normalize(v.sun.xyz - look);
@@ -506,7 +511,8 @@ fn real(h: Hit, px: vec2i, gain: f32) -> vec3f {
     let spread = pow(max(dot(skin.normal, half_way), 0.0), 2.0) * (tight * tight - 1.0) + 1.0;
     let glint = min(tight * tight / (3.14159 * spread * spread) * 0.25, 6.0);
     let mirrored = mix(around(bounce), skyglow() * day, skin.rough) * mix(sky.y, 1.0, 0.1) * (1.0 - skin.rough * 0.7);
-    let color = skin.base * light + shine * (mirrored + sun * glint);
+    let own = skin.base * select(0.0, 1.5, h.finish == LAMP_FINISH) * LAMP_TONE + BLOOD * hot * 0.12;
+    let color = skin.base * light + shine * (mirrored + sun * glint) + own * lampish();
     if (h.kind != GROUND) { return misted(color, watched(h.far) * mix(1.0, smoothstep(0.2, 0.5, sky.y), smoothstep(1.5, 3.0, gain))); }
     return misted(mix(color, hazed(), select(smoothstep(1.0, 12.0, h.far / f32(v.cells.w)), 0.0, parallel())), watched(h.far));
 }
@@ -549,12 +555,12 @@ fn joint(h: Hit, at: vec2i, s: i32) -> f32 {
         last = h;
         let joined = tone * (1.0 - 0.42 * max(joint(h, px + vec2i(i32(v.picks.z), 0), s), joint(h, px + vec2i(0, i32(v.picks.z)), s)));
         whole += joined;
-        plain += toned(joined * in.gain);
+        plain += toned(joined * in.shown);
         count += 1.0;
     }
     if (panes == 0.0) { return vec4f(plain / count, 1.0); }
     let behind = select(around(look), whole / max(count, 1.0), count > 0.0);
-    return vec4f(mix(toned(behind * in.gain), toned(paned(behind, pane, in.gain) * in.gain), min(panes, 1.0)), 1.0);
+    return vec4f(mix(toned(behind * in.shown), toned(paned(behind, pane, in.gain) * in.shown), min(panes, 1.0)), 1.0);
 }
 "
 }
