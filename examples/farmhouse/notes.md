@@ -34,5 +34,5 @@ In the gallery: `farmhouse.pdf`, with 15 sheets of 594 x 420 mm, and the picture
 ## The land, the pictures and the amounts
 
 - The survey in `meadow.xyz` is made up, and so are the trees, the fence and the drive.
-- The pictures are what the program draws, without touching them up. By day it is `--real`, and at dusk and inside `--night`, with the lamps of `services.hema`. The section is an ordinary picture, because the program does not follow the light in a section, and it is trimmed at its sides.
+- The pictures are what the program draws, without touching them up. By day and cut in two it is `--real`, and at dusk and inside `--night`, with the lamps of `services.hema`. The cut is the view "Cut in two" with `--keys 3X`, and what it goes through is dark in places. `section-drawing.jpg` is the same cut as an ordinary section, trimmed at its sides.
 - The amounts are net. Wool, wood of the finishes and drywall go by area, without offcuts. The garage has open joists and no wool over it.
