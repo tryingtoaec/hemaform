@@ -1,6 +1,7 @@
 namespace model
 
 priv const FLOOR_FITS: f64 = 1.0
+priv const AWAY: f64 = 2000.0
 priv const HEIGHT_EVEN: f64 = 0.001
 priv const TANGLED_BASE: str = "?"
 pub const PLACED_ANEW: str = "what a for or an if places changes with the floors: change them in the file"
@@ -154,7 +155,7 @@ priv fn Doc.told_level(d: Doc, id: u64) -> bool {
 pub fn Doc.storey_of(d: Doc, levels: Vec<Level>, id: u64) -> Option<u64> {
     if !d.has(id) || levels.is_empty() || d.is_ground(id) { return .None }
     let (low, high) = d.stands_from(id)?
-    if d.told_level(id) {
+    if d.told_level(id) && levels.any({ l => (l.at - d.level(id)).abs() < if low < d.level(id) + AWAY { SUNK } else { FLOOR_FITS } }) {
         let at = level_of(levels, d.level(id))
         for i in at + 1..levels.len() { if low >= levels[i].at - FLOOR_FITS { at = i } }
         return if d.level(id) < levels[0].at - SUNK { .None } else { .Some(at) }
@@ -183,18 +184,35 @@ priv fn Doc.same_order(d: Doc, was: FloorText, after: Doc, now: FloorText, pairs
     [(first, next.lookup(id) ?? id) for (first, id) in pairs]
 }
 
+priv fn Doc.drift(d: Doc, after: Doc, heeding: Set<str>, id: u64, new: u64, by: f64) -> Option<(f64, f64)> {
+    let (low, high) = d.stands_from(id) ?? return .Some((0.0, 0.0))
+    let (from, to) = d.goes_to(after, heeding, id, new)?
+    .Some(((from - low - by).abs(), (to - high - by).abs()))
+}
+
 priv fn Doc.strays(d: Doc, after: Doc, pairs: Vec<(u64, u64)>, moves: FloorMoves) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let heeding = after.code.heeding()
     for (id, new) in pairs {
         let .Some(by) = moves.by[id] else { continue }
         if d.element(id).host() is .Some(_) { continue }
-        let .Some((low, high)) = d.stands_from(id) else { continue }
-        let .Some((from, to)) = d.goes_to(after, heeding, id, new) else { out.push((id, new)); continue }
-        let away = if moves.strict { (from - low - by).abs() >= FLOOR_FITS || (to - high - by).abs() >= FLOOR_FITS } else { by != 0.0 && (from - low).abs() < FLOOR_FITS && (to - high).abs() < FLOOR_FITS }
-        if away { out.push((id, new)) }
+        let .Some((foot, top)) = d.drift(after, heeding, id, new, by) else { out.push((id, new)); continue }
+        if (moves.strict || by != 0.0) && (foot >= FLOOR_FITS || top >= FLOOR_FITS) { out.push((id, new)) }
     }
     move out
+}
+
+priv fn Doc.same_reach(d: Doc, after: Doc, id: u64, new: u64) -> bool {
+    let made = evaluate(after, new, false)
+    bound(mut made)
+    let was = d.made[id - 1]
+    [(was.low.x, made.low.x), (was.low.y, made.low.y), (was.high.x, made.high.x), (was.high.y, made.high.y)].all({ p => (p.0 - p.1).abs() < FLOOR_FITS })
+}
+
+priv fn Doc.no_nearer(d: Doc, after: Doc, better: Doc, heeding: Set<str>, id: u64, new: u64, next: u64, by: f64, points: bool) -> bool {
+    let .Some((foot, top)) = d.drift(better, heeding, id, next, by) else { return true }
+    if points { return foot >= FLOOR_FITS || top >= FLOOR_FITS || !d.same_reach(better, id, next) }
+    d.drift(after, heeding, id, new, by) is .Some((low, high)) && (foot + top > low + high - FLOOR_FITS || foot > low + FLOOR_FITS || top > high + FLOOR_FITS)
 }
 
 priv fn own_words(text: str, all: Vec<Token>, word: str) -> Vec<(u64, u64)> {
@@ -268,7 +286,7 @@ priv fn Doc.reworded_items(d: Doc, now: FloorText, off: Vec<(u64, u64)>, pairs: 
     now.with(with_mends(code, texts, move mends))
 }
 
-priv fn Doc.regiven(d: Doc, now: FloorText, puts: Vec<(u64, Vec<Put>)>) -> FloorText fails { Fault } {
+priv fn Doc.regiven(d: Doc, now: FloorText, puts: Vec<(u64, Vec<Put>)>, bare: bool) -> FloorText fails { Fault } {
     let code = Code.read(now.text, now.files)?
     let texts = d.texts_of(code, now.text)
     let lines = d.lines_of(code)?
@@ -296,6 +314,7 @@ priv fn Doc.regiven(d: Doc, now: FloorText, puts: Vec<(u64, Vec<Put>)>) -> Floor
         let .Call { args, .. } = code.nodes[all[0]] else { continue }
         let .Some(piece) = d.code.named(key.1) else { continue }
         let part = file_part(key.0)
+        if bare && own.any({ p => given_at(piece, args, p.name) is .Some(i) && !names_in("${texts[part][args[i].at..args[i].to]}").is_empty() }) { continue }
         let open: u64 = 0
         if args.is_empty() {
             let i = code.main.find_index({ node => node == all[0] }) ?? continue
@@ -313,10 +332,39 @@ priv fn Doc.read_as(d: Doc, now: FloorText) -> Doc fails { Fault } {
     move after
 }
 
+priv fn Value.lifted(v: Value, by: f64) -> Value { v.moved({ p => if p.z == 0.0 { p } else { V3 { x: p.x, y: p.y, z: p.z + by } } }) }
+
+priv fn Doc.under_all(d: Doc, id: u64) -> bool { d.stands_from(id) is .Some((_, high)) && d.code.levels.all({ l => high < l.at - BOXED }) }
+
+priv fn Doc.points_lifted(d: Doc, id: u64, by: f64, first: bool) -> Vec<Put> {
+    if d.told_level(id) || d.under_all(id) { return [] }
+    let out: Vec<Put> = []
+    for g in d.element(id).values {
+        let (old, new) = (g.value.spelled({ host => d.tag(host) }), g.value.lifted(by).spelled({ host => d.tag(host) }))
+        if new != old { out.push(Put { name: g.name.clone(), value: if first && !out.is_empty() { old } else { new } }) }
+    }
+    if first && out.len() == 1 { [] } else { out }
+}
+
+priv fn Doc.own_again(d: Doc, after: Doc, heeding: Set<str>, id: u64, new: u64, moves: FloorMoves) -> Vec<Put> {
+    let by = moves.by[id] ?? 0.0
+    let out: Vec<Put> = []
+    if moves.strict || by != 0.0 || d.goes_to(after, heeding, id, new) is .None { for g in d.element(id).values { if g.name != LEVEL && d.says(id, g.name) != after.says(new, g.name) { out.push(Put { name: g.name.clone(), value: d.says(id, g.name) }) } } }
+    let at = d.level(id) + by
+    if (after.level(new) - at).abs() < FLOOR_FITS { return move out }
+    let levels = in_height(d.code.levels.clone())
+    let on = d.told_level(id) || d.storey_of(levels, id) is .Some(i) && (levels[i].at + by - at).abs() < FLOOR_FITS
+    out.push(Put { name: LEVEL.clone(), value: if on { after.height_for(d.element(id).kind, at).spelled({ host => after.tag(host) }) } else { trimmed_number(at) } })
+    move out
+}
+
 priv fn Doc.brought(d: Doc, text: str, start: FloorText, moves: FloorMoves) -> (FloorText, Doc, Vec<u64>) fails { Fault } {
     let now = start.with([])
     let after = d.read_as(now)?
     let pairs = [(id, id) for id in 1..=d.last() if d.has(id) && moves.by[id] is .Some(_)]
+    if after.laid_in(now.text)?.len() < d.laid_in(text)?.len() - moves.gone.len() { fail Fault { line: 0, text: PLACED_ANEW.clone() } }
+    let kept = [d.tagged(tag) for tag in Code.read(text, d.files)?.tags]
+    if kept.any({ id => d.has(id) && !moves.gone.contains(id) && !after.has(id) }) { fail Fault { line: 0, text: PLACED_ANEW.clone() } }
     let heirs = d.followed(text, after, now.text, moves.gone)?
     pairs = [(id, heirs.lookup(id) ?? id) for (id, _) in pairs]
     let off = d.strays(after, pairs, moves)
@@ -329,22 +377,29 @@ priv fn Doc.brought(d: Doc, text: str, start: FloorText, moves: FloorMoves) -> (
             off = d.strays(after, pairs, moves)
         }
     }
-    if !off.is_empty() {
-        let levels = in_height(d.code.levels.clone())
-        let heeding = after.code.heeding()
-        let puts: Vec<(u64, Vec<Put>)> = []
-        for (id, new) in off {
-            let own: Vec<Put> = []
-            if moves.strict || after.made_of(new) is .Some(_) && d.goes_to(after, heeding, id, new) is .None { for g in d.element(id).values { if g.name != LEVEL && d.says(id, g.name) != after.says(new, g.name) { own.push(Put { name: g.name.clone(), value: d.says(id, g.name) }) } } }
-            let at = d.level(id) + (moves.by[id] ?? 0.0)
-            if (after.level(new) - at).abs() >= FLOOR_FITS { own.push(Put { name: LEVEL.clone(), value: if d.told_level(id) || d.storey_of(levels, id) is .Some(i) && (levels[i].at + (moves.by[id] ?? 0.0) - at).abs() < FLOOR_FITS { after.height_for(d.element(id).kind, at).spelled({ host => after.tag(host) }) } else { trimmed_number(at) } }) }
-            if !own.is_empty() { puts.push((new, move own)) }
+    let heeding = after.code.heeding()
+    for turn in 0u64..3 {
+        let left = [(id, new) for (id, new) in off]
+        while !left.is_empty() {
+            let puts: Vec<(u64, Vec<Put>)> = []
+            let given: Vec<(u64, u64)> = []
+            for (id, new) in left {
+                let own = if turn < 2 { d.points_lifted(id, moves.by[id] ?? 0.0, turn == 1) } else { d.own_again(after, heeding, id, new, moves) }
+                if !own.is_empty() { puts.push((new, move own)); given.push((id, new)) }
+            }
+            if puts.is_empty() { break }
+            let next = after.regiven(now, puts, turn < 2)?
+            let better = d.read_as(next)?
+            let paired = after.same_order(now, better, next, pairs)?
+            let there: Map<u64, u64> = Map.new()
+            for (id, new) in paired { there.insert(id, new) }
+            left = [(id, new) for (id, new) in given if !d.no_nearer(after, better, heeding, id, new, there.lookup(id) ?? id, moves.by[id] ?? 0.0, turn < 2)]
+            if left.len() < given.len() { continue }
+            pairs = move paired
+            after = move better
+            now = move next
+            break
         }
-        let next = after.regiven(now, puts)?
-        let better = d.read_as(next)?
-        pairs = after.same_order(now, better, next, pairs)?
-        after = move better
-        now = move next
         off = d.strays(after, pairs, moves)
     }
     (move now, move after, [id for (id, _) in off])
@@ -431,7 +486,7 @@ priv fn Doc.grown(d: Doc, text: str, now: FloorText, after: Doc, by_id: Vec<Opti
         pairs.push((id, new))
     }
     if puts.is_empty() { return (now.with([]), []) }
-    let next = after.regiven(now, puts)?
+    let next = after.regiven(now, puts, false)?
     let better = d.read_as(next)?
     let short: Vec<u64> = []
     for (id, new) in after.same_order(now, better, next, pairs)? {
