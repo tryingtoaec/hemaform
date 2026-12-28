@@ -12,7 +12,7 @@ After that the unpacked folder can be deleted. Hemaform is in the menu, a double
 
 | What | Where |
 |---|---|
-| the program, the guide and the ready pieces | `~/.local/opt/hemaform` |
+| the program, the guide, the ready pieces and the page of `hemaform serve` | `~/.local/opt/hemaform` |
 | the version that was there before | `~/.local/opt/hemaform.old` |
 | the command | `~/.local/bin/hemaform` |
 | the entry of the menu, the kind of file and the icon | `applications`, `mime/packages` and `icons/hicolor/scalable/apps` in `~/.local/share` |

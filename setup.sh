@@ -35,6 +35,7 @@ rm -f dist/ready.png
 blood pkg fetch
 WGPU=$wgpu native/build.sh
 blood build cli.main --release -o dist/hemaform
+web/build.sh
 
 dist/hemaform view examples/shed/shed.hema --picture dist/ready.png --keys 3
 echo "ready: look at $PWD/dist/ready.png"
