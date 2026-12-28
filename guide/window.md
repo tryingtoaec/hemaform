@@ -60,9 +60,9 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
 How a drawing is seen is in the corner of that drawing, and the rest is at the top right, each with its key:
 
 - **3D** and **Whole**, in the corner, say what is drawn: which kind of drawing, which floor or side, the 3D cut at the plan (K) or anywhere (Shift+X), and its lens.
-- **Light** (in the 3D and the elevations): Daylight (.), Night (;), the sun of a day and an hour (4), and the weather.
+- **Light** (in the 3D and the elevations): drawn lines or the day (.), the night (;), the sun of a day and an hour (4), and the weather.
 - **Visible**: Roofs (Shift+K), Floor below, Dimensions and notes, the inside of the pieces (X), what exists, the cloud (8), and Hide this and Only this for what is picked. With something hidden the button says how many, and Show all brings it back.
-- **Sheets** (7), **Quantities** (Q) and **Code** (C) are one click, at the top. Quantities count what exists too.
+- **Sheets** (7), **Quantities** (Q) and **Code** (C) are one click, at the top, and another click goes back. Quantities count what exists too.
 - **Panels** has every panel: the tree, the sizes, those three, Loads (O), Rooms and Problems (!).
 - **Search** (Ctrl+K), **Help** (?) and **Settings**: dark, the size of the interface and what goes in its own window.
 
@@ -178,7 +178,7 @@ A project that says its `language` ([sheets](sheets.md)) is shown in it. Any oth
 
 The five small pictures over the drawing choose the windows: one, two side by side, two one over the other, a big one and two, or four. Drag the border between them to give one more room. Land keeps windows of its own, a plan and a 3D to begin with, and coming back to the project finds those that were there.
 
-What each window shows is chosen in it, whatever the others show. The two buttons in its corner say what it is (a plan, the 3D, an elevation, a section or a sheet) and which: the floor of a plan, the side of an elevation, the sheet, or whether the 3D is whole or cut at the floor. So two floors, the 3D and a sheet can be in sight at once. Each window keeps its own floor, its own camera and its own tabs: + adds one, x closes it. The window in hand has a red line on its tab. It is the last one clicked, and what is drawn on a plan goes to the floor of that plan. A tool that only passes over another plan shows there how it would be, and nothing changes until the click.
+What each window shows is chosen in it, whatever the others show. The first two buttons in its corner say what it is (a plan, the 3D, an elevation, a section or a sheet) and which: the floor of a plan, the side of an elevation, the sheet, or whether the 3D is whole or cut at the floor. So two floors, the 3D and a sheet can be in sight at once. Each window keeps its own floor, its own camera and its own tabs: + adds one, x closes it. The window in hand has a red line on its tab. It is the last one clicked, and what is drawn on a plan goes to the floor of that plan. A tool that only passes over another plan shows there how it would be, and nothing changes until the click.
 
 - A click on a view in the tree goes to the window that already has it. When none does, it opens where there is one like it: a floor in a window with a plan, a side in the one that has the 3D.
 - 1 leaves the plan alone and 3 the 3D; 2 brings all the windows back.
@@ -374,7 +374,7 @@ Opening a project, looking at it and closing it writes nothing. When you change 
 
 ## Daylight
 
-The 3D is lit like a day outside: the sun with its shadows, the light that comes from every part of the sky, and materials that look like what they are. Corners, eaves and rooms get darker as they do in a building, and the cut at the plan (K) lets the day into the rooms. Daylight in Light, or a point, goes back to the drawn lines, and again to the day. With it on, an elevation draws the shadows of eaves, canopies and recesses too, with the light over the left shoulder at 45 degrees as on a sheet, so a shadow is as high as the eave is deep. Nothing is shaded under the ground.
+The 3D is lit like a day outside: the sun with its shadows, the light that comes from every part of the sky, and materials that look like what they are. Corners, eaves and rooms get darker as they do in a building, and the cut at the plan (K) lets the day into the rooms. Drawn lines in Light, or a point, goes back to the drawn lines, and again to the day. With it on, an elevation draws the shadows of eaves, canopies and recesses too, with the light over the left shoulder at 45 degrees as on a sheet, so a shadow is as high as the eave is deep. Nothing is shaded under the ground.
 
 - With a `place` in the file the light follows the hour of Sun (4), and evening light is low and warm.
 - The look comes from the name of the material: see `guide/materials.md`.
