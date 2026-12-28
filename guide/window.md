@@ -95,7 +95,7 @@ The panel at the right says what is picked, or what the tool in hand is about to
 - The first sizes are in sight and "more sizes" opens the rest. A click on Yes makes it No, and the materials and the floor open a list, which the wheel rolls.
 - **Locked** (Ctrl+L) is for a piece you decided. The commands and the tools that an agent uses refuse to change it and say why, and so does the window, until Ctrl+L or No unlocks it. It is `locked: true` on the line of the piece, it goes for all that is picked at once, and a copy comes without it. Undo works as always. A piece of an included file is locked in that file, and locking one that a `for` places takes that `for` apart, as any change to it does.
 - **On it** are the doors, windows and whatever else stands on the piece: click one to pick it.
-- **Materials** (Q) is what the pieces picked take, or the whole project when nothing is. When they do not all fit, the wheel rolls them. Copy leaves it ready to paste in a spreadsheet, and Parts opens the list of cuts, of that piece or of the whole project.
+- **Materials** (Q) is what the pieces picked take, or the whole project when nothing is. When they do not all fit, the wheel rolls them. Copy leaves it ready to paste in a spreadsheet, and Parts opens the list of cuts, of that piece or of the whole project. When the file has prices, the last line is what it costs: `hemaform help materials`.
 - Under them are the sheets where the piece is drawn. With nothing picked, the panel says how large the project is.
 - At its foot is what can be done with the piece: see inside it, set the size of a drawing on a sheet, delete it.
 
@@ -192,7 +192,7 @@ Move, over the drawing, takes all of any of them somewhere else. What is dragged
 
 Shift and a click adds a piece to what is picked, or takes it out. Shift and a drag draws a box over the drawing: to the right it takes what is whole inside, to the left everything that it touches. All like this, over the drawing, takes every piece of that kind on the same floor, and Ctrl+A the whole floor. In a specialty the box and Ctrl+A take only its own pieces. In the 3D the box works too, and Shift with the right button moves the view.
 
-- **Drag** one of them and they all go; with Ctrl they stay and a copy goes. The doors and windows of a wall go with it, and a door or a window alone, or its copy, goes to the wall under the pointer.
+- **Drag** one of them and they all go; with Ctrl they stay and a copy goes. The doors and windows of a wall go with it, and a door or a window alone, or its copy, goes to the wall under the pointer. It opens to the same side until the pointer leaves the wall by the other face, and on the front an open door is taken by its gap too, where nothing but a wall shows through it.
 - **Move** and **Copy** are exact: click the point to hold by, like a corner, and then where it goes, or type how far and press Enter. Copy goes on giving one more with each click until Esc.
 - **Repeat** leaves several at the same distance, in one of three ways. [The next part](#repeating-them) tells it.
 - **Turn**, **Mirror** and **Align** open a small menu. The turns of 45°, a quarter and a half, and Mirror, go around the middle of what is picked.
