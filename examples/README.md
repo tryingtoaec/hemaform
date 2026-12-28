@@ -16,7 +16,7 @@ A shop and two flats on a corner lot of 10 x 16 m with two neighbours. Each agen
 
 ![The same corner after sunset, lit by the lamps of its own file](corner-building/night.jpg)
 
-At night it is lit only by the lamps that the agent of the services wrote.
+After sunset, with the lamps that the agent of the services wrote.
 
 - What it takes: 25,709 bricks and 22,272 kg of steel in bars, and the rest by name with `hemaform check`.
 - To read here: [its 18 sheets in PDF](corner-building/corner-building.pdf), [what the client asked](corner-building/ask.md), [how the four worked, what clashed and what is not worked out](corner-building/notes.md), [their agreement](corner-building/agreement.md), and the files of [structure](corner-building/frame.hema), [architecture](corner-building/architecture.hema), [services](corner-building/services.hema) and [sheets](corner-building/sheets.hema).
