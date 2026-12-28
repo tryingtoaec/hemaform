@@ -74,9 +74,9 @@ One floor of glass and timber, after the picture of `assets/maquette.png`: livin
 
 | At dusk, with its own lamps | Inside |
 |---|---|
-| ![The house at dusk, with its lamps lit over the pool](pool-house/night.jpg) | ![The living room, the kitchen and the dining table under the beams](pool-house/inside.jpg) |
+| ![The house at dusk, with its lamps lit over the pool](pool-house/night.jpg) | ![From the kitchen: the island, the living room and the glass doors to the pool](pool-house/inside.jpg) |
 
-![The house cut under its roof, with its rooms, the terrace and the pool](pool-house/section.jpg)
+![The house cut under its roof, with its rooms, the terrace and the pool, and without its trees](pool-house/section.jpg)
 
 - What it takes: 585 pieces with no clash between them, 6.15 m³ of timber in posts and beams, 2.87 m³ in studs, 50.2 m³ of concrete, and the rest by name with `hemaform check`.
 - To read here: [its 14 sheets in PDF](pool-house/pool-house.pdf), [what was asked](pool-house/ask.md), [what was chosen, assumed and left to solve](pool-house/notes.md), [the house](pool-house/pool-house.hema), [its own pieces](pool-house/parts.hema), [its pipes and wires](pool-house/services.hema) and [its sheets](pool-house/sheets.hema).
