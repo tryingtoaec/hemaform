@@ -277,7 +277,7 @@ In the file it is `group: "1"` on the line of each piece, and a name like `"dini
 A piece that is picked shows its sizes on it, in the plan and in the 3D: the length, the height, the thickness or the width, each one with its line.
 
 - **Click a figure** and type the new one, then press Enter. It is seen changed while you type. Tab goes to the next figure, Shift+Tab to the one before, and Esc leaves the size as it was. It reads what you type like the panel does.
-- **Drag a red arrow** to make the piece longer, taller or thicker on that side. A door or a window is made wider like that in its wall.
+- **Drag a red arrow** to make the piece taller, wider or thicker on that side. A door or a window is made wider like that in its wall.
 - **Drag a white dot** to move an end or a corner.
 
 The sizes are those that the kind of piece has and that change how far it reaches; when one is only a part of what is seen, like the stud of a wall with boards, the figure says its name. A locked piece, or one of a file in another folder, shows none.
