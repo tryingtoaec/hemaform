@@ -288,6 +288,10 @@ A piece that is picked shows its sizes on it, in the plan and in the 3D: the len
 
 The sizes are those that the kind of piece has and that change how far it reaches; when one is only a part of what is seen, like the stud of a wall with boards, the figure says its name. A locked piece, or one of a file in another folder, shows none.
 
+### What is done most often
+
+Beside a picked piece, in the window where it was picked, there is a small bar: move, duplicate, turn a quarter to the right, mirror left to right, and delete. Rest the pointer on one to read what it does. Move asks for two points, from where and to where. The bar keeps off the dots and the figures of the piece, and goes away while a tool is in hand or a size is being typed. The row at the top of the drawing has these and the rest. A locked piece has no bar, nor one of a file in another folder.
+
 ### Moving a wall
 
 A wall dragged sideways, in the plan or in 3D, stays straight and what is joined to it gets longer or shorter. So does one moved by typing the length of a wall that meets it. With it goes what was drawn to it:
