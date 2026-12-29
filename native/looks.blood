@@ -6,7 +6,7 @@ priv const LOOK_PATIENCE: u64 = 90000000000
 priv const LOOK_HEED: u64 = 100000000
 priv const SAMPLES: [str; 4] = ["farmhouse", "pool-house", "house", "shed"]
 
-pub struct Look { path: str, folder: str }
+pub struct Look { folder: str = "", projects: Vec<str> = [], photos: Vec<str> = [] }
 
 pub struct Painted { path: str, dots: Vec<u8> }
 
@@ -33,49 +33,90 @@ priv fn read_look(path: str) -> Vec<u8> needs { std.sys.Fs } {
     try { cut_to_look(model.photo_of(std.sys.Fs.read(path)?)?) } catch { std.sys.IoError { .. } | model.Fault { .. } => [] }
 }
 
-priv fn drew(cmd: std.sys.Command, painted: std.sync.Channel<Painted>) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
-    loop {
-        let ended = child.wait_within(LOOK_HEED) catch { std.sys.IoError { kind, path } => { std.sys.IoChild.abort(move child); fail std.sys.IoError { kind, path } } }
-        if ended is .Some(_) { return std.sys.IoChild.close(move child)?.status is .Code { code: 0 } }
-        if painted.is_closed() { std.sys.IoChild.abort(move child); return false }
+priv fn cover_file(folder: str, path: str) -> (str, str, model.Files) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = if path.ends_with(".ply") { app.cloud_lines([name_of(path)], []) } else { std.sys.Fs.read_text(path)? }
+    let files = pieces_beside(path, text)
+    let names = files.names()
+    names.sort()
+    let whole = text.clone()
+    for name in names { whole.push(files.text(name)) }
+    let extra = ""
+    for line in whole.lines() {
+        if !line.contains(".ply\"") && !line.contains(".land\"") && !line.contains(".xyz\"") && !line.contains(".png\"") && !line.contains(".jpg\"") { continue }
+        for name in line.split("\"") {
+            if !model.beside(name) || ![".ply", ".land", ".xyz", ".png", ".jpg"].any({ ext => name.ends_with(ext) }) { continue }
+            let file = std.path.join(std.path.parent(path) ?? ".", name)
+            if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file))) is .Ok(info) { extra.push("$name ${info.len} ${info.modified.ns}\n") }
+        }
+    }
+    whole.push(extra)
+    (std.path.join(folder, "${stamp(path)}-${stamp(whole)}.png"), move text, move files)
+}
+
+fn Desk.draw_covers(mut d: Desk, paths: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, Under, Takes } {
+    let folder = kept_in("looks")
+    std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { .. } => return }
+    let fresh = std.path.join(folder, "fresh-${std.sys.Process.pid()}.png")
+    for path in paths {
+        let (at, text, files) = cover_file(folder, path) catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        let doc = model.Doc.open_soon(text, files) catch { model.Fault { .. } => continue }
+        d.path = path.clone()
+        d.seat.change(move doc)
+        let _ = d.seat.key("3", app.Mods {}, false)
+        d.seat.s.clear_away()
+        d.frame()
+        while d.fetch() || d.hear_takes() || d.seat.s.doc.busy || d.seat.s.field.busy || d.seat.s.under.busy || d.seat.s.scans.busy { d.frame() }
+        d.seat.s.fit()
+        d.seat.s.arrive()
+        d.seat.s.look_from(app.COVER)
+        d.frame()
+        if !d.shown || !d.seat.shell.screenshot(fresh) { continue }
+        std.sys.Fs.rename(fresh, at) catch { std.sys.IoError { .. } => continue }
+        let prefix = "${stamp(path)}-"
+        for old in std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => continue } {
+            if old.name.starts_with(prefix) && old.name.ends_with(".png") && old.name != name_of(at) { let _ = try std.sys.Fs.remove(std.path.join(folder, old.name)) }
+        }
     }
 }
 
-priv fn painted_look(one: Look, painted: std.sync.Channel<Painted>) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } {
-    let mine = stamp(one.path)
-    let text = std.sys.Fs.read_text(one.path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
-    let files = gathered(one.path, text)
-    let whole = text
-    let names = files.names()
-    names.sort()
-    for name in names { whole = "$whole${files.text(name)}" }
-    let look = "$mine-${stamp(whole)}.png"
-    let at = std.path.join(one.folder, look)
-    if std.sys.Fs.exists(at) catch { std.sys.IoError { .. } => false } {
+priv fn fill_looks(one: Look, wanted: std.sync.Channel<Look>, painted: std.sync.Channel<Painted>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    for path in one.photos { let _ = painted.send(Painted { path: path.clone(), dots: read_look(path) }) }
+    let folder = one.folder
+    let missing: Vec<(str, str)> = []
+    for path in one.projects {
+        if painted.is_closed() { return }
+        let (at, _, _) = cover_file(folder, path) catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
         let dots = read_look(at)
-        if !dots.is_empty() { return dots }
+        if dots.is_empty() { missing.push((path.clone(), move at)) }
+        else { let _ = painted.send(Painted { path: path.clone(), dots: move dots }) }
     }
-    let drawn = try {
-        std.sys.Fs.make_dir_all(one.folder)?
-        let fresh = std.path.join(one.folder, "fresh.png")
-        let cmd = std.sys.command(std.sys.Process.self_path()?)
-        for a in [one.path.clone(), "--picture", fresh.clone(), "$LOOK_WIDE", "$LOOK_TALL", "--keys", "3", "--view", app.COVER.clone(), "--clean"] { std.sys.arg(mut cmd, a) }
-        cmd.timeout_ns = LOOK_PATIENCE
-        if !drew(cmd, painted)? { return [] }
-        std.sys.Fs.rename(fresh, at)?
-        for old in std.sys.Fs.list(one.folder)? { if old.name.starts_with("$mine-") && old.name != look { std.sys.Fs.remove(std.path.join(one.folder, old.name))? } }
-        true
-    } catch { std.sys.IoError { .. } => false }
-    if drawn { read_look(at) } else { [] }
+    if missing.is_empty() || painted.is_closed() || wanted.try_recv() is .Ok(_) { return }
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    std.sys.arg(mut cmd, "--covers")
+    for (path, _) in missing { std.sys.arg(mut cmd, path) }
+    cmd.timeout_ns = LOOK_PATIENCE
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    loop {
+        let ended = child.wait_within(LOOK_HEED) catch { std.sys.IoError { kind, path } => { std.sys.IoChild.abort(move child); fail std.sys.IoError { kind, path } } }
+        if painted.is_closed() || wanted.try_recv() is .Ok(_) { std.sys.IoChild.abort(move child); return }
+        for i in 0..missing.len() {
+            if missing[i].1 == "" || !(std.sys.Fs.exists(missing[i].1) catch { std.sys.IoError { .. } => false }) { continue }
+            let dots = read_look(missing[i].1)
+            if dots.is_empty() { continue }
+            let _ = painted.send(Painted { path: missing[i].0.clone(), dots: move dots })
+            missing[i].1 = ""
+        }
+        if ended is .Some(_) { let _ = std.sys.IoChild.close(move child)?; return }
+    }
 }
 
 fn paint_looks(wanted: std.sync.Channel<Look>, painted: std.sync.Channel<Painted>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     loop {
         let one = wanted.recv() catch { std.sync.ChannelClosed { .. } => return }
-        if painted.is_closed() { continue }
-        let dots = if one.folder == "" { read_look(one.path) } else { painted_look(one, painted) }
-        let _ = painted.send(Painted { path: one.path.clone(), dots: move dots })
+        if painted.is_closed() { return }
+        if one.photos.is_empty() && one.projects.is_empty() { continue }
+        let _ = try fill_looks(one, wanted, painted)
+        let _ = painted.send(Painted { path: "", dots: [] })
     }
 }
 
@@ -100,25 +141,34 @@ fn Desk.know_samples(mut d: Desk) needs { std.sys.Fs, std.sys.Process } {
 }
 
 fn Desk.next_look(mut d: Desk) needs { std.sys.Env, std.sys.Fs, std.sys.Process, Inbox } {
-    if !d.seat.s.home.open || d.painting { return }
-    for k in d.seat.s.home.samples.clone() {
-        let photo = "${k.path[0..k.path.len() - 5]}.jpg"
-        if !d.asked_looks.contains(k.path) { d.ask_look(if std.sys.Fs.exists(photo) catch { std.sys.IoError { .. } => false } { Look { path: move photo, folder: "" } } else { Look { path: k.path.clone(), folder: kept_in("looks") } }); d.asked_looks.push(k.path.clone()); return }
+    if !d.seat.s.home.open {
+        if d.painting && !d.asked_looks.is_empty() { Inbox.paint(Look {}); d.asked_looks.clear() }
+        return
     }
-    let known = [k.path.clone() for k in d.seat.s.home.recent]
-    for path in known { if !path.ends_with(".ply") && !d.asked_looks.contains(path) { d.ask_look(Look { path: path.clone(), folder: kept_in("looks") }); return } }
-}
-
-priv fn Desk.ask_look(mut d: Desk, one: Look) needs { Inbox } {
-    d.asked_looks.push(one.path.clone())
+    if d.painting { return }
+    let batch = Look {}
+    for k in d.seat.s.home.samples {
+        if d.asked_looks.contains(k.path) { continue }
+        let photo = "${k.path[0..k.path.len() - 5]}.jpg"
+        if std.sys.Fs.exists(photo) catch { std.sys.IoError { .. } => false } { batch.photos.push(move photo) }
+        else { batch.projects.push(k.path.clone()) }
+        d.asked_looks.push(k.path.clone())
+    }
+    for k in d.seat.s.home.recent {
+        if d.asked_looks.contains(k.path) { continue }
+        batch.projects.push(k.path.clone())
+        d.asked_looks.push(k.path.clone())
+    }
+    if batch.projects.is_empty() && batch.photos.is_empty() { return }
+    batch.folder = kept_in("looks")
     d.painting = true
-    Inbox.paint(one)
+    Inbox.paint(batch)
 }
 
 fn Desk.hear_looks(mut d: Desk) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, Inbox } {
     let news = false
     while Inbox.painted() is .Some(one) {
-        d.painting = false
+        if one.path == "" { d.painting = false; continue }
         if one.dots.is_empty() { continue }
         let old = d.looks.lookup(one.path) ?? ui.ImageId.none()
         d.looks.insert(one.path.clone(), d.seat.shell.replace_image(old, one.dots.view_of(), LOOK_WIDE, LOOK_TALL))
