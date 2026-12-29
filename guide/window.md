@@ -273,6 +273,16 @@ Each of these is one step for undo. A piece that cannot be drawn exactly the way
 
 In the file it is `group: "1"` on the line of each piece, and a name like `"dining"` can be written there instead. It changes no amount and no drawing. A group is written in the file of each piece, and a locked piece has to be unlocked first. A kind of piece that has a size of its own called `group` keeps it for that, and stays out.
 
+### Sizes on the piece itself
+
+A piece that is picked shows its sizes on it, in the plan and in the 3D: the length, the height, the thickness or the width, each one with its line.
+
+- **Click a figure** and type the new one, then press Enter. It is seen changed while you type. Tab goes to the next figure, Shift+Tab to the one before, and Esc leaves the size as it was. It reads what you type like the panel does.
+- **Drag a red arrow** to make the piece taller, wider or thicker on that side. A door or a window is made wider like that in its wall.
+- **Drag a white dot** to move an end or a corner.
+
+The sizes are those that the kind of piece has and that change how far it reaches; when one is only a part of what is seen, like the stud of a wall with boards, the figure says its name. A locked piece, or one of a file in another folder, shows none.
+
 ### Moving a wall
 
 A wall dragged sideways, in the plan or in 3D, stays straight and what is joined to it gets longer or shorter. So does one moved by typing the length of a wall that meets it. With it goes what was drawn to it:
@@ -402,7 +412,8 @@ Realistic is lit like a day outside: the sun with its shadows, the light that co
 - With a `place` in the file the light follows the hour of Sun (4), and evening light is low and warm.
 - The look comes from the name of the material: see `guide/materials.md`.
 - The ground goes on to the horizon in the colour of the land, from its edge, or as plain lawn where the project has no land or it is hidden: a piece is land when the last word of its kind is `land`. That ground and the hills far away are only a background, as the sky is: they are not the land of the project.
-- The grid, the height lines of the land and the notes of the plan are not drawn in it. The drawn lines (.) have them.
+- The grid, the height lines of the land and the notes are not drawn in it. Work has them, but for what the plan draws level, at any height, like the circuits, the arc of a door, the ring of a tree or a dimension along a floor: that stays in the plan, and a click in the 3D goes through to what is under it.
+- With a cut in the 3D (Shift X) the ground is plain, in the colour of the land, and what is under it is not seen.
 - It is for Coordination and Architecture, where land shows its own colour under this light. The other places keep the drawn lines, and so do these while they show what exists being drawn, Loads, hours of sun, a clash or changes to approve.
 - A comma (,) goes from the clear sky to some clouds, overcast, rain, fog and snow, and back. Under an overcast sky there are no shadows; rain wets what has no roof over it and snow lies there. It is only for looking: nothing in the file, the loads or the hours of sun changes, and the drops and the flakes stand still. Light has each by its name. In a picture, `--keys 3,,,` is the 3D in the rain.
 - A semicolon (;), or Realistic at night in the menu of the style, is the 3D at night with its lamps on, and again the day. A piece shines when its name or its material ends in `lamp`, by its `watts`, as in [the realistic picture](real.md), and its light stops at walls and floors, so it leaves a building by the windows. It leaves a lamp from just under it, so one that stands on something else, like a table, belongs in the piece of what holds it, or it stays dark. The 40 lamps nearest to the eye are lit, and with the plan cut those of that floor go first. After the sun sets at the hour of Sun (4) they are on by themselves. It goes with any weather and with the cut at the plan: in a picture, `--keys '3;'` is the 3D at night and `--keys '3;k'` shows the rooms lit from above.
