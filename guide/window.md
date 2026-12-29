@@ -310,9 +310,11 @@ A side stays when the wall takes only part of it, when another wall or a railing
 
 ### Repeating them
 
-Pick a piece, or several, and press Repeat over the drawing. How many go in all, with what was picked, is said there, and One more (+) and One fewer (-) change it. What will be placed is seen before the click, and what is typed is under the drawing. There is room for 200 at once.
+Esc after placing a piece leaves that piece picked, ready to duplicate, repeat or change.
 
-- **In a row**: click the point to hold by, like a corner, and then where the next one goes. The rest follow at that same distance. Windows and doors picked without their wall go along it, as many as fit whole.
+Pick a piece, or several, and press Repeat over the drawing. How many more, and how many in all with what was picked, is said there, and One more (+) and One fewer (-) change it. What will be placed is seen before the click, and what is typed is under the drawing. There is room for 200 at once.
+
+- **In a row**: click where the next one goes, counted from the middle of what is picked. To be exact from a corner, click that corner first. The rest follow at that same distance. Windows and doors picked without their wall go along it, as many as fit whole.
 - **Around a point**: click the middle of the circle, like a table for its chairs. They share the whole turn. With Turn them too off, they all keep looking the same way.
 - **Along a line**: click where the line starts, beside what is picked, then each corner, and the last one again to finish, or the first one to close it. They are spread over all of it, from end to end. With Turn them too they follow the line at its corners. Windows and doors without their wall take from the line only how far it goes along the wall.
 
