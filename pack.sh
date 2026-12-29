@@ -13,7 +13,7 @@ cp -r dist/hemaform dist/hemaform-view dist/hemaform-scan dist/hemaform-inbox di
     dist/poco-m5s.lens dist/phone dist/page guide.md guide pieces LICENSE "dist/$name/"
 for one in farmhouse pool-house house shed; do
     mkdir -p "dist/$name/examples/$one"
-    find "examples/$one" -maxdepth 1 \( -name '*.hema' -o -name '*.xyz' -o -name '*.land' -o -name "$one.jpg" \) -exec cp -L {} "dist/$name/examples/$one/" \;
+    find "examples/$one" -maxdepth 1 \( -name '*.hema' -o -name '*.xyz' -o -name '*.land' -o -name '*.jpg' \) -exec cp -L {} "dist/$name/examples/$one/" \;
 done
 cp app/sans.license "dist/$name/licenses/sans"
 blood=$HOME/.blood/toolchains/v$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)

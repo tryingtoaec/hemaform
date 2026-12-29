@@ -2,7 +2,7 @@
 
 ## From phone to project
 
-Open **Hemaform** without a file. **Projects** lists recent work. Press **P** for **Phone**, or **Ctrl+O** to return from a project.
+Open **Hemaform** without a file. It shows your projects. Press **P** for **Phone**, or **Ctrl+O** to return from a project.
 
 1. On a trusted Wi-Fi network, choose **Connect** if offline, then **Pair** (Q). Scan the private code with the phone and choose **Conectar la cámara a esta PC**. Leave Hemaform Camera open when not filming. It sends recordings automatically.
 2. Choose **Process** on a verified recording. The original movie, its frame times and sensor readings belong together; a movie alone is not enough. Uploading never starts reconstruction. Jobs run one at a time and survive closing the window. Use **Stop** to free the card and **Retry** to reuse completed steps.
