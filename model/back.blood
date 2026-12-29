@@ -43,9 +43,10 @@ pub fn Doc.strike_in(d: Doc, v: View, scale: f64, at: V2, reach: f64) -> Option<
     let low = V2 { x: std.f64.max(at.x - reach, 0.0), y: std.f64.max(at.y - reach, 0.0) }
     let high = V2 { x: std.f64.min(at.x + reach, v.wide), y: std.f64.min(at.y + reach, v.tall) }
     let near = d.seen_over(v.frame, low, high, { id => d.drawn_in(v, id) })
+    let rays = Rays {}
     for p in around_point(at, reach) {
         if p.x < 0.0 || p.y < 0.0 || p.x > v.wide || p.y > v.tall { continue }
-        if d.first_of(near, v.frame.out(p.high(-INWARD)), ray) is .Some(hit) && hit.far <= v.deep { return .Some(hit) }
+        if d.first_of(near, v.frame.out(p.high(-INWARD)), ray, mut rays) is .Some(hit) && hit.far <= v.deep { return .Some(hit) }
     }
     .None
 }
@@ -57,7 +58,8 @@ priv fn around_point(at: V2, reach: f64) -> [V2; 5] {
 pub fn Doc.strike_flat(d: Doc, f: Frame, at: V2, reach: f64, wanted: |u64| -> bool) -> Option<Strike> {
     let more = V2 { x: reach, y: reach }
     let near = d.seen_over(f, at.less(more), at.plus(more), { id => !d.is_ground(id) && wanted(id) })
-    for p in around_point(at, reach) { if d.first_of(near, f.out(p.high(-INWARD)), f.z.times(-1.0)) is .Some(hit) { return .Some(hit) } }
+    let rays = Rays {}
+    for p in around_point(at, reach) { if d.first_of(near, f.out(p.high(-INWARD)), f.z.times(-1.0), mut rays) is .Some(hit) { return .Some(hit) } }
     .None
 }
 
@@ -84,19 +86,55 @@ priv fn across_box(way: V3, a: V3, b: V3) -> (f64, f64) {
     ((way.x * (a.x + b.x) + way.y * (a.y + b.y) + way.z * (a.z + b.z)) * 0.5, (way.x.abs() * (b.x - a.x) + way.y.abs() * (b.y - a.y) + way.z.abs() * (b.z - a.z)) * 0.5)
 }
 
-priv fn Doc.first_of(d: Doc, ids: Vec<u64>, eye: V3, ray: V3) -> Option<Strike> {
+priv const CELL_RUN: u64 = 32
+
+// A click casts at most five rays. Only a longer visibility search pays for
+// grouping the cells of large bodies, and the groups die with that search.
+priv struct Rays { count: u64 = 0, groups: Map<(u64, u64), Vec<(V3, V3)>> = Map.new() }
+
+priv fn cell_runs(cells: Vec<Cell>) -> Vec<(V3, V3)> {
+    let boxes: Vec<(V3, V3)> = []
+    let start: u64 = 0
+    while start < cells.len() {
+        let low = cells[start].low
+        let high = cells[start].high
+        for i in start + 1..std.num.min(start + CELL_RUN, cells.len()) { low = low.lowest(cells[i].low); high = high.highest(cells[i].high) }
+        boxes.push((low, high))
+        start += CELL_RUN
+    }
+    move boxes
+}
+
+priv fn Doc.first_of(d: Doc, ids: Vec<u64>, eye: V3, ray: V3, mut rays: Rays) -> Option<Strike> {
     let best: Option<Strike> = .None
+    rays.count += 1
     for id in ids {
-        let solid = d.made[id - 1].solid
+        let made = d.made[id - 1]
+        let solid = made.solid
+        if solid.lands.is_empty() && !crosses_box(eye, ray, made.low, made.high) { continue }
         for at in 0..solid.bodies.len() {
-            for c in solid.bodies[at].cells {
-                let .Some(hit) = c.struck(eye, ray) else { continue }
-                let far = std.f64.max(hit.0, 0.0)
-                if hit.1 < 0.0 || best is .Some(b) && b.far <= far { continue }
-                best = .Some(Strike { id, far, normal: ray.times(-1.0), body: at })
+            let cells = solid.bodies[at].cells
+            let grouped = rays.count > 5 && cells.len() >= CELL_RUN * 4
+            if grouped && rays.groups.get_view((id, at)) is .None { rays.groups.insert((id, at), cell_runs(cells)) }
+            let runs: Option<view Vec<(V3, V3)>> = if grouped { rays.groups.get_view((id, at)) } else { .None }
+            let start: u64 = 0
+            while start < cells.len() {
+                let end = cells.len()
+                if runs is .Some(boxes) {
+                    end = std.num.min(start + CELL_RUN, cells.len())
+                    let (low, high) = boxes[start / CELL_RUN]
+                    if !crosses_box(eye, ray, low, high) { start = end; continue }
+                }
+                for i in start..end {
+                    let .Some(hit) = cells[i].struck(eye, ray) else { continue }
+                    let far = std.f64.max(hit.0, 0.0)
+                    if hit.1 < 0.0 || best is .Some(b) && b.far <= far { continue }
+                    best = .Some(Strike { id, far, normal: ray.times(-1.0), body: at })
+                }
+                start = end
             }
         }
-        for land in solid.lands { if d.strike_ground(id, eye, ray) is .Some(hit) && !(best is .Some(b) && b.far <= hit.far) { best = .Some(hit) } }
+        if !solid.lands.is_empty() && d.strike_ground(id, eye, ray) is .Some(hit) && !(best is .Some(b) && b.far <= hit.far) { best = .Some(hit) }
     }
     best
 }
@@ -111,7 +149,7 @@ pub fn Doc.shown_in(d: Doc, id: u64, v: View) -> bool {
     for x in [made.low.x, made.high.x] { for y in [made.low.y, made.high.y] { for z in [made.low.z, made.high.z] { let p = v.frame.seen(V3 { x, y, z }).flat(); low = low.lowest(p); high = high.highest(p) } } }
     let near = d.seen_over(v.frame, low, high, { other => d.drawn_in(v, other) })
     let ray = v.frame.z.times(-1.0)
-    let looks: u64 = 0
+    let rays = Rays {}
     for body in made.solid.bodies {
         for c in body.cells {
             if !reaches_into(v, c.low, c.high) { continue }
@@ -122,9 +160,8 @@ pub fn Doc.shown_in(d: Doc, id: u64, v: View) -> bool {
                 for i in 0..=f.sides() {
                     let p = if i == f.sides() { middle } else { middle.along(v.frame.seen(c.corner(f, i)).along(middle, -1.0), 0.9) }
                     if p.x < 0.0 || p.y < 0.0 || p.x > v.wide || p.y > v.tall || p.z < -v.deep { continue }
-                    looks += 1
-                    if d.first_of(near, v.frame.out(p.flat().high(-INWARD)), ray) is .Some(hit) && (hit.id == id || p.z <= 0.0 && hit.far > -p.z - 1.0) { return true }
-                    if looks > LOOKS { return false }
+                    if d.first_of(near, v.frame.out(p.flat().high(-INWARD)), ray, mut rays) is .Some(hit) && (hit.id == id || p.z <= 0.0 && hit.far > -p.z - 1.0) { return true }
+                    if rays.count > LOOKS { return false }
                 }
             }
         }
