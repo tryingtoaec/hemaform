@@ -29,7 +29,7 @@ Draw what exists, in Visible, writes what is drawn with `existing: true`, with t
 
 Around the drawing:
 
-- **The strip** at the left has the tools as small icons. Rest the pointer on one to read its name and its key. First come picking (V), deleting, measuring (H) and push and pull (Shift+U), and then trimming (J), splitting (Z), cutting a corner (Shift+C), rounding it (Shift+F), making alike (Shift+E) and stretching a side (Shift+M); after them what is drawn: room (M), wall (W), door (D), window (I), opening (Shift+O), slab (S), roof (R), stair (T), ramp (Shift+R), railing (G), column (L), beam (B), footing (U), axis (Shift+A), dimension (E) and text (A). It changes with the place:
+- **The strip** at the left has the tools, each with its name, in groups: Change is for what is already there and Draw for what is new. Rest the pointer on one to read its key and, when the name does not say it, what it does. In a window under 1600 wide or 820 high there are only the icons, and Names of the tools, in Settings, leaves them that way in any window. First come picking (V), deleting, measuring (H) and push and pull (Shift+U), and then trimming (J), splitting (Z), cutting a corner (Shift+C), rounding it (Shift+F), making alike (Shift+E) and stretching a side (Shift+M); after them what is drawn: room (M), wall (W), door (D), window (I), opening (Shift+O), slab (S), roof (R), stair (T), ramp (Shift+R), railing (G), column (L), beam (B), footing (U), axis (Shift+A), dimension (E) and text (A). It changes with the place:
 
 | Place | Tools |
 |---|---|
@@ -39,7 +39,7 @@ Around the drawing:
 | Land | height (H), distance (D), profile (P), area (A), volume (V), platform (B), trench (N) |
 | Electricity | conduit (N), outlet (U), switch (S), lamp (L), junction box (B), breaker panel (P), energy meter (M), earth rod (G) |
 
-A sheet has what turns the pages and saves them. A tool is there when the project, or the folder `pieces`, has a piece for it.
+A sheet has what turns the pages and saves them. A tool is there when the project, or the folder `pieces`, has a piece for it. Water and Electricity leave out what is only for walls and slabs, like Cut a corner and Stretch a side; their keys still work there.
 - **The type** is chosen over the drawing once a tool is in hand: with Wall, each kind of wall that the project has, and after them the ready ones. The tool comes back to the last one used. A kind belongs to a tool by the last word of its name, as in `sliding_door`; in Structure only the walls that carry do, like `concrete_wall`.
 - **Opening** (Shift+O) makes holes. Floor opening is a hole in the floor or the flat roof of the plan in hand: click its corners and end on the first one. Wall opening is a passage without a door, and Niche a hollow in one face: one click on the wall, on the side where the niche goes. In the plan a click inside a hole picks it. Its corners are dragged like those of a slab, and Delete gives the slab or the wall back what it had. Drawn where there is a sloping roof and no slab, it goes up through the roof. One that finds nothing to open says so at the click, and is in Problems.
 - **Pipes, drains, vents, conduits** and every piece drawn by its `way`, `line` or `path` go from point to point: click where one starts, each turn and where it ends, or type how far and press Enter. Two points are enough. The last point again, or Enter, finishes it.
