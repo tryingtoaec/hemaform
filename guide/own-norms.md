@@ -43,7 +43,7 @@ norms "mill" on "river" {
 }
 ```
 
-It has all the rules, books and uses of the other. `without` takes out an article, or only one of its measures, `without "River 4" "guard height"`. The norms it rests on are written above it, or are those of the program: `"peru"`.
+It has all the rules, books and uses of the other. `without` takes out an article, or only one of its measures, `without "River 4" "guard height"`. The norms it rests on are written above it, or are those of the program: `"peru"` and `"ada"`.
 
 ## What to look at before you trust it
 
