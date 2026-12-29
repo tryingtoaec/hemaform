@@ -272,6 +272,16 @@ Each of these is one step for undo. A piece that cannot be drawn exactly the way
 
 In the file it is `group: "1"` on the line of each piece, and a name like `"dining"` can be written there instead. It changes no amount and no drawing. A group is written in the file of each piece, and a locked piece has to be unlocked first. A kind of piece that has a size of its own called `group` keeps it for that, and stays out.
 
+### Sizes on the piece itself
+
+A piece that is picked shows its sizes on it, in the plan and in the 3D: the length, the height, the thickness or the width, each one with its line.
+
+- **Click a figure** and type the new one, then press Enter. It is seen changed while you type. Tab goes to the next figure, Shift+Tab to the one before, and Esc leaves the size as it was. It reads what you type like the panel does.
+- **Drag a red arrow** to make the piece taller, wider or thicker on that side. A door or a window is made wider like that in its wall.
+- **Drag a white dot** to move an end or a corner.
+
+The sizes are those that the kind of piece has and that change how far it reaches; when one is only a part of what is seen, like the stud of a wall with boards, the figure says its name. A locked piece, or one of a file in another folder, shows none.
+
 ### Moving a wall
 
 A wall dragged sideways, in the plan or in 3D, stays straight and what is joined to it gets longer or shorter. So does one moved by typing the length of a wall that meets it. With it goes what was drawn to it:
