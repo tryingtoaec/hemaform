@@ -63,7 +63,7 @@ A project opens on what is built: a house on a plot of 100 m fills the drawing, 
 How a drawing is seen is in the corner of that drawing, and the rest is at the top right, each with its key:
 
 - **3D** and **Whole**, in the corner, say what is drawn: which kind of drawing, which floor or side, the 3D cut at the plan (K) or anywhere (Shift+X), and its lens.
-- **Work** or **Realistic**, in the corner of a 3D, is its [style](#style-of-the-3d): drawn lines or the day (.), the night (;), the sun of a day and an hour (4), and the weather. In an elevation that button is **Light**, and has the sun.
+- **Work**, in the corner of a 3D, is the name of its [style](#style-of-the-3d), and opens the six there are, each with its picture. Under them are the sun of a day and an hour (4) and, in Realistic, the night (;) and the weather. In an elevation that button is **Light**, and has the sun.
 - **Visible**: Roofs (Shift+K), Floor below, Dimensions and notes, the inside of the pieces (X), what exists, the cloud (8), and Hide this and Only this for what is picked. With something hidden the button says how many, and Show all brings it back.
 - **Sheets** (7), **Quantities** (Q) and **Code** (C) are one click, at the top, and another click goes back. Quantities count what exists too.
 - **Panels** has every panel: the tree, the sizes, those three, Loads (O), Rooms and Problems (!).
@@ -75,7 +75,7 @@ Roofs takes the roof off every view and leaves the walls whole, to look inside f
 
 ### Finding a command, and the shortcuts
 
-- **Ctrl+K** opens a field over the drawing. Type part of a name, with its accents or without them, and what is called that comes in rows: tools, views, floors, sheets, what is in Light, Visible, Panels and Settings and in the menu of the project, what can be done with what is picked, and every piece of the library, by its name in either language. The arrows walk the rows, Enter does the one that is lit, and so does a click. Each row says its key, when it has one. Esc closes it, and what was half drawn is still there.
+- **Ctrl+K** opens a field over the drawing. Type part of a name, with its accents or without them, and what is called that comes in rows: tools, views, floors, sheets, the styles, what is in Light, Visible, Panels and Settings and in the menu of the project, what can be done with what is picked, and every piece of the library, by its name in either language. The arrows walk the rows, Enter does the one that is lit, and so does a click. Each row says its key, when it has one. Esc closes it, and what was half drawn is still there.
 - **?** opens the sheet of shortcuts: the keys of the place you are in, and what the mouse does. ?, Esc or a click outside closes it.
 
 Both are at the top right too, as Search and Help. What cannot be done now, like Paste with nothing copied, is left out of the rows.
@@ -394,18 +394,27 @@ Opening a project, looking at it and closing it writes nothing. When you change 
 
 ## Style of the 3D
 
-Each 3D window has its own style, and the button at its corner with the name of the style changes it; so does a dot (.) for the 3D in hand. **Work** is where it starts: clear colours and drawn lines, to model in. **Realistic** is for looking at the building. Two 3D windows side by side can each have their own.
+Each 3D window has its own style, and the button at its corner with the name of the style opens a gallery with a small picture of each. Click one after another: the gallery stays until you click outside it. Two 3D windows side by side can each have their own.
+
+- **Work** is where it starts, to model in: soft colours of each material, thin lines, a shadow where things touch and a plain ground.
+- **Realistic** is for looking at the building, as below. A dot (.) goes from any style to Work, and from Work to Realistic.
+- **White model** is all white, like one of card: only shape, light and shadow.
+- **Lines** has no colour and no shadow, and what is cut is black.
+- **Presentation** is pale and warm, on the paper of a sheet, to show it.
+- **Dark** has light lines on a dark ground.
+
+What is picked, dimensions and warnings are drawn the same in all of them. What is seen, like the roofs, a cut or a specialty, is chosen apart and stays when the style changes. The sun of a day and an hour is offered where there are shadows, and night and weather in Realistic, the only one that has them; `Ctrl+K` finds all of them from any style. Land, Loads, hours of sun, a clash and changes to approve have colours of their own, so they keep the drawing with lines, and an empty project has its grid.
 
 Realistic is lit like a day outside: the sun with its shadows, the light that comes from every part of the sky, and materials that look like what they are. Corners, eaves and rooms get darker as they do in a building, and the cut at the plan (K) lets the day into the rooms. With it on, an elevation draws the shadows of eaves, canopies and recesses too, with the light over the left shoulder at 45 degrees as on a sheet, so a shadow is as high as the eave is deep. Nothing is shaded under the ground.
 
 - With a `place` in the file the light follows the hour of Sun (4), and evening light is low and warm.
 - The look comes from the name of the material: see `guide/materials.md`.
 - The ground goes on to the horizon in the colour of the land, from its edge, or as plain lawn where the project has no land or it is hidden: a piece is land when the last word of its kind is `land`. That ground and the hills far away are only a background, as the sky is: they are not the land of the project.
-- The grid, the height lines of the land and the notes are not drawn in it. Work has them, but for what the plan draws level, at any height, like the circuits, the arc of a door, the ring of a tree or a dimension along a floor: that stays in the plan, and a click in the 3D goes through to what is under it.
+- The grid, the height lines of the land and the notes are not drawn in it. The others have the notes, but for what the plan draws level, at any height, like the circuits, the arc of a door, the ring of a tree or a dimension along a floor: that stays in the plan, and a click in the 3D goes through to what is under it.
 - With a cut in the 3D (Shift X) the ground is plain, in the colour of the land, and what is under it is not seen.
-- It is for Coordination and Architecture, where land shows its own colour under this light. The other places keep the drawn lines, and so do these while they show what exists being drawn, Loads, hours of sun, a clash or changes to approve.
-- A comma (,) goes from the clear sky to some clouds, overcast, rain, fog and snow, and back. Under an overcast sky there are no shadows; rain wets what has no roof over it and snow lies there. It is only for looking: nothing in the file, the loads or the hours of sun changes, and the drops and the flakes stand still. Light has each by its name. In a picture, `--keys 3,,,` is the 3D in the rain.
-- A semicolon (;), or Realistic at night in the menu of the style, is the 3D at night with its lamps on, and again the day. A piece shines when its name or its material ends in `lamp`, by its `watts`, as in [the realistic picture](real.md), and its light stops at walls and floors, so it leaves a building by the windows. It leaves a lamp from just under it, so one that stands on something else, like a table, belongs in the piece of what holds it, or it stays dark. The 40 lamps nearest to the eye are lit, and with the plan cut those of that floor go first. After the sun sets at the hour of Sun (4) they are on by themselves. It goes with any weather and with the cut at the plan: in a picture, `--keys '3;'` is the 3D at night and `--keys '3;k'` shows the rooms lit from above.
+- It is for Coordination and Architecture, where land shows its own colour under this light. The other places show Work in its place, and these do while they show what exists being drawn, and the drawing with lines in Loads, hours of sun, a clash or changes to approve.
+- A comma (,) goes from the clear sky to some clouds, overcast, rain, fog and snow, and back. Under an overcast sky there are no shadows; rain wets what has no roof over it and snow lies there. It is only for looking: nothing in the file, the loads or the hours of sun changes, and the drops and the flakes stand still. The menu of the style has each by its name. In a picture, `--keys 3,,,` is the 3D in the rain.
+- A semicolon (;), or Night in the menu of the style, is the 3D at night with its lamps on, and again the day. A piece shines when its name or its material ends in `lamp`, by its `watts`, as in [the realistic picture](real.md), and its light stops at walls and floors, so it leaves a building by the windows. It leaves a lamp from just under it, so one that stands on something else, like a table, belongs in the piece of what holds it, or it stays dark. The 40 lamps nearest to the eye are lit, and with the plan cut those of that floor go first. After the sun sets at the hour of Sun (4) they are on by themselves. It goes with any weather and with the cut at the plan: in a picture, `--keys '3;'` is the 3D at night and `--keys '3;k'` shows the rooms lit from above.
 - The plan, the front, the section and the sheets are always drawn with lines.
 - After a change the light of the sky is counted again over a few frames, so it settles just after the piece does. Pictures wait for it.
 - `hemaform view FILE --pace 1600 1000` turns once around the building and says how long a frame takes on this computer. Under 16 ms it moves without a jump.
