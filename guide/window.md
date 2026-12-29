@@ -63,7 +63,7 @@ A project opens on what is built: a house on a plot of 100 m fills the drawing, 
 How a drawing is seen is in the corner of that drawing, and the rest is at the top right, each with its key:
 
 - **3D** and **Whole**, in the corner, say what is drawn: which kind of drawing, which floor or side, the 3D cut at the plan (K) or anywhere (Shift+X), and its lens.
-- **Light** (in the 3D and the elevations): drawn lines or the day (.), the night (;), the sun of a day and an hour (4), and the weather.
+- **Work** or **Realistic**, in the corner of a 3D, is its [style](#style-of-the-3d): drawn lines or the day (.), the night (;), the sun of a day and an hour (4), and the weather. In an elevation that button is **Light**, and has the sun.
 - **Visible**: Roofs (Shift+K), Floor below, Dimensions and notes, the inside of the pieces (X), what exists, the cloud (8), and Hide this and Only this for what is picked. With something hidden the button says how many, and Show all brings it back.
 - **Sheets** (7), **Quantities** (Q) and **Code** (C) are one click, at the top, and another click goes back. Quantities count what exists too.
 - **Panels** has every panel: the tree, the sizes, those three, Loads (O), Rooms and Problems (!).
@@ -216,7 +216,7 @@ Shift+V, or Walk through it over the drawing, stands you in the 3D with your eye
 - **Drag** to look around, up too. The wheel goes ahead and back. A click still picks a piece, to read its sizes.
 - Walls, glass, railings and furniture stop you, and you slide along them. A door lets you through, open or shut, and so does a piece of your own, such as a gate, that has a measure whose name starts with `door `. A way in is wide enough from 0.40 m, and high enough from 1.75 m.
 - You go up and down stairs, ramps and steps of up to 0.25 m. You stop at an edge where the fall is more than 1 m. A piece that is hidden stops nobody. Where no land was measured the ground is flat, and only a stair or a ramp that goes more than 1 m down leads through it, to a basement: a piece with a measure whose name starts with `stair ` or `ramp `.
-- On the plan of the floor where you are, a red dot says where you stand and which way you look. While you walk, 3 leaves the 3D alone, 2 brings the other windows back, and a dot (.) changes the daylight. The letters of the tools do nothing. Taking a tool with a click, or another view, ends the walk.
+- On the plan of the floor where you are, a red dot says where you stand and which way you look. While you walk, 3 leaves the 3D alone, 2 brings the other windows back, and a dot (.) changes the style of the 3D. The letters of the tools do nothing. Taking a tool with a click, or another view, ends the walk.
 
 In a picture, `--keys '@X,Y V'` stands at the point of the plan that is clicked, `w` is one step ahead and `d` one to the right: `hemaform view examples/house/house.hema --picture OUT.png --keys '@520,560 Vwww' --clean`. X and Y are pixels of that picture without `--clean`.
 
@@ -392,16 +392,19 @@ Opening a project, looking at it and closing it writes nothing. When you change 
 - When something on the drawing is a piece that nothing in the file says how to build, because its text was deleted there, nothing is saved: the file would not open again. The top bar says which piece, and on closing what you had is kept as "Open earlier".
 - What you write in the code goes to the same line of the file, also while it cannot be read yet, and what is placed around it stays where it was.
 
-## Daylight
+## Style of the 3D
 
-The 3D is lit like a day outside: the sun with its shadows, the light that comes from every part of the sky, and materials that look like what they are. Corners, eaves and rooms get darker as they do in a building, and the cut at the plan (K) lets the day into the rooms. Drawn lines in Light, or a point, goes back to the drawn lines, and again to the day. With it on, an elevation draws the shadows of eaves, canopies and recesses too, with the light over the left shoulder at 45 degrees as on a sheet, so a shadow is as high as the eave is deep. Nothing is shaded under the ground.
+Each 3D window has its own style, and the button at its corner with the name of the style changes it; so does a dot (.) for the 3D in hand. **Work** is where it starts: clear colours and drawn lines, to model in. **Realistic** is for looking at the building. Two 3D windows side by side can each have their own.
+
+Realistic is lit like a day outside: the sun with its shadows, the light that comes from every part of the sky, and materials that look like what they are. Corners, eaves and rooms get darker as they do in a building, and the cut at the plan (K) lets the day into the rooms. With it on, an elevation draws the shadows of eaves, canopies and recesses too, with the light over the left shoulder at 45 degrees as on a sheet, so a shadow is as high as the eave is deep. Nothing is shaded under the ground.
 
 - With a `place` in the file the light follows the hour of Sun (4), and evening light is low and warm.
 - The look comes from the name of the material: see `guide/materials.md`.
-- The ground around and the hills far away are only a background, as the sky is: they are not the land of the project.
+- The ground goes on to the horizon in the colour of the land, from its edge, or as plain lawn where the project has no land or it is hidden: a piece is land when the last word of its kind is `land`. That ground and the hills far away are only a background, as the sky is: they are not the land of the project.
+- The grid, the height lines of the land and the notes of the plan are not drawn in it. The drawn lines (.) have them.
 - It is for Coordination and Architecture, where land shows its own colour under this light. The other places keep the drawn lines, and so do these while they show what exists being drawn, Loads, hours of sun, a clash or changes to approve.
 - A comma (,) goes from the clear sky to some clouds, overcast, rain, fog and snow, and back. Under an overcast sky there are no shadows; rain wets what has no roof over it and snow lies there. It is only for looking: nothing in the file, the loads or the hours of sun changes, and the drops and the flakes stand still. Light has each by its name. In a picture, `--keys 3,,,` is the 3D in the rain.
-- A semicolon (;), or Night in Light, is the 3D at night with its lamps on, and again the day. A piece shines when its name or its material ends in `lamp`, by its `watts`, as in [the realistic picture](real.md), and its light stops at walls and floors, so it leaves a building by the windows. It leaves a lamp from just under it, so one that stands on something else, like a table, belongs in the piece of what holds it, or it stays dark. The 40 lamps nearest to the eye are lit, and with the plan cut those of that floor go first. After the sun sets at the hour of Sun (4) they are on by themselves. It goes with any weather and with the cut at the plan: in a picture, `--keys '3;'` is the 3D at night and `--keys '3;k'` shows the rooms lit from above.
+- A semicolon (;), or Realistic at night in the menu of the style, is the 3D at night with its lamps on, and again the day. A piece shines when its name or its material ends in `lamp`, by its `watts`, as in [the realistic picture](real.md), and its light stops at walls and floors, so it leaves a building by the windows. It leaves a lamp from just under it, so one that stands on something else, like a table, belongs in the piece of what holds it, or it stays dark. The 40 lamps nearest to the eye are lit, and with the plan cut those of that floor go first. After the sun sets at the hour of Sun (4) they are on by themselves. It goes with any weather and with the cut at the plan: in a picture, `--keys '3;'` is the 3D at night and `--keys '3;k'` shows the rooms lit from above.
 - The plan, the front, the section and the sheets are always drawn with lines.
 - After a change the light of the sky is counted again over a few frames, so it settles just after the piece does. Pictures wait for it.
 - `hemaform view FILE --pace 1600 1000` turns once around the building and says how long a frame takes on this computer. Under 16 ms it moves without a jump.
