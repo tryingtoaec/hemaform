@@ -95,7 +95,7 @@ It is written in the lines of the levels and in those of the pieces that need it
 
 Hemaform opens on **Your projects**: a picture of each, with its folder and the day it was last written by the clock of this computer. A click opens one. New project (N, or Ctrl+N from a project) makes an empty one and opens it, in a folder of its own in `~/Hemaform`; Save as makes a copy with the name you want. Open a file (O) looks in the folders, where New project here asks for a name.
 
-Press **E** to jump to **Examples** and the Home key to return to your projects. Click an example to open your own copy in `~/Hemaform`. The original stays as it was; the next time the same copy opens. Arrows, Enter and the wheel work too.
+Press **E** to jump to **Examples** and the Home key to return to your projects. Try **Corner building** for a shop and two flats, **Hill chapel** for a sloping site or **Shed** for a small first project. Click an example to open your own copy in `~/Hemaform`. The original stays as it was; the next time the same copy opens. Arrows, Enter and the wheel work too.
 
 The picture of a project is its first kept 3D view, or the whole of it. It is drawn apart, one after another while that screen is open, and again when the project changes. They are kept in `~/.local/share/hemaform/looks`, which can be deleted.
 
