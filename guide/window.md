@@ -4,7 +4,7 @@ The bar has six places, and Tab goes to the next one. The project is the same in
 
 - **Land** is the ground: its plan as a survey sheet and its 3D, with contours, slopes, profiles, areas and volumes, and the tools that dig and fill. What is built stays grey behind it. A file with land and nothing built on it opens there. More in [the ground](ground.md).
 - **Architecture**, **Structure**, **Water** and **Electricity** are the specialties. Each has the tools that draw its pieces, and shows its own pieces whole. The rest stays behind to draw against: solid and grey in Architecture, and like a veil in the others, where a click goes through it to what is behind. A tool that asks for a wall still finds it.
-- **Coordination** shows everything in its colours. Any other file opens there. The window starts with the pipes and the wires of a building put away, so that they do not cover the plan: Pipes and wires, at the foot of the tree, brings them back and puts them away. A window with no tree has it in Visible. What is in one place, like a basin, a tank or a lamp, is there from the start.
+- **Coordination** shows everything in its colours. Any other file opens there. The window starts with the pipes and the wires of a building put away, so that they do not cover the plan, and with them their signs: the symbols of lamps and outlets, the levels written on a drain, the boxes under the ground. Pipes and wires, at the foot of the tree, brings all of it back and puts it away. A window with no tree has it in Visible. What a person sees in the building, like a basin, a tank or a lamp, is there from the start, and Water, Electricity and the sheets always have their signs.
 
 ### Specialties
 
