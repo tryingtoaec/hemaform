@@ -394,9 +394,9 @@ Opening a project, looking at it and closing it writes nothing. When you change 
 
 ## Style of the 3D
 
-Each 3D window has its own style, and the button at its corner with the name of the style opens a gallery with a small picture of each. Click one after another: the gallery stays until you click outside it. Two 3D windows side by side can each have their own.
+Each 3D window has its own style, and the button at its corner with the name of the style opens a gallery with a small picture of each. Click one after another: the gallery stays until you click outside it. In a small window they are rows with their names. Two 3D windows side by side can each have their own.
 
-- **Work** is where it starts, to model in: soft colours of each material, thin lines, a shadow where things touch and a plain ground.
+- **Work** is where it starts, to model in: soft colours of each material, thin lines, a shadow where things touch and a plain ground, with height lines where the land slopes.
 - **Realistic** is for looking at the building, as below. A dot (.) goes from any style to Work, and from Work to Realistic.
 - **White model** is all white, like one of card: only shape, light and shadow.
 - **Lines** has no colour and no shadow, and what is cut is black.
@@ -410,7 +410,7 @@ Realistic is lit like a day outside: the sun with its shadows, the light that co
 - With a `place` in the file the light follows the hour of Sun (4), and evening light is low and warm.
 - The look comes from the name of the material: see `guide/materials.md`.
 - The ground goes on to the horizon in the colour of the land, from its edge, or as plain lawn where the project has no land or it is hidden: a piece is land when the last word of its kind is `land`. That ground and the hills far away are only a background, as the sky is: they are not the land of the project.
-- The grid, the height lines of the land and the notes are not drawn in it. The others have the notes, but for what the plan draws level, at any height, like the circuits, the arc of a door, the ring of a tree or a dimension along a floor: that stays in the plan, and a click in the 3D goes through to what is under it.
+- The height lines of the land and the notes are not drawn in it. The others have them, but for what the plan draws level, at any height, like the circuits, the arc of a door, the ring of a tree or a dimension along a floor: that stays in the plan, and a click in the 3D goes through to what is under it.
 - With a cut in the 3D (Shift X) the ground is plain, in the colour of the land, and what is under it is not seen.
 - It is for Coordination and Architecture, where land shows its own colour under this light. The other places show Work in its place, and these do while they show what exists being drawn, and the drawing with lines in Loads, hours of sun, a clash or changes to approve.
 - A comma (,) goes from the clear sky to some clouds, overcast, rain, fog and snow, and back. Under an overcast sky there are no shadows; rain wets what has no roof over it and snow lies there. It is only for looking: nothing in the file, the loads or the hours of sun changes, and the drops and the flakes stand still. The menu of the style has each by its name. In a picture, `--keys 3,,,` is the 3D in the rain.
