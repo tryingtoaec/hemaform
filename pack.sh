@@ -11,6 +11,10 @@ rm -rf "dist/$name" "dist/$name.tar.gz" dist/SHA256SUMS
 mkdir -p "dist/$name/licenses"
 cp -r dist/hemaform dist/hemaform-view dist/hemaform-scan dist/hemaform-inbox dist/process-take.sh dist/take-scale.awk \
     dist/poco-m5s.lens dist/phone dist/page guide.md guide pieces LICENSE "dist/$name/"
+for one in farmhouse pool-house house shed; do
+    mkdir -p "dist/$name/examples/$one"
+    find "examples/$one" -maxdepth 1 \( -name '*.hema' -o -name '*.xyz' -o -name '*.land' -o -name "$one.jpg" \) -exec cp -L {} "dist/$name/examples/$one/" \;
+done
 cp app/sans.license "dist/$name/licenses/sans"
 blood=$HOME/.blood/toolchains/v$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)
 cp "$blood/LICENSE" "$blood/THIRD-PARTY-NOTICES.md" "$blood/UNICODE-LICENSE.txt" "dist/$name/licenses/"

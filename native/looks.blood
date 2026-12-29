@@ -1,0 +1,153 @@
+namespace native
+
+priv const LOOK_WIDE: u64 = 640
+priv const LOOK_TALL: u64 = 400
+priv const LOOK_PATIENCE: u64 = 90000000000
+priv const SAMPLES: [str; 4] = ["farmhouse", "pool-house", "house", "shed"]
+
+pub struct Look { path: str, folder: str }
+
+pub struct Painted { path: str, dots: Vec<u8> }
+
+priv fn cut_to_look(p: model.Photo) -> Vec<u8> {
+    let k = std.f64.min(p.across.to_f64() / LOOK_WIDE.to_f64(), p.along.to_f64() / LOOK_TALL.to_f64())
+    let (left, top) = ((p.across.to_f64() - LOOK_WIDE.to_f64() * k) * 0.5, (p.along.to_f64() - LOOK_TALL.to_f64() * k) * 0.5)
+    let out: Vec<u8> = Vec.with_capacity(LOOK_WIDE * LOOK_TALL * 4)
+    for y in 0..LOOK_TALL {
+        let y0 = (top + y.to_f64() * k).to_u64()
+        let y1 = std.num.clamp((top + (y + 1).to_f64() * k).to_u64(), y0 + 1, p.along)
+        for x in 0..LOOK_WIDE {
+            let x0 = (left + x.to_f64() * k).to_u64()
+            let x1 = std.num.clamp((left + (x + 1).to_f64() * k).to_u64(), x0 + 1, p.across)
+            let sum = [0u64; 3]
+            for v in y0..y1 { for u in x0..x1 { for c in 0u64..3 { sum[c] += p.pixels[(v * p.across + u) * 3 + c].to_u64() } } }
+            for c in 0u64..3 { out.push((sum[c] / ((y1 - y0) * (x1 - x0))).to_u8()) }
+            out.push(255)
+        }
+    }
+    move out
+}
+
+priv fn read_look(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    try { cut_to_look(model.photo_of(std.sys.Fs.read(path)?)?) } catch { std.sys.IoError { .. } | model.Fault { .. } => [] }
+}
+
+priv fn painted_look(one: Look) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } {
+    let mine = stamp(one.path)
+    let text = std.sys.Fs.read_text(one.path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
+    let files = gathered(one.path, text)
+    let whole = text
+    let names = files.names()
+    names.sort()
+    for name in names { whole = "$whole${files.text(name)}" }
+    let look = "$mine-${stamp(whole)}.png"
+    let at = std.path.join(one.folder, look)
+    if std.sys.Fs.exists(at) catch { std.sys.IoError { .. } => false } { return read_look(at) }
+    let drawn = try {
+        std.sys.Fs.make_dir_all(one.folder)?
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        for a in [one.path.clone(), "--picture", at.clone(), "$LOOK_WIDE", "$LOOK_TALL", "--keys", "3", "--view", app.COVER.clone(), "--clean"] { std.sys.arg(mut cmd, a) }
+        cmd.timeout_ns = LOOK_PATIENCE
+        let out = std.sys.Process.run_status(cmd)?
+        for old in std.sys.Fs.list(one.folder)? { if old.name.starts_with("$mine-") && old.name != look { std.sys.Fs.remove(std.path.join(one.folder, old.name))? } }
+        out.status is .Code { code: 0 }
+    } catch { std.sys.IoError { .. } => false }
+    if drawn { read_look(at) } else { [] }
+}
+
+fn paint_looks(wanted: std.sync.Channel<Look>, painted: std.sync.Channel<Painted>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    loop {
+        let one = wanted.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if painted.is_closed() { continue }
+        let dots = if one.folder == "" { read_look(one.path) } else { painted_look(one) }
+        let _ = painted.send(Painted { path: one.path.clone(), dots: move dots })
+    }
+}
+
+priv fn said_name(name: str) -> str {
+    let words = name.replace("-", " ")
+    let first = std.text.ascii_upper_str("${words[0..1]}")
+    "$first${words[1..words.len()]}"
+}
+
+fn Desk.know_samples(mut d: Desk) needs { std.sys.Fs, std.sys.Process } {
+    let beside = std.path.parent(std.sys.Process.self_path() catch { std.sys.IoError { .. } => return }) ?? "/"
+    let out: Vec<app.Known> = []
+    for home in [beside.clone(), std.path.join(beside, "..")] {
+        for name in SAMPLES {
+            let path = std.path.join(home, "examples/$name/$name.hema")
+            if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { continue }
+            out.push(app.Known { path: move path, name: said_name(name), place: d.seat.s.say("Example", "Ejemplo") })
+        }
+        if !out.is_empty() { break }
+    }
+    d.seat.s.home.samples = move out
+}
+
+fn Desk.next_look(mut d: Desk) needs { std.sys.Env, std.sys.Fs, std.sys.Process, Inbox } {
+    if !d.seat.s.home.open || d.painting { return }
+    for k in d.seat.s.home.samples.clone() {
+        let photo = "${k.path[0..k.path.len() - 5]}.jpg"
+        if !d.asked_looks.contains(k.path) { d.ask_look(if std.sys.Fs.exists(photo) catch { std.sys.IoError { .. } => false } { Look { path: move photo, folder: "" } } else { Look { path: k.path.clone(), folder: kept_in("looks") } }); d.asked_looks.push(k.path.clone()); return }
+    }
+    let known = [k.path.clone() for k in d.seat.s.home.recent]
+    for path in known { if !path.ends_with(".ply") && !d.asked_looks.contains(path) { d.ask_look(Look { path: path.clone(), folder: kept_in("looks") }); return } }
+}
+
+priv fn Desk.ask_look(mut d: Desk, one: Look) needs { Inbox } {
+    d.asked_looks.push(one.path.clone())
+    d.painting = true
+    Inbox.paint(one)
+}
+
+fn Desk.hear_looks(mut d: Desk) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, Inbox } {
+    let news = false
+    while Inbox.painted() is .Some(one) {
+        d.painting = false
+        if one.dots.is_empty() { continue }
+        let old = d.looks.lookup(one.path) ?? ui.ImageId.none()
+        d.looks.insert(one.path.clone(), d.seat.shell.replace_image(old, one.dots.view_of(), LOOK_WIDE, LOOK_TALL))
+        news = true
+    }
+    if news { d.hang_looks() }
+    if !d.still { d.next_look() }
+    news
+}
+
+fn Desk.hang_looks(mut d: Desk) {
+    for k in mut d.seat.s.home.recent { k.look = d.looks.lookup(k.path) }
+    for k in mut d.seat.s.home.samples { let shot = d.looks.lookup("${k.path[0..k.path.len() - 5]}.jpg"); k.look = if shot is .Some(_) { shot } else { d.looks.lookup(k.path) } }
+}
+
+priv fn own_folder() -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var("HOME") ?? ".", "Hemaform") }
+
+fn Desk.begin_project(mut d: Desk) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost } {
+    let many: u64 = 1
+    let name = "project"
+    while std.sys.Fs.exists(std.path.join(own_folder(), name)) catch { std.sys.IoError { .. } => false } { many += 1; name = "project-$many" }
+    let folder = std.path.join(own_folder(), name)
+    let made = try { std.sys.Fs.make_dir_all(folder)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { d.seat.s.home.said = d.seat.s.say("Could not write in $folder", "No se pudo escribir en $folder"); return }
+    d.turn_to(std.path.join(folder, "$name.hema"))
+}
+
+fn Desk.open_sample(mut d: Desk, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost } {
+    let from = std.path.parent(path) ?? "."
+    let folder = std.path.join(own_folder(), std.path.file_name(from) ?? "example")
+    let to = std.path.join(folder, name_of(path))
+    let ready = try {
+        if !std.sys.Fs.exists(to)? {
+            std.sys.Fs.make_dir_all(folder)?
+            let whole = [f.name.clone() for f in std.sys.Fs.list(from)? if f.name != name_of(path) && !f.name.ends_with(".pdf") && !f.name.ends_with(".md")]
+            whole.push(name_of(path))
+            for name in whole {
+                let file = std.sys.Fs.resolve(std.path.join(from, name))?
+                if !std.sys.Fs.exists(std.path.join(folder, name))? { std.sys.Fs.copy_file(file, std.path.join(folder, name))? }
+            }
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ready { d.seat.s.home.said = d.seat.s.say("Could not write in $folder", "No se pudo escribir en $folder"); return }
+    d.turn_to(to)
+    if d.path == to { d.seat.s.told = d.seat.s.say("This is your copy, in ~/Hemaform/${std.path.file_name(folder) ?? ""}. The example stays as it was", "Esta es tu copia, en ~/Hemaform/${std.path.file_name(folder) ?? ""}. El ejemplo queda como estaba") }
+}
