@@ -49,7 +49,7 @@ The walls are drawn by their middle, so the slabs go 100 further, out to their f
 
 ## What a line says
 
-- Sizes are millimetres; `2.7m` and `15cm` also work. x goes right and y up in the plan, z is height. Angles are degrees, counterclockwise.
+- Sizes are millimetres; `2.7m`, `15cm` and `7ft 6in` also work. x goes right and y up in the plan, z is height. Angles are degrees, counterclockwise.
 - Values go in the order the piece asks for them or by name: `wall((0, 0), (8m, 0), high: 3m)`. What has a starting value can be left out.
 - `wall@south(...)` gives it a name that others can stand on. A name is one for the whole project, whatever the kind: a door and a wall cannot both be `@south`.
 - `face(@south, 0, 1200, 0)` is a place on another piece: its side, how far along and how high. Side 0 of a wall is on your right going from `a` to `b`, and side 2 on your left; both are measured from `a`. Doors and windows have their middle that far along, and the leaf of a door opens towards the side it is on: `door@entry` opens inwards.
@@ -101,6 +101,8 @@ bench@porch((1m, -2m), long: 1700)
 | [materials](guide/materials.md) | define a material, count amounts, get the cut list, write prices and get the budget |
 | [sheets](guide/sheets.md) | draw plans, sections, elevations, dimensions, hatching, tables and door schedules, and print them, in English or in Spanish |
 | [norms](guide/norms.md) | check against the building code of a country |
+| [own-norms](guide/own-norms.md) | write the rules of a city, a client or another country, alone or on top of others |
+| [us-norms](guide/us-norms.md) | build in the United States: what the program looks at of ADA, and what it does not |
 | [walk](guide/walk.md) | find rooms nobody can enter, edges and doors one can fall from, walls that stop short and railings left in the air |
 | [clashes](guide/clashes.md) | find what is in the same place, and leave out what is meant to be |
 | [pipes](guide/pipes.md) | draw drains, vents and water, and follow what flows: slopes, sizes, pressure and metres |

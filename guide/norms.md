@@ -1,4 +1,4 @@
-# Norms: the rules of a country
+# Norms: the rules of a country, a city or a client
 
 ```
 norms = "peru" for "house"
@@ -6,7 +6,7 @@ norms = "peru" for "house"
 
 With a line like this outside the pieces, `hemaform check` and the app also warn about what breaks the norms of that country. Each warning says the norm, the article, what it asks and what there is: `A.010 art. 23.2.c: stair riser at most 180 mm, and here it is 200 mm`. From the terminal it also says which size to change, and where it is measured when no size alone was found to mend it. A file without the line hears of no norm.
 
-Peru is the only country so far, with rules of A.010, A.020, A.120, A.130 and IS.010 of its building code, the RNE, and what `hemaform help pipes` tells of, with E.060 and E.070 for the pipes inside the structure, and those of its electrical code in `hemaform help wiring`. The use is `"house"` for one family, `"apartments"` for two or more, `"hotel"`, `"office"`, `"shop"`, `"school"`, `"health"`, `"community"`, `"industry"`, `"recreation"` or `"transport"`. A file has one use.
+The program has `"peru"` and, for places open to the public in the United States, `"ada"`: `hemaform help us-norms`. `"peru"` has rules of A.010, A.020, A.120, A.130 and IS.010 of its building code, the RNE, and what `hemaform help pipes` tells of, with E.060 and E.070 for the pipes inside the structure, and those of its electrical code in `hemaform help wiring`. The use is `"house"` for one family, `"apartments"` for two or more, `"hotel"`, `"office"`, `"shop"`, `"school"`, `"health"`, `"community"`, `"industry"`, `"recreation"` or `"transport"`. A file has one use.
 
 - `hemaform norms` lists every rule with its article, the uses it is for, the words of the norm in Spanish and the link to its official text.
 - `hemaform norms FILE` says which rules of its use are met, which are broken, which are out of range, like the one for a drop of 11 m in a house of 3 m, and which found nothing to measure. `check` ends with the count, and names the measures that no rule asks for or that miss the one they need.
@@ -114,4 +114,4 @@ room@out(rect(0, 12m, 12m, 1200), name: "Way out", use: "shared passage", people
 
 These are some rules and not the whole norm: `0 broken` does not mean that a project complies, and who signs it answers for the rest. The plan of the town, fire, exits, the space between the buildings of a group, how wide doors and stairs must be for the people who leave by them and the places to turn a wheelchair are not looked at. Nor are the norms of each use, A.030 to A.110, which may ask for more.
 
-A country is a file of data like `model/peru.blood`. A rule goes in only with its article and its words, read in the official text.
+`hemaform help own-norms` says how to write others. In those of the program a rule goes in only with its article, read in the official text.
