@@ -218,11 +218,11 @@ In a picture, `--keys '@X,Y V'` stands at the point of the plan that is clicked,
 A plan, an elevation and a section say what anyone asks first, without drawing it:
 
 - A door or a window that stands open has the arc of its swing.
-- Around a floor go the length of the building and, on each side with openings, where they start and end. They measure to the outer faces. A floor that already has a dimension in the file, or a wall that does not run across or up the plan, has none of these.
-- On a floor without a `room` and with up to 80 walls, a closed space says its area. One that goes all round another says none.
+- Around a floor go the length of all that is built there and, on each side with openings, where they start and end. They measure to the outer faces. A floor that already has a dimension in the file, or a wall that does not run across or up the plan, has none of these.
+- On a floor without a `room` and with up to 80 walls, a closed space says its area. One that goes all round another, or round a wall that stands free, says none.
 - An elevation and a section have the height and the name of each floor at the right, and from one to the next at the left. Of two less than 60 cm apart, only the upper one.
 
-They follow each change, the areas when it is let go, are in no file and on no sheet, and leave a drawing where the building is too small to read them. Dimensions and notes, in Show, puts them away with the rest of what is written. A picture with `--clean` has none.
+They follow each change, the areas when it is let go, are in no file and on no sheet, and leave a drawing where the building is too small to read them. Dimensions and notes, in Visible, puts them away with the rest of what is written. A picture with `--clean` has none.
 
 ### Names, dimensions and marks
 
