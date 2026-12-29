@@ -54,8 +54,11 @@ A sheet has what turns the pages and saves them. A tool is there when the projec
   - They are there for every project, and the first time one is placed its text is written in the file: the project opens anywhere, without your pieces. Where the project already has another piece called the same, yours comes under a second name, like `dining_set_table`. A material called the same is the one of the project.
   - Each is a `.hema` of its own in `~/.local/share/hemaform/pieces`, so one can be copied to another computer, with its name as it is. "Take out of My pieces", over the drawing while one is in hand, moves it to `old` in that folder, and so does keeping another under its name. The projects that have it keep it, and saying no to what an agent wrote leaves the ones you placed. A file there that cannot be read says so when the library opens. In a browser there are none.
 - **Over the drawing** are the name of what is picked or being drawn, what can be done with the floor, and how many windows there are. In a narrow window, More has what does not fit.
-- **Under it** is what a click does now, and the length of what is picked or being drawn. When there is more than one piece where you clicked, it says that the minus key (-) picks what is under it: each press goes to the next one at the pointer, and after the last to the first. It works on a plan, a front, a section and the 3D.
+- **What a click takes** has an outline before you click. On a plan it is what stands there first: walls, doors, windows, columns and furniture; then sizes and texts, and what lies under, like a rug or a floor; and pipes and cables last, unless you are in Water or Electricity, where they come first. In the 3D and the elevations it is what is in front. A click on the ground lets go of what was picked, and a second one there picks the ground.
+- **Under it** is what a click does now, and the length of what is picked or being drawn. When there is more than one piece where you clicked, click again in the same place, or press minus (-), to pick what is under it: each time goes to the next one, and after the last to the first. It works on a plan, a front, a section and the 3D.
 - **The panel** at the right has the sizes, the materials and the sheets. The next part tells it.
+
+A project opens on what is built: a house on a plot of 100 m fills the drawing, and not its land. Fit (F) goes back there, and F once more shows all of it, with its land and trees.
 
 How a drawing is seen is in the corner of that drawing, and the rest is at the top right, each with its key:
 
@@ -216,6 +219,17 @@ Shift+V, or Walk through it over the drawing, stands you in the 3D with your eye
 - On the plan of the floor where you are, a red dot says where you stand and which way you look. While you walk, 3 leaves the 3D alone, 2 brings the other windows back, and a dot (.) changes the daylight. The letters of the tools do nothing. Taking a tool with a click, or another view, ends the walk.
 
 In a picture, `--keys '@X,Y V'` stands at the point of the plan that is clicked, `w` is one step ahead and `d` one to the right: `hemaform view examples/house/house.hema --picture OUT.png --keys '@520,560 Vwww' --clean`. X and Y are pixels of that picture without `--clean`.
+
+### What a drawing says by itself
+
+A plan, an elevation and a section say what anyone asks first, without drawing it:
+
+- A door or a window that stands open has the arc of its swing.
+- Around a floor go the length of all that is built there and, on each side with openings, where they start and end. They measure to the outer faces. A floor that already has a dimension in the file, or a wall that does not run across or up the plan, has none of these.
+- On a floor without a `room` and with up to 80 walls, a closed space says its area. One that goes all round another, or round a wall that stands free, says none.
+- An elevation and a section have the height and the name of each floor at the right, and from one to the next at the left. Of two less than 60 cm apart, only the upper one.
+
+They follow each change, the areas when it is let go, are in no file and on no sheet, and leave a drawing where the building is too small to read them. Dimensions and notes, in Visible, puts them away with the rest of what is written. A picture with `--clean` has none.
 
 ### Names, dimensions and marks
 
