@@ -112,7 +112,7 @@ The same menu, the one of the name of the file, has Export and Import.
 
 Open a file (Ctrl+O) opens these three too, each as a new project. A DWG needs `dwg2dxf`, as [Drawings to draw over](underlay.md) tells. In a browser the menu has none of this.
 
-Copy this floor up repeats a floor on top of itself, and New floor puts an empty one there. In a file with levels it does what [`hemaform repeat`](levels.md#one-floor-more) does: the copy gets a level of its own, what is over it goes up, and the line below names what was not copied, like a pipe that goes through several floors, a stair that starts below or a plan on a sheet with others, and what went up with the roof. A height with no level gets one first, and nothing is copied when a locked piece would move. It is one step of Undo. In a large building it takes a while: the line below says that it is working, and the window waits. On a land, Floor from the ground (9) makes the floor being drawn start at the height of the ground that is clicked.
+Copy this floor up repeats a floor on top of itself, and New floor puts an empty one there. When its walls close round and nothing lies under them, the copy also gets a slab up to their outer face, resting on the walls below, and the line below says so. The file needs a piece called `slab` or `solid_slab` for that. When the walls below leave no height for it, none is put and the line says why. A slab goes over a stair and a courtyard too: open it with a hole. In a file with levels it does what [`hemaform repeat`](levels.md#one-floor-more) does: the copy gets a level of its own, what is over it goes up, and the line below names what was not copied, like a pipe that goes through several floors, a stair that starts below or a plan on a sheet with others, and what went up with the roof. A height with no level gets one first, and nothing is copied when a locked piece would move. It is one step of Undo. In a large building it takes a while: the line below says that it is working, and the window waits. On a land, Floor from the ground (9) makes the floor being drawn start at the height of the ground that is clicked.
 
 ### Drawing faster
 
@@ -248,6 +248,7 @@ Shift and a click adds a piece to what is picked, or takes it out. Shift and a d
 
 - **Drag** one of them and they all go; with Ctrl they stay and a copy goes. The doors and windows of a wall go with it, and a door or a window alone, or its copy, goes to the wall under the pointer. It opens to the same side until the pointer leaves the wall by the other face, and on the front an open door is taken by its gap too, where nothing but a wall shows through it.
 - **Move** and **Copy** are exact: click the point to hold by, like a corner, and then where it goes, or type how far and press Enter. A length can carry its unit here and wherever one is typed while drawing or moving: `900mm`, `90cm`, `1.5m`. What is not a measure, like `2c`, places and moves nothing, with Enter or with a click: the line below says so, and it waits to be corrected with Backspace. In the panel the size stays as it was. Copy goes on giving one more with each click until Esc.
+- **Duplicate** (Ctrl+D) needs no point: it leaves a copy beside what is picked, 100 mm away or a little more, and picks it. Press it again for the next one, or drag the copy where it goes. A door or a window goes along its wall to the next free place.
 - **Repeat** leaves several at the same distance, in one of three ways. [The next part](#repeating-them) tells it.
 - **Turn**, **Mirror** and **Align** open a small menu. The turns of 45°, a quarter and a half, and Mirror, go around the middle of what is picked.
 - **Any angle** (Shift+T), in Turn: click the point to turn around, like a corner, or press Enter for the middle of what is picked.
@@ -271,6 +272,16 @@ Each of these is one step for undo. A piece that cannot be drawn exactly the way
 - A copy of a whole group is another group. Pasted, a group of several floors starts with its lowest piece on the floor of the plan. A copy of one of its pieces is in none.
 
 In the file it is `group: "1"` on the line of each piece, and a name like `"dining"` can be written there instead. It changes no amount and no drawing. A group is written in the file of each piece, and a locked piece has to be unlocked first. A kind of piece that has a size of its own called `group` keeps it for that, and stays out.
+
+### Sizes on the piece itself
+
+A piece that is picked shows its sizes on it, in the plan and in the 3D: the length, the height, the thickness or the width, each one with its line.
+
+- **Click a figure** and type the new one, then press Enter. It is seen changed while you type. Tab goes to the next figure, Shift+Tab to the one before, and Esc leaves the size as it was. It reads what you type like the panel does.
+- **Drag a red arrow** to make the piece taller, wider or thicker on that side. A door or a window is made wider like that in its wall.
+- **Drag a white dot** to move an end or a corner.
+
+The sizes are those that the kind of piece has and that change how far it reaches; when one is only a part of what is seen, like the stud of a wall with boards, the figure says its name. A locked piece, or one of a file in another folder, shows none.
 
 ### Moving a wall
 
