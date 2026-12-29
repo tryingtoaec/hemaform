@@ -1,28 +1,29 @@
-The first version of Hemaform: a program that makes building projects out of text.
+Hemaform 0.1.1 lets you keep several projects open, edit dimensions directly on the drawing and return to recent sheets without drawing them again.
 
-An agent or a person writes a `.hema` file. The plans, the 3D, the sheets, the quantities and the checks come out of it, and a window shows it all and draws by hand on the same file.
+## Update from 0.1.0
 
-## Install
+Run `hemaform update`, then close and reopen Hemaform. `hemaform update back` restores your previous installation. Updating does not replace your projects or copies of examples you have already opened.
 
-On Linux with an x86-64 processor. It was made and tried on Ubuntu 24.04. Older systems may not start it, and others were not tried.
+## What changed
+
+- **Projects.** Ctrl+O opens Home, Ctrl+Tab switches projects and Ctrl+W closes the current one. Each project keeps its own view, selection and undo history. Close the last one to return to Home.
+- **Examples.** Press E on Home to find ten examples. Open one to work on your own copy. You can open a project while previews are still loading.
+- **Editing.** Click a dimension in plan or 3D and type a new value. Move, duplicate, turn, mirror or delete a piece from the toolbar beside it. The properties panel groups its sizes, materials and linked sheets.
+- **Plans and 3D.** Pipes and wires start hidden so you can read the plan. Turn them on under Visible. Each 3D view has its own style gallery, with separate controls for sun and weather.
+- **Finding things.** Browse the library by discipline. Click a warning on a piece to read it. For a short introduction, open Help → First steps.
+- **Speed.** Zooming, selecting pieces, checking edits and opening sheets do less work. The first time you open a complex sheet still takes longer than switching back to it.
+
+## New installation
+
+Download `hemaform-0.1.1-linux-x86_64.tar.gz` and `SHA256SUMS` into the same folder. The package is for x86-64 Linux and is built on Ubuntu 24.04. Older systems may not run it.
 
 ```sh
-sha256sum -c SHA256SUMS
-tar xzf hemaform-0.1.0-linux-x86_64.tar.gz
-./hemaform-0.1.0-linux-x86_64/hemaform install
+sha256sum -c SHA256SUMS &&
+tar xzf hemaform-0.1.1-linux-x86_64.tar.gz &&
+./hemaform-0.1.1-linux-x86_64/hemaform install
 ```
 
-It goes in your own folder, without an administrator. `hemaform uninstall` takes it out and leaves your projects. `hemaform help` lists the commands and the manual.
-
-## What it does
-
-- Draws plans, sections, elevations, 3D and sheets, in PDF and DXF, in English or in Spanish.
-- Counts materials and cuts, and says what they cost by the prices you write.
-- Finds clashes, falls, rooms nobody can enter, and some rules of the building code of Peru.
-- Follows water, drains and electricity through the building.
-- Takes a first look at what carries the building, with timber, steel, concrete and brick walls.
-- Keeps apart what an agent changed until you approve it. Its commands do not change the pieces you lock.
-- Hands over IFC, GLB, CSV and a page for the phone, and brings an IFC in.
+It goes in your home folder without administrator access. `hemaform help` lists the commands and the manual. `hemaform uninstall` removes the program and leaves your projects.
 
 ## What it does not do
 
@@ -37,9 +38,8 @@ It goes in your own folder, without an administrator. `hemaform uninstall` takes
 
 - Opening its IFC in Revit or ArchiCAD. It passes the checks of IfcOpenShell.
 - Bringing in a DWG.
-- Updating from one published version to the next: this is the first.
 
 ## Known problems
 
-- Copying a floor of a large building takes a while: about half a minute in `examples/corner-building`.
+- Copying a floor of a large building can take a while.
 - After it, some work is left by hand: pipes that come from the floor below are not copied, and some pieces of the new floor clash. It names what it did not copy; look at the warnings and at `hemaform clashes`.
