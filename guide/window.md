@@ -282,6 +282,7 @@ A piece that is picked shows its sizes on it, in the plan and in the 3D: the len
 - **Click a figure** and type the new one, then press Enter. It is seen changed while you type. Tab goes to the next figure, Shift+Tab to the one before, and Esc leaves the size as it was. It reads what you type like the panel does.
 - **Drag a red arrow** to make the piece taller, wider or thicker on that side. A door or a window is made wider like that in its wall.
 - **Drag a white dot** to move an end or a corner.
+- **Click a grey figure** to say how much room is left beside the piece. A wall shows how far it is from what faces it on each side, a door or a window how far it is from the ends of its wall or from the next opening, and a piece of furniture what is nearest on each side. Type the new distance and the piece moves; a wall takes with it what is joined to it, as when it is dragged.
 
 The sizes are those that the kind of piece has and that change how far it reaches; when one is only a part of what is seen, like the stud of a wall with boards, the figure says its name. A locked piece, or one of a file in another folder, shows none.
 
