@@ -31,7 +31,7 @@ hemaform update
 It looks at the last version published in the repository of Hemaform. If that one is newer, it downloads it, compares it with its SHA-256 checksum, tries whether it starts and puts it in place of yours. If anything of that fails, yours stays, unless it says that the new one is in place without its menu. In the window it is New version (U), at the top of the list of projects.
 
 - It looks only when you ask, and sends nothing of yours. `hemaform update look` says whether there is a newer one and installs nothing.
-- **Every day**, beside New version, is off until you click it. Then the window looks once a day, when it opens, and says so at the top of that list and in the menu of the name of the project. It installs nothing by itself.
+- **Every day**, beside New version, is off until you click it. Then the window looks once a day, when it opens, and says so at the foot of that screen and in the menu of the name of the project. It installs nothing by itself.
 - The checksum comes from the same place as the program: it finds a download that arrived broken, not a repository that someone took over.
 - A window that is open goes on with the version it started with, until you open it again. Close it before you update a second time.
 - Keep nothing of yours in `~/.local/opt/hemaform`: a newer version takes the place of the whole folder.
