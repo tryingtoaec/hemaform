@@ -245,7 +245,7 @@ On a plan and in the 3D, what a drawing says is dragged off what it covers, and 
 
 - **The name of a room** is dragged by its letters. Near the middle of the room it goes back to it. The room is moved with the walls round it: Shift and a drag draws a box over them all.
 - **A label or a tag** is dragged by its text, and the point of its arrow stays. Dragged by its line, all of it moves.
-- **A dimension** is dragged by its line, nearer to what it measures or farther from it. Its ends change what it measures.
+- **A dimension** is dragged by its line, nearer to what it measures or farther from it. Its ends change what it measures. While it is drawn it goes straight across or up when its two ends are nearly in line.
 - **Dimensions and notes**, in Visible, hides the dimensions, labels, tags, axes and whatever else is drawn and not built, like the outline of a lot, in every window until it is chosen again. They leave the tree meanwhile, and the names of the rooms stay. It writes nothing in the file, the sheets keep them all, and drawing a new one brings them back.
 
 Move, over the drawing, takes all of any of them somewhere else. What is dragged is written in the sizes `right` and `up` of the piece, or in `off` for a dimension. A piece of your own that writes a text and has sizes with those names is dragged the same way.
@@ -310,11 +310,11 @@ A side stays when the wall takes only part of it, when another wall or a railing
 
 ### Repeating them
 
-Esc after placing a piece leaves that piece picked, ready to duplicate, repeat or change.
+Esc after placing a piece with one click, like a chair or a door, leaves that piece picked, ready to duplicate, repeat or change.
 
 Pick a piece, or several, and press Repeat over the drawing. How many more, and how many in all with what was picked, is said there, and One more (+) and One fewer (-) change it. What will be placed is seen before the click, and what is typed is under the drawing. There is room for 200 at once.
 
-- **In a row**: click where the next one goes, counted from the middle of what is picked. To be exact from a corner, click that corner first. The rest follow at that same distance. Windows and doors picked without their wall go along it, as many as fit whole.
+- **In a row**: click where the next one goes, counted from the middle of what is picked. To be exact from a corner, click that corner first. In the 3D the first click is always that point. The rest follow at that same distance. Windows and doors picked without their wall go along it, as many as fit whole.
 - **Around a point**: click the middle of the circle, like a table for its chairs. They share the whole turn. With Turn them too off, they all keep looking the same way.
 - **Along a line**: click where the line starts, beside what is picked, then each corner, and the last one again to finish, or the first one to close it. They are spread over all of it, from end to end. With Turn them too they follow the line at its corners. Windows and doors without their wall take from the line only how far it goes along the wall.
 
