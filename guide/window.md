@@ -4,7 +4,7 @@ The bar has six places, and Tab goes to the next one. The project is the same in
 
 - **Land** is the ground: its plan as a survey sheet and its 3D, with contours, slopes, profiles, areas and volumes, and the tools that dig and fill. What is built stays grey behind it. A file with land and nothing built on it opens there. More in [the ground](ground.md).
 - **Architecture**, **Structure**, **Water** and **Electricity** are the specialties. Each has the tools that draw its pieces, and shows its own pieces whole. The rest stays behind to draw against: solid and grey in Architecture, and like a veil in the others, where a click goes through it to what is behind. A tool that asks for a wall still finds it.
-- **Coordination** shows everything in its colours. Any other file opens there. The window starts with the pipes and the wires of a building put away, so that they do not cover the plan: Pipes and wires, at the foot of the tree, brings them back and puts them away. A window with no tree has it in Visible. What is in one place, like a basin, a tank or a lamp, is there from the start.
+- **Coordination** shows everything in its colours. Any other file opens there. The window starts with the pipes and the wires of a building put away, so that they do not cover the plan, and with them their signs: the symbols of lamps and outlets, the levels written on a drain, the boxes under the ground. Pipes and wires, at the foot of the tree, brings all of it back and puts it away. A window with no tree has it in Visible. What a person sees in the building, like a basin, a tank or a lamp, is there from the start, and Water, Electricity and the sheets always have their signs.
 
 ### Specialties
 
@@ -63,7 +63,7 @@ A project opens on what is built: a house on a plot of 100 m fills the drawing, 
 How a drawing is seen is in the corner of that drawing, and the rest is at the top right, each with its key:
 
 - **3D** and **Whole**, in the corner, say what is drawn: which kind of drawing, which floor or side, the 3D cut at the plan (K) or anywhere (Shift+X), and its lens.
-- **Work**, in the corner of a 3D, is the name of its [style](#style-of-the-3d), and opens the six there are, each with its picture. Under them are the sun of a day and an hour (4) and, in Realistic, the night (;) and the weather. In an elevation that button is **Light**, and has the sun.
+- **Work**, in the corner of a 3D, is the name of its [style](#style-of-the-3d), and opens the six there are, each with its picture. Under them are the sun of a day and an hour (4) and, in Realistic, the night (;) and the weather. In a plan, a section or an elevation that button says **Colour** or **Technical**, and an elevation in Colour has the sun under them.
 - **Visible**: Roofs (Shift+K), Floor below, Dimensions and notes, the inside of the pieces (X), what exists, the cloud (8), and Hide this and Only this for what is picked. With something hidden the button says how many, and Show all brings it back.
 - **Sheets** (7), **Quantities** (Q) and **Code** (C) are one click, at the top, and another click goes back. Quantities count what exists too.
 - **Panels** has every panel: the tree, the sizes, those three, Loads (O), Rooms and Problems (!).
@@ -417,6 +417,8 @@ Each 3D window has its own style, and the button at its corner with the name of 
 - **Dark** has light lines on a dark ground.
 
 What is picked, dimensions and warnings are drawn the same in all of them. What is seen, like the roofs, a cut or a specialty, is chosen apart and stays when the style changes. The sun of a day and an hour is offered where there are shadows, and night and weather in Realistic, the only one that has them; `Ctrl+K` finds all of them from any style. Land, Loads, hours of sun, a clash and changes to approve have colours of their own, so they keep the drawing with lines, and an empty project has its grid.
+
+A plan, a section and an elevation have two: **Colour**, where they start, with the materials, and **Technical**, black on white: what is cut is solid, the rest is lines, and there is no grid. It is only how the window draws them: sheets and what is exported stay as they are.
 
 Realistic is lit like a day outside: the sun with its shadows, the light that comes from every part of the sky, and materials that look like what they are. Corners, eaves and rooms get darker as they do in a building, and the cut at the plan (K) lets the day into the rooms. With it on, an elevation draws the shadows of eaves, canopies and recesses too, with the light over the left shoulder at 45 degrees as on a sheet, so a shadow is as high as the eave is deep. Nothing is shaded under the ground.
 
